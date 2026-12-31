@@ -1,0 +1,106 @@
+// In-memory bridge for packages/base-driver/test/unit/wd-proxy/{url,proxy}.spec.ts.
+namespace hemium.unit_api
+
+priv fn proxy_config(options: str) -> hemium.proxy.WebDriverProxy {
+    let headers = hemium.obj(hemium.field(options, "headers"))
+    let proxy = hemium.proxy.WebDriverProxy {
+        port: (std.num.parse_u64(hemium.field(options, "port")) ?? 4444).to_u16(),
+        base: hemium.text(options, "base"),
+        request_base: hemium.text(options, "reqBasePath"),
+        session_id: hemium.text(options, "sessionId"),
+    }
+    for key in headers.keys_view() {
+        proxy.headers.insert(key.clone(), hemium.string(hemium.read(headers, key)))
+    }
+    proxy
+}
+
+priv fn proxy_request_config(req: http.ClientRequest) -> hemium.Reply {
+    let headers = Map.new<str,str>()
+    for entry in req.headers.entries() {
+        let value = std.text.from_utf8_slice(entry.value) ?? ""
+        headers.insert(hemium.lower(entry.name), hemium.quote(value))
+    }
+    let payload = match req.body {
+        .Json { data } => ",\"data\":$data",
+        _ => "",
+    }
+    let method = hemium.quote(http.method_name(req.method))
+    let url = hemium.quote(req.url)
+    let fields = hemium.pack(headers)
+    let timeout = req.timeout.total_ms
+    hemium.ok("{\"url\":$url,\"method\":$method,\"headers\":$fields,\"timeout\":$timeout$payload}")
+}
+
+// The only possible transport is the pinned mock-request.ts fixture. Match
+// the exact method and URL so a different outbound request cannot consume it.
+priv fn proxy_forward(mut proxy: hemium.proxy.WebDriverProxy, req: http.ClientRequest, url: str,
+    method: str, body: str, mock: str) -> hemium.Reply {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let target = http.StubMatch.Url { url: req.url.clone() }
+        let failure = hemium.text(mock, "transportError")
+        if !failure.is_empty() {
+            http.ClientStubCtrl.on_error(req.method, move target, .Transport { detail: move failure })
+        } else {
+            let status = std.num.parse_u64(hemium.field(mock, "status")) ?? 0
+            http.ClientStubCtrl.on(req.method, move target, status.to_u16(), hemium.field(mock, "data"))
+        }
+        match proxy.forward(url, method, body) {
+            .Err(problem) => move problem,
+            .Ok(reply) => {
+                let session_id = hemium.quote(proxy.session_id)
+                hemium.ok("{\"status\":${reply.status},\"sessionId\":$session_id,\"body\":${reply.body}}")
+            },
+        }
+    }
+}
+
+pub fn test_proxy(name: str, args: Vec<str>) -> hemium.Reply {
+    let a = args.get(0) ?? "{}"
+    let b = args.get(1) ?? "null"
+    if name == "commandReply" || name == "httpReply" {
+        let status = std.num.parse_u64(a) ?? 0
+        if name == "commandReply" { return hemium.proxy.command_reply(b, status) }
+        let reply = hemium.proxy.proxy_reply(b, status, "", "")
+        let content_type = hemium.quote(hemium.proxy.JSON_CONTENT_TYPE)
+        return hemium.ok("{\"status\":${reply.status},\"contentType\":$content_type,\"body\":${reply.body}}")
+    }
+
+    let proxy = proxy_config(a)
+    let scheme = hemium.text(a, "scheme")
+    let host = hemium.text(a, "server")
+    let base = hemium.proxy.base_url(scheme, host, proxy.port.to_u64(), proxy.base)
+    if name == "endpoint" {
+        // Read back the configured address from the URL rendered by Blood.
+        // Only the path is used by the loopback request builder below.
+        let .Ok(endpoint) = try std.url.parse(base) else { return hemium.err("invalid argument", "Invalid proxy address") }
+        let server = hemium.quote(endpoint.host)
+        let port = endpoint.port ?? proxy.port
+        let protocol = hemium.quote(endpoint.scheme)
+        return hemium.ok("{\"scheme\":$protocol,\"server\":$server,\"port\":$port}")
+    }
+    if name != "getUrlForProxy" && name != "prepare" && name != "forward" {
+        return hemium.err("unknown command", name)
+    }
+    let url = hemium.string(b)
+    let method = hemium.string(args.get(2) ?? "null")
+    let params = Map.new<str,str>()
+    params.insert("base", move base)
+    params.insert("reqBasePath", proxy.request_base.clone())
+    params.insert("sessionId", proxy.session_id.clone())
+    params.insert("url", url.clone())
+    params.insert("method", method.clone())
+    let state = Map.new<str,str>()
+    let result = hemium.proxy.handle(mut state, "getUrlForProxy", params, "")
+    if name == "getUrlForProxy" || result.status != 200 { return result }
+
+    let path = hemium.proxy.parse_request_path(hemium.string(result.body))
+    let raw = args.get(3) ?? "null"
+    let body = if hemium.kind(raw) == "string" { hemium.string(raw) } else { raw.clone() }
+    let req = match hemium.proxy.prepare_request(proxy.port, method, path, body, proxy.headers) {
+        .Ok(prepared) => move prepared,
+        .Err(problem) => return move problem,
+    }
+    if name == "prepare" { return proxy_request_config(req) }
+    proxy_forward(mut proxy, req, url, method, body, args.get(4) ?? "{}")
+}

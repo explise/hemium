@@ -1,11 +1,14 @@
 // Run the original pinned TypeScript assertions against native Blood functions.
 // The adapter only translates calling conventions and values between languages.
+import {after} from 'node:test';
 import {execFileSync} from 'node:child_process';
+import {closeSync, mkdtempSync, openSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
 import {resolve} from 'node:path';
 import {loadSuite, pinFiles} from './suites.mjs';
 
-const [checkout, binary] = process.argv.slice(2);
-if (!binary) throw new Error('usage: node tools/upstream-unit.mjs APPIUM_CHECKOUT UNIT_API');
+const [checkout, binary, selected] = process.argv.slice(2);
+if (!binary) throw new Error('usage: node tools/upstream-unit.mjs APPIUM_CHECKOUT UNIT_API [GROUP]');
 const packages = resolve(checkout, 'packages');
 const pinned = pinFiles(packages);
 const params = await pinned('base-driver/test/unit/protocol/params.spec.ts',
@@ -21,30 +24,53 @@ const capability = await pinned('appium/test/unit/helpers/capability.spec.ts',
 const opencv = await pinned('opencv/test/unit/opencv.spec.ts',
   '86d20ef2b0a50fc3ab7ea05cb2622cd054a1f1891c1a862b754ca4c1f9f650f2');
 
-class InvalidArgumentError extends Error {}
+class InvalidArgumentError extends Error { name = 'InvalidArgumentError'; }
+class SessionNotCreatedError extends Error { name = 'SessionNotCreatedError'; }
+const errors = {InvalidArgumentError, SessionNotCreatedError};
+const classes = new Map([
+  ['invalid argument', InvalidArgumentError],
+  ['session not created', SessionNotCreatedError],
+]);
+
+// Linux limits the size of a single argument. For large JSON requests send
+// a regular file as standard input, with no path visible to the child process.
+function runNative(input) {
+  const execute = (args, stdin, timeout) => JSON.parse(execFileSync(resolve(binary), args, {
+    encoding: 'utf8', timeout, maxBuffer: 32 * 1024 * 1024, stdio: [stdin, 'pipe', 'pipe'],
+  }));
+  const size = Buffer.byteLength(input);
+  if (size <= 96 * 1024) return execute([input], 'ignore', 5000);
+  if (size > 32 * 1024 * 1024) throw new RangeError('Test request exceeds 32 MiB');
+  const dir = mkdtempSync(resolve(tmpdir(), 'hemium-unit-'));
+  try {
+    const path = resolve(dir, 'input');
+    writeFileSync(path, input, {mode: 0o600, flag: 'wx'});
+    const fd = openSync(path, 'r');
+    try { return execute([], fd, 30000); }
+    finally { closeSync(fd); }
+  } finally { rmSync(dir, {recursive: true, force: true}); }
+}
 
 // An infrastructure error must fail the harness, even inside assert.throws().
 let transportError;
-function invoke(name, ...args) {
+function call(group, name, ...args) {
   let result;
   try {
-    result = JSON.parse(execFileSync(resolve(binary), [JSON.stringify({name, args})], {
-      encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'],
-    }));
+    result = runNative(JSON.stringify({group, name, args}));
     if (result.status === 200) return result.value;
-    if (result.value.error !== 'invalid argument') throw new Error(JSON.stringify(result));
+    if (!result.value.error || result.value.error === 'unknown command') throw new Error(JSON.stringify(result));
   } catch (error) {
     transportError = error;
     throw error;
   }
-  throw Object.assign(new InvalidArgumentError(result.value.message), result.value, {w3cStatus: result.status});
+  const Exception = classes.get(result.value.error) ?? Error;
+  throw Object.assign(new Exception(result.value.message), result.value, {w3cStatus: result.status});
 }
 
 const register = await loadSuite('hemium:unit-suites', `
 import assert from 'node:assert/strict';
-import {after, describe, it} from 'node:test';
-export default function register({invoke, TEST_FAKE_APP, errors, checkTransport}) {
-  after(checkTransport);
+import {describe, it} from 'node:test';
+export default function register({invoke, TEST_FAKE_APP, errors}) {
   const PROTOCOLS = {W3C: 'W3C', MJSONWP: 'MJSONWP'};
   const checkParams = (...args) => invoke('checkParams', ...args);
   const validators = {setUrl: url => invoke('validateSetUrl', url)};
@@ -85,7 +111,17 @@ export default function register({invoke, TEST_FAKE_APP, errors, checkTransport}
   ${opencv(6, 42)}
 }
 `);
-register({
-  invoke, TEST_FAKE_APP: resolve(packages, 'fake-driver/test/fixtures/app.xml'),
-  errors: {InvalidArgumentError}, checkTransport() { if (transportError) throw transportError; },
-});
+after(() => { if (transportError) throw transportError; });
+if (!selected || selected === 'core') {
+  register({
+    invoke: call.bind(null, 'core'), TEST_FAKE_APP: resolve(packages, 'fake-driver/test/fixtures/app.xml'),
+    errors,
+  });
+}
+const groups = ['proxy'];
+if (selected && selected !== 'core' && !groups.includes(selected)) throw new Error(`Unknown group ${selected}`);
+for (const group of groups) {
+  if (selected && selected !== group) continue;
+  const {default: run} = await import(`./unit/${group}.mjs`);
+  await run({pinned, invokeFor: call, invoke: call.bind(null, group), packages, errors});
+}
