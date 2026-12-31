@@ -461,3 +461,13 @@ test "loggerbridge resume preserves each pending record's stream and an immediat
   assert sink.buffer.is_empty()
   assert resume_writes(mut sink).is_empty()
 }
+
+test "consolebridge webhook transport preserves numeric ports and paths without echoing rejected URLs" {
+  let .Ok(target) = webhook_target("https://[::1]:8443/hooks?key=abc#ignored") else { assert false; return }
+  let raw = std.json.encode(target)
+  assert hemium.field(raw, "port") == "8443"
+  assert hemium.text(raw, "host") == "::1" && target.ssl
+  assert hemium.text(raw, "path") == "/hooks?key=abc"
+  let .Err(issue) = webhook_target("ftp://example.test/private/path") else { assert false; return }
+  assert issue.contains("must be an http(s) URL") && !issue.contains("private")
+}

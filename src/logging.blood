@@ -1074,6 +1074,28 @@ pub fn parse_webhook_uri(uri: str) -> WebhookUri {
   }
 }
 
+/// The transport takes a numeric port and an unbracketed host. Keep the
+/// original URI out of the transport settings and any validation errors.
+@derive(std.Json)
+pub struct WebhookTarget {
+  pub host: str
+  pub port: u64
+  pub path: str
+  pub ssl: bool
+}
+
+pub fn webhook_target(uri: str) -> Result<WebhookTarget,str> {
+  let parsed = parse_webhook_uri(uri)
+  if !parsed.valid { return .Err("The logging webhook must be an http(s) URL") }
+  let target = WebhookTarget {
+    host: parsed.connection_host()
+    port: parse_u64_or(parsed.port, 0)
+    path: parsed.path.clone()
+    ssl: parsed.ssl
+  }
+  .Ok(move target)
+}
+
 @derive(std.Json)
 pub struct LogLevel {
   pub name: str
@@ -1527,6 +1549,7 @@ pub fn Logger.error(mut logger: Logger, message: str = "") needs { std.sys.Clock
   logger.log("error", message)
 }
 
+@derive(std.Json)
 pub struct LoggerError {
   pub message: str
   pub stack: str = ""

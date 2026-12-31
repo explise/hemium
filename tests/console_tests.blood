@@ -108,3 +108,20 @@ test "loggerbridge applies blocking mode only to configurable terminal handles" 
   assert blocking_mode(true, false, true).is_none()
   assert blocking_mode(true, true, false).is_none()
 }
+
+test "consolebridge palette and captured configuration keep decoration consistent after the environment changes" {
+  provide { std.sys.Stdio.Capture, std.sys.Env.Test } {
+    std.sys.Env.Test.set("FORCE_COLOR", "1")
+    let original = CliConsole.new()
+    let saved = std.json.encode(original)
+    std.sys.Env.Test.set("NO_COLOR", "1")
+    let restored = std.json.decode<CliConsole>(saved)?
+    assert restored.use_color && !CliConsole.new().use_color
+    let colors = symbol_colors()
+    assert colors.len() == 4
+    for key in colors.keys_view() {
+      let label = "${log_symbol(key, restored.unicode)} hello"
+      assert restored.decorate("hello", key) == style_text(hemium.read(colors, key), label)
+    }
+  }
+}

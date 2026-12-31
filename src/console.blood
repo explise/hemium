@@ -77,6 +77,15 @@ pub fn symbol_to_color(symbol: str) -> str {
   }
 }
 
+/// The public palette mirrors CliConsole.symbolToColor.
+pub fn symbol_colors() -> Map<str,str> {
+  let colors = Map.new<str,str>()
+  for name in ["success", "info", "warning", "error"] {
+    colors.insert(name.clone(), symbol_to_color(name))
+  }
+  colors
+}
+
 pub fn log_symbol(symbol: str, unicode: bool) -> str {
   match symbol {
     "success" => if unicode { "✔" } else { "√" },
@@ -106,6 +115,7 @@ pub fn stream_supports_color(is_tty: bool) -> bool needs { std.sys.Env } {
   is_tty && (std.sys.Env.var("TERM") ?? "") != "dumb"
 }
 
+@derive(std.Json)
 pub struct CliConsole {
   pub json_mode: bool = false
   pub use_symbols: bool = true
