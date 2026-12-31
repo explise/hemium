@@ -73,7 +73,7 @@ priv fn put(mut state: Map<str,str>, spec: hemium.schema.ArgSpec, raw: str) {
 }
 
 priv fn apply(mut state: Map<str,str>, schema: hemium.schema.Schema, spec: hemium.schema.ArgSpec,
-              raw: str, append: bool) -> str {
+              raw: str, append: bool, compatible: bool = false) -> str {
     let value = raw.trim()
     if spec.transformer == "csv" && hemium.kind(value) == "string" {
         value = csv(hemium.string(value))
@@ -110,7 +110,8 @@ priv fn apply(mut state: Map<str,str>, schema: hemium.schema.Schema, spec: hemiu
             .Ok(errors) => {
                 if !errors.is_empty() {
                     let issue = errors[0].clone()
-                    let message = if issue.path.is_empty() { issue.message.clone() }
+                    let message = if compatible { cli_issue(schema, issue) }
+                                  else if issue.path.is_empty() { issue.message.clone() }
                                   else { "${issue.path}: ${issue.message}" }
                     return hemium.schema.format_error(spec, message, false)
                 }
@@ -213,6 +214,8 @@ pub struct ParsedArgs {
     pub args: str
     pub warnings: Vec<ParseWarning> = []
     pub extra_args: Vec<str> = []
+    // argparse exposes absent server options as own properties with value undefined.
+    pub undefined_args: Vec<str> = []
 }
 
 priv fn resolve_cli_input(spec: hemium.schema.ArgSpec, input: str) -> Result<str,str> needs { ArgumentSource } {
@@ -262,7 +265,10 @@ priv fn cli_value(spec: hemium.schema.ArgSpec, input: str, compatible: bool,
     }
     let token = if spec.transformer == "csv" { text.replace("\n", ",") } else { text.clone() }
     match hemium.schema.parse_argument(spec, token) {
-        .Err(message) => .Err(move message),
+        .Err(message) => {
+            if compatible { return .Err(conversion_error(spec, token, message)) }
+            .Err(move message)
+        },
         .Ok(parsed) => {
             if !parsed.warning.is_empty() {
                 warnings.push(ParseWarning { text: parsed.warning.clone(), fallback: parsed.fallback.clone() })
@@ -319,7 +325,7 @@ priv fn command_line(mut state: Map<str,str>, schema: hemium.schema.Schema, args
             if parsed.len() > 2097152 { return "$flag: Transformed option exceeds 2 MiB" }
             put(mut state, spec, parsed)
         } else {
-            let error = apply(mut state, schema, spec, parsed, seen.contains(key))
+            let error = apply(mut state, schema, spec, parsed, seen.contains(key), compatible)
             if !error.is_empty() { return error }
         }
         let _ = seen.insert(key.clone())
@@ -344,24 +350,39 @@ priv fn explicit_args(schema: hemium.schema.Schema, args: Vec<str>) -> Result<Pa
     if !error.is_empty() { return .Err(move error) }
     state.insert("subcommand", "\"server\"")
     let _ = state.remove("config")
-    .Ok(ParsedArgs { args: normalize_server_args(schema, hemium.pack(state)), warnings: move warnings })
+    let values = normalize_server_args(schema, hemium.pack(state))
+    let explicit = hemium.obj(values)
+    let missing = Vec.new<str>()
+    for key in schema.args.keys_view() {
+        let .Some(spec) = schema.args.get_view(key) else { continue }
+        if spec.group.is_empty() && !spec.ignored() && !explicit.contains(spec.dest) {
+            missing.push(spec.dest.clone())
+        }
+    }
+    .Ok(ParsedArgs { args: move values, warnings: move warnings, undefined_args: move missing })
 }
 
-priv fn compatibility_args(args: Vec<str>) -> Result<ParsedArgs,str> needs { ArgumentSource } {
+priv fn compatibility_args(schema: hemium.schema.Schema, args: Vec<str>) -> Result<ParsedArgs,str> needs { ArgumentSource } {
     if args.len() > 4096 { return .Err("Too many command-line arguments") }
     if !args.is_empty() {
         if args[0] == "setup" { return setup_arguments(args) }
         if args[0] == "driver" || args[0] == "plugin" { return extension_arguments(args) }
     }
-    explicit_args(registry(true), args)
+    explicit_args(schema, args)
 }
 
 pub fn parse_with_warnings(args: Vec<str>) -> Result<ParsedArgs,str> {
-    provide { LiteralArguments } { compatibility_args(args) }
+    provide { LiteralArguments } { compatibility_args(registry(true), args) }
 }
 
 pub fn parse_cli_with_warnings(args: Vec<str>) -> Result<ParsedArgs,str> needs { std.sys.Fs } {
-    provide { FileArguments } { compatibility_args(args) }
+    parse_registered_cli_args(registry(true), args)
+}
+
+/// Parse CLI data against the calling startup's finalized extension schemas.
+pub fn parse_registered_cli_args(schema: hemium.schema.Schema, args: Vec<str>) -> Result<ParsedArgs,str>
+    needs { std.sys.Fs } {
+    provide { FileArguments } { compatibility_args(schema, args) }
 }
 
 pub fn parse(args: Vec<str>, config: str) -> hemium.Reply {

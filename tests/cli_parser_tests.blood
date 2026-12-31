@@ -291,3 +291,61 @@ test "parserport explicit parser supports diagnostic metadata without enabling u
         assert hemium.objects.get_path(parsed.args, "defaultCapabilities.appium:noReset", "") == "true"
     }
 }
+
+test "parserbridge structured configuration errors identify parent paths for additional properties" {
+    let schema = hemium.schema.server_schema()
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/config.json", b"{\"a/b~c\":9,\"server\":{\"driver\":{\"fake\":{\"unknown\":7}}}}")?
+        let .Ok(file) = read_config_file(schema, "/config.json") else { assert false; return }
+        let result = file.to_json(schema)
+        assert hemium.text(result, "filepath") == "/config.json" && !hemium.text(result, "reason").is_empty()
+        let errors = hemium.array(hemium.field(result, "errors"))
+        assert errors.len() == 2
+        assert hemium.text(errors[0], "instancePath") == "" && hemium.text(errors[0], "schemaPath") == "#/additionalProperties"
+        assert hemium.text(hemium.field(errors[0], "params"), "additionalProperty") == "a/b~c"
+        assert hemium.text(errors[1], "instancePath") == "/server/driver/fake"
+        assert hemium.text(errors[1], "schemaPath") == "driver-fake.json/additionalProperties"
+        assert hemium.field(errors[1], "isIdentifierLocation") == "true"
+        assert hemium.text(errors[1], "message") == "must NOT have additional properties"
+        assert hemium.field(result, "raw").is_empty() && file.errors[1].path == "/server/driver/fake/unknown"
+    }
+}
+
+test "parserbridge show configuration emits separate text and object records in source order" {
+    let file = ConfigFile { filepath: "server.json", config: r#"{"server":{"port":9090}}"# }
+    let lines = show_config(r#"{"port":8090,"empty":[],"disabled":false}"#, file, r#"{"port":4723}"#, r#"{"port":8090}"#)
+    assert lines.len() == 9 && lines[0].method == "log" && lines[0].value == "Appium Configuration\n"
+    assert lines[2].method == "dir" && lines[2].value == r#"{"port":4723}"#
+    assert lines[3].value.contains("server.json") && lines[4].value == file.config
+    assert lines[6].value == r#"{"port":8090,"disabled":false}"#
+    assert lines[8].value == r#"{"port":8090}"#
+    let empty = show_config("{}", ConfigFile {}, "{}", "{}")
+    assert empty[3].value == "\n(no configuration file loaded)"
+    assert empty[4].value == "\n(no CLI parameters provided)"
+}
+
+test "parserbridge supplied loader results distinguish missing, empty and invalid config data" {
+    let explicit = ConfigRequest { path: "/config.json" }
+    let discovery = ConfigRequest {}
+    assert explicit.method() == "load" && discovery.method() == "search"
+    assert explicit.failure("ENOENT", "missing") == "Config file not found at user-provided path: /config.json"
+    assert explicit.failure("SyntaxError", "bad token").ends_with("is invalid:\nbad token")
+    assert explicit.failure("other", "unavailable") == "unavailable"
+    assert explicit.loaded("/config.json", "null").is_err() && explicit.loaded("/config.json", "{").is_err()
+    let .Ok(empty) = explicit.loaded("/config.json", "", true) else { assert false; return }
+    assert empty.is_empty && !empty.needs_validation()
+    let .Ok(missing) = discovery.loaded("/package.json", "null") else { assert false; return }
+    assert missing.filepath.is_empty() && !missing.needs_validation()
+    let schema = hemium.schema.server_schema()
+    let .Ok(file) = explicit.loaded("/config.json", r#"{"server":{"log-level":"bad","port":0}}"#)
+        else { assert false; return }
+    assert file.needs_validation()
+    let .Ok(errors) = schema.validate_value(file.raw) else { assert false; return }
+    let .Ok(result) = file.validated(schema, move errors, false) else { assert false; return }
+    let report = result.to_json(schema)
+    assert hemium.array(hemium.field(report, "reason")).len() == 2
+    let details = hemium.array(hemium.field(report, "errors"))
+    assert details.len() == 2 && hemium.text(details[0], "keyword") == "enum"
+    assert hemium.text(details[1], "keyword") == "minimum" && hemium.text(details[1], "message") == "must be >= 1"
+    assert hemium.field(hemium.field(details[1], "params"), "limit") == "1"
+}

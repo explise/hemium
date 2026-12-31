@@ -83,8 +83,48 @@ priv fn has_yaml_content(text: str) -> bool {
     false
 }
 
+/// A host can supply a loaded data document or use the bounded file reader.
+pub struct ConfigRequest {
+    pub path: str = ""
+}
+
+pub fn ConfigRequest.method(request: ConfigRequest) -> str {
+    if request.path.is_empty() { "search" } else { "load" }
+}
+
+pub fn ConfigRequest.failure(request: ConfigRequest, code: str, message: str) -> str {
+    if !request.path.is_empty() {
+        if code == "ENOENT" { return "Config file not found at user-provided path: ${request.path}" }
+        if code == "SyntaxError" {
+            let prefix = "Config file at user-provided path ${request.path} is invalid"
+            if message.is_empty() { return "$prefix JSON" }
+            return "$prefix:\n$message"
+        }
+    }
+    message.clone()
+}
+
+pub fn ConfigRequest.loaded(request: ConfigRequest, filepath: str, raw: str, empty: bool = false) -> Result<ConfigFile,str> {
+    if filepath.is_empty() { return .Ok(ConfigFile {}) }
+    if empty { return .Ok(ConfigFile { filepath: filepath.clone(), is_empty: true }) }
+    if raw.len() > 2097152 { return .Err("Configuration exceeds 2 MiB") }
+    if raw.is_empty() || raw == "null" {
+        if request.path.is_empty() { return .Ok(ConfigFile {}) }
+        return .Err("Config file at user-provided path ${request.path} does not contain any Appium configuration")
+    }
+    if hemium.kind(raw).is_empty() { return .Err(request.failure("SyntaxError", "Invalid JSON document")) }
+    .Ok(ConfigFile { filepath: filepath.clone(), raw: raw.clone() })
+}
+
+pub fn ConfigRequest.read(request: ConfigRequest, schema: hemium.schema.Schema, start: str, home: str,
+                          pretty: bool = true) -> Result<ConfigFile,str> needs { std.sys.Fs } {
+    if request.method() == "search" { return search_config_file(schema, start, home, pretty) }
+    read_config_file(schema, request.path, pretty)
+}
+
 priv fn load_data(path: str, explicit: bool) -> Result<ConfigFile,str> needs { std.sys.Fs } {
     if path.trim().is_empty() || path.len() > 4096 { return .Err("Invalid configuration file path") }
+    let request = ConfigRequest { path: if explicit { path.clone() } else { "" } }
     let ext = hemium.lower(std.path.extension(path) ?? "")
     if ext == "js" || ext == "cjs" || ext == "mjs" || ext == "ts" || ext == "cts" || ext == "mts" {
         return .Err("Executable configuration is unsupported. Use JSON or YAML.")
@@ -94,7 +134,7 @@ priv fn load_data(path: str, explicit: bool) -> Result<ConfigFile,str> needs { s
         .Err(error) => {
             if error.kind is .NotFound {
                 if !explicit { return .Ok(ConfigFile {}) }
-                return .Err("Config file not found at user-provided path: $path")
+                return .Err(request.failure("ENOENT", ""))
             }
             return .Err("Cannot inspect configuration file '$path'")
         },
@@ -111,7 +151,7 @@ priv fn load_data(path: str, explicit: bool) -> Result<ConfigFile,str> needs { s
     }
     if text.trim().is_empty() {
         if !explicit { return .Ok(ConfigFile {}) }
-        return .Ok(ConfigFile { filepath: path.clone(), is_empty: true })
+        return request.loaded(path, "", true)
     }
     let raw = text.trim()
     if yaml_path(path) {
@@ -121,24 +161,30 @@ priv fn load_data(path: str, explicit: bool) -> Result<ConfigFile,str> needs { s
         } else { raw = "null" }
     } else {
         if hemium.kind(raw).is_empty() {
-            if explicit { return .Err("Config file at user-provided path $path is invalid JSON") }
+            if explicit { return .Err(request.failure("SyntaxError", "")) }
             return .Err("The JSON config at '$path' cannot be loaded")
         }
         if (std.path.file_name(path) ?? "") == "package.json" { raw = hemium.field(raw, "appiumConfig") }
     }
-    if raw.is_empty() || raw == "null" {
-        if !explicit { return .Ok(ConfigFile {}) }
-        return .Err("Config file at user-provided path $path does not contain any Appium configuration")
-    }
-    .Ok(ConfigFile { filepath: path.clone(), raw: move raw })
+    request.loaded(path, raw)
+}
+
+pub fn ConfigFile.needs_validation(file: ConfigFile) -> bool {
+    !file.filepath.is_empty() && !file.is_empty && !file.raw.is_empty()
 }
 
 priv fn checked(schema: hemium.schema.Schema, move file: ConfigFile, pretty: bool) -> Result<ConfigFile,str> {
-    if file.raw.is_empty() { return .Ok(move file) }
+    if !file.needs_validation() { return .Ok(move file) }
     match schema.validate_value(file.raw) {
-        .Err(message) => { return .Err(move message) },
-        .Ok(errors) => { file.errors = move errors },
+        .Err(message) => .Err(move message),
+        .Ok(errors) => file.validated(schema, move errors, pretty),
     }
+}
+
+pub fn ConfigFile.validated(move file: ConfigFile, schema: hemium.schema.Schema,
+                            move errors: Vec<hemium.schema.ValidationError>, pretty: bool = true) -> Result<ConfigFile,str> {
+    if !file.needs_validation() { return .Ok(move file) }
+    file.errors = move errors
     if !file.errors.is_empty() {
         let source = if yaml_path(file.filepath) { "" } else { file.raw.clone() }
         match hemium.schema.format_errors(file.errors, pretty, source) {
@@ -249,15 +295,43 @@ pub fn compact_config(raw: str) -> str {
     hemium.pack(kept)
 }
 
+/// The host decides where to emit plain console text and structured objects.
+pub struct ConfigOutput {
+    pub method: str
+    pub value: str
+}
+
+pub fn show_config(overrides: str, file: ConfigFile, defaults: str, merged: str) -> Vec<ConfigOutput> {
+    let lines = Vec.new<ConfigOutput>()
+    lines.push(ConfigOutput { method: "log", value: "Appium Configuration\n" })
+    lines.push(ConfigOutput { method: "log", value: "from defaults:\n" })
+    lines.push(ConfigOutput { method: "dir", value: compact_config(defaults) })
+    if file.config.is_empty() {
+        lines.push(ConfigOutput { method: "log", value: "\n(no configuration file loaded)" })
+    } else {
+        let path = if file.filepath.is_empty() { "undefined" } else { file.filepath.clone() }
+        lines.push(ConfigOutput { method: "log", value: "\nfrom config file at $path:\n" })
+        lines.push(ConfigOutput { method: "dir", value: compact_config(file.config) })
+    }
+    let args = compact_config(overrides)
+    if args == "{}" {
+        lines.push(ConfigOutput { method: "log", value: "\n(no CLI parameters provided)" })
+    } else {
+        lines.push(ConfigOutput { method: "log", value: "\nvia CLI or function call:\n" })
+        lines.push(ConfigOutput { method: "dir", value: move args })
+    }
+    lines.push(ConfigOutput { method: "log", value: "\nfinal configuration:\n" })
+    lines.push(ConfigOutput { method: "dir", value: compact_config(merged) })
+    lines
+}
+
 /// Human-readable breakdown for library users. --show-config still prints the merged JSON document.
 pub fn describe_config(overrides: str, file: ConfigFile, defaults: str, merged: str) -> str {
-    let text = "Appium Configuration\n\nfrom defaults:\n${compact_config(defaults)}\n"
-    if file.config.is_empty() { text.push("\n(no configuration file loaded)\n") }
-    else { text.push("\nfrom config file at ${file.filepath}:\n${compact_config(file.config)}\n") }
-    let args = compact_config(overrides)
-    if args == "{}" { text.push("\n(no CLI parameters provided)\n") }
-    else { text.push("\nvia CLI or function call:\n$args\n") }
-    text.push("\nfinal configuration:\n${compact_config(merged)}")
+    let text = ""
+    for entry in show_config(overrides, file, defaults, merged) {
+        if entry.method == "log" && !text.is_empty() { text.push("\n") }
+        text.push(entry.value)
+    }
     text
 }
 
@@ -363,4 +437,113 @@ pub fn parse_args(args: Vec<str>) -> Result<str,str> {
         .Err(message) => .Err(move message),
         .Ok(parsed) => .Ok(parsed.args.clone()),
     }
+}
+
+// Compact errors for the Appium argument API. The native parser reports its
+// own validation messages and never accepts partially numeric input.
+priv fn conversion_error(spec: hemium.schema.ArgSpec, token: str, reason: str) -> str {
+    if spec.field_type == "integer" || spec.field_type == "number" {
+        if reason == "Expected a numeric value" { return "type must be ${spec.field_type}" }
+    }
+    let choices = spec.choices()
+    if !choices.is_empty() && !choices.contains(token) {
+        return "enum must be equal to one of the allowed values ${std.json.encode(choices)}"
+    }
+    if spec.field_type == "object" {
+        // Only short, printable tokens may be shown in diagnostics.
+        let label = "The provided value"
+        if token.len() <= 100 && hemium.quote(token) == "\"$token\"" {
+            let simple = true
+            for i in 0..token.len() {
+                if token.byte(i) < 32 || token.byte(i) >= 127 { simple = false; break }
+            }
+            if simple { label = "'$token'" }
+        }
+        if hemium.kind(token).is_empty() { return "invalid JSON value: $label" }
+        if hemium.kind(token) != "object" { return "$label must be a plain object" }
+    }
+    reason.clone()
+}
+
+// The native validator identifies the offending property in its path. AJV
+// identifies its parent and carries the property name in params instead.
+priv fn config_issue(schema: hemium.schema.Schema, issue: hemium.schema.ValidationError) -> str {
+    let fields = Map.new<str,str>()
+    let params = Map.new<str,str>()
+    let path = issue.path.clone()
+    let base = issue.reference.strip_prefix("appium.json") ?? issue.reference.replace("#", "")
+    let keyword = issue.keyword.clone()
+    let message = issue.message.clone()
+    let definition = schema.get_schema(issue.reference).ok() ?? "{}"
+    if keyword == "additionalProperties" {
+        if (try path.rsplit_once("/")) is .Ok(pair) {
+            let key = pair.after.replace("~1", "/").replace("~0", "~")
+            params.insert("additionalProperty", hemium.quote(key))
+            path = pair.before.clone()
+        }
+        fields.insert("isIdentifierLocation", "true")
+        message = "must NOT have additional properties"
+    } else if keyword == "type" {
+        let expected = hemium.text(definition, "type")
+        if !expected.is_empty() {
+            params.insert("type", hemium.quote(expected))
+            message = "must be $expected"
+        }
+    } else if keyword == "format" {
+        let format = hemium.text(definition, "format")
+        if !format.is_empty() {
+            params.insert("format", hemium.quote(format))
+            message = "must match format ${hemium.quote(format)}"
+        }
+    } else if keyword == "enum" {
+        let allowed = hemium.field(definition, "enum")
+        if !allowed.is_empty() { params.insert("allowedValues", move allowed) }
+        message = "must be equal to one of the allowed values"
+    } else if keyword == "minimum" || keyword == "maximum" || keyword == "exclusiveMinimum" || keyword == "exclusiveMaximum" {
+        let comparison = match keyword {
+            "minimum" => ">=", "maximum" => "<=", "exclusiveMinimum" => ">", _ => "<",
+        }
+        let limit = hemium.field(definition, keyword)
+        if !limit.is_empty() {
+            params.insert("comparison", hemium.quote(comparison))
+            params.insert("limit", limit.clone())
+            message = "must be $comparison $limit"
+        }
+    }
+    fields.insert("instancePath", hemium.quote(path))
+    fields.insert("schemaPath", hemium.quote("$base/$keyword"))
+    fields.insert("keyword", hemium.quote(keyword))
+    fields.insert("params", hemium.pack(params))
+    fields.insert("message", hemium.quote(message))
+    hemium.pack(fields)
+}
+
+priv fn cli_issue(schema: hemium.schema.Schema, issue: hemium.schema.ValidationError) -> str {
+    let error = config_issue(schema, issue)
+    let location = hemium.text(error, "instancePath")
+    let prefix = if location.is_empty() { "" } else { "$location: " }
+    if issue.keyword == "additionalProperties" {
+        let key = hemium.text(hemium.field(error, "params"), "additionalProperty")
+        return "$prefix$key is not expected to be here"
+    }
+    "$prefix${issue.keyword} ${hemium.text(error, "message")}"
+}
+
+/// Serialize a config inspection result without exposing the unnormalized input.
+pub fn ConfigFile.to_json(file: ConfigFile, schema: hemium.schema.Schema) -> str {
+    if file.filepath.is_empty() { return "{}" }
+    let fields = Map.new<str,str>()
+    fields.insert("filepath", hemium.quote(file.filepath))
+    if file.is_empty { fields.insert("isEmpty", "true") }
+    else {
+        let errors = Vec.new<str>()
+        for error in file.errors { errors.push(config_issue(schema, error)) }
+        fields.insert("errors", hemium.list(errors))
+        if !file.config.is_empty() { fields.insert("config", file.config.clone()) }
+        if !file.reason.is_empty() {
+            let reason = if hemium.kind(file.reason) == "array" { file.reason.clone() } else { hemium.quote(file.reason) }
+            fields.insert("reason", move reason)
+        }
+    }
+    hemium.pack(fields)
 }

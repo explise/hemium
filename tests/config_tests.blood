@@ -310,3 +310,42 @@ test "umbrella normalizes leading and trailing slashes for both HTTP and BiDi" {
     for value in ["foo?bar", "/foo#bar", "a b"] { assert parse(["--base-path", value.clone()], "{}").status == 400 }
     for value in ["null", "1"] { assert parse([], "{\"server\":{\"base-path\":$value}}").status == 400 }
 }
+
+test "parserbridge argument parser distinguishes absent defaults and explicit values" {
+    let schema = hemium.schema.Schema {}
+    assert schema.register("", "", hemium.schema.SERVER)
+    assert schema.register("plugin", "crypto-fiend", r#"{"elite":{"type":"boolean","default":true}}"#)
+    assert schema.finalize()
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/features.csv", b"*:one\n*:two\n")?
+        let .Ok(empty) = parse_registered_cli_args(schema, []) else { assert false; return }
+        assert empty.undefined_args.contains("port") && empty.undefined_args.contains("allowInsecure")
+        assert !empty.undefined_args.contains("plugin.crypto-fiend.elite")
+        assert hemium.field(empty.args, "port").is_empty() && hemium.field(empty.args, "plugin").is_empty()
+        let .Ok(parsed) = parse_registered_cli_args(schema,
+            ["--plugin-crypto-fiend-elite", "-p", "9000extra", "--allow-insecure", "/features.csv"]) else { assert false; return }
+        assert !parsed.undefined_args.contains("port") && !parsed.undefined_args.contains("allowInsecure")
+        assert hemium.field(parsed.args, "port") == "9000" && parsed.warnings.len() == 1
+        assert hemium.field(parsed.args, "allowInsecure") == r#"["*:one","*:two"]"#
+        assert hemium.objects.get_path(parsed.args, "plugin.crypto-fiend.elite") == "true"
+        assert parse_cli(["-p", "9000extra"], "{}").status == 400
+        assert hemium.text(parse_cli([], "{}").body, "address") == "127.0.0.1"
+    }
+}
+
+test "parserbridge CLI diagnostics cover schema formats, constraints and conversion errors" {
+    let .Err(url) = parse_with_warnings(["--webhook","blub"]) else { assert false; return }
+    assert url.contains("must match format \"uri\"")
+    let .Err(level) = parse_with_warnings(["--log-level","bad"]) else { assert false; return }
+    assert level.contains("must be equal to one of the allowed values")
+    let .Err(number) = parse_with_warnings(["--port","bad"]) else { assert false; return }
+    assert number.contains("type must be integer")
+    let .Err(object) = parse_with_warnings(["--app-url-rules","42"]) else { assert false; return }
+    assert object.contains("'42' must be a plain object")
+    let .Err(unknown) = parse_with_warnings(["--app-url-rules",r#"{"bad":true}"#]) else { assert false; return }
+    assert unknown.contains("bad is not expected to be here")
+    let .Err(limit) = parse_with_warnings(["--app-url-rules",r#"{"maxRedirects":-1}"#]) else { assert false; return }
+    assert limit.contains("minimum must be >= 0")
+    let .Err(forged) = parse_with_warnings(["--default-capabilities","x\nforged"]) else { assert false; return }
+    assert !forged.contains("forged")
+}

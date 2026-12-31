@@ -1,0 +1,129 @@
+// Appium parser and bootstrap tests. The only files visible to the parser
+// are the snapshots supplied by the test harness.
+namespace hemium.unit_api
+
+priv fn parser_snapshot(files: str, dirs: str) -> Result<(),str> needs { std.sys.Fs } {
+    let snapshots = hemium.obj(files)
+    for dir in hemium.array(dirs) {
+        if (try std.sys.Fs.make_dir_all(hemium.string(dir))).is_err() { return .Err("Cannot stage test directory") }
+    }
+    for path in snapshots.keys_view() {
+        if (try std.path.parent(path)) is .Ok(parent) {
+            if (try std.sys.Fs.make_dir_all(parent)).is_err() { return .Err("Cannot stage test parent") }
+        }
+        let content = hemium.string(hemium.read(snapshots, path))
+        if (try std.sys.Fs.write(path, std.bytes.of_str(content))).is_err() { return .Err("Cannot stage test file") }
+    }
+    .Ok(())
+}
+
+priv fn parser_parse(schema: hemium.schema.Schema, input: str) -> hemium.Reply needs { std.sys.Fs } {
+    let .Ok(argv) = try std.json.decode<Vec<str>>(input) else { return hemium.err("unknown command", "Expected CLI tokens") }
+    let parsed = match hemium.config.parse_registered_cli_args(schema, argv) {
+        .Err(message) => { return hemium.err("invalid argument", message) },
+        .Ok(data) => data,
+    }
+    let result = Map.new<str,str>()
+    let warnings = Vec.new<str>()
+    for warning in parsed.warnings {
+        warnings.push("{\"text\":${hemium.quote(warning.text)},\"fallback\":${hemium.quote(warning.fallback)}}")
+    }
+    result.insert("args", parsed.args.clone())
+    result.insert("warnings", hemium.list(warnings))
+    result.insert("absent", std.json.encode(parsed.undefined_args))
+    result.insert("extraArgs", std.json.encode(parsed.extra_args))
+    hemium.ok(hemium.pack(result))
+}
+
+priv fn parser_file(schema: hemium.schema.Schema, request: str) -> hemium.Reply needs { std.sys.Fs } {
+    let path = hemium.text(request, "path")
+    let pretty = hemium.field(request, "pretty") != "false"
+    let source = hemium.config.ConfigRequest { path: move path }
+    let result = source.read(schema, hemium.text(request, "cwd"), hemium.text(request, "home"), pretty)
+    match result {
+        .Err(message) => hemium.err("invalid argument", message),
+        .Ok(file) => hemium.ok(file.to_json(schema)),
+    }
+}
+
+// A supplied loader can be asynchronous. Return the native operation to
+// the host, then resume using its actual result or thrown exception.
+priv fn parser_loaded(schema: hemium.schema.Schema, input: str) -> hemium.Reply {
+    let request = hemium.config.ConfigRequest { path: hemium.text(input, "path") }
+    let operation = request.method()
+    let replies = hemium.obj(hemium.field(input, "replies"))
+    if !replies.contains(operation) {
+        let arg = if operation == "load" { request.path.clone() } else { hemium.text(input, "cwd") }
+        return hemium.ok("{\"call\":${hemium.quote(operation)},\"arg\":${hemium.quote(arg)}}")
+    }
+    let reply = hemium.read(replies, operation)
+    if hemium.obj(reply).contains("error") {
+        let message = request.failure(hemium.text(reply, "code"), hemium.text(reply, "error"))
+        return hemium.err("invalid argument", message)
+    }
+    let data = hemium.field(reply, "value")
+    let loaded = request.loaded(hemium.text(data, "filepath"), hemium.field(data, "config"), hemium.field(data, "isEmpty") == "true")
+    let file = match loaded {
+        .Err(message) => { return hemium.err("invalid argument", message) },
+        .Ok(value) => value,
+    }
+    if file.needs_validation() {
+        if !replies.contains("validate") { return hemium.ok("{\"call\":\"validate\",\"arg\":${file.raw}}") }
+        let issues = Vec.new<hemium.schema.ValidationError>()
+        for item in hemium.array(hemium.field(hemium.read(replies, "validate"), "value")) {
+            issues.push(hemium.schema.ValidationError {
+                path: hemium.text(item, "instancePath"), reference: hemium.text(item, "schemaPath"),
+                keyword: hemium.text(item, "keyword"), message: hemium.text(item, "message"),
+            })
+        }
+        let result = file.validated(schema, move issues, hemium.field(input, "pretty") != "false")
+        match result {
+            .Err(message) => { return hemium.err("invalid argument", message) },
+            .Ok(checked) => { return hemium.ok(checked.to_json(schema)) },
+        }
+    }
+    hemium.ok(file.to_json(schema))
+}
+
+priv fn parser_show(args: Vec<str>) -> hemium.Reply {
+    let source = args.get(1) ?? "{}"
+    let file = hemium.config.ConfigFile { filepath: hemium.text(source, "filepath"), config: hemium.field(source, "config") }
+    let entries = hemium.config.show_config(args.get(0) ?? "{}", file, args.get(2) ?? "{}", args.get(3) ?? "{}")
+    let output = Vec.new<str>()
+    for entry in entries {
+        let value = if entry.method == "dir" { entry.value.clone() } else { hemium.quote(entry.value) }
+        output.push("[${hemium.quote(entry.method)},$value]")
+    }
+    hemium.ok(hemium.list(output))
+}
+
+pub fn test_parser(name: str, args: Vec<str>) -> hemium.Reply {
+    let a = args.get(0) ?? ""
+    let b = args.get(1) ?? ""
+    if name == "showConfig" { return parser_show(args) }
+    if name == "yaml" { return hemium.ok(hemium.yml.to_json(hemium.string(a))) }
+    if name == "programName" { return hemium.ok(hemium.quote(hemium.config.program_name(hemium.string(a)))) }
+    if name == "stripColorCodes" { return hemium.ok(hemium.quote(hemium.logging.strip_color_codes(hemium.string(a)))) }
+    let scopes = hemium.schema.SchemaScopes.new()
+    for step in hemium.array(a) {
+        let event = hemium.array(step)
+        let reply = schema_update(mut scopes, hemium.string(event.get(0) ?? ""), event)
+        if reply.status != 200 { return reply }
+    }
+    match name {
+        "loaded" => parser_loaded(scopes.current, b),
+        "normalizeServerArgs" => hemium.ok(hemium.config.normalize_server_args(scopes.current, b)),
+        "normalizeConfig" => hemium.ok(hemium.config.normalize_config(scopes.current, b)),
+        "nonDefault" => hemium.ok(hemium.config.non_default_server_args(scopes.current, b)),
+        "parse" | "readConfigFile" => {
+            provide { std.sys.MemFs } {
+                if parser_snapshot(args.get(2) ?? "{}", args.get(3) ?? "[]") is .Err(message) {
+                    return hemium.err("unknown command", message)
+                }
+                if name == "parse" { parser_parse(scopes.current, b) }
+                else { parser_file(scopes.current, b) }
+            }
+        },
+        _ => hemium.err("unknown command", name),
+    }
+}
