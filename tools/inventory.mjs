@@ -1,0 +1,98 @@
+// Keep an explicit index of upstream suites. Each link names relevant tests, not a parity score.
+import assert from 'node:assert/strict';
+import {access, readFile, readdir, writeFile} from 'node:fs/promises';
+import {resolve} from 'node:path';
+
+const revision = '2d6de5e09b2faf968e8ff7f733388845f205b5c7';
+if (!process.argv[2]) throw new Error('usage: node tools/inventory.mjs /path/to/appium [--check]');
+const root = resolve(process.argv[2], 'packages');
+const pkg = JSON.parse(await readFile(resolve(root, 'appium/package.json')));
+assert.equal(pkg.version, '4.2.0', 'Unexpected Appium version');
+const related = new Map();
+function map(pkg, paths, modules) {
+  for (const file of paths.split(' ')) {
+    const key = pkg + '/' + file;
+    assert(!related.has(key), key);
+    related.set(key, modules.split(' '));
+  }
+}
+map('appium', 'appiumdriver', 'engine sessions');
+map('appium', 'bidi/commands', 'bidi plugins');
+map('appium', 'bidi/event-delivery bidi/event-routing bidi/events', 'websocket bidi subscriptions');
+map('appium', 'bidi/flow-control bidi/forwarded-subscriptions', 'subscriptions');
+map('appium', 'bootstrap/config-file bootstrap/startup-config parser schema/cli-transformers', 'config');
+map('appium', 'cli/cli cli/extension doctor extension/driver-config extension/extension-command extension/extension-config extension/manifest-migrations extension/manifest-validator extension/manifest extension/plugin-config', 'extensions');
+map('appium', 'helpers/capability', 'caps');
+map('appium', 'insecure-features', 'policy');
+map('appium', 'inspector-commands', 'inspector');
+map('appium', 'logger logsink', 'logging');
+map('base-driver', 'basedriver/app-cache basedriver/app-url-rules basedriver/env-proxy', 'policy');
+map('base-driver', 'basedriver/capabilities basedriver/capability', 'caps');
+map('base-driver', 'basedriver/capability-timeouts basedriver/device-settings basedriver/timeout', 'timeouts');
+map('base-driver', 'basedriver/command-timeout', 'timeouts sessions plugins');
+map('base-driver', 'basedriver/commands/bidi-user-contexts basedriver/commands/bidi', 'bidi');
+map('base-driver', 'basedriver/commands/find', 'elements');
+map('base-driver', 'basedriver/commands/event basedriver/commands/log basedriver/queue-cancellation', 'events');
+map('base-driver', 'basedriver/driver protocol/session', 'sessions engine');
+map('base-driver', 'basedriver/extension-core basedriver/ipc', 'events plugins');
+map('base-driver', 'protocol/bidi-commands', 'inspector bidi');
+map('base-driver', 'protocol/errors', 'errors');
+map('base-driver', 'protocol/helpers protocol/params protocol/validators', 'payload');
+map('base-driver', 'protocol/idempotency', 'middleware');
+map('base-driver', 'protocol/route-handler', 'engine routes');
+map('base-driver', 'protocol/routes-w3c protocol/routes', 'routes');
+map('base-driver', 'wd-proxy/proxy wd-proxy/url', 'proxy backend');
+map('base-plugin', 'plugin', 'plugins');
+map('execute-driver-plugin', 'plugin', 'plugins');
+map('fake-driver', 'driver', 'fake elements');
+map('fake-driver', 'command-timeout', 'sessions plugins');
+map('fake-plugin', 'plugin command-timeout', 'plugins engine');
+map('http-server', 'express/middleware express/reject-foreign-host host-upgrade', 'middleware');
+map('http-server', 'express/websocket-upgrade', 'websocket');
+map('images-plugin', 'finder image-element plugin', 'images');
+map('logger', 'basic display preprocessor utils', 'logging');
+map('opencv', 'opencv', 'images');
+map('relaxed-caps-plugin', 'plugin', 'caps');
+map('storage-plugin', 'concurrent-upload first-upload plugin storage', 'uploads storage');
+map('support', 'internal/plist-values plist timing util', 'support');
+map('universal-xml-plugin', 'attr-map node-map source xpath', 'xml');
+map('universal-xml-plugin', 'plugin', 'xml sessions');
+
+const groups = new Map();
+const keys = new Set();
+for (const file of (await readdir(root, {recursive: true})).sort()) {
+  const path = file.replaceAll('\\', '/');
+  const parts = path.match(/^([^/]+)\/test\/unit\/(.+)\.spec\.ts$/);
+  if (!parts) continue;
+  const [, name, suite] = parts;
+  const key = name + '/' + suite;
+  keys.add(key);
+  if (!groups.has(name)) groups.set(name, []);
+  const links = (related.get(key) || []).map(mod => '[' + mod + '](../tests/' + mod + '_tests.blood)');
+  const upstream = '[`' + suite + '`](https://github.com/appium/appium/blob/' + revision + '/packages/' + path + ')';
+  groups.get(name).push('| ' + upstream + ' | ' + (links.join(', ') || 'Open') + ' |');
+}
+assert.equal(keys.size, 170);
+for (const [key, targets] of related) {
+  assert(keys.has(key), key);
+  for (const target of targets) await access(new URL('../tests/' + target + '_tests.blood', import.meta.url));
+}
+const lines = [
+  '# Upstream unit-test inventory', '',
+  'Appium 4.2.0 has ' + keys.size + ' TypeScript unit-test files under `packages/*/test/unit`. ' +
+  related.size + ' have related Hemium tests. The remaining ' + (keys.size - related.size) +
+  ' are marked **Open**.', '',
+  'A link identifies the closest Blood tests for a behavior in the upstream suite. ' +
+  'It makes no claim about complete case coverage or passing the original TypeScript suite. ' +
+  'One Blood test can exercise several cases, and several upstream files can share the same Blood test.', '',
+  'The [compatibility notes](compatibility.md) distinguish server features, library code and gaps. ' +
+  'Regenerate this index with `tools/inventory.mjs` as described in [CONTRIBUTING.md](../CONTRIBUTING.md).', '',
+];
+for (const [name, suites] of groups) {
+  lines.push('## ' + name, '', '| Appium suite | Related Blood tests |', '| --- | --- |', ...suites, '');
+}
+const output = new URL('../docs/upstream-tests.md', import.meta.url);
+const expected = lines.join('\n');
+if (process.argv.includes('--check')) assert.equal(await readFile(output, 'utf8'), expected);
+else await writeFile(output, expected);
+console.log(lines[2]);
