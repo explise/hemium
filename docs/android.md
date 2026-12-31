@@ -45,7 +45,7 @@ with webdriver.Remote("http://127.0.0.1:4723", options=options) as driver:
     print(next(label.text for label in labels if label.is_displayed() and label.text))
 ```
 
-Without an app package or APK name the session attaches to the current native UI. With a package and no activity, Hemium asks Android to resolve its launcher activity. Use `appium:autoLaunch: false` to suppress launch. `appium:noReset: true` preserves a running app unless `forceAppLaunch` is true. `shouldTerminateApp: true` stops the selected package at the end. This host does not clear application data.
+Without an app package or APK name the session attaches to the current native UI. With a package and no activity, Hemium asks Android to resolve its launcher activity. Use `appium:autoLaunch: false` to suppress launch. `appium:noReset: true` preserves a running app unless `forceAppLaunch` is true. `shouldTerminateApp: true` stops the selected package at the end. An ordinary launch leaves app data intact.
 
 ## Use a local APK
 
@@ -57,6 +57,8 @@ export PATH="$ANDROID_HOME/build-tools/35.0.0:$PATH"
 ```
 
 In the example above, replace `appium:appPackage` and `appium:appActivity` with `"appium:app": "form"`. Hemium installs the selected APK at session creation and infers the package and launcher activity. `appium:otherApps` accepts an array of names for supporting packages. With `noReset` true, an already installed package is reused unless `appium:enforceAppInstall` is true. The Python client's `driver.install_app("form")` can reinstall an entry while a session is open. Names must match the catalog. A client cannot supply an arbitrary host path or download URL. Keep the mapped files unchanged while the server runs.
+
+**Use only disposable test packages in the catalog.** A client can clear or uninstall the APK selected with `appium:app`. This removes its data. `appium:fullReset` removes the selected package before installation and at teardown. It requires a named APK and cannot be combined with `appium:noReset`. A session started with a package name alone cannot request these operations.
 
 ## Common app and device commands
 
@@ -71,15 +73,22 @@ driver.background_app(1)
 
 `mobile: listApps` returns a map keyed by package name. Version codes can be null. Omit `user` for the package manager's default or pass `current` or a numeric ID. `mobile: getDeviceTime` reads Android local time with its UTC offset. Its default is ISO 8601. The formatter supports common Day.js date, time, English weekday, month, zone and bracketed literal tokens. Resolution is one second. `mobile: backgroundApp` sends the foreground app to the background. A nonnegative delay up to 180 seconds restores it using the launcher. Omit the delay or pass a negative value to leave it in the background.
 
+`mobile: getAppStrings` reads scalar strings from the selected APK using `aapt2`. Without a language it reads the default resources. `mobile: startActivity` accepts structured launch arguments. `mobile: deepLink` expects an encoded URL. The status bar command supports expanding notifications or settings, collapsing the panel and reading status icons. Android can omit CPU samples for recently launched apps.
+
 ## What ran on the emulator
 
 The [release check](../tools/android_client.py) used the standard Appium Python client on an Android 15 AOSP x86-64 emulator, API 35, 720 × 1280 at 320 dpi, with UiAutomator2 11.10.10. It ran Android Settings and a [permission-free test app](../tools/android-fixture). The client records each successful `mobile:` call and compares the set with the driver methods in the live Inspector response. It also compares the additional HTTP routes it used with the advertised route and verb pairs.
 
-**All 42 advertised native mobile methods and all 16 additional Android HTTP routes passed.** Each was exercised with at least one set of inputs. These counts describe Hemium’s advertised Android subset. They exclude the base WebDriver registry, optional external drivers and plugins.
+**All 56 advertised native mobile methods and all 21 additional Android HTTP routes passed.** Each was exercised with at least one set of inputs. These counts describe Hemium’s advertised Android subset. The [pinned comparison](android-scope.md) lists 111 mobile methods and 49 driver HTTP routes outside the base map. These counts exclude plugins and do not measure all Android behavior.
 
 | Area | Methods after `mobile:` | Observable checks |
 | --- | --- | --- |
 | App lifecycle | `installApp`, `isAppInstalled`, `listApps`, `activateApp`, `terminateApp`, `queryAppState`, `backgroundApp`, `getCurrentActivity`, `getCurrentPackage` | Installed the named APK, checked package versions and the current activity, observed background, foreground and stopped states, then reinstalled and reopened the form. |
+| Test app data | `clearApp`, `removeApp` | Refused other package IDs. Cleared, removed, reinstalled and reopened the named test APK. A full-reset session removed the APK on quit. |
+| Activities and resources | `deepLink`, `startActivity`, `getAppStrings` | Opened a receipt using a URL with two query parameters, checked the decoded order, restarted the form activity and compared default and French strings. |
+| Display capture | `screenshots` | Enumerated physical displays, requested a display by its reported ID and checked the PNG dimensions against the ordinary screenshot. |
+| Device status | `isLocked`, `isGpsEnabled`, `getConnectivity`, `statusBar`, `getUiMode`, `setUiMode` | Read lock, location and radio states and status icons. Changed night mode and restored its previous value. |
+| Performance data | `getPerformanceDataTypes`, `getPerformanceData` | Read fixture memory, Android system_server CPU, battery and aggregate network statistics. The CPU report can predate a newly launched app. |
 | Text and keyboard | `type`, `replaceElementValue`, `pressKey`, `isKeyboardShown`, `hideKeyboard` | Typed, replaced and cleared text, read the result of a keypress and showed and dismissed the on-screen keyboard. |
 | Taps and movement | `clickGesture`, `longClickGesture`, `doubleClickGesture`, `dragGesture`, `swipeGesture`, `pinchOpenGesture`, `pinchCloseGesture` | Submitted form text, opened a native dialog and checked the direction, tap count and two-pointer span reported by the Android view. |
 | Scrolling | `scroll`, `scrollBackTo`, `scrollGesture`, `flingGesture` | Located row 21, returned to the original element, scrolled away and flung back to row 0. |
@@ -87,7 +96,7 @@ The [release check](../tools/android_client.py) used the standard Appium Python 
 | Screen and device | `deviceInfo`, `batteryInfo`, `getDeviceTime`, `getDeclaredOrientation`, `getDisplayDensity`, `getSystemBars`, `listDisplays`, `listWindows`, `viewportRect`, `viewportScreenshot` | Checked the device model, API level, battery fields, local time and offset, window and display lists, system bars, screen density and the dimensions of the cropped PNG. |
 | Scheduled actions | `scheduleAction`, `getActionHistory`, `unscheduleAction` | Captured one XML tree, found the Submit button in the recorded result and checked the history returned on removal. |
 
-The 16 driver-specific HTTP routes cover window and element dimensions, two location endpoints, focused keys, immediate and replacement text, three key-event endpoints, current package and activity, system bars, density, notifications and backgrounding. See the [exact route list](../src/android_inspector.blood).
+The 21 driver-specific HTTP routes cover window and element dimensions, two location endpoints, focused keys, immediate and replacement text, three key-event endpoints, current package and activity, system bars, density, notifications, backgrounding, activity launch, lock status, app strings and two performance endpoints. See the [exact route list](../src/android_inspector.blood).
 
 The same check covers W3C touch and release, alerts, rotation and restoration, context, implicit waits, event history, session settings, XML source and screenshots. It searches by ID, accessibility ID, class, XPath, CSS, UiSelector, Android predicate and class chain, including a nested search. The image plugin finds an element crop in a fresh Settings screenshot within two pixels of the native bounds.
 
@@ -99,5 +108,5 @@ The server rejected an unknown APK name and a second session on the occupied dev
 - The server binds on IPv4 loopback at port 4723. `--android-adb-port` defaults to 5037. `--android-system-port` defaults to 8200 and forwards to instrumentation port 6790 on the device. Set matching `appium:adbPort` and `appium:systemPort` if your client sends those capabilities.
 - Hemium refuses to replace an existing forward or a running UiAutomator2 process. Explicit quit, idle expiry and orderly shutdown stop the runner and remove the forward. Keep ADB and the device connected through shutdown.
 - The native context supports element searches, element actions, source, screenshots, settings, W3C pointer actions, device information, app lifecycle commands, and a subset of mobile gestures. Query `GET /session/{id}/appium/extensions` for the native mobile methods and `GET /session/{id}/appium/commands` for route metadata. The base registry can include methods a device does not implement.
-- WebViews, browser automation, Android BiDi, full reset, arbitrary shell commands, automatic permission grants, split APKs, and remote ADB hosts are outside this mode. Some optional capabilities may be ignored. CSS translation covers a subset of selectors. The focused text command uses the UiAutomator2 keys endpoint.
+- WebViews, browser automation, Android BiDi, arbitrary shell commands, automatic permission grants, split APKs, and remote ADB hosts are outside this mode. Some optional capabilities may be ignored. CSS translation covers a subset of selectors. The focused text command uses the UiAutomator2 keys endpoint.
 - The [emulator check](../CONTRIBUTING.md#android-emulator) uses the standard Python client and a permission-free test app. Physical phones and iOS remain unverified.

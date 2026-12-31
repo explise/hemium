@@ -110,13 +110,15 @@ python3 -m pip install Appium-Python-Client==6.8.8 selenium==4.55.0
 )
 ```
 
-Each build signs the fixture with a new disposable key. Use a fresh emulator when rebuilding, or remove only `org.hemium.fixture` from your test profile before installing the new build. Omit `--fixture-apk` for the Settings-only check. If the helper APKs are already installed, omit `--apks`. The test starts its own Hemium listener. `--adb-port` defaults to 5037 and `--system-port` to 8200. No screenshots or XML dumps are saved. The check deliberately leaves the APKs installed for the benchmark. Discard the disposable emulator when finished.
+Each build signs the fixture with a new disposable key. Use a fresh emulator when rebuilding, or remove only `org.hemium.fixture` from your test profile before installing the new build. Omit `--fixture-apk` for the Settings-only check. If the helper APKs are already installed, omit `--apks`. The test starts its own Hemium listener. `--adb-port` defaults to 5037 and `--system-port` to 8200. No screenshots or XML dumps are saved. The full-reset check uninstalls the fixture at quit. The two UiAutomator2 helper APKs stay installed. Discard the disposable emulator when finished.
 
 To exercise the [optional npm driver host](README.md#use-an-installed-appium-driver), start the host on port 4724 and run `python3 -B tools/android_client.py ./hemium emulator-5554 --driver-port 4724`. This separate path covers Settings, native element bounds, an image lookup within two pixels, screenshots and scrolling.
 
+The [command inventory](docs/android-scope.md) uses the pinned driver packages in the benchmark setup. To check the inventory alone, run the npm install and `node tools/android-scope.mjs "$scratch" --check` steps below. Use `--write` to regenerate the report after reviewing changes. The inventory requires no device.
+
 ### Android benchmark
 
-The [Linux benchmark](tools/android_benchmark.py) uses the installed fixture and helpers from the native check. Set `ANDROID_HOME` and `JAVA_HOME` and use Node 24.22.1. Keep the emulator idle and stop all other automation servers first. Choose a fresh output path.
+The [Linux benchmark](tools/android_benchmark.py) uses the helpers from the native check and reinstalls the test fixture on the disposable emulator. Set `ANDROID_HOME` and `JAVA_HOME` and use Node 24.22.1. Keep the emulator idle and stop all other automation servers first. Choose a fresh output path.
 
 ```sh
 (
@@ -125,6 +127,9 @@ The [Linux benchmark](tools/android_benchmark.py) uses the installed fixture and
   trap 'rm -rf -- "$scratch"' EXIT
   npm install --prefix "$scratch" --ignore-scripts --no-save --no-audit --no-fund \
     appium@4.2.0 appium-uiautomator2-driver@10.13.4
+  node tools/android-scope.mjs "$scratch" --check
+  bash tools/android-fixture/build.sh "$scratch/form.apk"
+  adb -s emulator-5554 install "$scratch/form.apk"
   python3 -B tools/android_benchmark.py ./hemium "$scratch" emulator-5554 --out android.json
 )
 ```
