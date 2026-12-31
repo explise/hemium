@@ -93,8 +93,11 @@ pub fn select_app(entries: Vec<str>, extensions: Vec<str>) -> str {
     best
 }
 
-/// Resolve a local application against an explicit set of available files or bundles.
-pub fn configure_local_app(path: str, cwd: str, extensions: Vec<str>, available: Vec<str>) -> Result<str,str> {
+/// Resolve a local application against an explicit set of available files or
+/// bundles. With ZIP bytes supplied, return the member name in the validated
+/// virtual archive. No temporary extraction directory is created.
+pub fn configure_local_app(path: str, cwd: str, extensions: Vec<str>, available: Vec<str>,
+                           content: Option<Vec<u8>> = .None) -> Result<str,str> {
     if extensions.is_empty() { return .Err("One or more supported app extensions must be provided") }
     let flavor: std.path.PathFlavor = if std.path.is_fully_qualified_win(path) || std.path.is_fully_qualified_win(cwd) {
         .Windows
@@ -102,6 +105,17 @@ pub fn configure_local_app(path: str, cwd: str, extensions: Vec<str>, available:
     let full = std.path.normalize_in(flavor, std.path.anchor_in(flavor, cwd, path))
     if !available.contains(full) { return .Err("The application at '$full' does not exist or is not accessible") }
     let ext = hemium.lower(std.path.extension_in(flavor, full) ?? "")
+    if ext == "zip" && content is .Some(bytes) {
+        match extract_chunks([bytes.clone()]) {
+            .Err(issue) => return .Err(issue.clone()),
+            .Ok(tree) => {
+                let selected = tree.select_app(extensions)
+                if !selected.is_empty() { return .Ok(move selected) }
+                let noun = if extensions.len() == 1 { "extension" } else { "extensions" }
+                return .Err("Application archive '$full' did not have $noun: ${std.text.join(extensions, ",")}")
+            },
+        }
+    }
     for candidate in extensions {
         if !ext.is_empty() && hemium.lower(candidate) == ".$ext" { return .Ok(full.clone()) }
     }

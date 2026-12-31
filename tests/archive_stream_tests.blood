@@ -306,3 +306,39 @@ test "zipport empty deflated and stored entries with descriptors remain distinct
     assert out.files.len() == 4
     for name in out.files.keys_view() { assert (out.files.get(name) ?? []).is_empty() }
 }
+
+test "archiveunit exposes ordered reservations before releasing final modes" {
+    let bytes = test_archive([
+        TestEntry { name: "dir/", mode: 0x41c0 },
+        TestEntry { name: "dir/", mode: 0x41ed },
+        TestEntry { name: "dir/file", data: b"x" },
+    ])
+    let stream = Stream {}
+    assert stream.feed_chunk(.Some([]))
+    assert stream.feed(bytes.view_of())
+    let entries = stream.pending_entries()
+    assert entries.len() == 3 && entries[0].directory && entries[1].directory
+    assert entries[0].mode == 0 && entries[1].mode == 0
+    assert entries[2].name == "dir/file" && !entries[2].directory
+    let .Ok(out) = Stream.finish(move stream) else { assert false; return }
+    assert out.attributes.len() == 1 && (out.attributes.get("dir/") ?? 0) == 0x41ed
+}
+
+test "archiveunit binary source errors release staged entries" {
+    let bytes = test_archive([TestEntry { name: "a" }])
+    let stream = Stream {}
+    assert stream.feed(bytes.view_of())
+    assert !stream.feed_chunk(.None)
+    assert stream.pending_entries().is_empty() && stream.error() == "The ZIP source must produce binary chunks"
+}
+
+test "archiveunit seekable inputs reject oversized links before inflation and report incomplete local records" {
+    let body = std.bytes.of_str(std.text.repeat("a", 65537))
+    let archive = test_archive([TestEntry { name: "link", data: move body, method: 8, mode: 0xa1ff }])
+    let .Err(message) = extract_chunks([archive.view_of().to_vec()]) else { assert false; return }
+    assert message == "The symlink target of the ZIP entry 'link' is too large"
+    let broken = test_archive([TestEntry { name: "name", data: b"content" }])
+    broken.put_u16_le(28, 65535)
+    let .Err(issue) = extract_chunks([broken.view_of().to_vec()]) else { assert false; return }
+    assert issue == "Truncated ZIP archive: the data of the entry at offset 0 is incomplete"
+}

@@ -12,6 +12,9 @@ pub struct Extraction {
     pub files: Map<str,Vec<u8>> = Map.new()
     pub modes: Map<str,u32> = Map.new()
     pub directories: Map<str,u32> = Map.new()
+    // Full Unix metadata for an entry sink. This is populated only for the
+    // last occurrence of each name and never published before validation.
+    pub attributes: Map<str,u32> = Map.new()
     priv index_bytes: u64 = 0
 }
 
@@ -69,6 +72,7 @@ priv struct LocalRecord {
 priv struct Decoder {
     priv output: Extraction = Extraction {}
     priv records: Map<u64,LocalRecord> = Map.new()
+    priv pending: Vec<PendingEntry> = []
     priv latest: Map<str,u64> = Map.new()
     priv consumed: u64 = 0
     priv inflated: u64 = 0
@@ -84,11 +88,33 @@ pub struct Stream {
     priv failure: str = ""
 }
 
+pub fn Stream.new() -> Stream { Stream {} }
+
 pub fn Stream.error(stream: Stream) -> str { stream.failure.clone() }
 
 pub fn Stream.pending_bytes(stream: Stream) -> u64 { stream.buffer.len() }
 
 pub fn Stream.verified_entries(stream: Stream) -> u64 { stream.state.records.len() }
+
+/// A sink may reserve a destination early. Neither entry bytes nor central
+/// directory attributes are exposed to the sink at this stage.
+pub struct PendingEntry {
+    pub name: str
+    pub directory: bool
+    pub mode: u32 = 0
+}
+
+pub fn Stream.pending_entries(stream: Stream) -> Vec<PendingEntry> { stream.state.pending.clone() }
+
+/// A missing binary view signals a non-binary source chunk, unlike an empty
+/// byte vector which is a legal no-op.
+pub fn Stream.feed_chunk(mut stream: Stream, chunk: Option<Vec<u8>>) -> bool {
+    let .Some(bytes) = chunk else {
+        stream.abort("The ZIP source must produce binary chunks")
+        return false
+    }
+    stream.feed(bytes)
+}
 
 pub fn Stream.abort(mut stream: Stream, message: str) {
     if !stream.failure.is_empty() { return }
@@ -254,11 +280,16 @@ priv fn pump(data: [u8], mut state: Decoder, final_chunk: bool) -> u64 fails { I
         if state.records.len() >= options().max_entries { fail InvalidZip { message: "Too many ZIP entries" } }
         if available < 30 { state.needed = 30; break }
         let head = 30 + std.bytes.load_u16_le(record, 26).to_u64() + std.bytes.load_u16_le(record, 28).to_u64()
-        if available < head { state.needed = head; break }
+        if available < head {
+            if final_chunk { fail InvalidZip { message: "Truncated ZIP archive: the data of the entry at offset ${state.consumed} is incomplete" } }
+            state.needed = head
+            break
+        }
         let entry = local_header(record, head)?
         let limit = std.num.min(MAX_XML, options().max_inflated_bytes - state.inflated)
         if entry.size > limit { fail InvalidZip { message: "ZIP inflated size limit exceeded" } }
         if (entry.flags & 8) == 0 && available < head + entry.compressed {
+            if final_chunk { fail InvalidZip { message: "Truncated ZIP archive: the data of the entry at offset ${state.consumed} is incomplete" } }
             state.needed = head + entry.compressed
             break
         }
@@ -268,10 +299,19 @@ priv fn pump(data: [u8], mut state: Decoder, final_chunk: bool) -> u64 fails { I
         }
         let directory = entry.name.ends_with("/")
         if !reserve_path(mut state.output, entry.name, directory) {
+            let prefix = ""
+            for segment in entry.name.split("/") {
+                if !prefix.is_empty() { prefix.push("/") }
+                prefix.push(segment)
+                if state.output.modes.contains(prefix) {
+                    fail InvalidZip { message: "Cannot write '${entry.name}' over existing file '$prefix'" }
+                }
+            }
             fail InvalidZip { message: "Conflicting or unsafe ZIP path '${entry.name}'" }
         }
-        if !directory && !ignored(entry.name) {
-            state.output.files.insert(entry.name.clone(), move body.bytes)
+        if !ignored(entry.name) {
+            state.pending.push(PendingEntry { name: entry.name.clone(), directory })
+            if !directory { state.output.files.insert(entry.name.clone(), move body.bytes) }
         }
         state.inflated += entry.size
         state.latest.insert(entry.name.clone(), state.consumed)
@@ -341,11 +381,15 @@ priv fn check_directory(data: [u8], mut state: Decoder) fails { InvalidZip } {
         let mode = std.bytes.load_u32_le(item, 38) >> 16
         let kind = mode & 61440
         let dir = entry.name.ends_with("/")
+        if kind == 40960 && (compressed > MAX_LINK_BYTES || size > MAX_LINK_BYTES) {
+            fail InvalidZip { message: "The symlink target of the ZIP entry '${entry.name}' is too large" }
+        }
         if kind != 0 && !((dir && kind == 16384) || (!dir && kind == 32768)) {
             fail InvalidZip { message: "Unsupported ZIP file type for '${entry.name}'" }
         }
         let latest = state.latest.get(entry.name) ?? std.u64.MAX
         if (item[5] == 3 || item[5] == 19) && mode != 0 && !ignored(entry.name) && latest == offset {
+            state.output.attributes.insert(entry.name.clone(), mode)
             if dir {
                 let key = entry.name[0..entry.name.len()-1].clone()
                 state.output.directories.insert(move key, mode & 511)
@@ -412,4 +456,27 @@ pub fn extract_stream(chunks: Vec<Vec<u8>>) -> Result<Extraction,str> {
         if !stream.feed(chunk) { break }
     }
     Stream.finish(move stream)
+}
+
+pub const MAX_LINK_BYTES: u64 = 65536
+
+/// For seekable input inspect the central directory before inflating any
+/// body. Never rely on an uncompressed length alone for a link target.
+/// The streaming decoder still checks every local record and reports the
+/// affected byte offset if a damaged header prevents indexing.
+pub fn extract_chunks(chunks: Vec<Vec<u8>>) -> Result<Extraction,str> {
+    let input = Input {}
+    for bytes in chunks {
+        if !input.feed(bytes) { return .Err("ZIP archive exceeds size limit") }
+    }
+    if (try zip.Archive.from_bytes_with(input.data.view_of(), options())) is .Ok(archive) {
+        for entry in archive.entries() {
+            if ((entry.external_attrs >> 16) & 61440) != 40960 { continue }
+            if entry.uncompressed_size > MAX_LINK_BYTES || entry.raw_compressed.len() > MAX_LINK_BYTES {
+                return .Err("The symlink target of the ZIP entry '${entry.path}' is too large")
+            }
+            return .Err("Unsupported ZIP file type for '${entry.path}'")
+        }
+    }
+    extract_stream(chunks)
 }

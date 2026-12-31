@@ -1,0 +1,162 @@
+// In-memory implementation of support/lib/internal/zip-entry-writer.ts. Names
+// are relative to a single virtual root. Links are inert metadata, never OS
+// paths. The stricter archive readers continue to reject link entries.
+namespace hemium.archive
+
+pub struct Node {
+    pub directory: bool = false
+    pub link: bool = false
+    pub mode: u32 = 0
+    pub data: Vec<u8> = []
+}
+
+pub struct Writer {
+    pub nodes: Map<str,Node> = Map.new()
+    pub default_dir_mode: u32 = 493
+    pub default_file_mode: u32 = 420
+}
+
+pub struct PreparedFile {
+    pub name: str
+    pub mode: u32
+}
+
+priv fn writer_mode(writer: Writer, mode: u32, directory: bool) -> u32 {
+    if mode != 0 { return mode & 511 }
+    let fallback = if directory { writer.default_dir_mode } else { writer.default_file_mode }
+    if fallback != 0 { return fallback & 511 }
+    if directory { 493 } else { 420 }
+}
+
+pub fn entry_key(name: str) -> Result<str,str> {
+    if !safe_path(name) || name.split("/").len() > 128 {
+        return .Err("Out of bound path '$name'")
+    }
+    if name.ends_with("/") { return .Ok(name[0..name.len()-1].clone()) }
+    .Ok(name.clone())
+}
+
+// Reserve the whole path before changing any folders. Check parents again
+// on open because the caller may have changed the tree since preparation.
+priv fn ensure_parents(mut writer: Writer, name: str, size: u64) -> str {
+    if size > MAX_XML { return "ZIP entry exceeds size limit" }
+    let parts = name.split("/")
+    let add = Vec.new<str>()
+    let prefix = ""
+    for i in 0..parts.len()-1 {
+        if i > 0 { prefix.push("/") }
+        prefix.push(parts[i])
+        if writer.nodes.get_view(prefix) is .Some(node) {
+            if node.link { return "Cannot write through existing symlink '$prefix'" }
+            if !node.directory { return "Cannot create folder over existing file '$prefix'" }
+        } else {
+            add.push(prefix.clone())
+        }
+    }
+    let count = writer.nodes.len() + add.len() + if writer.nodes.contains(name) { 0 } else { 1 }
+    if count > options().max_entries { return "Too many ZIP entries" }
+    let total = size
+    let index = name.len()
+    for path in add { index += path.len() }
+    for key in writer.nodes.keys_view() {
+        if key == name { continue }
+        index += key.len()
+        if writer.nodes.get_view(key) is .Some(node) { total += node.data.len() }
+        if index > MAX_BYTES || total > options().max_inflated_bytes { return "ZIP inflated size limit exceeded" }
+    }
+    let mode = writer_mode(writer, 0, true)
+    for path in add { writer.nodes.insert(path.clone(), Node { directory: true, mode }) }
+    ""
+}
+
+pub fn Writer.prepare_file(mut writer: Writer, name: str, mode: u32 = 0) -> Result<PreparedFile,str> {
+    if name.ends_with("/") || entry_key(name).is_err() { return .Err("Out of bound path '$name'") }
+    let message = ensure_parents(mut writer, name, 0)
+    if !message.is_empty() { return .Err(move message) }
+    .Ok(PreparedFile { name: name.clone(), mode: writer_mode(writer, mode, false) })
+}
+
+/// Returns true on exclusive creation or replacement of a read-only file.
+/// Existing writable files keep their original permissions.
+pub fn Writer.open_prepared(mut writer: Writer, prepared: PreparedFile, bytes: [u8]) -> Result<bool,str> {
+    let name = prepared.name.clone()
+    if name.ends_with("/") || entry_key(name).is_err() { return .Err("Out of bound path '$name'") }
+    let mode = prepared.mode & 511
+    let created = true
+    if writer.nodes.get_view(name) is .Some(node) {
+        if node.link { return .Err("Cannot write over existing symlink '$name'") }
+        if node.directory { return .Err("Cannot write over existing folder '$name'") }
+        if (node.mode & 146) != 0 {
+            mode = node.mode & 511
+            created = false
+        }
+    }
+    let message = ensure_parents(mut writer, name, bytes.len())
+    if !message.is_empty() { return .Err(move message) }
+    writer.nodes.insert(name.clone(), Node { mode, data: bytes.to_vec() })
+    .Ok(created)
+}
+
+priv fn link_error(name: str, bytes: [u8]) -> str {
+    if bytes.len() > MAX_LINK_BYTES { return "The symlink target of the ZIP entry '$name' is too large" }
+    let target = std.text.from_utf8_slice(bytes) ?? ""
+    let parent = std.path.parent_in(.Posix, name) ?? ""
+    let relative = std.path.normalize_in(.Posix, if parent.is_empty() { target.clone() } else { "$parent/$target" })
+    if target.is_empty() || target.starts_with("/") || target.contains("\\") || target.contains(":") ||
+       std.bytes.find_byte_opt(target, 0).is_some() || entry_key(relative).is_err() || relative == name {
+        return "Out of bound symlink target for '$name'"
+    }
+    ""
+}
+
+pub fn Writer.write(mut writer: Writer, name: str, bytes: [u8], mode: u32 = 0,
+                    directory: bool = false, link: bool = false) -> Result<bool,str> {
+    if name.is_empty() || ignored(name) { return .Ok(false) }
+    let .Ok(key) = entry_key(name) else { return .Err("Out of bound path '$name'") }
+    if !directory && !link {
+        let result = writer.prepare_file(name, mode)
+        return match result {
+            .Err(issue) => .Err(issue.clone()),
+            .Ok(prepared) => writer.open_prepared(prepared, bytes),
+        }
+    }
+    if link {
+        if directory || name.ends_with("/") { return .Err("Cannot use a folder as a link") }
+        let problem = link_error(key, bytes)
+        if !problem.is_empty() { return .Err(move problem) }
+    }
+    if writer.nodes.get_view(key) is .Some(node) {
+        if node.link { return .Err("Cannot write over existing symlink '$key'") }
+        if directory && node.directory { return .Ok(false) }
+        return .Err("Cannot write over existing file '$key'")
+    }
+    let message = ensure_parents(mut writer, key, bytes.len())
+    if !message.is_empty() { return .Err(move message) }
+    let permissions = writer_mode(writer, mode, directory)
+    writer.nodes.insert(move key, Node {
+        directory, link, mode: permissions, data: if link { bytes.to_vec() } else { [] },
+    })
+    .Ok(true)
+}
+
+pub fn Writer.apply_mode(mut writer: Writer, name: str, mode: u32) -> Result<bool,str> {
+    let .Ok(key) = entry_key(name) else { return .Err("Out of bound path '$name'") }
+    let .Some(node) = writer.nodes.get_view(key) else { return .Err("Missing ZIP entry '$key'") }
+    if node.link { return .Err("Cannot change mode of existing symlink '$key'") }
+    let updated = node.to_owned()
+    updated.mode = mode & 511
+    writer.nodes.insert(move key, move updated)
+    .Ok(true)
+}
+
+pub fn Writer.convert_to_link(mut writer: Writer, name: str) -> Result<bool,str> {
+    if entry_key(name).is_err() { return .Err("Out of bound path '$name'") }
+    let .Some(node) = writer.nodes.get_view(name) else { return .Err("Missing ZIP entry '$name'") }
+    if node.directory || node.link { return .Err("Cannot convert '$name' to a symlink") }
+    let message = link_error(name, node.data)
+    if !message.is_empty() { return .Err(move message) }
+    let updated = node.to_owned()
+    updated.link = true
+    writer.nodes.insert(name.clone(), move updated)
+    .Ok(true)
+}

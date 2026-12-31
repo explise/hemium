@@ -1,0 +1,115 @@
+// Offline coverage for the app-cache, app-url-rules and env-proxy unit suites.
+namespace hemium.policy
+
+test "appcache invalid rules retain the current shared configuration and provide a cause" {
+    let rules = AppUrlRules {}
+    let valid = r#"{"httpsOnly":true,"maxRedirects":0}"#
+    assert rules.configure(valid).is_none()
+    let .Some(problem) = rules.configure(r#"{"allow":["10.0.0.0/nope"]}"#) else { assert false; return }
+    assert problem.message.contains("invalid IP address or subnet '10.0.0.0/nope'")
+    assert problem.cause.contains("must be a non-negative integer")
+    assert rules.config == valid
+    assert rules.configure(r#"{"bad":true}"#).is_some()
+    assert rules.config == valid
+    assert rules.configure("{}").is_none() && rules.config.is_empty()
+}
+
+test "appcache international hostname patterns and bounded glob alternatives" {
+    let rules = AppUrlRules {}
+    assert rules.configure(r#"{"allow":["apps.{staging,prod}.example.com","build-?.example.com","node[0-9].example.com","münich.*"]}"#).is_none()
+    for hostname in ["apps.staging.example.com", "apps.prod.example.com", "build-a.example.com", "node7.example.com",
+                     "münich.example", "xn--mnich-kva.example.org"] {
+        assert rules.url_error("https://$hostname/app.apk").is_empty()
+    }
+    for hostname in ["apps.dev.example.com", "build-ab.example.com", "nodex.example.com",
+                     "munich.example", "a.münich.example"] {
+        assert !rules.url_error("https://$hostname/app.apk").is_empty()
+    }
+    assert !validate_host_rule(std.text.repeat("{a,b}", 9))
+}
+
+test "appcache resolves request URLs, strips user information, validates redirect targets and retains other options" {
+    let rules = AppUrlRules {}
+    let opts = r#"{"url":"/app.apk","baseURL":"http://user:pass@localhost","responseType":"stream"}"#
+    let env = Map.new<str,str>()
+    assert !rules.apply_to_request(opts).redirect
+    assert rules.configure(r#"{"httpsOnly":true,"maxRedirects":0}"#).is_none()
+    assert rules.request_error(opts, env) == "The application URL 'http://localhost/app.apk' is not allowed by the server configuration"
+    let hooks = rules.apply_to_request(opts)
+    assert hooks.redirect && !hooks.lookup
+    assert hemium.text(hooks.options, "responseType") == "stream"
+    assert hemium.field(hooks.options, "maxRedirects") == "0"
+    assert rules.request_error(opts, env, "{}").contains("cannot be determined")
+    assert rules.request_error(opts, env, r#"{"protocol":"https:","hostname":"::1","port":8080,"path":"/a.apk"}"#).is_empty()
+}
+
+test "appcache address checks reject a blocked address or proxy and honor no_proxy" {
+    let rules = AppUrlRules {}
+    assert rules.configure(r#"{"deny":["127.0.0.0/8"]}"#).is_none()
+    let request = r#"{"url":"http://example.com/app.apk"}"#
+    let env = Map.new<str,str>()
+    env.insert("HTTP_PROXY", "http://proxy.example.com:8080")
+    assert !rules.request_error(request, env).is_empty()
+    env.insert("NO_PROXY", "example.com")
+    assert rules.request_error(request, env).is_empty()
+    assert !rules.request_error(request, env, r#"{"href":"http://other.example/app.apk"}"#).is_empty()
+    assert rules.apply_to_request(request).lookup
+    assert rules.lookup("localhost", ["127.0.0.1", "::1"]).is_err()
+    let .Ok(result) = rules.lookup("localhost", ["127.0.0.1", "::1"], 6) else { assert false; return }
+    assert result == ["::1"]
+}
+
+test "appcache configuration handoff preserves per-key order and independent applications" {
+    let queue = AppQueue.new()
+    let files: Vec<str> = ["/tmp/a.apk", "/tmp/b.apk"]
+    let .Ok(first) = queue.acquire("a.apk", [".apk"], files, "/tmp") else { assert false; return }
+    let .Ok(queued) = queue.acquire("/tmp/a.apk", [".apk"], files, "/") else { assert false; return }
+    let .Ok(other) = queue.acquire("/tmp/b.apk", [".apk"], files, "/") else { assert false; return }
+    assert !first.waiting && queued.waiting && !other.waiting
+    assert queue.release(queued).is_err()
+    let .Ok(next) = queue.release(first) else { assert false; return }
+    assert next == queued.id
+    assert queue.release(other).is_ok() && queue.release(queued).is_ok()
+    assert queue.release(first).is_err()
+    assert application_key("https://example.com/a.apk?version=3#app", true) == "https://example.com/a.apk#app"
+    assert application_key("a.apk?version=3", true) == "a.apk?version=3"
+    assert application_key("https://example.com/a.apk?version=3") == "https://example.com/a.apk?version=3"
+}
+
+test "appcache download validates each target, proxy and redirect budget before a new request" {
+    let rules = AppUrlRules {}
+    let env = Map.new<str,str>()
+    let hosts = Map.new<str,Vec<str>>()
+    hosts.insert("localhost", ["127.0.0.1"])
+    let link = "http://127.0.0.1:4080/a.apk"
+    let reply = AppResponse { status: 302, complete: true }
+    reply.headers.insert("location", "http://localhost:4080/b.apk")
+    assert rules.configure(r#"{"allow":["127.0.0.0/8"],"maxRedirects":1}"#).is_none()
+    let .Ok(next) = rules.download_step(link, [".apk"], env, hosts, 0, .Some(reply.clone())) else { assert false; return }
+    assert next.redirects == 1 && next.target == "/b.apk" && next.url == "http://localhost:4080/b.apk"
+    assert rules.download_step(next.url, [".apk"], env, hosts, 1, .Some(reply.clone())).is_err()
+    env.insert("HTTP_PROXY", "http://127.0.0.1:4020")
+    env.insert("NO_PROXY", "127.0.0.1")
+    assert rules.download_step(link, [".apk"], env, hosts, 0, .Some(reply.clone())).is_err()
+    assert rules.configure(r#"{"allow":["localhost"]}"#).is_none()
+    let .Ok(proxy) = rules.download_step(next.url, [".apk"], env, hosts) else { assert false; return }
+    assert proxy.target == next.url && proxy.proxy == "http://127.0.0.1:4020"
+}
+
+test "appcache incomplete response bodies and invalid protocols do not produce a local app" {
+    let rules = AppUrlRules {}
+    let env = Map.new<str,str>()
+    let hosts = Map.new<str,Vec<str>>()
+    let link = "http://127.0.0.1:4080/a.apk"
+    let reply = AppResponse { status: 200, bytes: 64 }
+    reply.headers.insert("content-length", "1000")
+    reply.headers.insert("content-disposition", "attachment; filename=renamed.apk")
+    assert rules.download_step(link, [".apk"], env, hosts, 0, .Some(reply.clone())).is_err()
+    reply.complete = true
+    assert rules.download_step(link, [".apk"], env, hosts, 0, .Some(reply.clone())).is_err()
+    reply.bytes = 1000
+    let .Ok(done) = rules.download_step(link, [".apk"], env, hosts, 0, .Some(move reply)) else { assert false; return }
+    assert done.filename == "renamed.apk"
+    assert application_is_remote("ftp://example.com/file.apk").is_err()
+    assert application_is_remote(r"C:\local\file.apk") is .Ok(false)
+}

@@ -1,0 +1,68 @@
+// Ported from support/test/unit/internal/zip-entry-writer.spec.ts.
+namespace hemium.archive
+
+test "archiveunit creates real parent entries, masks permissions and skips resource forks" {
+    let writer = Writer { default_dir_mode: 448, default_file_mode: 384 }
+    assert writer.write("a/b/file", b"hello").is_ok()
+    assert (writer.nodes.get("a") ?? Node {}).directory
+    assert (writer.nodes.get("a/b") ?? Node {}).mode == 448
+    let file = writer.nodes.get("a/b/file") ?? Node {}
+    assert file.mode == 384 && file.data == b"hello"
+    assert writer.write("run", b"body", 0x89ed).is_ok()
+    assert (writer.nodes.get("run") ?? Node {}).mode == 493
+    assert writer.write("d/", b"", 0x41ed, true).is_ok()
+    assert (writer.nodes.get("d") ?? Node {}).directory
+    assert writer.write("__MACOSX/._a", b"ignored").is_ok()
+    assert !writer.nodes.contains("__MACOSX")
+    assert writer.write("../evil", b"").is_err()
+}
+
+test "archiveunit exclusive creation, replacements and read-only files" {
+    let writer = Writer {}
+    let .Ok(prepared) = writer.prepare_file("a/b.txt") else { assert false; return }
+    assert !writer.nodes.contains("a/b.txt")
+    let .Ok(first) = writer.open_prepared(prepared, b"old") else { assert false; return }
+    let .Ok(again) = writer.open_prepared(prepared, b"new") else { assert false; return }
+    assert first && !again
+    assert (writer.nodes.get("a/b.txt") ?? Node {}).data == b"new"
+    assert writer.apply_mode("a/b.txt", 292).is_ok()
+    let .Ok(replaced) = writer.open_prepared(prepared, b"next") else { assert false; return }
+    assert replaced && (writer.nodes.get("a/b.txt") ?? Node {}).mode == 420
+}
+
+test "archiveunit rejects unsafe links and rechecks destinations when opening prepared files" {
+    let writer = Writer {}
+    assert writer.write("target.txt", b"safe").is_ok()
+    assert writer.write("link", b"../../etc", 0, false, true).is_err()
+    assert !writer.nodes.contains("link")
+    assert writer.write("link", b"target.txt", 0, false, true).is_ok()
+    assert writer.write("link", b"overwritten").is_err()
+    assert (writer.nodes.get("target.txt") ?? Node {}).data == b"safe"
+    assert writer.prepare_file("../x").is_err()
+    let .Ok(prepared) = writer.prepare_file("folder/file") else { assert false; return }
+    writer.nodes.insert("folder", Node { link: true, data: b"/outside" })
+    assert writer.open_prepared(prepared, b"payload").is_err()
+    assert !writer.nodes.contains("folder/file")
+}
+
+test "archiveunit converts virtual metadata without following links" {
+    let writer = Writer {}
+    assert writer.write("good", b"file").is_ok()
+    assert writer.convert_to_link("good").is_ok()
+    assert (writer.nodes.get("good") ?? Node {}).link
+    assert writer.apply_mode("good", 511).is_err()
+    assert writer.write("bad", b"/tmp/file").is_ok()
+    assert writer.convert_to_link("bad").is_err()
+    assert !(writer.nodes.get("bad") ?? Node {}).link
+}
+
+test "archiveunit configureApp examines ZIP contents and reports missing extensions" {
+    let archive = zip.Archive.new()
+    archive.put("Payload/test.app/Info.plist", b"data", .Stored)?
+    let names: Vec<str> = ["/fixtures/file.zip"]
+    let .Ok(member) = configure_local_app("file.zip", "/fixtures", [".app"], names, .Some(archive.to_bytes())) else {
+        assert false; return
+    }
+    assert member == "Payload/test.app"
+    assert configure_local_app(names[0], "/", [".wrong"], names, .Some(archive.to_bytes())).is_err()
+}

@@ -1,0 +1,277 @@
+// Adapted from base-driver/lib/basedriver/helpers/{app-url-rules,app-cache}.ts.
+// The host provides environment variables, resolved addresses and file names.
+// No application lookup, network operation or filesystem mutation happens here.
+namespace hemium.policy
+
+pub struct RuleIssue {
+    pub message: str
+    pub cause: str = ""
+}
+
+pub struct AppUrlRules {
+    pub config: str = ""
+}
+
+/// Validate first, then replace the shared snapshot. A failed update leaves
+/// every consumer of the prior configuration unchanged.
+pub fn AppUrlRules.configure(mut rules: AppUrlRules, raw: str) -> Option<RuleIssue> {
+    if raw.trim().is_empty() || raw == "null" {
+        rules.config = ""
+        return .None
+    }
+    let fields = hemium.obj(raw)
+    for key in fields.keys_view() {
+        if key != "allow" && key != "deny" && key != "httpsOnly" &&
+           key != "maxRedirects" && key != "allowCredentials" {
+            return .Some(RuleIssue { message: "The app URL rule '$key' is not supported" })
+        }
+    }
+    for name in ["allow", "deny"] {
+        for pattern in config_strings(raw, name) {
+            if validate_host_rule(pattern) { continue }
+            let parts = pattern.split("/")
+            let prefix = "The '$name' app URL rule contains an invalid"
+            if parts.len() == 2 && (is_ipv4_text(parts[0]) || is_ipv6_text(parts[0])) {
+                let cause = if all_digits_text(parts[1]) {
+                    "The subnet prefix '${parts[1]}' is out of range"
+                } else {
+                    "The subnet prefix '${parts[1]}' must be a non-negative integer"
+                }
+                return .Some(RuleIssue { message: "$prefix IP address or subnet '$pattern'", cause: move cause })
+            }
+            return .Some(RuleIssue { message: "$prefix IP address or hostname '$pattern'" })
+        }
+    }
+    if !validate_app_url_rules(raw) {
+        return .Some(RuleIssue { message: "Invalid application URL rules" })
+    }
+    rules.config = if fields.is_empty() { "" } else { raw.clone() }
+    .None
+}
+
+pub fn AppUrlRules.url_error(rules: AppUrlRules, url: str) -> str {
+    if rules.config.is_empty() { return "" }
+    app_url_rejection(rules.config, url)
+}
+
+priv fn request_location(input: str) -> str {
+    let raw = hemium.text(input, "url")
+    let base = hemium.text(input, "baseURL")
+    if base.is_empty() { return raw }
+    let .Ok(url) = try std.url.resolve(base, raw) else { return "" }
+    url.href()
+}
+
+priv fn redirect_location(input: str) -> str {
+    let href = hemium.text(input, "href")
+    if !href.is_empty() { return href }
+    let scheme = hemium.text(input, "protocol")
+    let host = hemium.text(input, "hostname")
+    if host.is_empty() {
+        host = hemium.text(input, "host")
+    } else {
+        if is_ipv6_text(host) { host = "[$host]" }
+        let raw_port = hemium.field(input, "port")
+        let port = if hemium.kind(raw_port) == "number" { raw_port.clone() } else { hemium.string(raw_port) }
+        if !port.is_empty() { host.push(":$port") }
+    }
+    if host.is_empty() || !scheme.ends_with(":") { return "" }
+    let path = hemium.text(input, "path")
+    if !path.is_empty() && !path.starts_with("/") { return "" }
+    if path.is_empty() { return "$scheme//$host/" }
+    "$scheme//$host$path"
+}
+
+pub fn AppUrlRules.request_error(rules: AppUrlRules, request: str, environment: Map<str,str>,
+                                  redirect: str = "") -> str {
+    if rules.config.is_empty() { return "" }
+    let url = if redirect.is_empty() { request_location(request) } else { redirect_location(redirect) }
+    if hemium.read(parse_url(url), "ok") != "1" {
+        let reason = if redirect.is_empty() { "application URL" } else { "redirect target of the application URL" }
+        return "The $reason cannot be determined, so it is not allowed by the server configuration"
+    }
+    let proxy = hemium.field(request, "proxy")
+    if proxy == "null" { proxy = "" }
+    if app_request_allowed_with_env(rules.config, url, proxy, environment) { return "" }
+    "The application URL '${redacted_url(url)}' is not allowed by the server configuration"
+}
+
+pub struct RequestHooks {
+    pub options: str
+    pub redirect: bool = false
+    pub lookup: bool = false
+}
+
+/// Installing hooks and validating the request are separate operations.
+pub fn AppUrlRules.apply_to_request(rules: AppUrlRules, request: str) -> RequestHooks {
+    if rules.config.is_empty() { return RequestHooks { options: request.clone() } }
+    let options = hemium.obj(request)
+    if max_redirects_from_rules(rules.config) is .Some(limit) {
+        options.insert("maxRedirects", std.json.encode(limit))
+    }
+    RequestHooks { options: hemium.pack(options), redirect: true, lookup: app_url_has_address_rules(rules.config) }
+}
+
+/// Select only the requested address family before enforcing the policy. A
+/// single denied address rejects the whole answer, even when others match.
+pub fn AppUrlRules.lookup(rules: AppUrlRules, hostname: str, addresses: Vec<str>,
+                          family: u64 = 0) -> Result<Vec<str>,str> {
+    let host = normalize_hostname(hostname)
+    let answer = Vec.new<str>()
+    for address in addresses {
+        if (family == 0 || family == 4) && is_ipv4_text(address) { answer.push(address.clone()) }
+        if (family == 0 || family == 6) && is_ipv6_text(address) { answer.push(address.clone()) }
+    }
+    if answer.is_empty() { return .Err("getaddrinfo ENOTFOUND $host") }
+    let allowed = filter_resolved_addresses(rules.config, host, answer)
+    if allowed.is_empty() { return .Err("The application host '$host' is not allowed by the server configuration") }
+    .Ok(move allowed)
+}
+
+pub fn application_key(path: str, ignore_query: bool = false) -> str {
+    if !ignore_query { return path.clone() }
+    let protocol = hemium.read(parse_url(path), "scheme")
+    if protocol != "http" && protocol != "https" { return path.clone() }
+    let query = byte_index(path, 63)
+    let fragment = byte_index(path, 35)
+    if query >= fragment { return path.clone() }
+    if fragment == std.u64.MAX { return path[0..query].clone() }
+    "${path[0..query]}${path[fragment..path.len()]}"
+}
+
+// Serialize post-processing per application key. Callbacks remain attached
+// to their caller's async context, never inside a previous caller's release.
+@derive(std.Json)
+pub struct AppQueue {
+    serial: u64 = 0
+    pending: Map<str,Vec<u64>> = Map.new()
+}
+
+@derive(std.Json)
+pub struct AppTicket {
+    pub id: u64
+    pub key: str
+    pub waiting: bool
+    pub remote: bool
+    pub path: str
+}
+
+pub fn AppQueue.acquire(mut queue: AppQueue, source: str, extensions: Vec<str>,
+                        available: Vec<str>, cwd: str, ignore_query: bool = false) -> Result<AppTicket,str> {
+    if extensions.is_empty() { return .Err("One or more supported app extensions must be provided") }
+    let remote_check = application_is_remote(source)
+    let remote = match remote_check { .Ok(value) => value, .Err(issue) => return .Err(issue.clone()) }
+    let path = source.clone()
+    if !remote {
+        match hemium.archive.configure_local_app(source, cwd, extensions, available) {
+            .Ok(full) => { path = full.clone() },
+            .Err(issue) => return .Err(issue.clone()),
+        }
+    }
+    let key = application_key(path, ignore_query)
+    let ids = queue.pending.get(key) ?? []
+    if ids.len() >= 2048 || queue.serial == std.u64.MAX { return .Err("Application queue limit reached") }
+    queue.serial += 1
+    let waiting = !ids.is_empty()
+    ids.push(queue.serial)
+    queue.pending.insert(key.clone(), move ids)
+    .Ok(AppTicket { id: queue.serial, key: move key, waiting, remote, path: move path })
+}
+
+pub fn AppQueue.release(mut queue: AppQueue, ticket: AppTicket) -> Result<u64,str> {
+    let ids = queue.pending.get(ticket.key) ?? []
+    if ids.is_empty() || ids[0] != ticket.id { return .Err("Caller does not own this application") }
+    let _ = queue.pending.remove(ticket.key)
+    if ids.len() == 1 { return .Ok(0) }
+    let following = Vec.new<u64>()
+    for i in 1..ids.len() { following.push(ids[i]) }
+    queue.pending.insert(ticket.key.clone(), move following)
+    .Ok(ids[1])
+}
+
+pub fn AppQueue.new() -> AppQueue { AppQueue {} }
+
+/// Distinguish drive letters from application links before resolving a
+/// missing local path. A protocol name never becomes a path on the host.
+pub fn application_is_remote(source: str) -> Result<bool,str> {
+    let end = colon_index(source)
+    if end == std.u64.MAX || end < 2 || !valid_scheme(source[0..end]) { return .Ok(false) }
+    let scheme = hemium.lower(source[0..end].clone())
+    if scheme == "http" || scheme == "https" {
+        if hemium.read(parse_url(source), "ok") != "1" { return .Err("Invalid application URL") }
+        return .Ok(true)
+    }
+    .Err("The protocol '$scheme:' is not supported")
+}
+
+/// Metadata supplied by the host once it has either received a response or
+/// closed a failed input. No partially received file is published.
+@derive(std.Json)
+pub struct AppResponse {
+    pub status: u16 = 0
+    pub headers: Map<str,str> = Map.new()
+    pub bytes: u64 = 0
+    pub complete: bool = false
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct DownloadStep {
+    pub url: str = ""
+    pub target: str = ""
+    pub proxy: str = ""
+    pub redirects: u64 = 0
+    pub filename: str = ""
+}
+
+priv fn response_name(url: str, extensions: Vec<str>, reply: AppResponse) -> Result<DownloadStep,str> {
+    let length = hemium.read(reply.headers, "content-length")
+    if !reply.complete || (!length.is_empty() && (to_u64_opt(length) ?? std.u64.MAX) != reply.bytes) {
+        return .Err("Cannot fetch the application: incomplete response")
+    }
+    if reply.bytes > hemium.archive.MAX_BYTES { return .Err("Cannot fetch the application: size limit exceeded") }
+    let header = hemium.read(reply.headers, "content-disposition")
+    let disposition = if hemium.lower(header).starts_with("attachment") { header.clone() } else { "" }
+    let name = hemium.archive.download_name(url, disposition, extensions)
+    if name.contains("/") || !hemium.archive.safe_path(name) { return .Err("Invalid application filename") }
+    if hemium.archive.configure_local_app(name, "/", extensions, ["/$name"]) is .Err(issue) {
+        return .Err(issue.clone())
+    }
+    .Ok(DownloadStep { filename: move name })
+}
+
+/// Plan the next in-memory request, or return a validated application name.
+/// The host supplies all resolver answers and response metadata. This code
+/// never follows redirects or forwards credentials over a live connection.
+pub fn AppUrlRules.download_step(rules: AppUrlRules, url: str, extensions: Vec<str>,
+                                 environment: Map<str,str>, hosts: Map<str,Vec<str>>,
+                                 redirects: u64 = 0, response: Option<AppResponse> = .None) -> Result<DownloadStep,str> {
+    if extensions.is_empty() { return .Err("One or more supported app extensions must be provided") }
+    let location = url.clone()
+    let count = redirects
+    if response is .Some(reply) {
+        if !reply.error.is_empty() { return .Err("Cannot download the app: ${reply.error}") }
+        if reply.status >= 200 && reply.status < 300 { return response_name(url, extensions, reply) }
+        let target = hemium.read(reply.headers, "location")
+        if reply.status < 300 || reply.status >= 400 || target.is_empty() {
+            return .Err("Cannot download the app: HTTP ${reply.status}")
+        }
+        if count >= app_url_max_redirects(rules.config, 21) { return .Err("Cannot download the app: too many redirects") }
+        let .Ok(next) = try std.url.resolve(url, target) else { return .Err("Cannot determine the redirect target") }
+        location = next.href()
+        count += 1
+    }
+    if !(application_is_remote(location) is .Ok(true)) { return .Err("Invalid application URL") }
+    let reason = rules.request_error("{\"url\":${hemium.quote(location)}}", environment)
+    if !reason.is_empty() { return .Err(move reason) }
+    let parts = parse_url(location)
+    let hostname = hemium.read(parts, "host")
+    if app_url_has_address_rules(rules.config) && !is_ipv4_text(hostname) && !is_ipv6_text(hostname) {
+        if rules.lookup(hostname, hosts.get(hostname) ?? []) is .Err(issue) { return .Err(issue.clone()) }
+    }
+    let safe = hemium.read(parts, "safe")
+    let proxy = get_proxy_for_url(safe, environment)
+    let target = if proxy.is_empty() { hemium.read(parts, "tail") } else { safe.clone() }
+    .Ok(DownloadStep { url: move safe, target: if target.is_empty() { "/" } else { target.clone() },
+                       proxy: redacted_url(proxy), redirects: count })
+}

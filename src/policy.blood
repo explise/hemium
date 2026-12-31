@@ -219,6 +219,26 @@ pub fn normalize_hostname(host: str) -> str {
       s = s[0..s.len() - 1].clone()
     }
   }
+  // URL parsers return ASCII domain names. Apply IDNA to each literal
+  // label of a rule too, leaving wildcard expressions intact.
+  if !s.contains(":") {
+    for i in 0..s.len() {
+      if s.byte(i) < 128 { continue }
+      let labels = Vec.new<str>()
+      for label in s.split(".") {
+        let glob = false
+        for j in 0..label.len() {
+          if std.bytes.find_byte_opt("*?[]{}()!+@|\\", label.byte(j)).is_some() { glob = true; break }
+        }
+        if glob { labels.push(label.clone()) }
+        else {
+          let .Ok(ascii) = try std.url.domain_to_ascii(label) else { return "" }
+          labels.push(move ascii)
+        }
+      }
+      return std.text.join(labels, ".")
+    }
+  }
   return s
 }
 
@@ -404,7 +424,43 @@ pub fn validate_host_rule(pattern: str) -> bool {
     return true
   }
   if has_prefix { return false }
-  return valid_hostname_pattern(norm)
+  return valid_hostname_pattern(norm) && hostname_alternatives(norm).is_some()
+}
+
+// Expand comma alternatives in a hostname glob. A bounded list keeps
+// multiplicative patterns from consuming unbounded memory. Reject excessive
+// expansions while validating the rule, including rules on the deny list.
+priv fn hostname_alternatives(pattern: str) -> Option<Vec<str>> {
+  if pattern.len() > 4096 { return .None }
+  let remaining: Vec<str> = [pattern.clone()]
+  let result = Vec.new<str>()
+  while !remaining.is_empty() {
+    let text = remaining.pop() ?? ""
+    let left = std.u64.MAX
+    let right = std.u64.MAX
+    let escaped = false
+    let in_class = false
+    for i in 0..text.len() {
+      if escaped { escaped = false; continue }
+      let ch = text.byte(i)
+      if ch == 92 { escaped = true; continue }
+      if ch == 91 { in_class = true }
+      if ch == 93 { in_class = false }
+      if in_class { continue }
+      if ch == 123 { left = i }
+      if left != std.u64.MAX && ch == 125 { right = i; break }
+    }
+    if right == std.u64.MAX || !text[left+1..right].contains(",") {
+      result.push(move text)
+      continue
+    }
+    let parts = text[left+1..right].clone().split(",")
+    if result.len() + remaining.len() + parts.len() > 256 { return .None }
+    for part in parts {
+      remaining.push("${text[0..left]}$part${text[right+1..text.len()]}")
+    }
+  }
+  .Some(move result)
 }
 
 fn match_class(p: str, open: u64, ch: u8) -> Option<u64> {
@@ -489,7 +545,12 @@ fn glob_at(p: str, t: str, start_p: u64, start_t: u64) -> bool {
 fn glob_match(pattern: str, text: str) -> bool {
   let p = hemium.lower(pattern)
   let t = hemium.lower(text)
-  return glob_at(p, t, 0, 0)
+  if !p.contains("{") { return glob_at(p, t, 0, 0) }
+  let .Some(alternatives) = hostname_alternatives(p) else { return false }
+  for item in alternatives {
+    if glob_at(item, t, 0, 0) { return true }
+  }
+  false
 }
 
 fn pow2_u64(exp: u64) -> u64 {
