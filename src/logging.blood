@@ -1,4 +1,58 @@
+// Adapted from packages/logger/lib/log.ts, packages/support/lib/logging.ts,
+// packages/appium/lib/logsink.ts and packages/appium/lib/utils/hash.ts.
 namespace hemium.logging
+
+// Blood strings already contain the UTF-8 bytes used by Appium's checksum.
+pub fn adler32(text: str, seed: u32 = 1) -> u32 {
+  std.compress.deflate.adler32_from(seed, text)
+}
+
+pub fn colorize_prefix(decorated: str) -> str {
+  // The range in logsink.ts is [17, 231), with 231 excluded.
+  let color = 17 + (adler32(decorated) % (231 - 17))
+  "\x1b[38;5;${color}m$decorated\x1b[0m"
+}
+
+priv fn transport_level(level: str) -> str {
+  match level {
+    "silly" | "verbose" | "debug" => "debug",
+    "warn" => "warn",
+    "error" => "error",
+    _ => "info",
+  }
+}
+
+priv fn clock_text(timestamp: u64) -> str {
+  let ns = (timestamp % 86400000).to_i64() * 1000000
+  let clock = std.time.utc(std.time.Timestamp { ns: ns })
+  let result = std.time.format_civil(clock, "%T:")
+  std.text.push_u64_pad_start(mut result, timestamp % 1000, 3, std.text.Char('0'))
+  result
+}
+
+pub fn format_timestamp(timestamp: u64) -> str {
+  let date = std.time.civil_from_days((timestamp / 86400000).to_i64())
+  "${std.time.format_date(date)} ${clock_text(timestamp)}"
+}
+
+priv fn structured_line(level: str, format: str, message: str, stamp: str, context: str) -> str {
+  let fields = Map.new<str,str>()
+  if !context.is_empty() && context != "{}" { fields.insert("context", context.clone()) }
+  fields.insert("level", hemium.quote(transport_level(level)))
+  fields.insert("message", hemium.quote(message))
+  if !stamp.is_empty() { fields.insert("timestamp", hemium.quote(stamp)) }
+  let raw = hemium.pack(fields)
+  if format == "pretty_json" { return std.json.format_pretty(raw) ?? raw.clone() }
+  raw
+}
+
+// Startup diagnostics are passed to println, which appends its own newline.
+pub fn startup_line(level: str, format: str, message: str) -> str {
+  if format == "json" || format == "pretty_json" {
+    return structured_line(level, format, strip_color_codes(message), "", "")
+  }
+  message.clone()
+}
 
 pub struct Style {
   pub fg: str = ""
@@ -22,6 +76,20 @@ pub fn make_style(fg: str, bg: str, bold: bool, underline: bool, inverse: bool, 
 
 pub fn ansi_code(name: str) -> str {
   if name == "reset" { return "0" }
+  if name == "dim" { return "2" }
+  if name == "italic" { return "3" }
+  if name == "blink" { return "5" }
+  if name == "hidden" { return "8" }
+  if name == "strikethrough" { return "9" }
+  if name == "doubleunderline" { return "21" }
+  if name == "grey" || name == "gray" { return "90" }
+  if name == "redBright" { return "91" }
+  if name == "greenBright" { return "92" }
+  if name == "yellowBright" { return "93" }
+  if name == "blueBright" { return "94" }
+  if name == "magentaBright" { return "95" }
+  if name == "cyanBright" { return "96" }
+  if name == "whiteBright" { return "97" }
   if name == "bold" { return "1" }
   if name == "underline" { return "4" }
   if name == "inverse" { return "7" }
@@ -162,6 +230,7 @@ pub struct LogRecord {
   pub level: str = "info"
   pub prefix: str = ""
   pub message: str = ""
+  pub context: str = ""
 }
 
 pub fn new_record(id: u64, timestamp: u64, level: str, prefix: str, message: str) -> LogRecord {
@@ -196,37 +265,32 @@ pub fn split_log_lines(message: str) -> Vec<str> {
 
 pub fn format_record(record: LogRecord, colors: bool, heading: str) -> str {
   let lines = split_log_lines(record.message)
-  let lvl = record.level.clone()
-  let pfx = record.prefix.clone()
   let h = if heading.len() > 0 {
     if colors { render_style(heading, heading_style()) } else { heading.clone() }
   } else { "" }
   let out: str = ""
-  for i in 0..lines.len() {
-    let line_text = lines[i].clone()
-    let line = format_line(lvl, pfx, line_text, colors)
-    if h.len() > 0 {
-      out = "${out}${h} ${line}"
-    } else {
-      out = "${out}${line}"
-    }
+  for line in lines {
+    if !h.is_empty() { out.push("$h ") }
+    out.push(format_line(record.level, record.prefix, line, colors))
   }
   return out
 }
 
+priv fn copy_record(record: LogRecord) -> LogRecord {
+  LogRecord {
+    id: record.id
+    timestamp: record.timestamp
+    level: record.level.clone()
+    prefix: record.prefix.clone()
+    message: record.message.clone()
+    context: record.context.clone()
+  }
+}
+
 pub fn filter_records(records: Vec<LogRecord>, threshold: str) -> Vec<LogRecord> {
   let out: Vec<LogRecord> = Vec.new()
-  for i in 0..records.len() {
-    if should_log(records[i].level, threshold) {
-      let rec = LogRecord {
-        id: records[i].id
-        timestamp: records[i].timestamp
-        level: records[i].level.clone()
-        prefix: records[i].prefix.clone()
-        message: records[i].message.clone()
-      }
-      out.push(move rec)
-    }
+  for record in records {
+    if should_log(record.level, threshold) { out.push(copy_record(record)) }
   }
   return out
 }
@@ -861,32 +925,7 @@ pub fn mask_secure_values(filters_raw: str, texts: Vec<str>) -> MaskResult {
 }
 
 pub fn strip_color_codes(text: str) -> str {
-  let n = text.len()
-  let out: str = ""
-  let start: u64 = 0
-  let i: u64 = 0
-  while i < n {
-    if text.byte(i) == 27 && i + 1 < n && text.byte(i + 1) == 91 {
-      if i > start {
-        out = "${out}${text[start..i]}"
-      }
-      let j: u64 = i + 2
-      let done: bool = false
-      while j < n && !done {
-        let b = text.byte(j)
-        j += 1
-        if b >= 64 && b <= 126 { done = true }
-      }
-      i = j
-      start = i
-    } else {
-      i += 1
-    }
-  }
-  if n > start {
-    out = "${out}${text[start..n]}"
-  }
-  return out
+  hemium.console.strip_colors(text)
 }
 
 pub fn index_of(s: str, needle: str) -> i64 {
@@ -925,15 +964,7 @@ pub fn last_index_of(s: str, needle: str) -> i64 {
 }
 
 pub fn parse_u64_or(text: str, fallback: u64) -> u64 {
-  let t = text.trim()
-  if t.len() == 0 { return fallback }
-  let v: u64 = 0
-  for i in 0..t.len() {
-    let b = t.byte(i)
-    if b < 48 || b > 57 { return fallback }
-    v = v * 10 + (b - 48).to_u64()
-  }
-  return v
+  std.num.parse_u64(text.trim()) ?? fallback
 }
 
 pub fn truthy(s: str) -> bool {
@@ -952,6 +983,7 @@ pub fn is_all_digits(s: str) -> bool {
 }
 
 pub struct WebhookUri {
+  pub ssl: bool = false
   pub valid: bool = false
   pub scheme: str = ""
   pub host: str = ""
@@ -971,66 +1003,51 @@ pub fn invalid_webhook_uri(uri: str) -> WebhookUri {
   }
 }
 
+// Keep URI brackets in .host for existing callers. Network transports need
+// the unbracketed literal when connecting to IPv6 addresses.
+pub fn WebhookUri.connection_host(uri: WebhookUri) -> str {
+  if uri.host.starts_with("[") && uri.host.ends_with("]") {
+    return "${uri.host[1..uri.host.len() - 1]}"
+  }
+  uri.host.clone()
+}
+
 pub fn parse_webhook_uri(uri: str) -> WebhookUri {
-  let scheme_end = index_of(uri, "://")
-  if scheme_end < 0 { return invalid_webhook_uri(uri) }
-  let se = scheme_end.to_u64()
-  if se == 0 { return invalid_webhook_uri(uri) }
-  let ulen = uri.len()
-  let scheme = hemium.lower("${uri[0..se]}")
-  let rest_start = se + 3
-  if rest_start >= ulen { return invalid_webhook_uri(uri) }
-  let rest = "${uri[rest_start..ulen]}"
-  let cut: u64 = rest.len()
-  let first_sep: u8 = 0
-  let i: u64 = 0
-  while i < rest.len() {
-    let b = rest.byte(i)
-    if b == 47 || b == 63 || b == 35 {
-      if cut == rest.len() {
-        cut = i
-        first_sep = b
-      }
-    }
-    i += 1
+  if !uri.contains("://") {
+    // Legacy host:port has no path and always uses plain HTTP.
+    if uri.contains("/") { return invalid_webhook_uri(uri) }
+    let parts = uri.split(":")
+    let host = if parts.len() > 1 && !parts[0].is_empty() { parts[0].clone() } else { "127.0.0.1" }
+    let port = if parts.len() > 1 { parse_u64_or(parts[1], 9003) } else { 9003 }
+    if port == 0 { port = 9003 }
+    return WebhookUri { valid: true, scheme: "http", host: host, port: "$port", path: "/", raw: uri.clone() }
   }
-  let authority = if cut > 0 { "${rest[0..cut]}" } else { "" }
-  if authority.len() == 0 { return invalid_webhook_uri(uri) }
-  let path = if first_sep == 47 { "${rest[cut..rest.len()]}" } else { "/" }
-  let host: str = authority.clone()
-  let port: str = ""
-  if authority.starts_with("[") {
-    let rb = index_of(authority, "]")
-    if rb < 0 { return invalid_webhook_uri(uri) }
-    let rbu = rb.to_u64()
-    host = "${authority[0..rbu + 1]}"
-    if rbu + 1 < authority.len() && authority.byte(rbu + 1) == 58 {
-      port = "${authority[rbu + 2..authority.len()]}"
-    }
-  } else {
-    let colon = last_index_of(authority, ":")
-    if colon > 0 {
-      let cu = colon.to_u64()
-      let candidate = "${authority[cu + 1..authority.len()]}"
-      if is_all_digits(candidate) {
-        host = "${authority[0..cu]}"
-        port = candidate
-      }
-    }
+  let .Ok(url) = try std.url.parse(uri) else { return invalid_webhook_uri(uri) }
+  if url.host.is_empty() || (url.scheme != "http" && url.scheme != "https") {
+    return invalid_webhook_uri(uri)
   }
-  if host.len() == 0 { return invalid_webhook_uri(uri) }
-  if scheme != "http" && scheme != "https" { return invalid_webhook_uri(uri) }
-  return WebhookUri {
+  let ssl = url.scheme == "https"
+  let port = url.port ?? if ssl { 443 } else { 80 }
+  let host = url.host.clone()
+  if host.contains(":") && !host.starts_with("[") { host = "[$host]" }
+  let path = if url.path.is_empty() { "/" } else { url.path.clone() }
+  if url.query is .Some(query) && !query.is_empty() { path.push("?$query") }
+  WebhookUri {
     valid: true
-    scheme: scheme
+    ssl: ssl
+    scheme: url.scheme.clone()
     host: host
-    port: port
+    port: "$port"
     path: path
     raw: uri.clone()
   }
 }
 
 pub struct LogSink {
+  // The empty format selects the lower-level @appium/logger display.
+  pub format: str = ""
+  pub show_timestamp: bool = false
+  pub context: str = ""
   pub level: str = "info"
   pub stderr_level: str = "error"
   pub colors: bool = false
@@ -1067,13 +1084,19 @@ pub fn new_log_sink() -> LogSink {
 pub fn init(args: Map<str,str>) -> LogSink {
   let sink = new_log_sink()
   let lvl = hemium.read(args, "logLevel")
+  if lvl.is_empty() { lvl = hemium.read(args, "loglevel") }
+  if lvl.contains(":") { lvl = lvl.split(":")[0].clone() }
   if is_valid_level(lvl) { sink.level = lvl }
   let stderr_lvl = hemium.read(args, "stderrLevel")
   if is_valid_level(stderr_lvl) { sink.stderr_level = stderr_lvl }
-  let no_color = hemium.read(args, "logNoColors")
-  if no_color.len() > 0 && truthy(no_color) { sink.colors = false }
-  let color = hemium.read(args, "logColor")
-  if color.len() > 0 && truthy(color) { sink.colors = true }
+  let format = hemium.read(args, "logFormat")
+  if format == "text" || format == "json" || format == "pretty_json" {
+    sink.format = format.clone()
+  }
+  sink.stream_name = "stdout"
+  sink.show_timestamp = truthy(hemium.read(args, "logTimestamp"))
+  let wants_color = format == "text" || (format.is_empty() && truthy(hemium.read(args, "logColor")))
+  sink.colors = wants_color && !truthy(hemium.read(args, "logNoColors"))
   let heading = hemium.read(args, "logHeading")
   if heading.len() > 0 { sink.heading = heading }
   let max_size = hemium.read(args, "maxRecordSize")
@@ -1094,6 +1117,7 @@ pub fn clear_sink(mut sink: LogSink) {
   sink.history.clear()
   sink.buffer.clear()
   sink.last_error = ""
+  sink.context = ""
 }
 
 pub fn pause_sink(mut sink: LogSink) {
@@ -1101,7 +1125,7 @@ pub fn pause_sink(mut sink: LogSink) {
 }
 
 pub fn enable_color_sink(mut sink: LogSink) {
-  sink.colors = true
+  sink.colors = sink.format.is_empty() || sink.format == "text"
 }
 
 pub fn disable_color_sink(mut sink: LogSink) {
@@ -1120,7 +1144,10 @@ pub fn sink_route(sink: LogSink, level: str) -> str {
 }
 
 pub fn sink_accepts(sink: LogSink, level: str) -> bool {
-  if !should_log(level, sink.level) { return false }
+  if !is_valid_level(level) || level == "silent" { return false }
+  let standard = sink.level == "debug" || sink.level == "info" || sink.level == "warn" || sink.level == "error"
+  let severity = if !sink.format.is_empty() && standard { transport_level(level) } else { level.clone() }
+  if !should_log(severity, sink.level) { return false }
   return sink_route(sink, level).len() > 0
 }
 
@@ -1132,46 +1159,81 @@ pub fn load_sink_rules(mut sink: LogSink, raw: str) -> Vec<str> {
   return issues
 }
 
+pub fn write_sink_line(sink: LogSink, level: str, output: str) needs { std.sys.Stdio } {
+  if output.is_empty() { return }
+  let stream = sink_route(sink, level)
+  if stream == "stdout" { let _ = try std.sys.Stdio.write_out(output) }
+  if stream == "stderr" { let _ = try std.sys.Stdio.write_err_bytes(output) }
+}
+
+// Request context is scoped to this sink. A paused record keeps its own snapshot.
+pub fn update_context(mut sink: LogSink, raw: str, replace: bool = false) {
+  let .Ok(value) = try std.json.Value.parse(raw) else { return }
+  if !value.is_object() { return }
+  let context = if replace { Map.new<str,str>() } else { hemium.obj(sink.context) }
+  let patch = hemium.obj(value.encode())
+  for key in patch.keys_view() { context.insert(key.clone(), hemium.read(patch, key)) }
+  sink.context = hemium.pack(context)
+}
+
+priv fn format_sink_record(sink: LogSink, record: LogRecord) -> str {
+  let stamp = if sink.show_timestamp { format_timestamp(record.timestamp) } else { "" }
+  if sink.format.is_empty() {
+    let original = format_record(record, sink.colors, sink.heading)
+    if stamp.is_empty() { return original }
+    return "$stamp - $original"
+  }
+  let colors = sink.colors && sink.format == "text"
+  let message = ""
+  let session = if record.context.is_empty() { "" } else { hemium.text(record.context, "sessionSignature") }
+  for part in [session, record.prefix.clone()] {
+    if part.is_empty() { continue }
+    let prefix = "[$part]"
+    if colors { message.push(colorize_prefix(prefix)) } else { message.push(prefix) }
+  }
+  if !message.is_empty() { message.push(" ") }
+  message.push(record.message)
+  if !colors { message = strip_color_codes(message) }
+  if sink.format == "text" {
+    if stamp.is_empty() { return "$message\n" }
+    return "$stamp - $message\n"
+  }
+  let line = structured_line(record.level, sink.format, message, stamp, record.context)
+  "$line\n"
+}
+
 pub fn log_sink_emit(mut sink: LogSink, level: str, prefix: str, msg: str, timestamp: u64) -> str {
   if !is_valid_level(level) {
     sink.last_error = "Undefined log level: \"${level}\""
     return ""
   }
   sink.last_error = ""
-  let pre_prefix = preprocess(prefix, sink.rules)
-  let pre_msg = preprocess(msg, sink.rules)
   let rid = sink.next_id
   sink.next_id += 1
   let rec = LogRecord {
     id: rid
     timestamp: timestamp
     level: level.clone()
-    prefix: pre_prefix.clone()
-    message: pre_msg.clone()
+    prefix: preprocess(prefix, sink.rules)
+    message: preprocess(msg, sink.rules)
+    context: sink.context.clone()
   }
   let output = if !sink.paused && sink_accepts(sink, level) {
-    format_record(rec, sink.colors, sink.heading)
+    format_sink_record(sink, rec)
   } else {
     ""
   }
-  sink.history.push(move rec)
+  if sink.paused { sink.buffer.push(copy_record(rec)) }
   if sink.max_record_size == 0 {
     sink.history.clear()
-  } else if sink.history.len() > sink.max_record_size {
+    return output
+  }
+  sink.history.push(move rec)
+  if sink.history.len() > sink.max_record_size {
     let start = sink.history.len() - sink.max_record_size
     let total = sink.history.len()
     let kept = sink.history.slice(start, total)
     sink.history = kept
-  }
-  if sink.paused {
-    let buffered = LogRecord {
-      id: rid
-      timestamp: timestamp
-      level: level.clone()
-      prefix: pre_prefix
-      message: pre_msg
-    }
-    sink.buffer.push(move buffered)
   }
   return output
 }
@@ -1180,19 +1242,116 @@ pub fn resume_sink(mut sink: LogSink) -> str {
   if !sink.paused { return "" }
   sink.paused = false
   let pending = std.mem.replace(mut sink.buffer, Vec.new())
-  let out: str = ""
-  for i in 0..pending.len() {
-    let rec = LogRecord {
-      id: pending[i].id
-      timestamp: pending[i].timestamp
-      level: pending[i].level.clone()
-      prefix: pending[i].prefix.clone()
-      message: pending[i].message.clone()
-    }
-    if sink_accepts(sink, rec.level) {
-      let line = format_record(rec, sink.colors, sink.heading)
-      out = "${out}${line}"
-    }
+  let out = ""
+  for record in pending {
+    if sink_accepts(sink, record.level) { out.push(format_sink_record(sink, record)) }
   }
-  return out
+  out
+}
+
+// The support wrapper owns a sink, keeping test mode and request context local
+// to the caller. A prefix callback is resolved for each write.
+pub struct Logger {
+  pub sink: LogSink
+  pub levels: Vec<str> = ["silly", "verbose", "debug", "info", "http", "warn", "error"]
+  pub prefix: str = ""
+  pub dynamic_prefix: Option<fn() -> str> = .None
+  pub quiet: bool = false
+  pub debug_timestamp: bool = false
+}
+
+pub fn get_logger(prefix: str = "", dynamic_prefix: Option<fn() -> str> = .None)
+    -> Logger needs { std.sys.Env } {
+  let sink = new_log_sink()
+  sink.level = "verbose"
+  sink.max_record_size = 3000
+  let testing = (std.sys.Env.var("_TESTING") ?? "") == "1"
+  let force = (std.sys.Env.var("_FORCE_LOGS") ?? "") == "1"
+  Logger {
+    sink: move sink
+    prefix: prefix.clone()
+    dynamic_prefix: dynamic_prefix
+    quiet: testing && !force
+    debug_timestamp: (std.sys.Env.var("_LOG_TIMESTAMP") ?? "") == "1"
+  }
+}
+
+pub fn Logger.unwrap(logger: Logger) -> view LogSink from { logger } { logger.sink }
+
+pub fn Logger.set_level(mut logger: Logger, level: str) {
+  set_level_sink(mut logger.sink, level)
+}
+
+pub fn Logger.update_context(mut logger: Logger, raw: str, replace: bool = false) {
+  update_context(mut logger.sink, raw, replace)
+}
+
+priv fn resolved_prefix(logger: Logger, instant: std.time.Timestamp) -> str needs { std.sys.Clock } {
+  let prefix = if logger.dynamic_prefix is .Some(resolve) { resolve() } else { logger.prefix.clone() }
+  if !logger.debug_timestamp { return prefix }
+  let local = std.time.local(instant) ?? std.time.utc(instant)
+  let stamp = std.time.format_civil(local, "%H-%M-%S:")
+  std.text.push_u64_pad_start(mut stamp, local.time.nano.to_u64() / 1000000, 3, std.text.Char('0'))
+  if prefix.is_empty() { return "[$stamp]" }
+  "[$stamp] $prefix"
+}
+
+pub fn Logger.log(mut logger: Logger, level: str, message: str = "", stack: str = "")
+    needs { std.sys.Clock, std.sys.Stdio } {
+  if logger.quiet { return }
+  let now = std.time.Timestamp { ns: std.time.wall_ns() }
+  let timestamp = if now.ns > 0 { now.ns.to_u64() / 1000000 } else { 0 }
+  let prefix = resolved_prefix(logger, now)
+  let text = if stack.is_empty() { message.clone() } else { "$stack\n" }
+  let output = log_sink_emit(mut logger.sink, level, prefix, text, timestamp)
+  write_sink_line(logger.sink, level, output)
+}
+
+pub fn Logger.log_sensitive(mut logger: Logger, level: str, message: str)
+    needs { std.sys.Clock, std.sys.Stdio } {
+  if hemium.field(logger.sink.context, "isSensitive") == "true" {
+    logger.log(level, default_secure_replacer())
+  } else {
+    logger.log(level, message)
+  }
+}
+
+pub fn Logger.silly(mut logger: Logger, message: str = "") needs { std.sys.Clock, std.sys.Stdio } {
+  logger.log("silly", message)
+}
+
+pub fn Logger.verbose(mut logger: Logger, message: str = "") needs { std.sys.Clock, std.sys.Stdio } {
+  logger.log("verbose", message)
+}
+
+pub fn Logger.debug(mut logger: Logger, message: str = "") needs { std.sys.Clock, std.sys.Stdio } {
+  logger.log("debug", message)
+}
+
+pub fn Logger.info(mut logger: Logger, message: str = "") needs { std.sys.Clock, std.sys.Stdio } {
+  logger.log("info", message)
+}
+
+pub fn Logger.http(mut logger: Logger, message: str = "") needs { std.sys.Clock, std.sys.Stdio } {
+  logger.log("http", message)
+}
+
+pub fn Logger.warn(mut logger: Logger, message: str = "") needs { std.sys.Clock, std.sys.Stdio } {
+  logger.log("warn", message)
+}
+
+pub fn Logger.error(mut logger: Logger, message: str = "") needs { std.sys.Clock, std.sys.Stdio } {
+  logger.log("error", message)
+}
+
+pub struct LoggerError {
+  pub message: str
+  pub stack: str = ""
+}
+
+// Just as in support/logging.ts the caller chooses whether to raise the result.
+pub fn Logger.error_with_exception(mut logger: Logger, message: str, stack: str = "")
+    -> LoggerError needs { std.sys.Clock, std.sys.Stdio } {
+  logger.log("error", message, stack)
+  LoggerError { message: message.clone(), stack: stack.clone() }
 }

@@ -109,6 +109,7 @@ test "color stripping" {
   assert strip_color_codes("plain") == "plain"
 }
 
+// packages/appium/test/unit/logsink.spec.ts
 test "webhook uri parsing" {
   let u = parse_webhook_uri("https://example.com:8443/hooks/appium")
   assert u.valid
@@ -119,6 +120,7 @@ test "webhook uri parsing" {
   let u2 = parse_webhook_uri("http://[::1]:8080/hook")
   assert u2.valid
   assert u2.host == "[::1]"
+  assert u2.connection_host() == "::1"
   assert u2.port == "8080"
   assert u2.path == "/hook"
   let bad = parse_webhook_uri("example.com/hook")
@@ -185,4 +187,212 @@ test "sink init from args and filters" {
   let reset = clear()
   assert reset.level == "info"
   assert reset.history.len() == 0
+}
+
+// packages/appium/test/unit/utils/hash.spec.ts and logger.spec.ts
+test "logging adler32 uses UTF-8, accepts chaining, and stays unsigned" {
+  assert adler32("") == 1
+  assert adler32("hello") == 103547413
+  assert adler32("😀") == 122749608
+  assert adler32(" world", adler32("hello")) == adler32("hello world")
+  assert adler32("[AndroidUiautomator2Driver@1a2b]") == 3452111896
+}
+
+test "logging console transport handles colors, timestamps and prefixed messages" {
+  let args = Map.new<str,str>()
+  args.insert("logFormat", "text")
+  let sink = init(args)
+  let prefix = "AndroidUiautomator2Driver@1a2b"
+  let line = log_sink_emit(mut sink, "info", prefix, "some info", 0)
+  assert line == "\x1b[38;5;17m[$prefix]\x1b[0m some info\n"
+  assert log_sink_emit(mut sink, "info", prefix, "some info", 1) == line
+  assert log_sink_emit(mut sink, "info", "", "plain", 2) == "plain\n"
+  args.insert("logNoColors", "true")
+  args.insert("logTimestamp", "true")
+  let plain = init(args)
+  let stamp = log_sink_emit(mut plain, "http", "Appium", "\x1b[31mred\x1b[0m", 1352040666157)
+  assert stamp == "2012-11-04 14:51:06:157 - [Appium] red\n"
+  assert format_timestamp(4) == "1970-01-01 00:00:00:004"
+  assert startup_line("info", "text", "ready") == "ready"
+}
+
+test "logging structured output escapes text, redacts before encoding and snapshots context" {
+  let args = Map.new<str,str>()
+  args.insert("logFormat", "json")
+  args.insert("logFilters", "[\"secret\"]")
+  let sink = init(args)
+  enable_color_sink(mut sink)
+  assert !sink.colors
+  let line = log_sink_emit(mut sink, "http", "secret", "\x1b[1mquote \"\nsecret\x1b[0m", 99)
+  assert hemium.text(line, "level") == "info"
+  assert hemium.text(line, "message") == "[**SECURE**] quote \"\n**SECURE**"
+  assert hemium.field(line, "timestamp").is_empty()
+  assert !line.contains("secret")
+  assert !line.trim().contains("\n")
+  assert startup_line("info", "json", "ready") == "{\"level\":\"info\",\"message\":\"ready\"}"
+  update_context(mut sink, "{\"sessionSignature\":\"abc\"}")
+  update_context(mut sink, "{\"tag\":1}")
+  pause_sink(mut sink)
+  assert log_sink_emit(mut sink, "warn", "Driver", "stored", 3).is_empty()
+  update_context(mut sink, "{}", true)
+  let replay = resume_sink(mut sink)
+  assert hemium.text(replay, "message") == "[abc][Driver] stored"
+  assert hemium.field(hemium.field(replay, "context"), "tag") == "1"
+  let fresh = log_sink_emit(mut sink, "info", "", "ok", 4)
+  assert hemium.field(fresh, "context").is_empty()
+  args.insert("logFormat", "pretty_json")
+  args.insert("logTimestamp", "true")
+  let pretty = init(args)
+  let formatted = log_sink_emit(mut pretty, "warn", "Appium", "one\ntwo", 4)
+  assert formatted.starts_with("{\n  \"level\": \"warn\",\n")
+  assert hemium.text(formatted, "timestamp") == "1970-01-01 00:00:00:004"
+  assert hemium.text(formatted, "message") == "[Appium] one\ntwo"
+}
+
+test "logging console transport routes only errors to stderr at each threshold" {
+  provide { std.sys.Stdio.Capture } {
+    for threshold in ["debug", "info", "error"] {
+      let args = Map.new<str,str>()
+      args.insert("loglevel", threshold.clone())
+      args.insert("logFormat", "text")
+      args.insert("logNoColors", "true")
+      let sink = init(args)
+      for level in ["error", "warn", "debug"] {
+        let output = log_sink_emit(mut sink, level, "Appium", "some $level", 0)
+        write_sink_line(sink, level, output)
+      }
+      let stdout = std.sys.Stdio.Capture.stdout_text() ?? "invalid"
+      assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "[Appium] some error\n"
+      if threshold == "debug" { assert stdout == "[Appium] some warn\n[Appium] some debug\n" }
+      if threshold == "info" { assert stdout == "[Appium] some warn\n" }
+      if threshold == "error" { assert stdout.is_empty() }
+      std.sys.Stdio.Capture.clear_stdout()
+      std.sys.Stdio.Capture.clear_stderr()
+    }
+  }
+}
+
+// packages/support/test/unit/logger/{logger-test,logger-force,logger-normal}.spec.ts
+priv fn exercise_logger(mut logger: Logger) needs { std.sys.Clock, std.sys.Stdio } {
+  logger.silly("silly")
+  logger.verbose("verbose")
+  logger.debug("debug")
+  logger.info("info")
+  logger.http("http")
+  logger.warn("warn")
+  logger.error("error")
+}
+
+test "logging test mode suppresses all writes but returns the exception" {
+  provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+    std.sys.Env.Test.set("_TESTING", "1")
+    let logger = get_logger()
+    assert logger.levels.len() == 7
+    assert logger.levels[2] == "debug"
+    assert logger.unwrap().level == "verbose"
+    logger.set_level("silly")
+    exercise_logger(mut logger)
+    let problem = logger.error_with_exception("hi")
+    assert problem.message == "hi"
+    assert logger.sink.history.is_empty()
+    assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+  }
+}
+
+test "logging forced and normal modes preserve every level and prefix" {
+  provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+    for force in ["0", "1"] {
+      std.sys.Env.Test.set("_TESTING", force)
+      std.sys.Env.Test.set("_FORCE_LOGS", force)
+      let logger = get_logger("my_static_prefix")
+      logger.set_level("silly")
+      exercise_logger(mut logger)
+      let err = logger.error_with_exception("msg")
+      assert err.message == "msg"
+      let out = std.sys.Stdio.Capture.stderr_text() ?? ""
+      for level in logger.levels {
+        assert out.contains("${level_display(level)} my_static_prefix $level\n")
+      }
+      assert out.contains("ERR! my_static_prefix msg\n")
+      assert logger.unwrap().max_record_size == 3000
+      assert logger.sink.history.len() == 8
+      std.sys.Stdio.Capture.clear_stderr()
+    }
+  }
+}
+
+priv fn dynamic_logger_prefix() -> str { "my_dynamic_prefix" }
+
+test "logging dynamic prefix, threshold, multiline messages and stack traces" {
+  provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+    let logger = get_logger("", .Some(dynamic_logger_prefix))
+    logger.set_level("warn")
+    assert logger.unwrap().level == "warn"
+    logger.info("information")
+    logger.warn("one\nand two")
+    let problem = logger.error_with_exception("failure", "stack line 1\nstack line 2")
+    assert problem.message == "failure"
+    assert problem.stack == "stack line 1\nstack line 2"
+    let out = std.sys.Stdio.Capture.stderr_text() ?? ""
+    assert !out.contains("information")
+    assert out.contains("WARN my_dynamic_prefix one\nWARN my_dynamic_prefix and two\n")
+    assert out.contains("ERR! my_dynamic_prefix stack line 1\nERR! my_dynamic_prefix stack line 2\n")
+  }
+}
+
+test "logging debug timestamp and sensitive context apply before history" {
+  provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+    std.sys.Env.Test.set("_LOG_TIMESTAMP", "1")
+    let logger = get_logger("driver")
+    logger.update_context("{\"isSensitive\":true}")
+    logger.log_sensitive("info", "private")
+    assert logger.sink.history[0].message == "**SECURE**"
+    assert logger.sink.history[0].prefix.ends_with("] driver")
+    logger.update_context("{}", true)
+    logger.log_sensitive("info", "visible")
+    let out = std.sys.Stdio.Capture.stderr_text() ?? ""
+    assert !out.contains("private")
+    assert out.contains("visible")
+  }
+}
+
+test "logging webhook URLs preserve queries, drop fragments and provide transport defaults" {
+  let http_hook = parse_webhook_uri("http://0.0.0.0/hook")
+  assert http_hook.valid
+  assert http_hook.port == "80"
+  assert http_hook.path == "/hook"
+  assert !http_hook.ssl
+  let secure = parse_webhook_uri("https://some-url.com")
+  assert secure.connection_host() == "some-url.com"
+  assert secure.port == "443"
+  assert secure.path == "/"
+  assert secure.ssl
+  let query = parse_webhook_uri("https://example.com:8443/a/b?x=1#fragment")
+  assert query.port == "8443"
+  assert query.path == "/a/b?x=1"
+  let ipv6 = parse_webhook_uri("https://[2001:db8::1]/a")
+  assert ipv6.connection_host() == "2001:db8::1"
+  assert ipv6.port == "443"
+  assert ipv6.path == "/a"
+  assert ipv6.ssl
+  assert !parse_webhook_uri("ftp://host/x").valid
+}
+
+test "logging legacy webhook host and port fallbacks" {
+  let named = parse_webhook_uri("localhost:9003")
+  assert named.valid
+  assert named.connection_host() == "localhost"
+  assert named.port == "9003"
+  assert named.path == "/"
+  assert !named.ssl
+  let port_only = parse_webhook_uri(":9004")
+  assert port_only.connection_host() == "127.0.0.1"
+  assert port_only.port == "9004"
+  let bad_port = parse_webhook_uri("localhost:nope")
+  assert bad_port.connection_host() == "localhost"
+  assert bad_port.port == "9003"
+  let fallback = parse_webhook_uri("not-a-uri")
+  assert fallback.connection_host() == "127.0.0.1"
+  assert fallback.port == "9003"
 }

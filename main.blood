@@ -20,6 +20,7 @@ Hemium • local WebDriver automation
   --use-drivers LIST             Limit sessions to these automation names
   --session-override             Close active sessions before starting a new one
   --log-level LEVEL              Set the minimum log level, or silent
+  --log-format FORMAT            text, json, or pretty_json
   --log-timestamp                Include the UTC timestamp in milliseconds
   --app-url-rules JSON           Check application URLs before session creation
   -ka, --keep-alive-timeout N    HTTP idle timeout in seconds
@@ -127,6 +128,7 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
         heartbeat_ms: option_number(raw, "bidiHeartbeatInterval", 15) * 1000,
         buffered_ms: option_number(raw, "bidiMaxBufferedMs", 30000),
         buffered_bytes: option_number(raw, "bidiMaxBufferedBytes", 33554432),
+        log_format: text(raw, "logFormat"), log_no_colors: field(raw, "logNoColors") == "true",
         log_level: level.clone(), log_timestamp: field(raw, "logTimestamp") == "true", log_filters: field(raw, "logFilters"),
     }
     let defaults = field(raw, "defaultCapabilities")
@@ -154,7 +156,7 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
     }
     if hemium.logging.should_log("info", level) {
         let hint = hemium.network.connection_hint(hemium.network.TEST_HOST, options.port, base, true)
-        std.sys.Stdio.eprintln("Hemium $VERSION • $hint")
+        std.sys.Stdio.eprintln(hemium.logging.startup_line("info", options.log_format, "Hemium $VERSION • $hint"))
     }
     let served: Option<()> = try serve(move options)
     if served.is_none() { return diagnostic("HTTP server failed. Check the port and listener permissions.") }

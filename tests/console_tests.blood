@@ -1,0 +1,103 @@
+// Adapted from packages/support/test/unit/console.spec.ts.
+namespace hemium.console
+
+test "logging console recognizes aliases and strips CSI and OSC escapes" {
+  assert style_text("grey", "muted") == style_text("gray", "muted")
+  assert style_text("red", "error") == "\x1b[31merror\x1b[39m"
+  assert strip_colors(style_text("grey", "muted")) == "muted"
+  assert strip_colors(style_text("red", "error")) == "error"
+  assert strip_colors("plain") == "plain"
+  assert strip_colors("hello\x1b[2Kworld") == "helloworld"
+  assert strip_colors("before\x1b[1Gafter") == "beforeafter"
+  assert strip_colors("\x1b]0;title\x07text") == "text"
+  assert strip_colors("\x1b]0;title\x1b\\text") == "text"
+  let link = "\x1b]8;;https://appium.io\x1b\\click here\x1b]8;;\x1b\\"
+  assert strip_colors(link) == "click here"
+  assert strip_colors("a\x1b]0;x\x1b\\b\x1b]0;y\x07c") == "abc"
+  assert strip_colors("\x1b]0;\x1b[31mred\x1b[0m\x07text") == "text"
+  assert strip_colors("\x1b]0;\x1b[1mbold\x1b[0m\x1b\\text") == "text"
+  assert strip_colors("a\x1b[3") == "a\x1b[3"
+  assert strip_colors("λ\x1b[0m😀") == "λ😀"
+}
+
+test "logging console decoration respects Unicode, color and symbols" {
+  let cli = CliConsole {}
+  assert cli.decorate_optional(.None, "info").is_none()
+  assert (cli.decorate_optional(.Some("hello"), "info") ?? "") == "ℹ hello"
+  assert cli.decorate("plain") == "plain"
+  assert cli.decorate("done", "success") == "✔ done"
+  assert symbol_to_color("success") == "green"
+  assert symbol_to_color("info") == "cyan"
+  assert symbol_to_color("warning") == "yellow"
+  assert symbol_to_color("error") == "red"
+  cli.use_color = true
+  assert cli.decorate("done", "success") == "\x1b[32m✔ done\x1b[39m"
+  cli.unicode = false
+  assert strip_colors(cli.decorate("note", "info")) == "i note"
+  cli.use_symbols = false
+  assert cli.decorate("hello", "success") == "hello"
+}
+
+test "logging console environment and explicit color precedence" {
+  provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+    std.sys.Stdio.Capture.set_tty(true)
+    assert CliConsole.new().use_color
+    std.sys.Env.Test.set("NO_COLOR", "")
+    assert !CliConsole.new().use_color
+    std.sys.Env.Test.set("FORCE_COLOR", "1")
+    assert !CliConsole.new().use_color
+    assert CliConsole.new(false, true, .Some(true)).use_color
+    std.sys.Env.Test.unset("NO_COLOR")
+    std.sys.Env.Test.set("FORCE_COLOR", "FALSE")
+    assert !CliConsole.new().use_color
+    std.sys.Env.Test.set("FORCE_COLOR", "0")
+    assert !CliConsole.new().use_color
+    std.sys.Stdio.Capture.set_tty(false)
+    std.sys.Env.Test.set("FORCE_COLOR", "1")
+    assert CliConsole.new().use_color
+    std.sys.Env.Test.set("NODE_DISABLE_COLORS", "1")
+    assert !CliConsole.new().use_color
+    std.sys.Env.Test.unset("NODE_DISABLE_COLORS")
+    std.sys.Env.Test.unset("FORCE_COLOR")
+    assert !CliConsole.new().use_color
+    std.sys.Stdio.Capture.set_tty(true)
+    std.sys.Env.Test.set("TERM", "dumb")
+    let dumb = CliConsole.new()
+    assert !dumb.use_color
+    assert !dumb.unicode
+    assert dumb.decorate("info", "info") == "i info"
+  }
+}
+
+test "logging console routes messages and keeps JSON on stdout even in quiet mode" {
+  provide { std.sys.Stdio.Capture } {
+    let cli = CliConsole { use_symbols: false }
+    let value = std.json.Value.parse("{ \"a\": 1 }") ?? .Null
+    for quiet in [false, true] {
+      cli.json_mode = quiet
+      cli.log("a")
+      cli.ok("b")
+      cli.debug("c")
+      cli.info("d")
+      cli.warn("e")
+      cli.error("boom")
+      cli.json(value)
+      let out = std.sys.Stdio.Capture.stdout_text() ?? "invalid"
+      let err = std.sys.Stdio.Capture.stderr_text() ?? "invalid"
+      if quiet {
+        assert out == "{\"a\":1}\n"
+        assert err.is_empty()
+      } else {
+        assert out == "a\nb\nc\nd\ne\n{\"a\":1}\n"
+        assert err == "boom\n"
+      }
+      std.sys.Stdio.Capture.clear_stdout()
+      std.sys.Stdio.Capture.clear_stderr()
+    }
+    cli.dump(value)
+    assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    cli.json_mode = false
+    cli.dump(value)
+    assert (std.sys.Stdio.Capture.stdout_text() ?? "") == "{\n  \"a\": 1\n}\n"
+  }
+}

@@ -12,6 +12,8 @@ pub struct Options {
     pub override_sessions: bool = false
     pub drivers: Vec<str> = []
     pub log_level: str = "info"
+    pub log_format: str = "text"
+    pub log_no_colors: bool = false
     pub log_timestamp: bool = false
     pub log_filters: str = ""
     pub relaxed: bool = false
@@ -57,6 +59,9 @@ pub fn Server.new(move options: Options) -> Server {
     let args = Map.new<str,str>()
     args.insert("logLevel", options.log_level.clone())
     args.insert("logFilters", options.log_filters.clone())
+    args.insert("logFormat", options.log_format.clone())
+    args.insert("logTimestamp", if options.log_timestamp { "true" } else { "false" })
+    args.insert("logNoColors", if options.log_no_colors { "true" } else { "false" })
     args.insert("maxRecordSize", "0")
     let logger = hemium.logging.init(args)
     let plugin = hemium.plugins.new_fake_plugin("fake", obj(options.fake_plugin_args))

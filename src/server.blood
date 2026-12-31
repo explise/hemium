@@ -70,10 +70,9 @@ pub fn Server.serve_request(mut server: Server, req: http.Request) -> http.Respo
         let operation = if command.is_empty() { "extension" } else { command.clone() }
         let end = std.sys.Clock.now() / 1000000
         let elapsed = if end >= now { end - now } else { 0 }
-        let stamp = if server.options.log_timestamp { "[$wall] " } else { "" }
         let line = hemium.logging.log_sink_emit(mut server.logger, "http", "Hemium",
-            "$stamp$method $operation ${reply.status} ${elapsed}ms", wall)
-        if !line.is_empty() { std.sys.Stdio.eprintln(line.trim()) }
+            "$method $operation ${reply.status} ${elapsed}ms", wall)
+        hemium.logging.write_sink_line(server.logger, "http", line)
     }
     if cacheable { hemium.middleware.remember(mut server.cache, cache_key, now, reply) }
     server.method_response(reply, path, method)
