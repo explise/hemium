@@ -55,14 +55,26 @@ priv fn SocketState.command_result(mut ws: SocketState, mut server: Server, raw:
         let chosen = hemium.caps.negotiate_for(params, server.options.defaults, server.options.relaxed,
             true, server.options.backend != 0, server.options.drivers)
         if chosen.status != 200 { return hemium.bidi.error_response(id, text(chosen.body, "error"), text(chosen.body, "message")) }
-        if lower(text(chosen.body, "automationName")) != "fake" {
-            return hemium.bidi.error_response(id, "session not created", "External drivers require HTTP session creation")
+        let remote = lower(text(chosen.body, "automationName")) != "fake"
+        let payload = params.clone()
+        if remote {
+            let options = obj(chosen.body)
+            options.insert("webSocketUrl", "true")
+            payload = hemium.caps.downstream_request(pack(options))
         }
-        let created = server.dispatch("POST", "/session", params, now, wall)
+        let created = server.dispatch("POST", "/session", payload, now, wall)
         if created.status != 200 {
             return hemium.bidi.error_response(id, text(created.body, "error"), text(created.body, "message"))
         }
         ws.session = text(created.body, "sessionId")
+        if remote {
+            if server.sessions.get_view(ws.session) is .Some(s) { ws.relay.target = s.driver_path.clone() }
+            if ws.relay.target.is_empty() {
+                let _ = server.dispatch("DELETE", "/session/${ws.session}", "{}", now, wall)
+                ws.session = ""
+                return hemium.bidi.error_response(id, "session not created", "Driver has no compatible local BiDi endpoint")
+            }
+        }
         return hemium.bidi.success_response(id, created.body)
     }
     if !server.sessions.contains(ws.session) {
@@ -98,6 +110,14 @@ priv fn SocketState.command_result(mut ws: SocketState, mut server: Server, raw:
 
 pub fn SocketState.bidi_command(mut ws: SocketState, mut server: Server, raw: str, now: u64)
     needs { std.sys.Clock, std.sys.Random, http.Client } {
+    if !ws.relay.target.is_empty() {
+        let method = text(raw, "method")
+        if method != "session.new" && method != "session.end" && !method.is_empty() &&
+            kind(field(raw, "params")) == "object" && (std.num.parse_u64(field(raw, "id")) ?? std.u64.MAX) <= 9007199254740991 {
+            ws.queue_driver(mut server, raw, now)
+            return
+        }
+    }
     let result = ws.command_result(mut server, raw, now)
     ws.send_text(with_channel(result, text(raw, "channel")))
     if text(result, "type") != "success" { return }

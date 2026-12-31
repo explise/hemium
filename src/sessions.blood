@@ -26,6 +26,8 @@ pub struct Session {
     pub created: u64
     pub last: u64
     pub remote: str = ""
+    pub driver_path: str = ""
+    pub in_flight: u64 = 0
     pub state: Map<str,str> = Map.new()
 }
 
@@ -71,7 +73,7 @@ pub fn Session.expired(s: Session, now: u64) -> bool {
     let timeout = if s.state.contains("newCommandTimeoutMs") || s.state.contains("newCommandTimeout") {
         hemium.timeouts.effective_command_timeout_ms(s.state)
     } else { 60000 }
-    timeout != 0 && now >= s.last && now - s.last >= timeout
+    s.in_flight == 0 && timeout != 0 && now >= s.last && now - s.last >= timeout
 }
 
 pub fn Server.expire(mut server: Server, now: u64) needs { http.Client } {
@@ -104,7 +106,10 @@ pub fn Session.attach_backend(mut s: Session, port: u16, body: str) -> Reply nee
     }
     s.remote = move remote
     let caps = field(result.body, "capabilities")
-    if kind(caps) == "object" { s.state.insert("caps", move caps) }
+    if kind(caps) == "object" {
+        s.driver_path = driver_target(text(caps, "webSocketUrl"), port)
+        s.state.insert("caps", move caps)
+    }
     ok("null")
 }
 

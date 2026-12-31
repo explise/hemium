@@ -11,6 +11,7 @@ pub struct Handshake {
     pub writer: bool = false
     pub generation: u64 = 0
     pub ticket: u64 = 0
+    pub target: str = ""
     pub started: u64
 }
 
@@ -27,6 +28,7 @@ pub struct SocketState {
     pub closing: bool = false
     pub last_progress: u64 = 0
     pub last_event: u64 = 0
+    pub relay: RelayQueue = RelayQueue {}
     pub local: Map<str,str> = Map.new()
     pub channels: Map<str,str> = Map.new()
 }
@@ -34,6 +36,7 @@ pub struct SocketState {
 pub linear struct Peer {
     pub fd: std.os.Fd
     pub state: SocketState
+    pub link: Option<DriverSocket>
 }
 
 priv fn has_token(raw: str, token: str) -> bool {
@@ -62,6 +65,7 @@ pub fn Server.upgrade(mut server: Server, req: http.Request, ticket: u64) -> htt
     if !valid_upgrade(req) { return .Reply(response(err("invalid argument", "Invalid WebSocket upgrade"), false)) }
     let path = hemium.routes.normalize(std.text.from_utf8_slice(req.path()) ?? "", server.options.base)
     let id = ""
+    let target = ""
     let upload = ""
     let writer = false
     let generation: u64 = 0
@@ -78,7 +82,10 @@ pub fn Server.upgrade(mut server: Server, req: http.Request, ticket: u64) -> htt
         let .Some(s) = server.sessions.get_view(id) else {
             return .Reply(response(err("invalid session id", ""), false))
         }
-        if !s.remote.is_empty() { return .Reply(response(err("unsupported operation", "Use the driver WebSocket URL"), false)) }
+        if !s.remote.is_empty() && s.driver_path.is_empty() {
+            return .Reply(response(err("unsupported operation", "The driver did not provide a local BiDi endpoint"), false))
+        }
+        target = s.driver_path.clone()
     } else if path != "/bidi" {
         return .Reply(response(err("unknown command", ""), false))
     }
@@ -93,7 +100,7 @@ pub fn Server.upgrade(mut server: Server, req: http.Request, ticket: u64) -> htt
         return .Reply(response(err("unknown error", "Cannot negotiate WebSocket upgrade"), false))
     }
     server.waiting.insert(ticket, Handshake {
-        session: move id, started: std.sys.Clock.now() / 1000000, upload: move upload,
+        session: move id, target: move target, started: std.sys.Clock.now() / 1000000, upload: move upload,
         generation: generation, ticket: ticket + 1, writer: writer,
     })
     .Upgrade { head: move head, flight: http.FlightId.new(ticket) }
@@ -117,14 +124,15 @@ pub fn connect_peer(mut peers: Vec<Peer>, pending: Handshake, move detached: htt
         return
     }
     let state = SocketState {
-        session: pending.session.clone(), rx: move buffered, last_progress: pending.started,
+        session: pending.session.clone(), relay: RelayQueue { target: pending.target.clone() }, rx: move buffered, last_progress: pending.started,
         upload: pending.upload.clone(), generation: pending.generation, ticket: pending.ticket, writer: pending.writer,
     }
-    peers.push(Peer { fd: move fd, state: move state })
+    peers.push(Peer { fd: move fd, state: move state, link: .None })
 }
 
 priv fn shutdown_peer(move peer: Peer) needs { std.sys.Net } {
-    let Peer { fd, state: _ } = move peer
+    let Peer { fd, state: _, link } = move peer
+    close_driver_socket(move link)
     std.sys.Net.close_quiet(move fd)
 }
 
@@ -241,7 +249,8 @@ priv fn pump_peer(mut peer: Peer, mut server: Server, now: u64) -> bool
         if peer.state.rx.len() > WS_MAX + 14 { peer.state.finish_socket(1009) }
     }
     if !peer.state.closing {
-        if peer.state.upload.is_empty() { peer.state.send_clock(server, now) }
+        if !peer.state.relay.target.is_empty() { peer.pump_driver(mut server, now) }
+        else if peer.state.upload.is_empty() { peer.state.send_clock(server, now) }
         else { peer.state.upload_notice(server) }
     }
     if peer.state.tx.len() > 0 {
@@ -267,6 +276,7 @@ pub fn pump_peers(mut peers: Vec<Peer>, mut server: Server, now: u64)
             if pump_peer(mut peer, mut server, now) { peers.push(move peer) }
             else {
                 if peer.state.writer { peer.state.upload_chunk(mut server, b"", now, true) }
+                peer.state.release_driver(mut server, now)
                 shutdown_peer(move peer)
             }
         }

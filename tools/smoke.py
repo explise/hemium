@@ -162,6 +162,56 @@ def check_storage(port):
     print("Storage WebSocket smoke passed")
 
 
+def driver_socket(handler):
+    """Tiny downstream RFC 6455 server. Reply out of order, then emit an event."""
+    handler.connection.settimeout(4)
+    key = handler.headers["Sec-WebSocket-Key"]
+    nonce = (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")
+    handler.protocol_version = "HTTP/1.1"
+    handler.send_response_only(101, "Switching Protocols")
+    handler.send_header("Upgrade", "websocket")
+    handler.send_header("Connection", "Upgrade")
+    handler.send_header("Sec-WebSocket-Accept", base64.b64encode(hashlib.sha1(nonce).digest()).decode())
+    handler.end_headers()
+
+    def receive():
+        opcode, size = handler.rfile.read(2)
+        assert opcode == 0x81 and size & 128
+        size &= 127
+        if size in (126, 127):
+            size = int.from_bytes(handler.rfile.read(2 if size == 126 else 8), "big")
+        assert size < 1024
+        mask = handler.rfile.read(4)
+        return json.loads(bytes(c ^ mask[i % 4] for i, c in enumerate(handler.rfile.read(size))))
+
+    def send(message):
+        data = json.dumps(message, separators=(",", ":")).encode()
+        assert len(data) < 126
+        handler.wfile.write(bytes([0x81, len(data)]) + data)
+
+    requests = [receive(), receive()]
+    assert [item["method"] for item in requests] == ["script.getRealms", "browsingContext.getTree"]
+    for item in reversed(requests):
+        send({"type": "success", "id": item["id"], "channel": item["channel"], "result": item["params"]})
+    send({"type": "event", "method": "log.entryAdded", "params": {"text": "downstream"}})
+    handler.wfile.write(b"\x88\x02\x03\xe8")
+
+
+def check_driver_socket(port, endpoint, caps=None):
+    with websocket(port, endpoint) as (send, receive, command):
+        if caps:
+            created = command(1, "session.new", {"capabilities": {"alwaysMatch": caps}})
+            assert created["sessionId"] != "remote-1"
+        for seq, method in [(10, "script.getRealms"), (11, "browsingContext.getTree")]:
+            send(json.dumps({"id": seq, "method": method, "params": {"key": seq}, "channel": f"ch{seq}"}).encode())
+        for seq in [11, 10]:
+            assert receive() == {"type": "success", "id": seq, "channel": f"ch{seq}", "result": {"key": seq}}
+        assert receive() == {"type": "event", "method": "log.entryAdded", "params": {"text": "downstream"}}
+        assert receive(8) == b"\x03\xe8"
+    if caps:
+        call(port, "DELETE", "/session/" + created["sessionId"])
+
+
 def check_backend(binary):
     """Act as a separate WebDriver and inspect the actual downstream wire protocol."""
     seen = []
@@ -172,11 +222,15 @@ def check_backend(binary):
             pass
 
         def respond(self):
+            if self.path == "/socket/remote-1?v=1":
+                return driver_socket(self)
             size = int(self.headers.get("Content-Length", "0"))
             payload = json.loads(self.rfile.read(size)) if size else None
             seen.append((self.command, self.path, payload))
             responses = {
-                ("POST", "/session"): {"sessionId": "remote-1", "capabilities": {"platformName": "Android"}},
+                ("POST", "/session"): {"sessionId": "remote-1", "capabilities": {
+                    "platformName": "Android",
+                    "webSocketUrl": f"ws://127.0.0.1:{self.server.server_port}/socket/remote-1?v=1"}},
                 ("GET", "/session/remote-1/title"): "Driver title",
                 ("GET", "/session/remote-1/source"): source,
                 ("GET", "/session/remote-1/appium/context"): "NATIVE_APP",
@@ -204,12 +258,14 @@ def check_backend(binary):
                          "--default-capabilities", '{"noReset":true}', "--allow-insecure", "*:session_discovery",
                          "--use-plugins", "universal-xml,relaxed-caps") as port:
                 caps = {"platformName": "Android", "automationName": "UiAutomator2", "demo:flag": 5}
-                session = call(port, "POST", "/session", {"capabilities": {"alwaysMatch": caps}})
+                session = call(port, "POST", "/session", {"capabilities": {"alwaysMatch": {**caps, "webSocketUrl": True}}})
                 sid = session["sessionId"]
                 assert sid != "remote-1" and sid
                 sent = seen[0][2]["capabilities"]["alwaysMatch"]
                 assert sent == {"platformName": "Android", "appium:automationName": "UiAutomator2",
-                                "demo:flag": 5, "appium:noReset": True}, sent
+                                "demo:flag": 5, "appium:noReset": True, "webSocketUrl": True}, sent
+                assert session["capabilities"]["webSocketUrl"] == f"ws://127.0.0.1:{port}/bidi/{sid}"
+                check_driver_socket(port, "/bidi/" + sid)
                 base = "/session/" + sid
                 assert call(port, "GET", "/appium/sessions")[0]["id"] == sid
                 assert call(port, "GET", base + "/title") == "Driver title"
@@ -227,6 +283,9 @@ def check_backend(binary):
                 call(port, "DELETE", base)
                 assert seen[-1][:2] == ("DELETE", "/session/remote-1")
                 assert not call(port, "GET", "/appium/sessions")
+                check_driver_socket(port, "/bidi", caps)
+                assert not call(port, "GET", "/appium/sessions")
+                print("Downstream BiDi smoke passed")
         finally:
             upstream.shutdown()
             thread.join(timeout=3)

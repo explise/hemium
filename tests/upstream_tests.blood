@@ -1,0 +1,75 @@
+// Derived from packages/appium/test/unit/bidi/upstream.spec.ts.
+namespace hemium
+
+test "upstream accepts only driver-owned local WebSocket paths" {
+    assert driver_target("ws://127.0.0.1:9001/bidi/abcd?mode=test", 9001) == "/bidi/abcd?mode=test"
+    assert driver_target("ws://localhost:9001/ws", 9001) == "/ws"
+    for url in ["ws://127.0.0.1:9002/ws", "ws://127.0.0.1:90010/ws", "ws://example.org:9001/ws",
+                "ws://localhost:9001//other/ws", "ws://localhost:9001/ws#id", "ws://localhost:9001/a b",
+                "ws://localhost:9001/a\r\nX-Test: 1", "wss://localhost:9001/path"] {
+        assert driver_target(url, 9001).is_empty()
+    }
+}
+
+test "upstream local capability rewrite preserves opaque driver targets and platform data" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        http.ClientStubCtrl.on_post("/session", 200,
+            "{\"value\":{\"sessionId\":\"other\",\"capabilities\":{\"platformName\":\"Android\",\"webSocketUrl\":\"ws://127.0.0.1:8200/bidi/other\"}}}")
+        let s = Session { id: "outer", created: 0, last: 0 }
+        assert s.attach_backend(8200, "{}").status == 200
+        s.advertise_bidi(Options { base: "/wd/hub", backend: 8200, port: 4321 })
+        assert s.driver_path == "/bidi/other"
+        assert text(read(s.state, "caps"), "webSocketUrl") == "ws://127.0.0.1:4321/wd/hub/bidi/outer"
+        assert text(read(s.state, "caps"), "platformName") == "Android"
+    }
+}
+
+test "upstream forwards channels and balances reused IDs and out of order responses" {
+    let server = Server.new(Options {})
+    server.sessions.insert("a", Session { id: "a", created: 0, last: 0 })
+    let ws = SocketState { session: "a" }
+    let first = "{\"id\":1,\"method\":\"browser.getUserContexts\",\"params\":{},\"channel\":\"one\"}"
+    let second = "{\"id\":2,\"method\":\"script.getRealms\",\"params\":{}}"
+    ws.queue_driver(mut server, first, 0)
+    ws.queue_driver(mut server, second, 1)
+    ws.queue_driver(mut server, first, 2)
+    assert ws.relay.outgoing[0] == first
+    assert ws.relay.pending.len() == 3
+    assert ws.relay.queued_bytes == first.len() * 2 + second.len()
+    let response = "{\"id\":2,\"type\":\"success\",\"result\":{}}"
+    ws.driver_reply(mut server, response, 100)
+    ws.driver_reply(mut server, response, 101)
+    assert ws.relay.pending.len() == 2
+    ws.driver_reply(mut server, "{\"type\":\"event\",\"method\":\"log.entryAdded\",\"params\":{}}", 102)
+    assert ws.relay.pending.len() == 2
+    ws.driver_reply(mut server, "{\"id\":1,\"type\":\"error\",\"error\":\"unknown error\"}", 103)
+    assert ws.relay.pending.len() == 1
+    let .Some(s) = server.sessions.get_view("a") else { assert false; return }
+    assert s.in_flight == 1 && !s.expired(100000)
+    ws.release_driver(mut server, 100000)
+    let .Some(idle) = server.sessions.get_view("a") else { assert false; return }
+    assert idle.in_flight == 0
+    assert !idle.expired(159999) && idle.expired(160000)
+}
+
+test "upstream bounds outstanding driver requests and releases them on disconnect" {
+    let server = Server.new(Options {})
+    server.sessions.insert("a", Session { id: "a", created: 0, last: 0 })
+    let ws = SocketState { session: "a" }
+    for i in 0..129 { ws.queue_driver(mut server, "{\"id\":$i}", i) }
+    assert ws.closing && ws.relay.pending.len() == 128
+    ws.release_driver(mut server, 130)
+    assert ws.relay.pending.is_empty() && ws.relay.queued_bytes == 0
+}
+
+test "upstream session new cleans up a driver missing a local BiDi endpoint" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        http.ClientStubCtrl.on_post("/session", 200, "{\"value\":{\"sessionId\":\"other\",\"capabilities\":{}}}")
+        http.ClientStubCtrl.on_delete("/session/other", 200, "{\"value\":null}")
+        let ws = SocketState { session: "" }
+        let server = Server.new(Options { backend: 8200 })
+        ws.bidi_command(mut server, "{\"id\":2,\"method\":\"session.new\",\"params\":{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"Android\",\"appium:automationName\":\"UiAutomator2\"}}}}", 0)
+        assert ws.session.is_empty() && server.sessions.is_empty()
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}

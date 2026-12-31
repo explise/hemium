@@ -29,11 +29,7 @@ priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
         if ws != "" && kind(ws) != "boolean" {
             return err("invalid argument", "webSocketUrl must be a boolean")
         }
-        if ws == "true" {
-            let advertised = obj(caps)
-            advertised.insert("webSocketUrl", quote("ws://127.0.0.1:${server.options.port}${server.options.base}/bidi/$id"))
-            session.state.insert("caps", pack(advertised))
-        }
+        if ws == "true" { session.advertise_bidi(server.options) }
         let source = server.options.source.clone()
         let nodes = hemium.elements.parse_xml(source)
         if nodes.is_empty() { return err("session not created", "The XML fixture is empty") }
@@ -49,6 +45,7 @@ priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
     } else {
         let attached = session.attach_backend(server.options.backend, hemium.caps.downstream_request(caps))
         if attached.status != 200 { return attached }
+        session.advertise_bidi(server.options)
     }
     let effective = read(session.state, "caps")
     hemium.events.log_event(mut session.state, "newSessionStarted")

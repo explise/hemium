@@ -1,0 +1,190 @@
+// Live downstream BiDi transport. Each client has its own driver socket, so event
+// subscriptions, channels and command IDs are isolated without rewriting IDs.
+namespace hemium
+
+/// A driver may return another URL, but we only dial the configured loopback port.
+/// Never use a capability supplied by an HTTP client as a network destination.
+pub fn driver_target(url: str, port: u16) -> str {
+    if port == 0 || url.len() > 8192 || url.contains("#") || url.contains("\\") { return "" }
+    for host in ["127.0.0.1", "localhost"] {
+        let prefix = "ws://$host:$port"
+        if url.starts_with("$prefix/") {
+            let target = url[prefix.len()..url.len()].clone()
+            for i in 0..target.len() {
+                if target.byte(i) <= 32 || target.byte(i) >= 127 { return "" }
+            }
+            if target.starts_with("//") { return "" }
+            return target
+        }
+    }
+    ""
+}
+
+pub fn Session.advertise_bidi(mut s: Session, options: Options) {
+    let caps = obj(read(s.state, "caps"))
+    if !s.remote.is_empty() && s.driver_path.is_empty() { return }
+    caps.insert("webSocketUrl", quote("ws://127.0.0.1:${options.port}${options.base}/bidi/${s.id}"))
+    s.state.insert("caps", pack(caps))
+}
+
+pub struct RelayQueue {
+    pub target: str = ""
+    pub pending: Vec<str> = []
+    pub outgoing: Vec<str> = []
+    pub queued_bytes: u64 = 0
+}
+
+priv fn adjust_pending(mut server: Server, id: str, add: bool, count: u64, now: u64) {
+    let .Some(s) = server.sessions.remove(id) else { return }
+    s.last = now
+    if add { s.in_flight += count }
+    else if s.in_flight >= count { s.in_flight -= count }
+    else { s.in_flight = 0 }
+    server.sessions.insert(id.clone(), move s)
+}
+
+pub fn SocketState.queue_driver(mut ws: SocketState, mut server: Server, raw: str, now: u64) {
+    if ws.relay.pending.len() >= 128 || ws.relay.queued_bytes + raw.len() > 1048576 {
+        ws.finish_socket(1009)
+        return
+    }
+    ws.relay.pending.push(field(raw, "id"))
+    ws.relay.outgoing.push(raw.clone())
+    ws.relay.queued_bytes += raw.len()
+    adjust_pending(mut server, ws.session, true, 1, now)
+}
+
+pub fn SocketState.driver_reply(mut ws: SocketState, mut server: Server, raw: str, now: u64) {
+    let tag = text(raw, "type")
+    if tag == "success" || tag == "error" {
+        let id = field(raw, "id")
+        for i in 0..ws.relay.pending.len() {
+            if ws.relay.pending[i] == id {
+                let _ = ws.relay.pending.try_remove(i)
+                adjust_pending(mut server, ws.session, false, 1, now)
+                break
+            }
+        }
+    }
+    ws.send_text(raw)
+}
+
+pub fn SocketState.release_driver(mut ws: SocketState, mut server: Server, now: u64) {
+    if !ws.relay.pending.is_empty() {
+        adjust_pending(mut server, ws.session, false, ws.relay.pending.len(), now)
+    }
+    ws.relay = RelayQueue {}
+}
+
+pub linear struct DriverSocket {
+    pub fd: std.os.Fd
+    pub wire: http.WsClient
+    pub progress: u64
+}
+
+pub fn close_driver_socket(move link: Option<DriverSocket>) needs { std.sys.Net } {
+    match move link {
+        .Some(driver) => {
+            let DriverSocket { fd, wire: _, progress: _ } = move driver
+            std.sys.Net.close_quiet(move fd)
+        },
+        .None => (),
+    }
+}
+
+priv fn open_driver_socket(port: u16, target: str, now: u64) -> Option<DriverSocket>
+    needs { std.sys.Net, std.sys.Random } {
+    let bytes = std.sys.Random.bytes(16) ?? []
+    if bytes.len() != 16 { return .None }
+    let nonce: [u8; 16] = [0u8; 16]
+    for i in 0..16 { nonce[i] = bytes[i] }
+    let cfg = http.WsClientConfig { max_message_bytes: 1048576 }
+    let .Ok(wire) = try http.WsClient.connect("127.0.0.1:$port", target, nonce, [], .None, cfg) else {
+        return .None
+    }
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+    let timeout = std.os.Timespec { sec: 0, nsec: 250000000 }
+    let .Ok(fd) = try std.sys.Net.connect(addr, .Some(timeout)) else { return .None }
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    .Some(DriverSocket { fd: move fd, wire: move wire, progress: now })
+}
+
+priv fn random_mask() -> Option<[u8;4]> needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(4) ?? []
+    if bytes.len() != 4 { return .None }
+    .Some([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+priv fn DriverSocket.advance(mut driver: DriverSocket, mut ws: SocketState, mut server: Server, now: u64)
+    -> bool needs { std.sys.Net, std.sys.Random } {
+    if now > driver.progress {
+        if driver.wire.phase() is .Handshaking && now - driver.progress > 5000 { return false }
+        if driver.wire.has_tx() && now - driver.progress > 30000 { return false }
+    }
+    if ws.tx.len() < 1048576 {
+        let bytes = std.bytes.Bytes.new()
+        match try std.sys.Net.recv_upto(driver.fd, mut bytes, 65536) {
+            .Ok(n) => {
+                if n == 0 { return false }
+                let events = Vec.new<http.WsEvent>()
+                if (try driver.wire.receive(bytes.view_of(), mut events)).is_err() { return false }
+                for event in events {
+                    match event {
+                        .Message(message) => {
+                            match message {
+                                .Text(raw) => ws.driver_reply(mut server, raw, now),
+                                .Binary(_) => ws.finish_socket(1003),
+                            }
+                        },
+                        .Closed(_) => ws.finish_socket(1000),
+                        _ => (),
+                    }
+                    if ws.closing { break }
+                }
+            },
+            .Err(e) => { if !(e.kind is .WouldBlock) { return false } },
+        }
+    }
+    if driver.wire.has_pending_reply() {
+        let .Some(mask) = random_mask() else { return false }
+        let _ = driver.wire.encode_next_reply(mask)
+    }
+    if !ws.closing && driver.wire.phase() is .Open && !driver.wire.has_tx() {
+        for raw in ws.relay.outgoing {
+            let .Some(mask) = random_mask() else { return false }
+            if (try driver.wire.send_text(raw, mask)).is_err() { return false }
+        }
+        ws.relay.outgoing.clear()
+        ws.relay.queued_bytes = 0
+    }
+    if driver.wire.has_tx() {
+        match try std.sys.Net.send_vectored2(driver.fd, driver.wire.tx_view(), b"") {
+            .Ok(n) => {
+                if n == 0 { return false }
+                driver.wire.consume_tx(n)
+                driver.progress = now
+            },
+            .Err(e) => { if !(e.kind is .WouldBlock) { return false } },
+        }
+    }
+    true
+}
+
+pub fn Peer.pump_driver(mut peer: Peer, mut server: Server, now: u64) needs { std.sys.Net, std.sys.Random } {
+    let link = std.mem.replace(mut peer.link, .None)
+    if link is .None {
+        close_driver_socket(move link)
+        link = open_driver_socket(server.options.backend, peer.state.relay.target, now)
+    }
+    match move link {
+        .Some(driver) => {
+            if !driver.advance(mut peer.state, mut server, now) { peer.state.finish_socket(1011) }
+            let vacant = std.mem.replace(mut peer.link, .Some(move driver))
+            close_driver_socket(move vacant)
+        },
+        .None => peer.state.finish_socket(1011),
+    }
+}
