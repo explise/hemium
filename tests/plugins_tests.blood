@@ -1,0 +1,83 @@
+// Ported behaviors from fake-plugin, base-plugin and base-driver command-timeout tests.
+namespace hemium.plugins
+
+test "plugins nest timeout suspension and restart only after the last activity ends" {
+  let t = new_command_timeout(10, "one")
+  assert !timeout_tick(mut t, 8)
+  timeout_suspend(mut t)
+  timeout_suspend(mut t)
+  timeout_resume(mut t)
+  assert !timeout_tick(mut t, 1000)
+  timeout_resume(mut t)
+  assert !timeout_tick(mut t, 9)
+  timeout_activity(mut t)
+  assert !timeout_tick(mut t, 9)
+  assert timeout_tick(mut t, 1)
+  assert !timeout_is_active(t)
+  assert !timeout_tick(mut t, 10)
+  assert t.expired_count == 1
+}
+
+test "plugins do not expire a session with an explicitly disabled timeout" {
+  let t = new_command_timeout(0, "one")
+  assert !timeout_tick(mut t, std.u64.MAX)
+  timeout_delete_session(mut t)
+  assert !timeout_is_active(t)
+}
+
+test "plugins resume timeout after failed background activity and retain prior data" {
+  let driver = new_driver_runtime("session", 100)
+  let plugin = new_fake_plugin("fake", Map.new())
+  assert fake_refresh_session_data(mut plugin, mut driver, false, "1")
+  assert !timeout_tick(mut driver.timeout, 75)
+  assert !fake_refresh_session_data(mut plugin, mut driver, true, "2")
+  assert driver.fake_session_data == "1"
+  assert driver.timeout.suspended == 0
+  assert driver.timeout.remaining_ms == 100
+}
+
+test "plugins receive the most recent published message for a specific topic" {
+  let bus = new_ipc_bus()
+  ipc_publish(mut bus, "clockLifecycle", "running")
+  ipc_publish(mut bus, "pluginMath", "12")
+  let sub = ipc_subscribe("clockLifecycle", "fake")
+  assert ipc_latest_data(bus, sub.topic) == "running"
+  ipc_publish(mut bus, sub.topic, "stopped")
+  assert ipc_latest_data(bus, sub.topic) == "stopped"
+  assert ipc_latest_data(bus, "pluginMath") == "12"
+  assert ipc_latest(bus, "unknown").is_none()
+}
+
+test "plugins share driver session data inside a chain but isolate separate drivers" {
+  let a = new_plugin_chain("first", "second", true, "a")
+  let b = new_plugin_chain("first", "second", true, "b")
+  let empty = Map.new<str,str>()
+  assert dispatch_chain(mut a, "setFakeSessionData", empty, "{}").status == 400
+  assert dispatch_chain(mut a, "setFakeSessionData", empty, "{\"data\":42}").status == 200
+  assert dispatch_chain(mut a, "getFakeSessionData", empty, "{}").body == "42"
+  assert dispatch_chain(mut b, "getFakeSessionData", empty, "{}").body == "null"
+  assert dispatch_chain(mut a, "deleteSession", empty, "{}").status == 200
+  assert !a.primary.clock_running && !a.secondary.clock_running
+}
+
+test "plugins add static routes once and clear unexpected shutdown data after reading" {
+  let plugin = new_fake_plugin("fake", Map.new())
+  assert fake_update_server(mut plugin)
+  assert fake_update_server(mut plugin)
+  assert plugin.static_routes.len() == 3
+  assert fake_front_header(plugin, "x-fake-plugin-pre-server") == "true"
+  assert hemium.text(fake_serve_static(mut plugin, "/fake").body, "fake") == "fakeResponse"
+  fake_on_unexpected_shutdown(mut plugin, "driver exited")
+  assert hemium.string(fake_serve_static(mut plugin, "/unexpected").body).contains("driver exited")
+  assert fake_serve_static(mut plugin, "/unexpected").body == "null"
+}
+
+test "plugins validate script options without starting a shell or JavaScript process" {
+  assert !validate_execute_driver_request("{}").valid
+  assert !validate_execute_driver_request("{\"script\":\"x\",\"timeout\":-1}").valid
+  assert !validate_execute_driver_request("{\"script\":\"x\",\"maxBuffer\":0}").valid
+  let raw = "{\"script\":\"return 1\"}"
+  let v = validate_execute_driver_request(raw)
+  assert v.valid && !v.shell_allowed && !v.execution_allowed
+  assert hemium.text(execute_driver_script(raw).body, "error") == "unsupported operation"
+}
