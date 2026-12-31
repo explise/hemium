@@ -66,8 +66,16 @@ test "netport listener announcements filter the interface snapshot by family" {
     assert log_server_address("https://[::]/wd", interfaces)[1].contains("https://[::1]/wd ")
 }
 
+test "netport injected interfaces survive a JSON round trip without querying the host" {
+    let input = r#"[{"address":"::1","internal":true},{"address":"192.0.2.1","internal":false}]"#
+    let snapshot = std.json.decode<Vec<Interface>>(input)?
+    assert std.json.encode(fetch_interfaces(snapshot)) == input
+    assert fetch_interfaces(snapshot, 4)[0].address == "192.0.2.1"
+    assert fetch_interfaces(snapshot, 6)[0].internal
+}
+
 test "netport local fixture reports listening and released ports without a socket" {
-    let pool = PortPool {}
+    let pool = PortPool.new()
     let port = pool.get_free_port()?
     assert port > 0
     assert pool.check_port_status(port.to_u64())? == "closed"
@@ -101,6 +109,22 @@ test "netport chooses the first available port of an inclusive range" {
         let .Err(issue) = result else { assert false; return }
         assert issue is .InvalidRange { .. }
     }
+}
+
+test "netport fixture allocation skips owned ports even when a status probe would time out" {
+    let pool = PortPool { ephemeral: PortRange { start: 51000, end: 51002 } }
+    let slow = pool.bind_fixture(0, PortBinding { ready_ms: 800 })?
+    assert slow == 51000
+    assert pool.check_port_status(slow.to_u64())? == "closed"
+    assert pool.check_port_status(slow.to_u64(), TEST_HOST, 800)? == "open"
+    assert pool.get_free_port(.Some(PortRange.single(51000)))? == 51000
+    assert pool.bind_fixture(51001, PortBinding { host: "0.0.0.0" })? == 51001
+    assert pool.check_port_status(51001)? == "open"
+    assert pool.bind_fixture()? == 51002
+    assert (try pool.bind_fixture(51000)).is_err()
+    assert (try pool.bind_fixture()).is_err()
+    let _ = pool.bindings.remove(slow)
+    assert pool.bind_fixture()? == slow
 }
 
 priv fn reserve_batch(ports: Mutex<PortPool>) -> Vec<u16> {

@@ -54,6 +54,7 @@ pub fn connection_hint(address: str, port: u16, base: str, internal: bool) -> st
 
 /// Interface snapshots are supplied by the embedding host. Formatting an
 /// announcement never opens sockets or discovers additional interfaces.
+@derive(std.Json)
 pub struct Interface {
     pub address: str
     pub internal: bool = false
@@ -129,6 +130,9 @@ pub struct PortPool {
     priv issued: Set<u16> = Set.new()
 }
 
+/// Create an empty snapshot without exposing the issued-port set.
+pub fn PortPool.new() -> PortPool { PortPool {} }
+
 pub fn PortPool.check_port_status(pool: PortPool, port: u64, host: str = "127.0.0.1", timeout_ms: u64 = 400)
     -> str fails { PortError } {
     if port == 0 || port > 65535 { fail .InvalidPort { port: port } }
@@ -140,6 +144,7 @@ pub fn PortPool.check_port_status(pool: PortPool, port: u64, host: str = "127.0.
 
 pub fn PortPool.get_free_port(pool: PortPool, ports: Option<PortRange> = .None, host: str = "127.0.0.1", timeout_ms: u64 = 400)
     -> u16 fails { PortError } {
+    let ephemeral = ports.is_none()
     let range = ports ?? pool.ephemeral.clone()
     if range.start == 0 || range.end > 65535 || range.start > range.end {
         fail .InvalidRange { start: range.start, end: range.end }
@@ -147,9 +152,27 @@ pub fn PortPool.get_free_port(pool: PortPool, ports: Option<PortRange> = .None, 
     for candidate in range.start..=range.end {
         let port = candidate.to_u16()
         if pool.issued.contains(port) { continue }
+        // The OS-assigned form requests a new binding. A slow or unreachable
+        // listener still owns its port, even if a status probe would time out.
+        if ephemeral {
+            if !pool.bindings.contains(port) { return port }
+            continue
+        }
         if pool.check_port_status(candidate, host, timeout_ms)? == "closed" { return port }
     }
     fail .NoFreePort { start_port: range.start, end_port: range.end }
+}
+
+/// Insert a simulated listener into this snapshot. Zero requests the next
+/// ephemeral port. Removing the corresponding entry releases the binding.
+pub fn PortPool.bind_fixture(mut pool: PortPool, port: u16 = 0, binding: PortBinding = PortBinding {})
+    -> u16 fails { PortError } {
+    let selected = if port == 0 { pool.get_free_port()? } else { port }
+    if pool.bindings.contains(selected) {
+        fail .NoFreePort { start_port: selected.to_u64(), end_port: selected.to_u64() }
+    }
+    pool.bindings.insert(selected, binding.clone())
+    selected
 }
 
 /// Keep selection and reservation under the same lock for callers sharing a pool.

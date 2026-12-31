@@ -1,0 +1,95 @@
+// Test adapter for http-server/network, support/net and driver-test-support.
+// Only in-memory snapshots enter this adapter. No transport is available.
+namespace hemium.unit_api
+
+priv fn network_error(error: hemium.network.PortError) -> hemium.Reply {
+    let message = hemium.quote(error.message())
+    if error is .NoFreePort { start_port, end_port } {
+        return hemium.Reply {
+            status: 400,
+            body: "{\"error\":\"no free port\",\"message\":$message,\"startPort\":$start_port,\"endPort\":$end_port}",
+        }
+    }
+    hemium.err("invalid argument", error.message())
+}
+
+priv fn network_ports(name: str, bindings: str, options: str) -> hemium.Reply {
+    let .Ok(bound) = try std.json.decode<Vec<u16>>(bindings) else {
+        return hemium.err("invalid argument", "Invalid port snapshot")
+    }
+    let pool = hemium.network.PortPool.new()
+    for port in bound { pool.bindings.insert(port, hemium.network.PortBinding {}) }
+    let raw = hemium.field(options, "port")
+    let host = std.json.decode<str>(hemium.field(options, "host")) ?? hemium.network.TEST_HOST
+    let timeout = std.num.parse_u64(hemium.field(options, "timeoutMs")) ?? 400
+    if name == "bindFixture" {
+        let .Ok(port) = try std.json.decode<u16>(raw) else { return hemium.err("invalid argument", "Invalid port") }
+        return match try pool.bind_fixture(port) {
+            .Ok(number) => hemium.ok(std.json.encode(number)),
+            .Err(error) => network_error(error),
+        }
+    }
+    if name == "checkPortStatus" {
+        return match try pool.check_port_status(std.num.parse_u64(raw) ?? 0, host, timeout) {
+            .Ok(status) => hemium.ok(hemium.quote(status)),
+            .Err(error) => network_error(error),
+        }
+    }
+    let range: Option<hemium.network.PortRange> = .None
+    if hemium.kind(raw) == "array" {
+        let values = hemium.array(raw)
+        range = .Some(hemium.network.PortRange {
+            start: std.num.parse_u64(values.get(0) ?? "") ?? 0,
+            end: std.num.parse_u64(values.get(1) ?? "") ?? 0,
+        })
+    } else if !raw.is_empty() {
+        range = .Some(hemium.network.PortRange.single(std.num.parse_u64(raw) ?? 0))
+    }
+    match try pool.get_free_port(range, host, timeout) {
+        .Ok(number) => hemium.ok(std.json.encode(number)),
+        .Err(error) => network_error(error),
+    }
+}
+
+// Replay reservations against one shared pool so prior assignments and
+// same-turn Promise.all calls share the native lock and issued-port set.
+priv fn network_reservations(count: u64) -> hemium.Reply {
+    let ports = Mutex.new(hemium.network.PortPool.new())
+    defer { let _ = std.sync.Mutex.into_inner(move ports) }
+    let results = Vec.new<u16>()
+    for _ in 0..count {
+        match try hemium.network.get_test_port(ports) {
+            .Ok(port) => results.push(port),
+            .Err(error) => return network_error(error),
+        }
+    }
+    hemium.ok(std.json.encode(results))
+}
+
+pub fn test_network(name: str, args: Vec<str>) -> hemium.Reply {
+    let a = args.get(0) ?? "null"
+    let b = args.get(1) ?? "{}"
+    match name {
+        "fetchInterfaces" | "logServerAddress" => {
+            let .Ok(snapshot) = try std.json.decode<Vec<hemium.network.Interface>>(a) else {
+                return hemium.err("invalid argument", "Invalid interface snapshot")
+            }
+            if name == "logServerAddress" {
+                return hemium.ok(std.json.encode(hemium.network.log_server_address(hemium.string(b), snapshot)))
+            }
+            let family = std.json.decode<u8>(b) ?? 0
+            hemium.ok(std.json.encode(hemium.network.fetch_interfaces(snapshot, family)))
+        },
+        "formatHostnameForUrl" => hemium.ok(hemium.quote(hemium.network.format_hostname_for_url(hemium.string(a)))),
+        "bindFixture" | "checkPortStatus" | "getFreePort" => network_ports(name, a, b),
+        "TEST_HOST" => hemium.ok(hemium.quote(hemium.network.TEST_HOST)),
+        "getTestPort" => network_reservations(std.num.parse_u64(a) ?? 0),
+        "createAppiumURL" => {
+            let port = std.json.decode<u16>(b) ?? 0
+            let session = hemium.string(args.get(2) ?? "")
+            let path = hemium.string(args.get(3) ?? "")
+            hemium.ok(hemium.quote(hemium.network.appium_url(hemium.string(a), port, session, path)))
+        },
+        _ => hemium.err("unknown command", name),
+    }
+}
