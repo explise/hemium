@@ -42,6 +42,6 @@ pub const XML: str = """
 </app>
 """
 
-/// One-pixel transparent PNG for clients that only need a valid screenshot.
+/// One-pixel black PNG for clients that only need a valid screenshot.
 /// An operator may supply a reference PNG with --screenshot.
 pub const PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="

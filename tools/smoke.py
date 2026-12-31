@@ -138,7 +138,7 @@ def check_bidi(port, first, caps):
 
 
 def smoke(binary):
-    with running(binary, "--base-path", "/wd/hub", "--use-plugins", "fake,storage") as port:
+    with running(binary, "--base-path", "/wd/hub", "--use-plugins", "fake,storage,images") as port:
         def request(method, path, *args, **kwargs):
             return call(port, method, "/wd/hub" + path, *args, **kwargs)
 
@@ -154,6 +154,16 @@ def smoke(binary):
         assert first["sessionId"] != other["sessionId"]
         base = "/session/" + first["sessionId"]
         peer = "/session/" + other["sessionId"]
+        png = request("GET", base + "/screenshot")
+        assert base64.b64decode(png).startswith(b"\x89PNG")
+        image = request("POST", base + "/element", {"using": "-image", "value": png})
+        assert image[ELEMENT].startswith("appium-image-element-")
+        image_path = base + "/element/" + image[ELEMENT]
+        assert request("GET", image_path + "/rect") == {"x": 0, "y": 0, "width": 1, "height": 1}
+        assert request("GET", image_path + "/screenshot").startswith("iVBOR")
+        compare = {"mode": "getSimilarity", "firstImage": png, "secondImage": png}
+        assert request("POST", base + "/appium/compare_images", compare)["score"] == 1
+        request("POST", base + "/element", {"using": "-image", "value": "bad"}, status=400)
         query = {"using": "id", "value": "input"}
         el = request("POST", base + "/element", query)[ELEMENT]
         target = base + "/element/" + el

@@ -62,7 +62,8 @@ priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
 
 priv fn fake_command(mut state: Map<str,str>, hit: hemium.routes.Hit, body: str, options: Options) -> Reply {
     let cmd = hit.command.clone()
-    if options.plugins.contains("fake") && (hit.driver == "plugin" || cmd == "getFakeThing") {
+    if options.plugins.contains("fake") && (cmd == "getFakeSessionData" || cmd == "setFakeSessionData" ||
+        cmd == "getFakePluginArgs" || cmd == "getFakeThing") {
         return hemium.plugins.handle(mut state, cmd, hit.params, body)
     }
     if options.plugins.contains("images") &&

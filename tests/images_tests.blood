@@ -37,11 +37,12 @@ test "base64 encodes and decodes bytes" {
   assert d[2] == 67
 }
 
-test "raw image codec round trips" {
+test "PNG image codec round trips" {
   let img = blank_image(4, 3)
   fill_image(mut img, 10, 20, 30)
   set_pixel(mut img, 1, 2, 200, 100, 50)
   let b64 = image_to_base64(img)
+  assert b64.starts_with("iVBORw0KGgo")
   let back = image_from_base64(b64)
   assert back.width == 4
   assert back.height == 3
@@ -201,7 +202,7 @@ test "handle compareImages matchTemplate" {
   blit_image(mut hay, tpl, 3, 4)
   let hb = image_to_base64(hay)
   let tb = image_to_base64(tpl)
-  let body = "{\"mode\":\"matchTemplate\",\"firstImage\":${hemium.quote(hb)},\"secondImage\":${hemium.quote(tb)}}"
+  let body = "{\"options\":{\"visualize\":true},\"mode\":\"matchTemplate\",\"firstImage\":${hemium.quote(hb)},\"secondImage\":${hemium.quote(tb)}}"
   let state = Map.new<str, str>()
   let params = Map.new<str, str>()
   let reply = handle(mut state, "compareImages", params, body)
@@ -308,4 +309,32 @@ test "invalid base64 or raw image yields empty image" {
   let b = base64_encode(image_to_bytes(img))
   let back = image_from_base64(b)
   assert back.width == 0
+}
+
+test "image locators use the session PNG and ordinary WebDriver parameter names" {
+  let state = Map.new<str,str>()
+  state.insert("screenshot", hemium.fixture.PNG.clone())
+  let body = "{\"using\":\"-image\",\"value\":${hemium.quote(hemium.fixture.PNG)}}"
+  let result = handle(mut state, "findElement", Map.new(), body)
+  assert result.status == 200
+  let id = hemium.text(result.body, "element-6066-11e4-a52e-4f735466cecf")
+  assert id.starts_with("appium-image-element-")
+  assert state.contains("imgel:$id")
+}
+
+test "image decoding rejects corrupt input and bounds allocations" {
+  assert image_from_base64("invalid").width == 0
+  assert image_from_base64("iVBORw0KGgo=").width == 0
+  assert blank_image(std.u64.MAX, 5).width == 0
+  assert blank_image(2049, 2048).width == 0
+  let pixel = image_from_base64(hemium.fixture.PNG)
+  assert pixel.width == 1 && pixel.height == 1
+  assert pixel.pixels[3] == 255
+}
+
+test "image element handles distinguish transposed coordinates" {
+  let template = blank_image(1, 1)
+  let a = Rect { x: 1, y: 2, width: 1, height: 1 }
+  let b = Rect { x: 2, y: 1, width: 1, height: 1 }
+  assert element_id_for(template, a, 1.0) != element_id_for(template, b, 1.0)
 }

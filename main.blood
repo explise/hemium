@@ -95,7 +95,7 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
     let screenshot = text(raw, "screenshot")
     if !screenshot.is_empty() {
         let data = std.sys.Fs.read(screenshot) ?? []
-        if data.len() < 8 || data[0] != 137 || data[1] != 80 || data[2] != 78 || data[3] != 71 {
+        if data.len() > 12582912 || hemium.images.image_from_bytes(data).width == 0 {
             return diagnostic("Cannot load PNG screenshot")
         }
         options.screenshot = std.enc.base64_str(data, .Standard)
