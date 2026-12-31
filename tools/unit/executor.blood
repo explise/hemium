@@ -11,45 +11,101 @@ priv fn executor_connect(host: str, bound: str) -> hemium.Reply {
     hemium.ok("{\"host\":${hemium.quote(result)}}")
 }
 
-priv fn executor_options(host: str, entries: str, flags: str, platform: str) -> hemium.Reply {
+priv fn executor_options(endpoint: str, entries: str, flags: str, platform: str, metadata: str = "") -> hemium.Reply {
     let .Ok(values) = try std.json.decode<Map<str,str>>(entries) else {
         return hemium.err("invalid argument", "Expected a synthetic map of string values")
     }
     let .Ok(argv) = try std.json.decode<Vec<str>>(flags) else {
         return hemium.err("invalid argument", "Expected a list of option strings")
     }
-    match hemium.execute.child_options(host, values, argv, platform == "win32") {
-        .Err(message) => hemium.err("invalid argument", message),
-        .Ok(options) => hemium.ok("{\"env\":${std.json.encode(options.env)},\"execArgv\":${std.json.encode(options.args)}}"),
+    if !metadata.is_empty() {
+        let defaults = hemium.execute.DriverDefaults {}
+        let enabled = hemium.field(metadata, "enabled") == "true"
+        if defaults.check(enabled, hemium.text(metadata, "type")) is .Err(message) {
+            return hemium.err("invalid argument", message)
+        }
+        let .Ok(listener) = try std.json.decode<hemium.execute.Listener>(endpoint) else {
+            return hemium.err("invalid argument", "Expected listener metadata")
+        }
+        let id = hemium.text(metadata, "sessionId")
+        let caps = hemium.field(metadata, "caps")
+        let timeout = hemium.field(metadata, "timeoutMs")
+        match hemium.execute.driver_options(listener, id, caps, timeout, values, argv, platform == "win32") {
+            .Err(message) => { return hemium.err("invalid argument", message) },
+            .Ok(packet) => { return hemium.ok(packet) },
+        }
     }
+    match hemium.execute.child_options(hemium.string(endpoint), values, argv, platform == "win32") {
+        .Err(message) => hemium.err("invalid argument", message),
+        .Ok(options) => hemium.ok(options.to_json()),
+    }
+}
+
+@derive(std.Json)
+priv struct LogEntry {
+    pub level: str
+    pub nodes: Vec<hemium.system.ObjectNode>
+}
+
+// The test process supplies data only. Reference sharing, fallback formatting
+// and output limits belong to the same code exercised by the Blood tests.
+priv fn capture_logs(entries: str, result: str) -> hemium.Reply {
+    let .Ok(records) = try std.json.decode<Vec<LogEntry>>(entries) else {
+        return hemium.err("invalid argument", "Expected log records")
+    }
+    let logs = hemium.execute.ScriptLogs {}
+    for row in records {
+        if !logs.append_graph(row.level, row.nodes) {
+            return hemium.err("invalid argument", "Unrecognized or excessive log input")
+        }
+    }
+    hemium.ok(logs.success(result))
 }
 
 pub fn test_executor(name: str, args: Vec<str>) -> hemium.Reply {
     let a = args.get(0) ?? ""
     let b = args.get(1) ?? ""
     match name {
+        "defaults" => hemium.ok(std.json.encode(hemium.execute.DriverDefaults {})),
+        "scriptLogs" => capture_logs(a, b),
         "isLocalServerHost" => hemium.ok(std.json.encode(hemium.execute.is_local_server_host(hemium.string(a)))),
         "connectHost" => executor_connect(hemium.string(a), b),
-        "listenerOptions" => {
-            let .Some(port) = hemium.support.parse_u64_strict(b) else {
-                return hemium.err("invalid argument", "Expected a port number")
-            }
-            if port > 65535 { return hemium.err("invalid argument", "Invalid port number") }
-            let path = hemium.string(args.get(2) ?? "")
-            let secure = (args.get(3) ?? "false") == "true"
-            hemium.ok(std.json.encode(hemium.execute.listener_options(hemium.string(a), port.to_u16(), path, secure)))
-        },
-        "childForkOptions" => executor_options(hemium.string(a), b, args.get(2) ?? "[]", hemium.string(args.get(3) ?? "")),
+        "driverOptions" | "childForkOptions" => executor_options(a, b, args.get(2) ?? "[]",
+            hemium.string(args.get(3) ?? ""), args.get(4) ?? ""),
         "coerceScriptResult" => {
             let .Ok(nodes) = try std.json.decode<Vec<hemium.system.ObjectNode>>(a) else {
                 return hemium.err("invalid argument", "Expected an object graph")
             }
             hemium.ok(hemium.execute.coerce_result_graph(nodes))
         },
-        "exitWithoutResult" => {
-            let code: Option<i64> = try std.num.parse_i64(a)
-            let signal: Option<str> = if hemium.kind(b) == "string" { .Some(hemium.string(b)) } else { .None }
-            hemium.execute.exit_without_result(code, signal)
+        "connection" | "remember" | "matched" => {
+            let .Ok(observer) = try std.json.decode<hemium.execute.CertificateObserver>(a) else {
+                return hemium.err("invalid argument", "Expected observer state")
+            }
+            if name == "matched" { return hemium.ok(std.json.encode(observer.matched())) }
+            let source = hemium.support.parse_u64_strict(b) ?? 0
+            let record = hemium.support.parse_u64_strict(args.get(2) ?? "") ?? 0
+            let action = if name == "remember" {
+                if observer.remember(source, record) { "accept" } else { "ignore" }
+            } else {
+                observer.connected(source, hemium.string(args.get(3) ?? ""), record)
+            }
+            hemium.ok("{\"state\":${std.json.encode(observer)},\"action\":${hemium.quote(action)}}")
+        },
+        "notification" => {
+            let timeout = hemium.support.parse_u64_strict(b) ?? 0
+            let exchange = hemium.execute.Exchange { timeout_ms: timeout }
+            let terminal = if hemium.field(a, "elapsed") != "" {
+                exchange.tick(hemium.support.parse_u64_strict(hemium.field(a, "elapsed")) ?? 0)
+            } else if hemium.field(a, "code") != "" {
+                let code: Option<i64> = try std.num.parse_i64(hemium.field(a, "code"))
+                let raw = hemium.field(a, "signal")
+                let signal: Option<str> = if hemium.kind(raw) == "string" { .Some(hemium.string(raw)) } else { .None }
+                exchange.exited(code, signal)
+            } else {
+                exchange.receive(hemium.field(a, "message"))
+            }
+            terminal ?? hemium.err("invalid argument", "No terminal notification")
         },
         _ => hemium.err("unknown command", name),
     }

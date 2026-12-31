@@ -1,0 +1,167 @@
+// Data model for execute-driver-plugin/lib/plugin.ts. All listener information
+// is provided by the caller, independently from the session's capabilities.
+// No process, script, network connection or certificate file is opened.
+namespace hemium.execute
+
+/// Direct plugin method defaults. The HTTP command remains disabled.
+@derive(std.Json)
+pub struct DriverDefaults {
+    pub feature: str = "execute_driver_script"
+    pub script_type: str = "webdriverio"
+    pub timeout_ms: u64 = 3600000
+}
+
+pub fn DriverDefaults.check(defaults: DriverDefaults, enabled: bool, kind: str) -> Result<(),str> {
+    if !enabled {
+        return .Err("Execute driver script functionality is not available without the '${defaults.feature}' feature")
+    }
+    if kind != defaults.script_type {
+        return .Err("Only the '${defaults.script_type}' script type is currently supported")
+    }
+    .Ok(())
+}
+
+@derive(std.Json)
+pub struct Listener {
+    pub host: str
+    pub port: u16
+    pub path: str
+    pub secure: bool = false
+    pub bound: str = ""
+    pub fingerprint: str = ""
+}
+
+// URL.hostname normalizes numeric spellings and encloses literal IPv6 in
+// brackets. Only local hosts are eligible for an explicit proxy exception.
+pub fn local_request_hostname(raw: str) -> Option<str> {
+    if !is_local_server_host(raw) { return .None }
+    let host = hemium.lower(raw)
+    if host == "localhost" { return .Some(host) }
+    if host.contains(":") {
+        if host.starts_with("[") { host = host[1..host.len()-1].clone() }
+        let .Some(groups) = hemium.policy.parse_ipv6(host) else { return .None }
+        if groups[5] != 65535 {
+            return .Some(if groups[7] == 0 { "[::]" } else { "[::1]" })
+        }
+        let mapped = "[::ffff:"
+        std.text.push_hex_u64(mut mapped, groups[6], 1)
+        mapped.push(":")
+        std.text.push_hex_u64(mut mapped, groups[7], 1)
+        mapped.push("]")
+        return .Some(mapped)
+    }
+    if host.ends_with(".") { host = host[0..host.len()-1].clone() }
+    let .Some(n) = numeric_host(host) else { return .None }
+    .Some("${n / 16777216}.${n / 65536 % 256}.${n / 256 % 256}.${n % 256}")
+}
+
+pub fn ChildOptions.to_json(options: ChildOptions) -> str {
+    "{\"env\":${std.json.encode(options.env)},\"execArgv\":${std.json.encode(options.args)}}"
+}
+
+/// Serialize the message metadata for a mock transport. A pin can only come
+/// from the listener. Never consult a session-supplied certificate path or send
+/// a BiDi endpoint that would bypass the pinned transport.
+pub fn driver_options(listener: Listener, session: str, caps: str, timeout: str,
+                      entries: Map<str,str>, flags: Vec<str>, windows: bool = false) -> Result<str,str> {
+    if listener.host.is_empty() || listener.port == 0 {
+        return .Err("Address or port of running server were not defined; this is required. This is probably a programming error in the driver")
+    }
+    if hemium.kind(timeout) != "number" { return .Err("Timeout parameter must be a number") }
+    let pinned = listener.secure && is_local_server_host(listener.host)
+    let host = if pinned { connect_host(listener.host, listener.bound) } else { listener.host.clone() }
+    let options = hemium.obj(std.json.encode(listener_options(host, listener.port, listener.path, listener.secure)))
+    let capabilities = hemium.obj(caps)
+    let payload = Map.new<str,str>()
+    let packet = Map.new<str,str>()
+    if pinned {
+        if listener.fingerprint.is_empty() {
+            return .Err("The server uses TLS, but its certificate is unknown")
+        }
+        let .Some(target) = local_request_hostname(host) else {
+            return .Err("A local server host is required")
+        }
+        let child = child_options(target, entries, flags, windows)?
+        packet.insert("forkOptions", child.to_json())
+        payload.insert("certFingerprint", hemium.quote(listener.fingerprint))
+        options.insert("strictSSL", "false")
+        if element_value(hemium.read(capabilities, "webSocketUrl")) {
+            let _ = capabilities.remove("webSocketUrl")
+        }
+    }
+    let driver = Map.new<str,str>()
+    driver.insert("sessionId", hemium.quote(session))
+    driver.insert("options", hemium.pack(options))
+    driver.insert("isW3C", "true")
+    driver.insert("isMobile", "true")
+    driver.insert("capabilities", hemium.pack(capabilities))
+    payload.insert("driverOpts", hemium.pack(driver))
+    payload.insert("timeoutMs", timeout.clone())
+    packet.insert("payload", hemium.pack(payload))
+    .Ok(hemium.pack(packet))
+}
+
+/// A transport reports at most one terminal result, exit or timeout. Keeping
+/// the clock external makes the timeout behavior deterministic in tests.
+pub struct Exchange {
+    pub timeout_ms: u64
+    pub finished: bool = false
+}
+
+pub fn Exchange.receive(mut exchange: Exchange, message: str) -> Option<hemium.Reply> {
+    if exchange.finished { return .None }
+    exchange.finished = true
+    let error = hemium.field(message, "error")
+    if element_value(error) {
+        return .Some(hemium.err("unknown error", hemium.text(error, "message")))
+    }
+    let success = hemium.field(message, "success")
+    .Some(hemium.ok(if success.is_empty() { "{}" } else { "{\"success\":$success}" }))
+}
+
+pub fn Exchange.exited(mut exchange: Exchange, code: Option<i64>, signal: Option<str>) -> Option<hemium.Reply> {
+    if exchange.finished { return .None }
+    exchange.finished = true
+    .Some(exit_without_result(code, signal))
+}
+
+pub fn Exchange.tick(mut exchange: Exchange, elapsed_ms: u64) -> Option<hemium.Reply> {
+    if exchange.finished || elapsed_ms < exchange.timeout_ms { return .None }
+    exchange.finished = true
+    .Some(hemium.err("unknown error", "Execute driver script timed out after ${exchange.timeout_ms}ms. You can adjust this with the 'timeout' parameter."))
+}
+
+/// In-memory model of the certificate observer. Identifiers refer only to
+/// records within one exchange. No certificates or session material are
+/// loaded. ID zero denotes an absent record.
+@derive(std.Json)
+pub struct CertificateObserver {
+    pub expected: str
+    pub sources: Vec<u64> = Vec.new<u64>()
+    pub accepted: Vec<u64> = Vec.new<u64>()
+}
+
+pub fn CertificateObserver.matched(observer: CertificateObserver) -> bool {
+    !observer.sources.is_empty()
+}
+
+pub fn CertificateObserver.remember(mut observer: CertificateObserver, source: u64, record: u64) -> bool {
+    if record == 0 || source == 0 || !observer.sources.contains(source) { return false }
+    if !observer.accepted.contains(record) { observer.accepted.push(record) }
+    true
+}
+
+/// Only a direct match permits recording more identities from that source.
+/// An explicit mismatch takes precedence over an otherwise known identity.
+pub fn CertificateObserver.connected(mut observer: CertificateObserver, source: u64, fingerprint: str,
+                                     record: u64) -> str {
+    if source == 0 { return "ignore" }
+    if fingerprint.is_empty() {
+        if record != 0 && observer.accepted.contains(record) { return "accept" }
+        return "reject"
+    }
+    if fingerprint != observer.expected { return "reject" }
+    if !observer.sources.contains(source) { observer.sources.push(source) }
+    let _ = observer.remember(source, record)
+    "observe"
+}

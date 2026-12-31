@@ -153,3 +153,179 @@ test "execute_adapter rejects log overflow without committing a partial entry" {
     assert hemium.field(script_error("boom", "trace"), "error").contains("\"stack\":\"trace\"")
     assert script_error("").contains("cannot be described")
 }
+
+test "execute_adapter normalizes local hosts for URL matching only" {
+    assert local_request_hostname("127.1") == .Some("127.0.0.1")
+    assert local_request_hostname("0x7f.1") == .Some("127.0.0.1")
+    assert local_request_hostname("[::ffff:127.0.0.2]") == .Some("[::ffff:7f00:2]")
+    assert local_request_hostname("0:0:0:0:0:0:0:1") == .Some("[::1]")
+    assert local_request_hostname("::ffff:10.0.0.1").is_none()
+    assert local_request_hostname("localhost.example").is_none()
+}
+
+test "execute_adapter checks direct method defaults without enabling execution" {
+    let defaults = DriverDefaults {}
+    assert defaults.feature == "execute_driver_script" && defaults.timeout_ms == 3600000
+    assert defaults.check(false, defaults.script_type).is_err()
+    assert defaults.check(true, "other").is_err()
+    assert defaults.check(true, "webdriverio").is_ok()
+    let reply = hemium.plugins.execute_driver_script(r#"{"script":"placeholder"}"#)
+    assert hemium.text(reply.body, "error") == "unsupported operation"
+}
+
+test "execute_adapter listener metadata requires a local pin and isolates capabilities" {
+    let listener = Listener { host: "localhost", port: 4723, path: "/wd", secure: true, bound: "::1" }
+    let caps = r#"{"platformName":"Fake","webSocketUrl":"wss://example.invalid","sslCertificatePath":"unused"}"#
+    let env = Map.new<str,str>()
+    let flags = Vec.new<str>()
+    assert driver_options(listener, "id", caps, "200", env, flags) is .Err(_)
+    listener.fingerprint = "AA:BB"
+    let .Ok(packet) = driver_options(listener, "id", caps, "200", env, flags) else { assert false; return }
+    let payload = hemium.field(packet, "payload")
+    let driver = hemium.field(payload, "driverOpts")
+    let options = hemium.field(driver, "options")
+    assert hemium.text(payload, "certFingerprint") == "AA:BB"
+    assert hemium.field(payload, "timeoutMs") == "200"
+    assert hemium.text(driver, "sessionId") == "id"
+    assert hemium.field(driver, "isMobile") == "true" && hemium.field(driver, "isW3C") == "true"
+    assert hemium.text(options, "hostname") == "[::1]" && hemium.text(options, "path") == "/wd"
+    assert hemium.field(options, "strictSSL") == "false"
+    assert hemium.field(hemium.field(driver, "capabilities"), "webSocketUrl").is_empty()
+    assert hemium.text(caps, "webSocketUrl") == "wss://example.invalid"
+    let entries = hemium.field(hemium.field(packet, "forkOptions"), "env")
+    assert hemium.text(entries, "NO_PROXY") == "[::1]" && env.is_empty()
+    listener.bound = "example.invalid"
+    assert driver_options(listener, "id", caps, "200", env, flags) is .Err(_)
+}
+
+test "execute_adapter ordinary remote endpoints keep default validation and BiDi metadata" {
+    let listener = Listener { host: "example.invalid", port: 4723, path: "/", secure: true }
+    let caps = r#"{"webSocketUrl":"wss://example.invalid"}"#
+    let env = Map.new<str,str>()
+    let flags = Vec.new<str>()
+    let .Ok(packet) = driver_options(listener, "id", caps, "200", env, flags) else { assert false; return }
+    let payload = hemium.field(packet, "payload")
+    let driver = hemium.field(payload, "driverOpts")
+    assert hemium.field(driver, "capabilities") == caps
+    assert hemium.field(packet, "forkOptions").is_empty()
+    assert hemium.field(payload, "certFingerprint").is_empty()
+    assert hemium.field(hemium.field(driver, "options"), "strictSSL").is_empty()
+    assert driver_options(listener, "id", caps, "\"200\"", env, flags) is .Err(_)
+    listener.port = 0
+    assert driver_options(listener, "id", caps, "200", env, flags) is .Err(_)
+}
+
+test "execute_adapter completion cancels the deadline and ignores a later exit" {
+    let exchange = Exchange { timeout_ms: 20 }
+    assert exchange.tick(19).is_none()
+    let reply = exchange.receive(r#"{"success":{"result":false}}"#) ?? hemium.ok("")
+    assert reply.body == r#"{"success":{"result":false}}"#
+    assert exchange.finished && exchange.tick(20).is_none()
+    assert exchange.exited(.Some(1), .None).is_none()
+    assert exchange.receive(script_error("late failure")).is_none()
+}
+
+test "execute_adapter terminal errors and deadlines win over late deliveries" {
+    let pending = Exchange { timeout_ms: 30 }
+    let expired = pending.tick(30) ?? hemium.ok("")
+    assert expired.status == 500 && hemium.text(expired.body, "message").contains("timed out after 30ms")
+    assert pending.receive("{}").is_none()
+    let failed = Exchange { timeout_ms: 10 }
+    let error = failed.receive(script_error("test error")) ?? hemium.ok("")
+    assert error.status == 500 && hemium.text(error.body, "message") == "test error"
+    let exited = Exchange { timeout_ms: 10 }
+    let empty = exited.exited(.Some(0), .None) ?? hemium.ok("")
+    assert empty.body == "{}" && exited.tick(10).is_none()
+}
+
+test "execute_adapter requires a direct certificate match before remembering identities" {
+    let observer = CertificateObserver { expected: "AA:BB" }
+    assert observer.connected(0, "", 0) == "ignore" && !observer.matched()
+    assert observer.connected(1, "FF:00", 2) == "reject"
+    assert !observer.remember(1, 2) && !observer.matched()
+    assert observer.connected(2, "", 2) == "reject"
+    assert observer.connected(3, "AA:BB", 2) == "observe" && observer.matched()
+    assert observer.connected(4, "FF:00", 2) == "reject"
+    assert observer.connected(5, "", 2) == "accept"
+    assert !observer.remember(5, 3)
+    assert observer.remember(3, 3)
+    assert observer.connected(6, "", 3) == "accept"
+    assert observer.connected(7, "", 0) == "reject"
+}
+
+// Static value graphs corresponding to the upstream script-log examples.
+// No script text or execution runtime is involved.
+test "execute_adapter graph logs preserve JSON properties and describe unsupported values" {
+    let raw = """
+    [
+        {"kind":"object","properties":[{"name":"name","target":1},{"name":"self","target":0}]},
+        {"kind":"string","text":"foo"},
+        {"kind":"bigint","text":"10"},
+        {"kind":"array","properties":[{"name":"0","target":2}]},
+        {"kind":"object","properties":[{"name":"ELEMENT","target":1},{"name":"extra","target":1}]},
+        {"kind":"inaccessible"}
+    ]
+    """
+    let graph = std.json.decode<Vec<hemium.system.ObjectNode>>(raw)?
+    let logs = ScriptLogs {}
+    assert logs.append_graph("log", graph)
+    assert logs.append_graph("warn", graph, 2)
+    assert logs.append_graph("error", graph, 3)
+    assert logs.append_graph("log", graph, 4)
+    assert logs.append_graph("log", graph, 5)
+    let entries = hemium.field(hemium.field(logs.success("\"done\""), "success"), "logs")
+    let messages = hemium.array(hemium.field(entries, "log"))
+    assert hemium.string(messages[0]) == "<ref *1> { name: 'foo', self: [Circular *1] }"
+    assert hemium.text(messages[1], "extra") == "foo" && hemium.text(messages[1], "ELEMENT") == "foo"
+    assert hemium.string(messages[2]) == "The script logged a value that cannot be described"
+    assert hemium.field(entries, "warn") == "[\"10n\"]"
+    assert hemium.field(entries, "error") == "[\"[ 10n ]\"]"
+    assert coerce_result_graph(graph, 4) == r#"{"ELEMENT":"foo"}"#
+}
+
+test "execute_adapter graph descriptions retain long and nested data" {
+    let raw = """
+    [
+        {"kind":"object","properties":[{"name":"a","target":1},{"name":"id","target":5}]},
+        {"kind":"object","properties":[{"name":"b","target":2}]},
+        {"kind":"object","properties":[{"name":"c","target":3}]},
+        {"kind":"object","properties":[{"name":"d","target":4}]},
+        {"kind":"string","text":"needed"},
+        {"kind":"bigint","text":"10"},
+        {"kind":"array","properties":[{"name":"0","target":5}]},
+        {"kind":"number","text":"7"}
+    ]
+    """
+    let graph = std.json.decode<Vec<hemium.system.ObjectNode>>(raw)?
+    let logs = ScriptLogs {}
+    assert logs.append_graph("log", graph)
+    for i in 1..500 {
+        graph[6].properties.push(hemium.system.ObjectProperty { name: "$i", target: 7 })
+    }
+    assert logs.append_graph("warn", graph, 6)
+    let long = std.text.repeat("x", 50000)
+    graph[4].text = long.clone()
+    assert logs.append_graph("error", graph)
+    let entries = hemium.field(hemium.field(logs.success("null"), "success"), "logs")
+    assert hemium.field(entries, "log").contains("d: 'needed'")
+    assert hemium.field(entries, "warn").contains("[ 10n${std.text.repeat(", 7", 499)} ]")
+    assert hemium.field(entries, "error").contains("$long'")
+}
+
+test "execute_adapter log graph budgets include descriptions without partial writes" {
+    let raw = """
+    [
+        {"kind":"object","properties":[{"name":"self","target":0}]},
+        {"kind":"string","text":"ok"},
+        {"kind":"bigint","text":"42"}
+    ]
+    """
+    let graph = std.json.decode<Vec<hemium.system.ObjectNode>>(raw)?
+    let logs = ScriptLogs {}
+    assert !logs.append_graph("log", graph, 0, 16)
+    assert logs.append_graph("log", graph, 1, 16)
+    assert !logs.append_graph("warn", graph, 2, 10)
+    assert logs.append_graph("warn", graph, 2, 11)
+    assert !logs.append_graph("error", graph, 1, 11)
+    assert logs.success("null").contains(r#""log":["ok"],"warn":["42n"],"error":[]"#)
+}

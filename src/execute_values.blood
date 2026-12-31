@@ -7,10 +7,15 @@ priv struct ValueWriter {
     output: str = ""
     active: Set<u64> = Set.new()
     limit: u64
+    overflow: bool = false
+    references: Map<u64,u64> = Map.new<u64,u64>()
 }
 
 priv fn ValueWriter.append(mut writer: ValueWriter, text: str) -> bool {
-    if text.len() > writer.limit - writer.output.len() { return false }
+    if text.len() > writer.limit - writer.output.len() {
+        writer.overflow = true
+        return false
+    }
     writer.output.push(text)
     true
 }
@@ -19,26 +24,39 @@ priv fn omitted(kind: str) -> bool {
     kind == "undefined" || kind == "symbol" || kind == "function"
 }
 
-priv fn ValueWriter.array_value(mut writer: ValueWriter, nodes: Vec<hemium.system.ObjectNode>, id: u64) -> bool {
-    let indexed = Map.new<u64,u64>()
-    let count: u64 = 0
+priv struct ArrayEntries {
+    indexed: Map<u64,u64> = Map.new<u64,u64>()
+    count: u64 = 0
+}
+
+priv fn array_entries(nodes: Vec<hemium.system.ObjectNode>, id: u64) -> Option<ArrayEntries> {
+    let entries = ArrayEntries {}
     for field in nodes[id].properties {
         if field.symbol { continue }
         if field.name == "length" {
-            if field.target >= nodes.len() { return false }
-            let .Some(length) = hemium.support.parse_u64_strict(nodes[field.target].text) else { return false }
-            count = std.num.max(count, length)
+            if field.target >= nodes.len() { return .None }
+            let .Some(length) = hemium.support.parse_u64_strict(nodes[field.target].text) else { return .None }
+            entries.count = std.num.max(entries.count, length)
             continue
         }
         let .Some(index) = hemium.support.parse_u64_strict(field.name) else { continue }
         if index >= 4294967295 || "$index" != field.name { continue }
-        indexed.insert(index, field.target)
-        count = std.num.max(count, index + 1)
+        entries.indexed.insert(index, field.target)
+        entries.count = std.num.max(entries.count, index + 1)
     }
-    if count > writer.limit - writer.output.len() || !writer.append("[") { return false }
-    for index in 0..count {
+    .Some(move entries)
+}
+
+priv fn ValueWriter.array_value(mut writer: ValueWriter, nodes: Vec<hemium.system.ObjectNode>, id: u64) -> bool {
+    let .Some(entries) = array_entries(nodes, id) else { return false }
+    if entries.count > writer.limit - writer.output.len() {
+        writer.overflow = true
+        return false
+    }
+    if !writer.append("[") { return false }
+    for index in 0..entries.count {
         if index > 0 && !writer.append(",") { return false }
-        if indexed.lookup(index) is .Some(target) {
+        if entries.indexed.lookup(index) is .Some(target) {
             if !writer.value(nodes, target) { return false }
         } else if !writer.append("null") { return false }
     }
@@ -86,4 +104,123 @@ pub fn coerce_result_graph(nodes: Vec<hemium.system.ObjectNode>, root: u64 = 0, 
     let writer = ValueWriter { limit: max_bytes }
     if !writer.value(nodes, root) { return "null" }
     coerce_script_result(writer.output)
+}
+
+// Descriptions are needed only after JSON conversion fails. Work entirely
+// from data, without custom inspection hooks, getters or host callbacks.
+priv fn inspected_string(value: str) -> str {
+    let text = hemium.support.truncate_string_with(value, 100000, "")
+    let quoted = hemium.quote(text)
+    let body = quoted[1..quoted.len()-1].clone().replace("\\\"", "\"").replace("'", "\\'")
+    if text.len() == value.len() { return "'$body'" }
+    let extra = std.utf16.utf8_to_utf16(value[text.len()..value.len()].clone()).len()
+    "'$body'... $extra more characters"
+}
+
+priv fn inspected_key(name: str) -> str {
+    if name.is_empty() { return "''" }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if std.text.is_ascii_alpha(b) || b == 95 || b == 36 { continue }
+        if i > 0 && std.text.is_ascii_digit(b) { continue }
+        return inspected_string(name)
+    }
+    name.clone()
+}
+
+priv fn ValueWriter.describe_array(mut writer: ValueWriter, nodes: Vec<hemium.system.ObjectNode>, id: u64) -> bool {
+    let .Some(entries) = array_entries(nodes, id) else { return false }
+    if entries.count == 0 { return writer.append("[]") }
+    if !writer.append("[ ") { return false }
+    let length = std.num.min(entries.count, 1000)
+    let index: u64 = 0
+    while index < length {
+        if index > 0 && !writer.append(", ") { return false }
+        if entries.indexed.lookup(index) is .Some(target) {
+            if !writer.describe(nodes, target) { return false }
+            index += 1
+        } else {
+            let start = index
+            while index < length && !entries.indexed.contains(index) { index += 1 }
+            let gap = index - start
+            if !writer.append(if gap == 1 { "<1 empty item>" } else { "<$gap empty items>" }) { return false }
+        }
+    }
+    let extra = entries.count - length
+    if extra > 0 && !writer.append(if extra == 1 { ", ... 1 more item" } else { ", ... $extra more items" }) {
+        return false
+    }
+    writer.append(" ]")
+}
+
+priv fn ValueWriter.describe_object(mut writer: ValueWriter, nodes: Vec<hemium.system.ObjectNode>, id: u64) -> bool {
+    let first = true
+    for field in nodes[id].properties {
+        if !field.enumerable { continue }
+        if !writer.append(if first { "{ " } else { ", " }) { return false }
+        first = false
+        let key = if field.symbol { "[Symbol(${field.name})]" } else { inspected_key(field.name) }
+        if !writer.append(key) || !writer.append(": ") || !writer.describe(nodes, field.target) { return false }
+    }
+    writer.append(if first { "{}" } else { " }" })
+}
+
+priv fn ValueWriter.describe(mut writer: ValueWriter, nodes: Vec<hemium.system.ObjectNode>, id: u64) -> bool {
+    if id >= nodes.len() { return false }
+    let kind = nodes[id].kind.clone()
+    match kind {
+        "object" | "array" => {},
+        "bigint" => {
+            let text = nodes[id].text.clone()
+            let start: u64 = if text.starts_with("-") { 1 } else { 0 }
+            if start == text.len() { return false }
+            for i in start..text.len() {
+                if !std.text.is_ascii_digit(text.byte(i)) { return false }
+            }
+            return writer.append(text) && writer.append("n")
+        },
+        "null" | "undefined" => { return writer.append(kind) },
+        "number" | "boolean" => { return writer.value(nodes, id) },
+        "string" => { return writer.append(inspected_string(nodes[id].text)) },
+        "symbol" => { return writer.append("Symbol(${nodes[id].text})") },
+        "function" => { return writer.append("[Function]") },
+        _ => { return false },
+    }
+    if writer.active.contains(id) {
+        let reference = writer.references.lookup(id) ?? (writer.references.len() + 1)
+        writer.references.insert(id, reference)
+        return writer.append("[Circular *$reference]")
+    }
+    if writer.active.len() > 10 {
+        return writer.append(if kind == "array" { "[Array]" } else { "[Object]" })
+    }
+    let _ = writer.active.insert(id)
+    defer { let _ = writer.active.remove(id) }
+    // A cycle is discovered while rendering descendants. Buffer just this
+    // subtree so adding its reference label never copies earlier siblings.
+    let parent = std.mem.replace(mut writer.output, "")
+    writer.limit -= parent.len()
+    let ok = if kind == "array" { writer.describe_array(nodes, id) } else { writer.describe_object(nodes, id) }
+    writer.limit += parent.len()
+    let value = std.mem.replace(mut writer.output, move parent)
+    if !ok { return false }
+    if writer.references.lookup(id) is .Some(reference) {
+        if !writer.append("<ref *$reference> ") { return false }
+    }
+    writer.append(value)
+}
+
+/// Unlike a command result, a JSON log entry keeps the extra properties
+/// of an element. A failed write never changes the collected entries.
+pub fn ScriptLogs.append_graph(mut logs: ScriptLogs, level: str, nodes: Vec<hemium.system.ObjectNode>,
+                               root: u64 = 0, max_bytes: u64 = 4194304) -> bool {
+    if logs.size >= max_bytes { return false }
+    let limit = max_bytes - logs.size - 1
+    let json = ValueWriter { limit }
+    if json.value(nodes, root) { return logs.append(level, json.output, "", max_bytes) }
+    if json.overflow { return false }
+    let description = ValueWriter { limit }
+    if description.describe(nodes, root) { return logs.append(level, "", description.output, max_bytes) }
+    if description.overflow { return false }
+    logs.append(level, "", "", max_bytes)
 }
