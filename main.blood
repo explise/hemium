@@ -119,6 +119,7 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
         port: port.to_u16(), backend: backend.to_u16(), base: base.clone(), discover: discover,
         cors: field(raw, "allowCors") == "true", relaxed: plugins.contains("relaxed-caps"),
         plugins: move plugins, drivers: move drivers, override_sessions: field(raw, "sessionOverride") == "true",
+        appium_home: std.sys.Env.var_non_empty("APPIUM_HOME") ?? "",
         fake_driver_args: hemium.objects.get_path(raw, "driver.fake", "{}"),
         fake_plugin_args: hemium.objects.get_path(raw, "plugin.fake", "{}"),
         app_rules: field(raw, "appUrlRules"),

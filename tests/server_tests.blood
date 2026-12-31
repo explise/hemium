@@ -54,3 +54,17 @@ test "server adds no-cache to HTTP successes, plugin responses and errors" {
         assert bad.status == 403
     }
 }
+
+test "server exposes raw Fake driver front routes and only the driver's CLI options" {
+    let opts = Options { base: "/wd/hub", appium_home: "/example/appium", fake_driver_args: "{\"sillyWebServerPort\":4444}" }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+              std.sys.Random.Fixed, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig {}), WebDriver(move opts) } {
+        let res = http.call_exchange(http.TestReq.get("/wd/hub/fakedriver"))
+        assert res.status == 200 && (res.body_text() ?? "") == "{\"fakedriver\":\"fakeResponse\"}"
+        let args = http.call_exchange(http.TestReq.post("/wd/hub/fakedriverCliArgs"))
+        let raw = args.body_text() ?? ""
+        assert text(raw, "appiumHome") == "/example/appium"
+        assert field(raw, "sillyWebServerPort") == "4444"
+        assert field(raw, "defaultCapabilities").is_empty()
+    }
+}

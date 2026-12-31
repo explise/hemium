@@ -128,6 +128,17 @@ def check_bidi(port, first, caps):
         command(5, "session.unsubscribe", {"subscriptions": [sub]}, channel="A")
         assert command(6, "appium:fake.getPluginThing") == value
         assert command(7, "session.status")["ready"]
+        with websocket(port, endpoint) as (_, watch, subscribe):
+            subscribe(20, "session.subscribe", {"events": ["browsingContext.contextCreated"]}, channel="observer")
+            tab = command(21, "browsingContext.create", {"type": "tab"})["context"]
+            notice = watch()
+            assert notice["channel"] == "observer" and notice["method"] == "browsingContext.contextCreated"
+            assert notice["params"]["context"] == tab
+            url = "https://example.test/page"
+            assert command(22, "browsingContext.navigate", {"context": tab, "url": url})["url"] == url
+            assert call(port, "GET", "/wd/hub/session/" + first["sessionId"] + "/url") == url
+            command(23, "browsingContext.close", {"context": tab})
+            assert all(item["context"] != tab for item in command(24, "browsingContext.getTree")["contexts"])
         send(b"\x03\xe8", opcode=8)
         assert receive(8) == b"\x03\xe8"
     with websocket(port, "/wd/hub/bidi") as (_, receive, command):
@@ -309,6 +320,12 @@ def smoke(binary):
             reply = client.getresponse()
             assert reply.getheader("x-fake-plugin-pre-server") == "true"
             assert json.loads(reply.read()) == {"fake": "fakeResponse"}
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=4)) as client:
+            client.request("HEAD", "/wd/hub/session/missing/url")
+            head = client.getresponse()
+            assert head.status == 405 and head.read() == b"" and head.getheader("Allow") == "GET, POST"
+            client.request("GET", "/wd/hub/fakedriver")
+            assert json.load(client.getresponse()) == {"fakedriver": "fakeResponse"}
         call(port, "GET", "/status", status=404)
         request("POST", "/session", {}, status=400)
         caps = {"capabilities": {"alwaysMatch": {"platformName": "Fake", "appium:automationName": "Fake", "webSocketUrl": True}}}
@@ -329,7 +346,7 @@ def smoke(binary):
         base = "/session/" + first["sessionId"]
         peer = "/session/" + other["sessionId"]
         assert request("GET", base + "/fakedriverargs") == {
-            "sillyWebServerPort": 1234, "sillyWebServerHost": "sillyhost"}
+            "sillyWebServerPort": 1234}
         assert request("GET", base + "/fakepluginargs") == {"host": "example"}
         png = request("GET", base + "/screenshot")
         assert base64.b64decode(png).startswith(b"\x89PNG")

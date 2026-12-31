@@ -17,6 +17,7 @@ pub struct Options {
     pub log_timestamp: bool = false
     pub log_filters: str = ""
     pub relaxed: bool = false
+    pub appium_home: str = ""
     pub fake_driver_args: str = "{}"
     pub fake_plugin_args: str = "{}"
     pub app_rules: str = ""

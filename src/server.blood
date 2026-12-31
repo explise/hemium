@@ -34,6 +34,18 @@ pub fn Server.serve_request(mut server: Server, req: http.Request) -> http.Respo
     if cors && method == "OPTIONS" { return response(ok("null"), true) }
     let path = hemium.routes.normalize(std.text.from_utf8_slice(req.path()) ?? "", server.options.base)
     if path.is_empty() { return response(err("unknown command", ""), cors) }
+    if (path == "/fakedriver" || path == "/fakedriverCliArgs") &&
+       (server.options.drivers.is_empty() || server.options.drivers.contains("fake")) {
+        let body = "{\"fakedriver\":\"fakeResponse\"}"
+        if path == "/fakedriverCliArgs" {
+            let args = obj(server.options.fake_driver_args)
+            if !server.options.appium_home.is_empty() { args.insert("appiumHome", quote(server.options.appium_home)) }
+            body = pack(args)
+        }
+        return http.Response.text(200, move body)
+            .with_content_type("application/json; charset=utf-8")
+            .with_header("Cache-Control", "no-cache")
+    }
     if server.options.plugins.contains("fake") && (path == "/fake" || path == "/unexpected" || path == "/cliArgs") {
         let static_reply = hemium.plugins.fake_serve_static(mut server.fake_plugin, path)
         return http.Response.text(static_reply.status.to_u16(), static_reply.body.clone())

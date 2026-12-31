@@ -190,7 +190,9 @@ pub fn parse(args: Vec<str>, config: str) -> hemium.Reply {
     let state = Map.new<str,str>()
     for key in schema.args.keys_view() {
         if schema.args.get_view(key) is .Some(spec) {
-            if !spec.default_value.is_empty() { put(mut state, spec, spec.default_value) }
+            // An extension receives only explicit arguments. Its schema
+            // defaults remain available to discovery and validation.
+            if spec.group.is_empty() && !spec.default_value.is_empty() { put(mut state, spec, spec.default_value) }
         }
     }
     state.insert("address", hemium.quote("127.0.0.1"))

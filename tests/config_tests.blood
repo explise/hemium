@@ -91,7 +91,8 @@ test "config keeps extension defaults separate from nested overrides and failure
     assert hemium.objects.get_path(first.body, "plugin.fake.host", "") == "\"alpha\""
     assert parse(["--driver-fake-silly-web-server-port=0"], "{}").status != 200
     let second = parse([], "{}")
-    assert hemium.objects.get_path(second.body, "driver.fake.sillyWebServerHost", "") == "\"sillyhost\""
+    // appium/test/e2e/driver.e2e.spec.ts expects no inferred user arguments.
+    assert hemium.objects.get_path(second.body, "driver.fake.sillyWebServerHost", "").is_empty()
     assert hemium.objects.get_path(second.body, "plugin.fake.host", "").is_empty()
     assert hemium.objects.get_path(first.body, "plugin.fake.host", "") == "\"alpha\""
 }
