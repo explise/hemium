@@ -1,3 +1,9 @@
+import assert from 'node:assert/strict';
+import {readFileSync, realpathSync} from 'node:fs';
+import os from 'node:os';
+import {objectTable, systemBindings, timerBindings} from './environment.mjs';
+import {bindings} from './fs.mjs';
+import {decode as decodePlist} from './plist.mjs';
 import {posix as path} from 'node:path';
 import {loadSuite} from '../suites.mjs';
 
@@ -45,7 +51,8 @@ function projects() {
   };
 }
 
-export default async function register({pinned, invoke}) {
+export default async function register({pinned, invoke, invokeFor, packages}) {
+  await registerSupport(pinned, invoke, invokeFor, packages);
   const unit = (name, hash) => pinned('archward/test/unit/' + name, hash);
   const modules = await unit('analysis/modules.ts',
     '79eae778ff0e8f781f8689440a7cefaec243a2ebf18c44d984f63a0a2f975b67');
@@ -146,4 +153,79 @@ export default async function register({pinned, invoke}) {
       return invoke('findWorkspacePackages', root, fixtures.snapshot(root));
     },
   });
+}
+
+// Bind the Blood package index to actual support functions. ES namespace
+// imports share a sealed, null-prototype object. The named fs export is the
+// same instance used by tempDir and by the archive reader.
+function bindSupport(invoke, invokeFor) {
+  const call = group => invokeFor.bind(null, group);
+  const env = call('environment');
+  const {fs, tempDir} = bindings(call('fs'));
+  const methods = (group, names) => Object.fromEntries(names.map(name => [name, call(group).bind(null, name)]));
+  const modules = {
+    './fs.js': {fs},
+    './tempdir.js': tempDir,
+    './system.js': systemBindings(env, os, () => ({stdout: os.machine()})),
+    './util.js': methods('util', ['wrapElement', 'escapeSpace', 'escapeRegExp', 'uniq']),
+    './net.js': methods('network', ['formatHostnameForUrl']),
+    './node.js': {getObjectSize: value => env('getObjectSize', objectTable(value).nodes)},
+    './timing.js': {Timer: timerBindings(env, process)},
+    './console.js': methods('console', ['styleText', 'stripColors']),
+    './logging.js': {LEVELS: invokeFor('console', 'getLogger', {}).levels},
+    './plist.js': {parsePlist: data => decodePlist(invokeFor('plist', 'parsePlist', Buffer.from(data).toString('base64')))},
+    './doctor.js': Object.fromEntries(['ok', 'nok', 'okOptional', 'nokOptional']
+      .map(method => [method, invoke.bind(null, 'doctorCheck', method)])),
+    './zip.js': {async assertValidZip(file) {
+      const data = await fs.exists(file) ? await fs.readFile(file) : undefined;
+      return invoke('assertValidZip', file, data?.length, data?.toString('ascii', 0, 2));
+    }},
+  };
+  const api = {};
+  for (const {name, source, member} of invoke('supportIndex')) {
+    const mod = modules[source];
+    assert.ok(mod && !Object.hasOwn(api, name), 'Invalid support binding ' + name);
+    api[name] = member === '*' ? Object.freeze(Object.assign(Object.create(null), mod)) : mod[member];
+  }
+  return api;
+}
+
+async function registerSupport(pinned, invoke, invokeFor, packages) {
+  const index = await pinned('support/test/unit/index.spec.ts',
+    'bb3f1c0c5ab8c420bffb42605d1362c1e5724e4517c85e8931b0c9cc015090e8');
+  const layering = await pinned('support/test/unit/internal/layering.spec.ts',
+    '443c0ad9d5d92cb99b171de719261155f265288f2e9c611fc1fa1992ba11cf9d');
+  const barrel = await pinned('support/lib/index.ts',
+    'ef809d24146554510b39ad8b2efac1c168d2e7a09a0cadde73a86906e3aea533');
+  const lib = realpathSync(path.resolve(packages, 'support/lib'));
+  const api = bindSupport(invoke, invokeFor);
+  // Sanity checks for actual callable namespaces and the shared MemFs.
+  assert.deepEqual(Object.keys(api), barrel(16, 27).match(/\w+/g));
+  assert.ok(api.logger.LEVELS.includes('info'));
+  assert.equal(api.system.isMac(), os.type() === 'Darwin');
+  const dir = await api.tempDir.openDir();
+  try { assert.equal(await api.fs.exists(dir), true); }
+  finally { await api.fs.rimraf(dir); }
+  assert.ok(Object.values(api.util.wrapElement('key')).includes('key'));
+
+  const run = await loadSuite('hemium:unit-support-index', `
+    ${layering(1, 4)}
+    export default function register({LIB, AppiumSupport, readEdges}) {
+      ${index(6, 46)}
+      ${layering(10, 28)}
+      ${layering(61, 124)}
+    }
+  `);
+  function readEdges(file) {
+    assert.ok(realpathSync(file).startsWith(lib + path.sep));
+    const source = readFileSync(file, 'utf8');
+    const edges = invoke('relativeImports', file, source);
+    // Check that every declaration in the pinned snapshot reached the suite.
+    // The source scan is only a cross-check. Blood selects and classifies edges.
+    const targets = [...source.matchAll(/\b(?:from|import)\s*['"](\.{1,2}\/[^'"]+)['"]/g)]
+      .map(([, spec]) => path.resolve(path.dirname(file), spec.replace(/\.js$/, '.ts')));
+    assert.deepEqual(edges.map(edge => edge.to), targets, file);
+    return edges;
+  }
+  run({LIB: lib, AppiumSupport: api, readEdges});
 }

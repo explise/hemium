@@ -27,7 +27,7 @@ function encode(input, original = []) {
   return {root: visit(input), nodes};
 }
 
-function decode({root, nodes}, original, changed) {
+export function decode({root, nodes}, original, changed) {
   const seen = new Map();
   function visit(id) {
     if (changed && !changed[id]) return original[id];

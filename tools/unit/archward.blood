@@ -152,6 +152,34 @@ pub fn test_archward(name: str, args: Vec<str>) -> hemium.Reply {
     let b = args.get(1) ?? ""
     let c = args.get(2) ?? ""
     match name {
+        "relativeImports" => {
+            let file = hemium.string(a)
+            match hemium.archward.relative_imports(file, hemium.string(b)) {
+                .Err(msg) => archward_invalid(msg),
+                .Ok(edges) => {
+                    let rows = Vec.new<str>()
+                    for edge in edges {
+                        let row = Map.new<str,str>()
+                        row.insert("from", hemium.quote(file))
+                        row.insert("to", hemium.quote(edge.resolved))
+                        row.insert("typeOnly", std.json.encode(edge.type_only))
+                        rows.push(hemium.pack(row))
+                    }
+                    hemium.ok(hemium.list(rows))
+                },
+            }
+        },
+        "supportIndex" => hemium.ok(std.json.encode(hemium.support.package_exports())),
+        "doctorCheck" => {
+            let .Some(result) = hemium.support.doctor_check(hemium.string(a), hemium.string(b)) else {
+                return archward_invalid("Invalid doctor check")
+            }
+            hemium.ok(std.json.encode(result))
+        },
+        "assertValidZip" => match hemium.support.assert_zip_signature(hemium.string(a), try std.num.parse_u64(b), hemium.string(c)) {
+            .Ok(valid) => hemium.ok(std.json.encode(valid)),
+            .Err(msg) => archward_invalid(msg),
+        },
         "parseModel" => {
             let problem = hemium.archward.validate_model(a)
             if !problem.is_empty() { return archward_invalid(problem) }

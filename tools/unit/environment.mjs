@@ -100,7 +100,7 @@ function objectBindings(invoke, files) {
   };
 }
 
-function systemBindings(invoke, os, readMachine) {
+export function systemBindings(invoke, os, readMachine) {
   function probe(name, receiver) {
     const history = {types: []};
     for (;;) {
@@ -121,7 +121,7 @@ function systemBindings(invoke, os, readMachine) {
   };
 }
 
-function timerBindings(invoke, process) {
+export function timerBindings(invoke, process) {
   return class Timer {
     _startTime = null;
     start() { this._startTime = process.hrtime.bigint(); return this; }

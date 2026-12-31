@@ -1,6 +1,5 @@
 // Run the original pinned TypeScript assertions against native Blood functions.
 // The adapter only translates calling conventions and values between languages.
-import {after} from 'node:test';
 import {execFileSync} from 'node:child_process';
 import {closeSync, mkdtempSync, openSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -125,7 +124,10 @@ export default function register({invoke, TEST_FAKE_APP, errors}) {
   ${opencv(6, 42)}
 }
 `);
-after(() => {
+// A Node root-suite after hook can run between two awaited registrations
+// (for example the support barrel and Archward). Wait for both the module
+// and all registered suites to finish before freezing the source ledger.
+process.once('beforeExit', () => {
   if (transportError) throw transportError;
   if (process.argv.includes('--sources')) {
     process.stderr.write('hemium-sources ' + JSON.stringify(Object.fromEntries(sources)) + '\n');

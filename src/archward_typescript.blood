@@ -1,0 +1,124 @@
+// Static relative dependency analysis for TypeScript sources, following
+// packages/support/test/unit/internal/layering.spec.ts. Paths are lexical:
+// the scanner never reads, evaluates or resolves a module on the host.
+namespace hemium.archward
+
+pub struct RelativeImport {
+    pub specifier: str
+    pub resolved: str
+    pub type_only: bool
+}
+
+priv fn word_byte(c: u8) -> bool {
+    c == 95 || c == 36 || c >= 128 || (c >= 48 && c <= 57) ||
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+// Consume the quoted literal as one token, including escaped delimiters.
+priv fn skip_literal(source: str, start: u64) -> u64 {
+    let delimiter = source.byte(start)
+    let i = start + 1
+    while i < source.len() {
+        let c = source.byte(i)
+        i += 1
+        if c == delimiter { return i }
+        if c == 92 && i < source.len() { i += 1 }
+        if (c == 10 || c == 13) && delimiter != 96 { break }
+    }
+    i
+}
+
+priv fn type_clause(tokens: Vec<str>) -> bool {
+    if tokens.len() < 3 { return false }
+    // A default import named 'type' is still a runtime dependency.
+    if tokens[1] == "type" { return tokens[2] != "from" && tokens[2] != "," }
+    if tokens[1] != "{" { return false }
+    let i: u64 = 2
+    while i < tokens.len() && tokens[i] != "}" {
+        if tokens[i] != "type" || i + 1 >= tokens.len() { return false }
+        let next = tokens[i + 1]
+        if next == "," || next == "}" || next == "as" { return false }
+        while i < tokens.len() && tokens[i] != "," && tokens[i] != "}" { i += 1 }
+        if i < tokens.len() && tokens[i] == "," { i += 1 }
+    }
+    true
+}
+
+priv fn dependency(tokens: Vec<str>, spec: str, base: str) -> Option<RelativeImport> {
+    if tokens.is_empty() || !spec.starts_with(".") { return .None }
+    let side_effect = tokens.len() == 1 && tokens[0] == "import"
+    if !side_effect && tokens[tokens.len() - 1] != "from" { return .None }
+    let path = if (try spec.strip_suffix(".js")) is .Ok(stem) { "$stem.ts" } else { spec.clone() }
+    let resolved = std.path.normalize_in(.Posix, std.path.join_in(.Posix, base, path))
+    .Some(RelativeImport { specifier: spec.clone(), resolved: move resolved, type_only: type_clause(tokens) })
+}
+
+/// Scan declaration statements, including multiline named imports, re-exports
+/// and type-only specifiers. Ignore comments, strings and dynamic import().
+pub fn relative_imports(file: str, source: str) -> Result<Vec<RelativeImport>,str> {
+    if file.len() > 4096 || source.len() > 1048576 { return .Err("Source exceeds the analysis limit") }
+    let base = std.path.parent_in(.Posix, file) ?? ""
+    let edges = Vec.new<RelativeImport>()
+    let tokens = Vec.new<str>()
+    let i: u64 = 0
+    let statement = true
+    while i < source.len() {
+        let c = source.byte(i)
+        if c <= 32 {
+            if c == 10 || c == 13 { statement = true }
+            i += 1
+            continue
+        }
+        if c == 47 && i + 1 < source.len() {
+            if source.byte(i + 1) == 47 {
+                while i < source.len() && source.byte(i) != 10 { i += 1 }
+                continue
+            }
+            if source.byte(i + 1) == 42 {
+                i += 2
+                while i + 1 < source.len() && !(source.byte(i) == 42 && source.byte(i + 1) == 47) {
+                    if source.byte(i) == 10 { statement = true }
+                    i += 1
+                }
+                i += 2
+                continue
+            }
+        }
+        let start = i
+        if c == 34 || c == 39 || c == 96 {
+            i = skip_literal(source, i)
+            if !tokens.is_empty() && c != 96 && i >= start + 2 && source.byte(i - 1) == c {
+                if dependency(tokens, source[start + 1..i - 1].clone(), base) is .Some(edge) {
+                    if edges.len() >= 4096 { return .Err("Too many dependencies") }
+                    edges.push(move edge)
+                }
+            }
+            tokens.clear()
+            statement = false
+            continue
+        }
+        if word_byte(c) {
+            while i < source.len() && word_byte(source.byte(i)) { i += 1 }
+            if statement || !tokens.is_empty() {
+                let word = source[start..i].clone()
+                if statement && (word == "export" || word == "import") {
+                    tokens.clear()
+                    tokens.push(move word)
+                } else if !tokens.is_empty() {
+                    // Discard exported functions, variables, namespaces and classes.
+                    if tokens.len() == 1 && tokens[0] == "export" && word != "type" { tokens.clear() }
+                    else { tokens.push(move word) }
+                }
+            }
+        } else {
+            i += 1
+            if !tokens.is_empty() {
+                if c == 123 || c == 125 || c == 44 || c == 42 { tokens.push(source[start..i].clone()) }
+                else { tokens.clear() }
+            }
+        }
+        if tokens.len() > 4096 { return .Err("Import clause exceeds the analysis limit") }
+        statement = c == 59
+    }
+    .Ok(move edges)
+}

@@ -1,0 +1,63 @@
+// Public entry point of @appium/support. Keep the public names separate from
+// the implementation modules (notably "tempDir" and "logger"). A consumer
+// can bind named exports and the default object to the same module instance.
+namespace hemium.support
+
+@derive(std.Json)
+pub struct ModuleExport {
+    pub name: str
+    pub source: str
+    pub member: str = "*"
+}
+
+pub fn package_exports() -> Vec<ModuleExport> {
+    [
+        ModuleExport { name: "tempDir", source: "./tempdir.js" },
+        ModuleExport { name: "system", source: "./system.js" },
+        ModuleExport { name: "util", source: "./util.js" },
+        ModuleExport { name: "fs", source: "./fs.js", member: "fs" },
+        ModuleExport { name: "plist", source: "./plist.js" },
+        ModuleExport { name: "logger", source: "./logging.js" },
+        ModuleExport { name: "zip", source: "./zip.js" },
+        ModuleExport { name: "net", source: "./net.js" },
+        ModuleExport { name: "node", source: "./node.js" },
+        ModuleExport { name: "timing", source: "./timing.js" },
+        ModuleExport { name: "console", source: "./console.js" },
+        ModuleExport { name: "doctor", source: "./doctor.js" },
+    ]
+}
+
+pub fn named_export(name: str) -> Option<ModuleExport> {
+    for entry in package_exports() {
+        if entry.name == name { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+// packages/support/lib/doctor.ts
+@derive(std.Json)
+pub struct DoctorCheckResult {
+    pub ok: bool
+    pub optional: bool
+    pub message: str
+}
+
+pub fn doctor_check(method: str, message: str) -> Option<DoctorCheckResult> {
+    match method {
+        "ok" | "nok" | "okOptional" | "nokOptional" => .Some(DoctorCheckResult {
+            ok: method.starts_with("ok"), optional: method.ends_with("Optional"), message: message.clone(),
+        }),
+        _ => .None,
+    }
+}
+
+// packages/support/lib/zip.ts assertValidZip checks the first two ASCII
+// bytes. Actual extraction applies the additional limits in hemium.archive.
+pub fn assert_zip_signature(path: str, size: Option<u64>, signature: str) -> Result<bool,str> {
+    let .Some(length) = size else { return .Err("The file at '$path' does not exist") }
+    if length < 4 { return .Err("The file at '$path' is too small to be a ZIP archive") }
+    if signature != "PK" {
+        return .Err("The file signature '$signature' of '$path' is not equal to the expected ZIP archive signature 'PK'")
+    }
+    .Ok(true)
+}

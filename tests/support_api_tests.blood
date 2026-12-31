@@ -42,3 +42,70 @@ test "support_api resolves each relative import and requires the public internal
     let .Ok(graph) = hemium.archward.graph_from_modules(modules, "") else { assert false; return }
     assert graph.cycles.is_empty()
 }
+
+test "supportbridge static analysis distinguishes type-only, mixed, default and side-effect declarations" {
+    let source = """
+        /* import Foo from './ignored.js'; */
+        import type Foo from './defs.js';
+        import {
+          type X as Alias,
+          type Y
+        } from '../types.js';
+        import Mixed, {type Flag} from './mixed.js';
+        export {type Opt, fn} from './calls.js';
+        export * as api from './api.js';
+        import './init.js';
+        export type {Req} from './request.js';
+        import {type as value} from './named.js';
+        import x from 'external';
+        const lazy = import('./lazy.js');
+        // export * from './ignored.js';
+        const text = "import './fake.js';";
+        """
+    let .Ok(edges) = hemium.archward.relative_imports("/pkg/src/main.ts", source) else { assert false; return }
+    assert edges.len() == 8
+    assert edges[0].type_only && edges[0].resolved == "/pkg/src/defs.ts"
+    assert edges[1].type_only && edges[1].resolved == "/pkg/types.ts"
+    assert !edges[2].type_only && !edges[3].type_only && !edges[4].type_only
+    assert !edges[5].type_only && edges[5].specifier == "./init.js"
+    assert edges[6].type_only && !edges[7].type_only
+}
+
+test "supportbridge named exports bind the same twelve public source modules as the default index" {
+    let graph = hemium.obj(SUPPORT_GRAPH)
+    let available = hemium.array(hemium.read(graph, "index.ts"))
+    let entries = hemium.support.package_exports()
+    assert entries.len() == 12 && entries.len() == available.len()
+    let names = Set.new<str>()
+    let sources = Set.new<str>()
+    for entry in entries {
+        assert !names.contains(entry.name) && !sources.contains(entry.source)
+        let _ = names.insert(entry.name.clone())
+        let _ = sources.insert(entry.source.clone())
+        let .Some(named) = hemium.support.named_export(entry.name) else { assert false; return }
+        assert named.source == entry.source
+        let module = entry.source[2..entry.source.len() - 3].clone()
+        assert available.contains(hemium.quote("$module.ts"))
+        if entry.name == "fs" { assert entry.member == "fs" }
+        else { assert entry.member == "*" }
+    }
+    assert hemium.support.named_export("internal").is_none()
+    let .Some(logger) = hemium.support.named_export("logger") else { assert false; return }
+    let .Some(temp) = hemium.support.named_export("tempDir") else { assert false; return }
+    assert logger.source == "./logging.js" && temp.source == "./tempdir.js"
+}
+
+test "supportbridge doctor check results distinguish optional failures and zip checks reject bad prefixes" {
+    let .Some(required) = hemium.support.doctor_check("ok", "installed") else { assert false; return }
+    let .Some(optional) = hemium.support.doctor_check("nokOptional", "absent") else { assert false; return }
+    assert required.ok && !required.optional && required.message == "installed"
+    assert !optional.ok && optional.optional && optional.message == "absent"
+    let .Some(failed) = hemium.support.doctor_check("nok", "bad") else { assert false; return }
+    let .Some(good) = hemium.support.doctor_check("okOptional", "fine") else { assert false; return }
+    assert !failed.ok && !failed.optional && good.ok && good.optional
+    assert hemium.support.doctor_check("other", "oops").is_none()
+    assert hemium.support.assert_zip_signature("/a", .None, "").is_err()
+    assert hemium.support.assert_zip_signature("/a", .Some(2), "PK").is_err()
+    assert hemium.support.assert_zip_signature("/a", .Some(5), "xx").is_err()
+    assert hemium.support.assert_zip_signature("/a", .Some(4), "PK").is_ok()
+}
