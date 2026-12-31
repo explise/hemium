@@ -1,0 +1,293 @@
+// Appium packages/appium/test/unit/bootstrap/{config-file,config-file-fixtures,startup-config}.spec.ts.
+namespace hemium.config
+
+test "parserport inline extension destinations normalize only schema-mapped names" {
+    let schema = hemium.schema.Schema {}
+    assert schema.register("", "", hemium.schema.SERVER)
+    assert schema.register("driver", "fake", r#"{"webdriveragent-port":{"type":"integer","appiumCliDest":"wdaLocalPort"},"silly-web-server-port":{"type":"integer"}}"#)
+    assert schema.register("plugin", "fake", hemium.schema.PLUGIN)
+    assert schema.finalize()
+    let normalized = normalize_config(schema, """
+        {"server":{"log-level":"debug","log":"log.txt","relaxed-security":true,
+        "driver":{"fake":{"webdriveragent-port":8200,"silly-web-server-port":1234,"not-in-schema":1},"not-installed":{"some-arg":2}},
+        "plugin":{"fake":{"silly-web-server-port":9876}},"default-capabilities":{"appium:no-reset":true}}}
+        """)
+    let server = hemium.field(normalized, "server")
+    assert hemium.text(server, "loglevel") == "debug" && hemium.text(server, "logFile") == "log.txt"
+    assert hemium.field(server, "relaxedSecurityEnabled") == "true"
+    assert hemium.objects.get_path(server, "driver.fake.wdaLocalPort", "") == "8200"
+    assert hemium.objects.get_path(server, "driver.fake.sillyWebServerPort", "") == "1234"
+    assert hemium.objects.get_path(server, "driver.fake.not-in-schema", "") == "1"
+    assert hemium.objects.get_path(server, "driver.not-installed.some-arg", "") == "2"
+    assert hemium.objects.get_path(server, "plugin.fake.sillyWebServerPort", "") == "9876"
+    assert hemium.objects.get_path(server, "defaultCapabilities.appium:no-reset", "") == "true"
+    for value in ["null", "[]", "\"text\"", "5"] {
+        let raw = "{\"server\":$value}"
+        assert normalize_config(schema, raw) == raw
+    }
+}
+
+test "parserport startup comparison includes only changed arguments with defined defaults" {
+    let schema = hemium.schema.Schema {}
+    assert schema.register("", "", hemium.schema.SERVER)
+    assert schema.register("plugin", "crypto-fiend", r#"{"elite":{"type":"boolean","default":true}}"#)
+    assert schema.finalize()
+    assert non_default_server_args(schema, schema.flat_defaults()) == "{}"
+    let args = hemium.objects.set_path(schema.flat_defaults(), "plugin.crypto-fiend.elite", "false")
+    let modified = hemium.objects.set_path(args, "sessionOverride", "true")
+    modified = hemium.objects.set_path(modified, "usePlugins", "[\"all\"]")
+    let values = non_default_server_args(schema, modified)
+    assert hemium.obj(values).len() == 3 && hemium.field(values, "sessionOverride") == "true"
+    assert hemium.field(values, "usePlugins") == "[\"all\"]"
+    assert hemium.objects.get_path(values, "plugin.crypto-fiend.elite", "") == "false"
+    assert non_default_server_args(schema, r#"{"tmpDir":"custom"}"#) == "{}"
+}
+
+test "parserport configuration breakdown omits empty collections but retains zero false and null" {
+    let compact = compact_config(r#"{"foo":"bar","cows":{},"pigs":[],"sheep":0,"ducks":false,"nil":null,"subcommand":"server"}"#)
+    assert compact == r#"{"foo":"bar","sheep":0,"ducks":false,"nil":null}"#
+    let empty = describe_config("{}", ConfigFile {}, "{}", "{}")
+    assert empty.contains("(no configuration file loaded)") && empty.contains("(no CLI parameters provided)")
+    let file = ConfigFile { filepath: "/config.json", config: r#"{"server":{"port":9100}}"# }
+    let full = describe_config(r#"{"port":8100}"#, file, r#"{"port":4723}"#, r#"{"port":8100}"#)
+    assert full.starts_with("Appium Configuration\n") && full.contains("from config file at /config.json")
+    assert full.contains("via CLI or function call") && full.contains("final configuration")
+}
+
+test "parserport explicit CLI config selects last path, supports data formats and never evaluates scripts" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/server.json", b"{\"server\":{\"port\":9000}}")?
+        std.sys.Fs.write("/server.yaml", b"server:\n  port: 9200\n")?
+        std.sys.Fs.write("/package.json", b"{\"name\":\"fixture\",\"appiumConfig\":{\"server\":{\"port\":9300}}}")?
+        std.sys.Fs.write("/dummy.js", b"module.exports = {}")?
+        let .Ok(none) = load_cli_config([]) else { assert false; return }
+        assert none == "{}"
+        let .Ok(json) = load_cli_config(["-c", "/server.json"]) else { assert false; return }
+        assert hemium.objects.get_path(json, "server.port", "") == "9000"
+        let .Ok(yaml) = load_cli_config(["--config=/server.json", "--config-file=/server.yaml"]) else { assert false; return }
+        assert hemium.objects.get_path(yaml, "server.port", "") == "9200"
+        let .Ok(pkg) = load_cli_config(["-c=/package.json"]) else { assert false; return }
+        assert hemium.objects.get_path(pkg, "server.port", "") == "9300"
+        for path in ["", "/missing", "/dummy.js", "--port"] { assert load_cli_config(["--config", path.clone()]).is_err() }
+    }
+}
+
+test "parserport data-only discovery respects precedence, directory proximity and home boundary" {
+    provide { std.sys.MemFs } {
+        let schema = hemium.schema.server_schema()
+        std.sys.Fs.make_dir_all("/home/project/.config")?
+        std.sys.Fs.write("/home/.appiumrc.json", b"{\"server\":{\"port\":9100}}")?
+        std.sys.Fs.write("/home/project/.appiumrc.js", b"module.exports = {}")?
+        let .Ok(empty) = search_config_file(schema, "/home/project", "/home/project") else { assert false; return }
+        assert empty.filepath.is_empty()
+        let .Ok(parent) = search_config_file(schema, "/home/project", "/home") else { assert false; return }
+        assert parent.filepath == "/home/.appiumrc.json"
+        std.sys.Fs.write("/home/project/.appiumrc", b"{\"server\":{\"port\":9200}}")?
+        std.sys.Fs.write("/home/project/.appiumrc.yml", b"server:\n  port: 9300\n")?
+        std.sys.Fs.write("/home/project/.appiumrc.yaml", b"# comment only\n")?
+        std.sys.Fs.write("/home/project/package.json", b"{\"name\":\"project\"}")?
+        let .Ok(near) = search_config_file(schema, "/home/project", "/home") else { assert false; return }
+        assert near.filepath == "/home/project/.appiumrc.yml"
+        assert hemium.objects.get_path(near.config, "server.port", "") == "9300"
+        std.sys.Fs.write("/home/project/.config/appiumrc", b"{\"server\":{}}")?
+        std.sys.Fs.write("/home/project/.appiumrc.json", b"{\"server\":{}}")?
+        let .Ok(priority) = search_config_file(schema, "/home/project", "/home") else { assert false; return }
+        assert priority.filepath == "/home/project/.appiumrc.json"
+        std.sys.Fs.write("/home/project/package.json", b"{\"appiumConfig\":{\"server\":{}}}")?
+        let .Ok(pkg) = search_config_file(schema, "/home/project", "/home") else { assert false; return }
+        assert pkg.filepath == "/home/project/package.json"
+        assert search_config_file(schema, "/outside", "/home").is_err()
+    }
+}
+
+test "parserport config file inspection validates the original document and preserves normalized bad values" {
+    provide { std.sys.MemFs } {
+        let schema = hemium.schema.server_schema()
+        let good = """
+            {"server":{"address":"0.0.0.0","allow-insecure":[],"base-path":"/","default-capabilities":{},
+            "deny-insecure":[],"keep-alive-timeout":600,"local-timezone":false,"log":"/tmp/appium.log",
+            "log-level":"info","log-no-colors":false,"log-timestamp":false,"long-stacktrace":false,
+            "no-perms-check":false,"port":31337,"relaxed-security":true,"session-override":false,
+            "tmp":"/tmp","use-drivers":[],"use-plugins":["all"],"webhook":"http://0.0.0.0/hook"}}
+            """
+        std.sys.Fs.write("/good.json", std.bytes.of_str(good))?
+        let .Ok(file) = read_config_file(schema, "/good.json") else { assert false; return }
+        assert file.filepath == "/good.json" && file.errors.is_empty() && file.reason.is_empty()
+        let server = hemium.field(file.config, "server")
+        assert hemium.obj(server).len() == 20 && hemium.field(server, "port") == "31337"
+        assert hemium.text(server, "address") == "0.0.0.0" && hemium.text(server, "basePath") == "/"
+        assert hemium.text(server, "loglevel") == "info" && hemium.text(server, "logFile") == "/tmp/appium.log"
+        assert hemium.text(server, "tmpDir") == "/tmp" && hemium.field(server, "relaxedSecurityEnabled") == "true"
+        assert hemium.field(server, "usePlugins") == "[\"all\"]"
+        let bad = """
+            {"appium-home":"foo","server":{"log-level":"smoosh","log-no-colors":1,"port":"31337",
+            "allow-insecure":{},"keep-alive-timeout":0,"log-timestamp":false}}
+            """
+        std.sys.Fs.write("/bad.json", std.bytes.of_str(bad))?
+        let .Ok(broken) = read_config_file(schema, "/bad.json") else { assert false; return }
+        assert broken.errors.len() == 5 && broken.filepath == "/bad.json"
+        assert broken.errors[0].keyword == "additionalProperties" && broken.errors[0].path == "/appium-home"
+        assert broken.reason.contains("/server/port") && hemium.text(broken.config, "appiumHome") == "foo"
+        assert hemium.objects.get_path(broken.config, "server.logNoColors", "") == "1"
+        assert hemium.objects.get_path(broken.config, "server.loglevel", "") == "\"smoosh\""
+        let .Ok(structured) = read_config_file(schema, "/bad.json", false) else { assert false; return }
+        assert hemium.array(structured.reason).len() == 5
+    }
+}
+
+test "parserport strict file inspection rejects security strings and accepts typed lists and log filters" {
+    provide { std.sys.MemFs } {
+        let schema = hemium.schema.server_schema()
+        for text in ["./allow-insecure.txt", "*:foo,*:bar,*:baz"] {
+            let source = "{\"server\":{\"allow-insecure\":${hemium.quote(text)}}}"
+            std.sys.Fs.write("/invalid.json", std.bytes.of_str(source))?
+            let .Ok(file) = read_config_file(schema, "/invalid.json") else { assert false; return }
+            assert file.errors.len() == 1 && file.errors[0].path == "/server/allow-insecure"
+        }
+        let source = """
+            {"server":{"allow-insecure":["*:foo","*:bar","*:baz"],"log-filters":[
+            {"text":"foo","replacer":"bar"},{"pattern":"/foo/","flags":"i"}]}}
+            """
+        std.sys.Fs.write("/valid.json", std.bytes.of_str(source))?
+        let .Ok(file) = read_config_file(schema, "/valid.json") else { assert false; return }
+        assert file.errors.is_empty()
+        assert hemium.objects.get_path(file.config, "server.allowInsecure", "") == r#"["*:foo","*:bar","*:baz"]"#
+        let filters = hemium.array(hemium.objects.get_path(file.config, "server.logFilters", ""))
+        assert filters.len() == 2 && hemium.text(filters[0], "replacer") == "bar" && hemium.text(filters[1], "flags") == "i"
+    }
+}
+
+test "parserport config files validate nested extension properties and report the unknown key" {
+    provide { std.sys.MemFs } {
+        let schema = hemium.schema.Schema {}
+        assert schema.register("", "", hemium.schema.SERVER)
+        assert schema.register_extension("driver", "fake", """
+            {"type":"object","required":["answer"],"properties":{"answer":{"type":"number","minimum":0,"maximum":100}}}
+            """).is_ok()
+        assert schema.finalize()
+        std.sys.Fs.write("/good.yml", b"server:\n  driver:\n    fake:\n      answer: 24\n")?
+        std.sys.Fs.write("/bad.yml", b"server:\n  driver:\n    fake:\n      answer: 24\n      bubb: rubb\n")?
+        let .Ok(good) = read_config_file(schema, "/good.yml") else { assert false; return }
+        assert good.errors.is_empty() && hemium.objects.get_path(good.config, "server.driver.fake.answer", "") == "24"
+        let .Ok(bad) = read_config_file(schema, "/bad.yml") else { assert false; return }
+        assert bad.errors.len() == 1 && bad.errors[0].path == "/server/driver/fake/bubb"
+        assert bad.errors[0].keyword == "additionalProperties" && bad.reason.contains("bubb")
+    }
+}
+
+test "parserport config loading distinguishes blank files, missing data, invalid syntax and null sections" {
+    provide { std.sys.MemFs } {
+        let schema = hemium.schema.server_schema()
+        std.sys.Fs.write("/blank.yaml", b" \n")?
+        std.sys.Fs.write("/comment.yml", b"# server:\n#   port: 31337\n")?
+        std.sys.Fs.write("/empty-section.yml", b"server:\n  # port: 31337\n")?
+        std.sys.Fs.write("/package.json", b"{\"name\":\"project\"}")?
+        std.sys.Fs.write("/.appiumrc", b"null\n")?
+        std.sys.Fs.write("/broken.yaml", b"server: [1,2")?
+        std.sys.Fs.write("/broken.json", b"{\"server\":")?
+        std.sys.Fs.write("/bad-encoding", [255u8, 254u8])?
+        let .Ok(blank) = read_config_file(schema, "/blank.yaml") else { assert false; return }
+        assert blank.filepath == "/blank.yaml" && blank.is_empty && blank.config.is_empty()
+        for path in ["/.appiumrc", "/comment.yml", "/package.json"] {
+            let .Err(message) = read_config_file(schema, path) else { assert false; return }
+            assert message.contains("does not contain any Appium configuration")
+        }
+        let .Ok(section) = read_config_file(schema, "/empty-section.yml") else { assert false; return }
+        assert section.config == "{\"server\":null}" && section.errors[0].path == "/server"
+        for path in ["/missing", "/broken.json", "/broken.yaml", "/bad-encoding"] {
+            let .Err(message) = read_config_file(schema, path) else { assert false; return }
+            assert message.contains(path)
+        }
+    }
+}
+
+test "parserport discovery skips blank or no-data files and covers all data-only search places" {
+    provide { std.sys.MemFs } {
+        let schema = hemium.schema.server_schema()
+        std.sys.Fs.make_dir_all("/home/project/.config")?
+        std.sys.Fs.write("/home/.appiumrc.json", b"{\"server\":{\"port\":9000}}")?
+        std.sys.Fs.write("/home/project/.appiumrc.json", b"  \n")?
+        std.sys.Fs.write("/home/project/.appiumrc.yml", b"# empty\n")?
+        std.sys.Fs.write("/home/project/.appiumrc", b"null\n")?
+        let .Ok(parent) = search_config_file(schema, "/home/project", "/home") else { assert false; return }
+        assert parent.filepath == "/home/.appiumrc.json"
+        for name in [".appiumrc", ".appiumrc.yml", ".appiumrc.yaml", ".config/appiumrc.json", ".config/appiumrc", ".appiumrc.json"] {
+            let path = "/home/project/$name"
+            std.sys.Fs.write(path, b"{\"server\":{\"port\":9100}}")?
+            let .Ok(file) = search_config_file(schema, "/home/project", "/home") else { assert false; return }
+            assert file.filepath == path && file.errors.is_empty()
+        }
+    }
+}
+
+// Appium packages/appium/test/unit/parser.spec.ts, argument parsing only.
+test "parserport program fallback and setup presets reject unknown commands" {
+    assert program_name() == "appium" && program_name("/bin/Hello World") == "Hello World"
+    assert parse_args(["foo"]).is_err() && parse_args(["foo --bar"]).is_err()
+    assert parse_args(["driver", "foo"]).is_err() && parse_args(["setup", "foo"]).is_err()
+    for preset in ["mobile","browser","desktop","reset"] {
+        let .Ok(raw) = parse_args(["setup", preset.clone()]) else { assert false; return }
+        assert hemium.text(raw, "subcommand") == "setup" && hemium.text(raw, "setupCommand") == preset
+    }
+}
+
+test "parserport driver and plugin list aliases preserve defaults, filters and JSON switches" {
+    for group in ["driver", "plugin"] {
+        let .Ok(raw) = parse_args([group.clone(), "ls"]) else { assert false; return }
+        assert hemium.text(raw, "subcommand") == group && hemium.text(raw, "${group}Command") == "list"
+        assert hemium.field(raw, "json") == "false" && hemium.field(raw, "showInstalled") == "false"
+        assert hemium.field(raw, "showUpdates") == "false" && hemium.field(raw, "verbose") == "false"
+        let .Ok(filtered) = parse_args([group.clone(),"list","--json","--installed","--updates","--verbose","--ext-search-root=/tmp/pkg"])
+            else { assert false; return }
+        for field in ["json","showInstalled","showUpdates","verbose"] { assert hemium.field(filtered, field) == "true" }
+        assert hemium.text(filtered, "extSearchRoot") == "/tmp/pkg"
+        assert parse_args([group.clone(), "list", "--invalid"]).is_err()
+    }
+}
+
+test "parserport installation arguments accept only known sources and require extension names" {
+    let .Ok(plain) = parse_args(["driver","install","foobar"]) else { assert false; return }
+    assert hemium.text(plain, "driver") == "foobar" && hemium.text(plain, "driverCommand") == "install"
+    assert hemium.field(plain, "installType") == "null" && hemium.field(plain, "json") == "false"
+    for source in ["npm", "github", "git", "dev", "local"] {
+        let .Ok(parsed) = parse_args(["plugin", "install", "foobar", "--source", source.clone(), "--package=demo", "--json"])
+            else { assert false; return }
+        assert hemium.text(parsed, "installType") == source && hemium.text(parsed, "packageName") == "demo"
+        assert hemium.field(parsed, "json") == "true"
+    }
+    assert parse_args(["driver", "install", "bad", "--source", "blah"]).is_err()
+    assert parse_args(["driver", "install", "bad", "--source"]).is_err()
+    for command in ["install", "update", "uninstall", "run", "doctor"] {
+        assert parse_args(["driver", command.clone()]).is_err()
+        let .Ok(parsed) = parse_args(["driver", command.clone(), "foo", "--json"]) else { assert false; return }
+        assert hemium.text(parsed, "driver") == "foo" && hemium.text(parsed, "driverCommand") == command
+        assert hemium.field(parsed, "json") == "true"
+    }
+}
+
+test "parserport run arguments retain optional script names and additional tokens as data" {
+    for group in ["driver","plugin"] {
+        let .Ok(no_script) = parse_args([group.clone(),"run","foo"]) else { assert false; return }
+        assert hemium.text(no_script, group) == "foo" && hemium.field(no_script, "scriptName") == "null"
+        let .Ok(parsed) = parse_with_warnings([group.clone(),"run","foo","bar","--json","--","--extra","value"])
+            else { assert false; return }
+        assert hemium.text(parsed.args, "scriptName") == "bar" && hemium.field(parsed.args, "json") == "true"
+        assert parsed.extra_args.len() == 2 && parsed.extra_args[0] == "--extra" && parsed.extra_args[1] == "value"
+    }
+}
+
+test "parserport explicit parser supports diagnostic metadata without enabling unused native switches" {
+    let .Ok(raw) = parse_args(["--ext-search-root","/path","--show-debug-info","-c","config.json"]) else {
+        assert false; return
+    }
+    assert hemium.text(raw, "configFile") == "config.json" && hemium.field(raw, "config").is_empty()
+    assert hemium.text(raw, "extSearchRoot") == "/path" && hemium.field(raw, "showDebugInfo") == "true"
+    assert parse_args(["--ext-search-root="]).is_err()
+    assert parse(["--ext-search-root=/path"], "{}").status == 400
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/caps.json", b"{\"appium:noReset\":true}")?
+        let .Ok(parsed) = parse_cli_with_warnings(["--port","4723abc","-dc=/caps.json"]) else { assert false; return }
+        assert hemium.field(parsed.args, "port") == "4723" && parsed.warnings.len() == 1
+        assert hemium.objects.get_path(parsed.args, "defaultCapabilities.appium:noReset", "") == "true"
+    }
+}

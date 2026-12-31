@@ -145,3 +145,156 @@ test "startup_options rejects mixing the reserved plugin name all with specific 
     assert parse(["--use-plugins", "all", "--use-plugins", "fake"], "{}").status == 400
     assert parse([], r#"{"server":{"usePlugins":["all","storage"]}}"#).status == 400
 }
+
+// Appium packages/appium/test/unit/parser.spec.ts.
+test "parserport default command and parsed destinations keep explicit options apart from startup defaults" {
+    let .Ok(empty) = parse_with_warnings([]) else { assert false; return }
+    let .Ok(server) = parse_with_warnings(["server"]) else { assert false; return }
+    assert empty.args == server.args && hemium.text(empty.args, "subcommand") == "server"
+    assert hemium.field(empty.args, "driver").is_empty() && hemium.field(empty.args, "allowInsecure").is_empty()
+    let args: Vec<str> = ["server","--relaxed-security","--log-level","debug","--show-config"]
+    let .Ok(parsed) = parse_with_warnings(args) else { assert false; return }
+    assert hemium.field(parsed.args, "relaxedSecurityEnabled") == "true"
+    assert hemium.text(parsed.args, "loglevel") == "debug"
+    let native = parse(args, "{}")
+    assert native.status == 200 && hemium.field(native.body, "relaxedSecurity") == "true"
+    assert hemium.text(native.body, "logLevel") == "debug" && hemium.field(native.body, "loglevel").is_empty()
+    assert hemium.field(native.body, "subcommand").is_empty() && hemium.field(native.body, "warnings").is_empty()
+}
+
+test "parserport coerced values produce deferred warnings only in the parse that found them" {
+    let .Ok(parsed) = parse_with_warnings(["--port", "4723abc", "-ka", "9abc"]) else { assert false; return }
+    assert parsed.warnings.len() == 2 && hemium.field(parsed.args, "port") == "4723"
+    assert parsed.warnings[0].text == "The value '4723abc' of --port was coerced"
+    assert parsed.warnings[0].fallback == "The value of --port was coerced"
+    assert parsed.warnings[1].text == "The value '9abc' of --keep-alive-timeout was coerced"
+    assert parse_with_warnings(["-p", "4723abc", "--address", "-42"]).is_err()
+    let .Ok(clean) = parse_with_warnings(["--port", "4723"]) else { assert false; return }
+    assert clean.warnings.is_empty() && parsed.warnings.len() == 2
+    assert parse(["--port", "4723abc"], "{}").status == 400
+    provide { std.sys.MemFs } {
+        assert parse_cli(["--port", "4723abc"], "{}").status == 400
+    }
+}
+
+test "parserport validates address, webhook URI, enum destinations and unknown arguments" {
+    for address in ["localhost", "appium.net", "127.0.0.1", "10.0.0.1", "::", "::1", "2a02:8888:9a80:158:2418:a474:43c6:1b78"] {
+        let parsed = parse(["--address", address.clone()], "{}")
+        assert parsed.status == 200 && hemium.text(parsed.body, "address") == address
+    }
+    assert parse(["--webhook", "blub"], "{}").status == 400
+    assert parse(["--webhook", "http://localhost/hook"], "{}").status == 200
+    assert parse(["--log-level", "-42"], "{}").status == 400
+    for key in ["--apple","--loglevel","--driver-args","--plugin-args","foo","foo --bar"] {
+        let result = parse([key.clone()], "{}")
+        assert result.status == 400 && hemium.text(result.body, "message").contains("Unrecognized arguments")
+    }
+}
+
+test "parserport an unknown option respects the last explicit allow-unknown setting" {
+    assert parse(["--unknown", "--allow-unknown-args", "false"], "{}").status == 400
+    assert parse(["--allow-unknown-args", "--unknown", "--allow-unknown-args=false"], "{}").status == 400
+    assert parse(["--unknown", "value", "--allow-unknown-args"], "{}").status == 200
+    assert parse(["--allow-unknown-args", "--address", "-p", "42"], "{}").status == 400
+    assert parse(["--allow-unknown-args", "--port", "65536"], "{}").status == 400
+}
+
+test "parserport strict URL rules validate plain objects and named fields" {
+    let rules = r#"{"allow":["*.example.com","10.0.0.0/8"],"httpsOnly":true,"maxRedirects":0}"#
+    let parsed = parse(["--app-url-rules", rules.clone()], "{}")
+    assert parsed.status == 200 && hemium.field(parsed.body, "appUrlRules") == rules
+    for invalid in ["42","[]","does/not/exist.json",r#"{"unknownRule":true}"#,r#"{"httpsOnly":"yes"}"#,
+                    r#"{"maxRedirects":-1}"#,r#"{"allow":"example.com"}"#,r#"{"allow":["a","a"]}"#] {
+        assert parse(["--app-url-rules", invalid.clone()], "{}").status == 400
+    }
+}
+
+test "parserport CLI supports dash-named extensions and normalized nested arguments" {
+    let schema = hemium.schema.Schema {}
+    assert schema.register("", "", hemium.schema.SERVER)
+    assert schema.register("driver", "fake", hemium.schema.DRIVER)
+    assert schema.register("plugin", "crypto-fiend", r#"{"elite":{"type":"boolean"}}"#)
+    assert schema.finalize()
+    let .Ok(parsed) = parse_server_args(schema, ["--plugin-crypto-fiend-elite","--driver-fake-silly-web-server-port",
+        "1234","--driver-fake-silly-web-server-host","hey"]) else { assert false; return }
+    let source = r#"{"server":{"driver":{"fake":{"silly-web-server-port":1234,"sillyWebServerHost":"hey"}}}}"#
+    let normalized = normalize_config(schema, source)
+    assert hemium.objects.get_path(parsed.args, "plugin.crypto-fiend.elite", "") == "true"
+    assert hemium.field(parsed.args, "driver") == hemium.objects.get_path(normalized, "server.driver", "")
+    assert parse_server_args(schema, ["--driver-fake-silly-web-server-port","foo"]).is_err()
+}
+
+test "parserport CLI security arrays trim and split CSV and preserve explicit empty values" {
+    for name in ["--allow-insecure", "--deny-insecure"] {
+        let key = if name == "--allow-insecure" { "allowInsecure" } else { "denyInsecure" }
+        for source in ["*:foo,*:bar","*:foo ,*:bar"," *:foo ,, *:bar, "] {
+            let reply = parse([name.clone(), source.clone()], "{}")
+            assert reply.status == 200 && hemium.field(reply.body, key) == r#"["*:foo","*:bar"]"#
+        }
+        let empty = parse([name.clone(), ""], "{}")
+        assert empty.status == 200 && hemium.field(empty.body, key) == "[]"
+        let single = parse([name.clone(), "*:foo"], "{}")
+        assert hemium.field(single.body, key) == r#"["*:foo"]"#
+    }
+}
+
+test "parserport long inline defaults remain JSON data and invalid types are rejected" {
+    let app = ""
+    for _ in 0..300 { app.push("a") }
+    let caps = "{\"appium:app\":\"$app\"}"
+    provide { std.sys.MemFs } {
+        let value = parse_cli(["-dc", caps.clone()], "{}")
+        assert value.status == 200 && hemium.field(value.body, "defaultCapabilities") == caps
+        for invalid in ["42", "false", "null", "[]", "does/not/exist.json"] {
+            assert parse_cli(["-dc", invalid.clone()], "{}").status == 400
+        }
+    }
+}
+
+test "parserport file lists expand each explicit CLI path once and leave nested paths as data" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/allow-one", b"*:a\n*:b\n")?
+        std.sys.Fs.write("/allow-two", b"*:d, *:e\n")?
+        std.sys.Fs.write("/deny", b"*:x\n*:y, *:z\n")?
+        std.sys.Fs.write("/drivers", b"/other\nfake")?
+        std.sys.Fs.write("/other", b"do-not-load")?
+        std.sys.Fs.write("/text", b"{\"text\":\"hide\"}")?
+        std.sys.Fs.write("/pattern", b"[{\"pattern\":\"token\",\"flags\":\"i\"}]")?
+        let parsed = parse_cli(["--allow-insecure","/allow-one,*:c,/allow-two","--deny-insecure","/deny",
+            "--use-drivers=/drivers","--log-filters","/text,/pattern","--log-filters",r#"{"text":"more"}"#], "{}")
+        assert parsed.status == 200
+        assert hemium.field(parsed.body, "allowInsecure") == r#"["*:a","*:b","*:c","*:d","*:e"]"#
+        assert hemium.field(parsed.body, "denyInsecure") == r#"["*:x","*:y","*:z"]"#
+        assert hemium.field(parsed.body, "useDrivers") == r#"["/other","fake"]"#
+        let filters = hemium.array(hemium.field(parsed.body, "logFilters"))
+        assert filters.len() == 3 && hemium.text(filters[1], "pattern") == "token"
+        assert parse_cli(["--log-filters", "/text,/missing"], "{}").status == 400
+        let literal = parse_cli([], r#"{"server":{"use-drivers":["/drivers"]}}"#)
+        assert hemium.field(literal.body, "useDrivers") == r#"["/drivers"]"#
+    }
+}
+
+test "parserport CLI validates log filter fields without breaking comma-bearing inline JSON" {
+    let raw = r#"[{"text":"one,two","replacer":"hidden"},{"pattern":"abc","flags":"i,g"}]"#
+    let reply = parse(["--log-filters", raw.clone()], "{}")
+    assert reply.status == 200 && hemium.field(reply.body, "logFilters") == raw
+    for invalid in ["false", "{}", "[{}]", r#"[{"text":"bad","pattern":"bad"}]"#, r#"{"pattern":"x","flags":"ig"}"#] {
+        assert parse(["--log-filters", invalid.clone()], "{}").status == 400
+    }
+}
+
+test "parserport transformed strings validate the token and repeated extension lists combine" {
+    let schema = hemium.schema.Schema {}
+    assert schema.register("", "", hemium.schema.SERVER)
+    assert schema.register("plugin", "opts", """
+        {"params":{"type":"string","appiumCliTransformer":"json","enum":["{\\"n\\":1}"]},
+         "tags":{"type":"array","items":{"type":"string"}}}
+        """)
+    assert schema.finalize()
+    let args: Vec<str> = ["--plugin-opts-params",r#"{"n":1}"#,"--plugin-opts-tags","first,second","--plugin-opts-tags=third"]
+    let .Ok(result) = parse_server_args(schema, args) else { assert false; return }
+    assert hemium.objects.get_path(result.args, "plugin.opts.params.n") == "1"
+    assert hemium.objects.get_path(result.args, "plugin.opts.tags") == r#"["first","second","third"]"#
+    assert parse_server_args(schema, ["--plugin-opts-params",r#"{"n":2}"#]).is_err()
+    assert parse(["--log", "-p=1234"], "{}").status == 400
+}

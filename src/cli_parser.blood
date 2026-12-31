@@ -1,0 +1,366 @@
+// Appium packages/appium/lib/bootstrap/{config-file,startup-config}.ts.
+// Only data documents are supported. Discovery is opt-in and stops at the given home.
+namespace hemium.config
+
+pub struct ConfigFile {
+    pub filepath: str = ""
+    pub is_empty: bool = false
+    pub raw: str = ""
+    pub config: str = ""
+    pub errors: Vec<hemium.schema.ValidationError> = []
+    pub reason: str = ""
+}
+
+priv fn normalize_extensions(schema: hemium.schema.Schema, group: str, raw: str) -> str {
+    if hemium.kind(raw) != "object" { return raw.clone() }
+    let sections = hemium.obj(raw)
+    let normalized = Map.new<str,str>()
+    for name in sections.keys_view() {
+        let section = hemium.read(sections, name)
+        if hemium.kind(section) != "object" {
+            normalized.insert(name.clone(), move section)
+            continue
+        }
+        let prefix = "$group-${hemium.objects.kebab_case(name)}-"
+        let values = hemium.obj(section)
+        let mapped = Map.new<str,str>()
+        for key in values.keys_view() {
+            let flag = "$prefix${hemium.objects.kebab_case(key)}"
+            let dest = key.clone()
+            if schema.args.get_view(flag) is .Some(spec) {
+                if spec.group == "$group.${hemium.objects.kebab_case(name)}" { dest = spec.raw_dest.clone() }
+            }
+            mapped.insert(move dest, hemium.read(values, key))
+        }
+        normalized.insert(name.clone(), hemium.pack(mapped))
+    }
+    hemium.pack(normalized)
+}
+
+/// Normalize only argument keys. Nested capability, rule and filter keys are data.
+pub fn normalize_server_args(schema: hemium.schema.Schema, raw: str) -> str {
+    if hemium.kind(raw) != "object" { return raw.clone() }
+    let values = hemium.obj(raw)
+    let result = Map.new<str,str>()
+    for key in values.keys_view() {
+        let value = hemium.read(values, key)
+        if key == "driver" || key == "plugin" {
+            result.insert(key.clone(), normalize_extensions(schema, key, value))
+            continue
+        }
+        let flag = hemium.objects.kebab_case(key)
+        let dest = hemium.objects.camel_case(key)
+        if schema.args.get_view(flag) is .Some(spec) {
+            if spec.group.is_empty() { dest = spec.raw_dest.clone() }
+        }
+        result.insert(move dest, move value)
+    }
+    hemium.pack(result)
+}
+
+pub fn normalize_config(schema: hemium.schema.Schema, raw: str) -> str {
+    if hemium.kind(raw) != "object" { return raw.clone() }
+    let values = hemium.obj(raw)
+    let result = Map.new<str,str>()
+    for key in values.keys_view() {
+        let value = hemium.read(values, key)
+        if key == "server" { result.insert("server", normalize_server_args(schema, value)) }
+        else { result.insert(hemium.objects.camel_case(key), move value) }
+    }
+    hemium.pack(result)
+}
+
+priv fn yaml_path(path: str) -> bool {
+    let name = hemium.lower(path)
+    name.ends_with(".yaml") || name.ends_with(".yml")
+}
+
+priv fn has_yaml_content(text: str) -> bool {
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() && !trimmed.starts_with("#") { return true }
+    }
+    false
+}
+
+priv fn load_data(path: str, explicit: bool) -> Result<ConfigFile,str> needs { std.sys.Fs } {
+    if path.trim().is_empty() || path.len() > 4096 { return .Err("Invalid configuration file path") }
+    let ext = hemium.lower(std.path.extension(path) ?? "")
+    if ext == "js" || ext == "cjs" || ext == "mjs" || ext == "ts" || ext == "cts" || ext == "mts" {
+        return .Err("Executable configuration is unsupported. Use JSON or YAML.")
+    }
+    let info = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(stat) => stat,
+        .Err(error) => {
+            if error.kind is .NotFound {
+                if !explicit { return .Ok(ConfigFile {}) }
+                return .Err("Config file not found at user-provided path: $path")
+            }
+            return .Err("Cannot inspect configuration file '$path'")
+        },
+    }
+    if !(info.kind is .File) {
+        if !explicit { return .Ok(ConfigFile {}) }
+        return .Err("Expected a regular configuration file at '$path'")
+    }
+    let .Ok(file) = try std.sys.Fs.read_regular_bounded(path, 2097152) else {
+        return .Err("Cannot read configuration file '$path' or it exceeds 2 MiB")
+    }
+    let .Ok(text) = try std.text.from_utf8_slice(file.view_of()) else {
+        return .Err("Expected a UTF-8 configuration file at '$path'")
+    }
+    if text.trim().is_empty() {
+        if !explicit { return .Ok(ConfigFile {}) }
+        return .Ok(ConfigFile { filepath: path.clone(), is_empty: true })
+    }
+    let raw = text.trim()
+    if yaml_path(path) {
+        if has_yaml_content(text) {
+            raw = hemium.yml.to_json(text)
+            if raw.is_empty() { return .Err("The YAML config at '$path' cannot be loaded") }
+        } else { raw = "null" }
+    } else {
+        if hemium.kind(raw).is_empty() {
+            if explicit { return .Err("Config file at user-provided path $path is invalid JSON") }
+            return .Err("The JSON config at '$path' cannot be loaded")
+        }
+        if (std.path.file_name(path) ?? "") == "package.json" { raw = hemium.field(raw, "appiumConfig") }
+    }
+    if raw.is_empty() || raw == "null" {
+        if !explicit { return .Ok(ConfigFile {}) }
+        return .Err("Config file at user-provided path $path does not contain any Appium configuration")
+    }
+    .Ok(ConfigFile { filepath: path.clone(), raw: move raw })
+}
+
+priv fn checked(schema: hemium.schema.Schema, move file: ConfigFile, pretty: bool) -> Result<ConfigFile,str> {
+    if file.raw.is_empty() { return .Ok(move file) }
+    match schema.validate_value(file.raw) {
+        .Err(message) => { return .Err(move message) },
+        .Ok(errors) => { file.errors = move errors },
+    }
+    if !file.errors.is_empty() {
+        let source = if yaml_path(file.filepath) { "" } else { file.raw.clone() }
+        match hemium.schema.format_errors(file.errors, pretty, source) {
+            .Err(message) => { return .Err(move message) },
+            .Ok(reason) => { file.reason = move reason },
+        }
+    }
+    file.config = normalize_config(schema, file.raw)
+    .Ok(move file)
+}
+
+/// The inspection API validates the original Appium document before renaming its keys.
+pub fn read_config_file(schema: hemium.schema.Schema, path: str, pretty: bool = true) -> Result<ConfigFile,str>
+    needs { std.sys.Fs } {
+    match load_data(path, true) {
+        .Err(message) => .Err(move message),
+        .Ok(file) => checked(schema, move file, pretty),
+    }
+}
+
+pub fn search_config_file(schema: hemium.schema.Schema, start: str, home: str, pretty: bool = true) -> Result<ConfigFile,str>
+    needs { std.sys.Fs } {
+    let dir = std.path.normalize(start)
+    let stop = std.path.normalize(home)
+    if !std.path.is_abs_in(.Posix, dir) || !std.path.is_abs_in(.Posix, stop) ||
+       (dir != stop && !std.path.is_under_in(.Posix, dir, stop)) {
+        return .Err("Configuration search requires a start directory under the supplied home")
+    }
+    for _ in 0..64 {
+        for name in ["package.json", ".appiumrc.json", ".config/appiumrc", ".config/appiumrc.json",
+                     ".appiumrc.yaml", ".appiumrc.yml", ".appiumrc"] {
+            let path = std.path.join(dir, name)
+            match load_data(path, false) {
+                .Err(message) => { return .Err(move message) },
+                .Ok(file) => {
+                    if !file.raw.is_empty() { return checked(schema, move file, pretty) }
+                },
+            }
+        }
+        if dir == stop { return .Ok(ConfigFile {}) }
+        let .Ok(parent) = try std.path.parent(dir) else { return .Ok(ConfigFile {}) }
+        if parent == dir { return .Ok(ConfigFile {}) }
+        dir = move parent
+    }
+    .Err("Configuration search exceeded 64 directories")
+}
+
+/// Select the same last explicit path as the argument parser. No implicit host search.
+pub fn load_cli_config(args: Vec<str>) -> Result<str,str> needs { std.sys.Fs } {
+    if args.len() > 4096 { return .Err("Too many command-line arguments") }
+    let path = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        let end = arg.find("=") ?? arg.len()
+        let flag = arg[0..end].clone()
+        if flag != "--config" && flag != "--config-file" && flag != "-c" { continue }
+        if end < arg.len() { path = arg[end+1..arg.len()].clone() }
+        else {
+            if i == args.len() || args[i].starts_with("-") { return .Err("Argument '$flag' requires a file") }
+            path = args[i].clone()
+            i += 1
+        }
+        if path.trim().is_empty() { return .Err("Argument '$flag' requires a file") }
+    }
+    if path.is_empty() { return .Ok("{}") }
+    match load_data(path, true) {
+        .Err(message) => .Err(move message),
+        .Ok(file) => {
+            if file.is_empty { return .Ok("{}") }
+            .Ok(file.raw.clone())
+        },
+    }
+}
+
+pub fn non_default_server_args(schema: hemium.schema.Schema, raw: str) -> str {
+    if !schema.ready || hemium.kind(raw) != "object" { return "" }
+    let result = "{}"
+    for key in schema.args.keys_view() {
+        let .Some(spec) = schema.args.get_view(key) else { continue }
+        if spec.default_value.is_empty() { continue }
+        let value = hemium.objects.get_path(raw, spec.dest, "")
+        if value.is_empty() { value = hemium.field(raw, spec.dest) }
+        if value.is_empty() && key == "log-level" { value = hemium.field(raw, "logLevel") }
+        if value.is_empty() && key == "relaxed-security" { value = hemium.field(raw, "relaxedSecurity") }
+        if value.is_empty() { continue }
+        if hemium.kind(value) == "array" && hemium.kind(spec.default_value) == "array" {
+            if hemium.objects.difference(value, spec.default_value) == "[]" { continue }
+        } else if hemium.support.is_equal(value, spec.default_value) { continue }
+        result = hemium.objects.set_path(result, spec.dest, value)
+    }
+    result
+}
+
+pub fn compact_config(raw: str) -> str {
+    let fields = hemium.obj(raw)
+    let kept = Map.new<str,str>()
+    for key in fields.keys_view() {
+        if key == "subcommand" { continue }
+        let value = hemium.read(fields, key)
+        let kind = hemium.kind(value)
+        if (kind == "object" && hemium.obj(value).is_empty()) || (kind == "array" && hemium.array(value).is_empty()) {
+            continue
+        }
+        kept.insert(key.clone(), move value)
+    }
+    hemium.pack(kept)
+}
+
+/// Human-readable breakdown for library users. --show-config still prints the merged JSON document.
+pub fn describe_config(overrides: str, file: ConfigFile, defaults: str, merged: str) -> str {
+    let text = "Appium Configuration\n\nfrom defaults:\n${compact_config(defaults)}\n"
+    if file.config.is_empty() { text.push("\n(no configuration file loaded)\n") }
+    else { text.push("\nfrom config file at ${file.filepath}:\n${compact_config(file.config)}\n") }
+    let args = compact_config(overrides)
+    if args == "{}" { text.push("\n(no CLI parameters provided)\n") }
+    else { text.push("\nvia CLI or function call:\n$args\n") }
+    text.push("\nfinal configuration:\n${compact_config(merged)}")
+    text
+}
+
+// Appium packages/appium/lib/cli/{parser,args}.ts.
+// The extension parser describes requested operations. It never invokes scripts or installers.
+pub fn program_name(argv1: str = "") -> str {
+    if argv1.is_empty() { return "appium" }
+    std.path.file_name(argv1) ?? "appium"
+}
+
+priv fn setup_arguments(args: Vec<str>) -> Result<ParsedArgs,str> {
+    if args.len() > 2 { return .Err("Expected one setup preset") }
+    let preset = args.get(1) ?? "mobile"
+    if preset != "mobile" && preset != "browser" && preset != "desktop" && preset != "reset" {
+        return .Err("Unknown setup command")
+    }
+    .Ok(ParsedArgs { args: "{\"subcommand\":\"setup\",\"setupCommand\":${hemium.quote(preset)}}" })
+}
+
+priv fn install_source(name: str) -> bool {
+    name == "git" || name == "github" || name == "local" || name == "npm" || name == "dev"
+}
+
+priv fn extension_arguments(args: Vec<str>) -> Result<ParsedArgs,str> {
+    let group = args[0].clone()
+    let command = args.get(1) ?? "list"
+    if command == "ls" { command = "list" }
+    let fields = Map.new<str,str>()
+    fields.insert("subcommand", hemium.quote(group))
+    fields.insert("${group}Command", hemium.quote(command))
+    fields.insert("json", "false")
+    match command {
+        "list" => {
+            fields.insert("showInstalled", "false")
+            fields.insert("showUpdates", "false")
+            fields.insert("verbose", "false")
+        },
+        "install" => {
+            fields.insert("installType", "null")
+            fields.insert("packageName", "null")
+        },
+        "update" => fields.insert("unsafe", "false"),
+        "run" => fields.insert("scriptName", "null"),
+        "doctor" | "uninstall" => (),
+        _ => { return .Err("Unknown $group command") },
+    }
+    let positional = Vec.new<str>()
+    let extra = Vec.new<str>()
+    let trailing = false
+    let i: u64 = 2
+    while i < args.len() {
+        let token = args[i].clone()
+        i += 1
+        if trailing { extra.push(move token); continue }
+        if token == "--" && command == "run" { trailing = true; continue }
+        if !token.starts_with("-") {
+            if command == "run" && positional.len() >= 2 { extra.push(move token) }
+            else { positional.push(move token) }
+            continue
+        }
+        if token == "--json" { fields.insert("json", "true"); continue }
+        if command == "list" {
+            if token == "--installed" { fields.insert("showInstalled", "true"); continue }
+            if token == "--updates" { fields.insert("showUpdates", "true"); continue }
+            if token == "--verbose" { fields.insert("verbose", "true"); continue }
+        }
+        if command == "update" && token == "--unsafe" { fields.insert("unsafe", "true"); continue }
+        let end = token.find("=") ?? token.len()
+        let flag = token[0..end].clone()
+        if (command == "install" && (flag == "--source" || flag == "--package")) ||
+           (command == "list" && flag == "--ext-search-root") {
+            let value = ""
+            if end < token.len() { value = token[end+1..token.len()].clone() }
+            else {
+                if i == args.len() || args[i].starts_with("-") { return .Err("Argument '$flag' requires a value") }
+                value = args[i].clone()
+                i += 1
+            }
+            if value.trim().is_empty() { return .Err("Argument '$flag' requires a value") }
+            if flag == "--source" {
+                if !install_source(value) { return .Err("Unknown installation source") }
+                fields.insert("installType", hemium.quote(value))
+            } else if flag == "--package" { fields.insert("packageName", hemium.quote(value)) }
+            else { fields.insert("extSearchRoot", hemium.quote(value)) }
+            continue
+        }
+        if command != "run" { return .Err("Unrecognized arguments: $flag") }
+        extra.push(move token)
+    }
+    if command == "list" {
+        if !positional.is_empty() { return .Err("Unexpected positional argument to list") }
+    } else {
+        if positional.is_empty() || positional[0].trim().is_empty() { return .Err("Expected a $group name") }
+        fields.insert(group.clone(), hemium.quote(positional[0]))
+        if command == "run" && positional.len() == 2 { fields.insert("scriptName", hemium.quote(positional[1])) }
+        else if positional.len() > 1 { return .Err("Unexpected positional argument to $command") }
+    }
+    .Ok(ParsedArgs { args: hemium.pack(fields), extra_args: move extra })
+}
+
+pub fn parse_args(args: Vec<str>) -> Result<str,str> {
+    match parse_with_warnings(args) {
+        .Err(message) => .Err(move message),
+        .Ok(parsed) => .Ok(parsed.args.clone()),
+    }
+}

@@ -23,9 +23,14 @@ priv const EXTRA: str = """
 }
 """
 
-priv fn registry() -> hemium.schema.Schema {
+priv fn registry(compatible: bool = false) -> hemium.schema.Schema {
     let schema = hemium.schema.Schema {}
     let server = hemium.objects.merge_plain_objects(hemium.schema.SERVER, [EXTRA.clone()])
+    if compatible {
+        server = hemium.objects.merge_plain_objects(server, [
+            r#"{"ext-search-root":{"type":"string","minLength":1},"show-debug-info":{"type":"boolean"}}"#,
+        ])
+    }
     assert schema.register("", "", server)
     assert schema.register("driver", "fake", hemium.schema.DRIVER)
     assert schema.register("plugin", "fake", hemium.schema.PLUGIN)
@@ -42,13 +47,8 @@ priv fn boolean(value: str) -> str {
 }
 
 priv fn csv(value: str) -> str {
-    if value.trim().starts_with("[") || value.trim().starts_with("{") { return value.trim().clone() }
-    let items = Vec.new<str>()
-    for token in value.replace("\n", ",").split(",") {
-        let item = token.trim()
-        if !item.is_empty() { items.push(hemium.quote(item)) }
-    }
-    hemium.list(items)
+    if value.trim().starts_with("[") || value.trim().starts_with("{") { return value.trim() }
+    std.json.encode(hemium.schema.parse_csv_line(value.replace("\n", ",")))
 }
 
 // Preserve the original Hemium names in --show-config for these two fields.
@@ -72,19 +72,24 @@ priv fn put(mut state: Map<str,str>, spec: hemium.schema.ArgSpec, raw: str) {
     }
 }
 
-priv fn apply(mut state: Map<str,str>, spec: hemium.schema.ArgSpec, raw: str, cli: bool, append: bool) -> str {
-    let value = raw.trim().clone()
-    if cli {
-        if spec.field_type == "string" { value = hemium.quote(value) }
-        else if spec.field_type == "boolean" { value = boolean(value) }
-        else if spec.transformer == "csv" { value = csv(value) }
-    } else if spec.transformer == "csv" && hemium.kind(value) == "string" {
+priv fn apply(mut state: Map<str,str>, schema: hemium.schema.Schema, spec: hemium.schema.ArgSpec,
+              raw: str, append: bool) -> str {
+    let value = raw.trim()
+    if spec.transformer == "csv" && hemium.kind(value) == "string" {
         value = csv(hemium.string(value))
     }
-    if append && spec.transformer == "csv" && hemium.kind(value) == "array" {
-        let old = hemium.array(hemium.read(state, dest(spec)))
-        for item in hemium.array(value) { old.push(item.clone()) }
-        value = hemium.list(old)
+    if append && (spec.transformer == "csv" || spec.arg == "log-filters") {
+        let previous = if spec.group.is_empty() { hemium.read(state, dest(spec)) }
+                       else { hemium.objects.get_path(hemium.pack(state), spec.dest) }
+        let old = hemium.array(previous)
+        if spec.arg == "log-filters" && hemium.kind(previous) == "object" { old.push(previous.clone()) }
+        if hemium.kind(value) == "array" {
+            for item in hemium.array(value) { old.push(item.clone()) }
+            value = hemium.list(old)
+        } else if spec.arg == "log-filters" && hemium.kind(value) == "object" {
+            old.push(value.clone())
+            value = hemium.list(old)
+        }
     }
     let reason = hemium.schema.validate(spec, value)
     if spec.arg == "log-level" && hemium.kind(value) == "string" {
@@ -96,6 +101,22 @@ priv fn apply(mut state: Map<str,str>, spec: hemium.schema.ArgSpec, raw: str, cl
     }
     if spec.arg == "log-filters" && hemium.kind(value) == "object" { reason = "" }
     if !reason.is_empty() { return hemium.schema.format_error(spec, reason, false) }
+    // The generated CLI table omits some document-level restrictions.
+    if spec.arg == "address" || spec.arg == "webhook" || spec.arg == "app-url-rules" || spec.arg == "log-filters" {
+        let checked_value = if spec.arg == "log-filters" && hemium.kind(value) == "object" { "[$value]" }
+                            else { value.clone() }
+        match schema.validate_value(checked_value, spec.reference) {
+            .Err(message) => { return message },
+            .Ok(errors) => {
+                if !errors.is_empty() {
+                    let issue = errors[0].clone()
+                    let message = if issue.path.is_empty() { issue.message.clone() }
+                                  else { "${issue.path}: ${issue.message}" }
+                    return hemium.schema.format_error(spec, message, false)
+                }
+            },
+        }
+    }
     if spec.arg == "base-path" {
         let base = hemium.string(value)
         if (!base.is_empty() && !base.starts_with("/")) || base.contains("?") || base.contains("#") || base.contains(" ") {
@@ -118,12 +139,15 @@ priv fn extensions(mut state: Map<str,str>, schema: hemium.schema.Schema, group:
     for name in sections.keys_view() {
         let values = hemium.read(sections, name)
         if hemium.kind(values) != "object" { return "Expected $group.$name to be an object" }
-        if !schema.sections.contains(hemium.schema.schema_base(group, name)) { return "Unknown $group configuration '$name'" }
+        if hemium.objects.kebab_case(name).is_empty() || !schema.sections.contains(hemium.schema.schema_base(group, name)) {
+            return "Unknown $group configuration '$name'"
+        }
         let settings = hemium.obj(values)
         for key in settings.keys_view() {
             let flag = "$group-${hemium.objects.kebab_case(name)}-${hemium.objects.kebab_case(key)}"
             let .Some(spec) = schema.args.get_view(flag) else { return "Unknown option '$group.$name.$key'" }
-            let error = apply(mut state, spec, hemium.read(settings, key), false, false)
+            if spec.group != "$group.${hemium.objects.kebab_case(name)}" { return "Unknown option '$group.$name.$key'" }
+            let error = apply(mut state, schema, spec, hemium.read(settings, key), false)
             if !error.is_empty() { return error }
         }
     }
@@ -143,7 +167,10 @@ priv fn section(mut state: Map<str,str>, schema: hemium.schema.Schema, raw: str,
         }
         let arg = hemium.objects.kebab_case(name)
         let .Some(spec) = schema.args.get_view(arg) else { return "Unknown configuration property '$name'" }
-        let error = apply(mut state, spec, value, false, false)
+        if !spec.group.is_empty() || spec.arg == "driver" || spec.arg == "plugin" {
+            return "Expected extension configuration under driver or plugin"
+        }
+        let error = apply(mut state, schema, spec, value, false)
         if !error.is_empty() { return error }
     }
     if top && data.contains("server") {
@@ -177,11 +204,81 @@ priv layer FileArguments: ArgumentSource needs { std.sys.Fs } {
     }
 }
 
-priv fn command_line(mut state: Map<str,str>, schema: hemium.schema.Schema, args: Vec<str>) -> str needs { ArgumentSource } {
-    let seen = Map.new<str,bool>()
-    let allow_unknown = hemium.read(state, "allowUnknownArgs") == "true" || args.contains("--allow-unknown-args") ||
-        args.contains("--allow-unknown-args=true")
+pub struct ParseWarning {
+    pub text: str
+    pub fallback: str
+}
+
+pub struct ParsedArgs {
+    pub args: str
+    pub warnings: Vec<ParseWarning> = []
+    pub extra_args: Vec<str> = []
+}
+
+priv fn resolve_cli_input(spec: hemium.schema.ArgSpec, input: str) -> Result<str,str> needs { ArgumentSource } {
+    if input.len() > 2097152 { return .Err("Option exceeds 2 MiB") }
+    if spec.transformer != "csv" && spec.transformer != "json" { return .Ok(input.clone()) }
+    let trimmed = input.trim()
+    if trimmed.starts_with("{") || trimmed.starts_with("[") { return .Ok(move trimmed) }
+    let list = spec.transformer == "csv" || spec.arg == "log-filters"
+    if !list || !input.contains(",") { return ArgumentSource.resolve(input) }
+    // File lists are expanded one level only. A token read from a file is always data.
+    let tokens = hemium.schema.parse_csv_line(input)
+    if tokens.len() > 1024 { return .Err("Too many option values") }
+    let result = Vec.new<str>()
+    let size: u64 = 0
+    for token in tokens {
+        let value = match ArgumentSource.resolve(token) {
+            .Err(message) => { return .Err(move message) },
+            .Ok(raw) => raw,
+        }
+        size += value.len()
+        if size > 2097152 { return .Err("Combined option files exceed 2 MiB") }
+        if spec.arg == "log-filters" {
+            if hemium.kind(value) == "array" {
+                for rule in hemium.array(value) { result.push(rule.clone()) }
+            } else if hemium.kind(value) == "object" { result.push(move value) }
+            else { return .Err("Expected JSON log filter objects") }
+        } else { result.push(move value) }
+    }
+    if spec.arg == "log-filters" { return .Ok(hemium.list(result)) }
+    .Ok(std.text.join(result, ","))
+}
+
+priv fn cli_value(spec: hemium.schema.ArgSpec, input: str, compatible: bool,
+                  mut warnings: Vec<ParseWarning>) -> Result<str,str> {
+    let text = input.trim()
+    if spec.field_type == "boolean" { return .Ok(boolean(text)) }
+    if spec.arg == "log-level" && hemium.logging.is_valid_level(hemium.lower(text)) {
+        return .Ok(hemium.quote(hemium.lower(text)))
+    }
+    if spec.arg == "log-filters" { return hemium.schema.transform_cli("json", text) }
+    if spec.field_type == "array" && spec.transformer == "csv" && text.starts_with("[") { return .Ok(move text) }
+    if !compatible && (spec.field_type == "integer" || spec.field_type == "number") {
+        // A partial number must never silently change a native listener port or timeout.
+        let error = hemium.schema.validate(spec, text)
+        if !error.is_empty() { return .Err(move error) }
+        return .Ok(move text)
+    }
+    let token = if spec.transformer == "csv" { text.replace("\n", ",") } else { text.clone() }
+    match hemium.schema.parse_argument(spec, token) {
+        .Err(message) => .Err(move message),
+        .Ok(parsed) => {
+            if !parsed.warning.is_empty() {
+                warnings.push(ParseWarning { text: parsed.warning.clone(), fallback: parsed.fallback.clone() })
+            }
+            .Ok(parsed.value.clone())
+        },
+    }
+}
+
+priv fn command_line(mut state: Map<str,str>, schema: hemium.schema.Schema, args: Vec<str>,
+                     compatible: bool, mut warnings: Vec<ParseWarning>) -> str needs { ArgumentSource } {
+    let seen = Set.new<str>()
+    let unknown = Vec.new<str>()
     let i: u64 = 0
+    let total: u64 = 0
+    if args.len() > 4096 { return "Too many command-line arguments" }
     while i < args.len() {
         let token = args[i].clone()
         i += 1
@@ -190,8 +287,8 @@ priv fn command_line(mut state: Map<str,str>, schema: hemium.schema.Schema, args
         let flag = token[0..equal].clone()
         let key = schema.resolve(flag)
         let .Some(spec) = schema.args.get_view(key) else {
-            if allow_unknown { continue }
-            return "Unrecognized arguments: $flag"
+            if unknown.len() < 16 { unknown.push(move flag) }
+            continue
         }
         let value = ""
         if equal < token.len() { value = token[equal+1..token.len()].clone() }
@@ -199,21 +296,72 @@ priv fn command_line(mut state: Map<str,str>, schema: hemium.schema.Schema, args
             value = "true"
             if i < args.len() && !boolean(args[i]).is_empty() { value = args[i].clone(); i += 1 }
         } else {
-            if i == args.len() || args[i].starts_with("--") { return "Argument '$flag' requires a value" }
+            if i == args.len() { return "Argument '$flag' requires a value" }
+            let next_end = args[i].find("=") ?? args[i].len()
+            if args[i].starts_with("--") || !schema.resolve(args[i][0..next_end]).is_empty() {
+                return "Argument '$flag' requires a value"
+            }
             value = args[i].clone()
             i += 1
         }
-        if spec.transformer == "csv" || spec.transformer == "json" {
-            match ArgumentSource.resolve(value) {
-                .Ok(resolved) => { value = move resolved },
-                .Err(message) => return "$flag: $message",
-            }
+        let input = match resolve_cli_input(spec, value) {
+            .Ok(resolved) => resolved,
+            .Err(message) => { return "$flag: $message" },
         }
-        let error = apply(mut state, spec, value, true, seen.contains(key))
-        if !error.is_empty() { return error }
-        seen.insert(move key, true)
+        total += input.len()
+        if total > 16777216 { return "Combined command-line values exceed 16 MiB" }
+        let parsed = match cli_value(spec, input, compatible, mut warnings) {
+            .Ok(converted) => converted,
+            .Err(message) => { return "$flag: $message" },
+        }
+        // String transformers validate the original token before converting its type.
+        if spec.field_type == "string" && (spec.transformer == "csv" || spec.transformer == "json") {
+            if parsed.len() > 2097152 { return "$flag: Transformed option exceeds 2 MiB" }
+            put(mut state, spec, parsed)
+        } else {
+            let error = apply(mut state, schema, spec, parsed, seen.contains(key))
+            if !error.is_empty() { return error }
+        }
+        let _ = seen.insert(key.clone())
+    }
+    if !unknown.is_empty() && hemium.read(state, "allowUnknownArgs") != "true" {
+        return "Unrecognized arguments: ${std.text.join(unknown, " ")}"
     }
     ""
+}
+
+/// Parse explicit Appium arguments, with deferred warnings scoped to this invocation.
+/// Unlike the native startup path, this API accepts decimal prefixes just like Appium.
+pub fn parse_server_args(schema: hemium.schema.Schema, args: Vec<str>) -> Result<ParsedArgs,str> {
+    provide { LiteralArguments } { explicit_args(schema, args) }
+}
+
+priv fn explicit_args(schema: hemium.schema.Schema, args: Vec<str>) -> Result<ParsedArgs,str> needs { ArgumentSource } {
+    if !schema.ready { return .Err("Schema not yet finalized") }
+    let state = Map.new<str,str>()
+    let warnings = Vec.new<ParseWarning>()
+    let error = command_line(mut state, schema, args, true, mut warnings)
+    if !error.is_empty() { return .Err(move error) }
+    state.insert("subcommand", "\"server\"")
+    let _ = state.remove("config")
+    .Ok(ParsedArgs { args: normalize_server_args(schema, hemium.pack(state)), warnings: move warnings })
+}
+
+priv fn compatibility_args(args: Vec<str>) -> Result<ParsedArgs,str> needs { ArgumentSource } {
+    if args.len() > 4096 { return .Err("Too many command-line arguments") }
+    if !args.is_empty() {
+        if args[0] == "setup" { return setup_arguments(args) }
+        if args[0] == "driver" || args[0] == "plugin" { return extension_arguments(args) }
+    }
+    explicit_args(registry(true), args)
+}
+
+pub fn parse_with_warnings(args: Vec<str>) -> Result<ParsedArgs,str> {
+    provide { LiteralArguments } { compatibility_args(args) }
+}
+
+pub fn parse_cli_with_warnings(args: Vec<str>) -> Result<ParsedArgs,str> needs { std.sys.Fs } {
+    provide { FileArguments } { compatibility_args(args) }
 }
 
 pub fn parse(args: Vec<str>, config: str) -> hemium.Reply {
@@ -239,7 +387,8 @@ priv fn parse_options(args: Vec<str>, config: str) -> hemium.Reply needs { Argum
     state.insert("address", hemium.quote("127.0.0.1"))
     let error = section(mut state, schema, config, true)
     if !error.is_empty() { return hemium.err("invalid argument", error) }
-    error = command_line(mut state, schema, args)
+    let warnings = Vec.new<ParseWarning>()
+    error = command_line(mut state, schema, args, false, mut warnings)
     if !error.is_empty() { return hemium.err("invalid argument", error) }
     let port = std.num.parse_u64(hemium.read(state, "port")) ?? 4723
     if port == (std.num.parse_u64(hemium.read(state, "driverPort")) ?? 0) {
