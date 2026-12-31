@@ -383,7 +383,7 @@ def check_configuration(binary):
         caps = root / "caps.json"
         caps.write_text(json.dumps({"platformName": "Fake", "appium:options": {"automationName": "Fake"}}))
         features = root / "features.csv"
-        features.write_bytes(b"*:session_discovery\r\n")
+        features.write_bytes(b"*:session_discovery\r\n*:cors\r\n")
         archive = root / "archive.zip"
         with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
             bundle.writestr("__MACOSX/empty.xml", "<skip/>")
@@ -397,10 +397,16 @@ def check_configuration(binary):
         args = ["--log", str(request_log), "-c", str(config), "-dc", str(caps), "--allow-insecure", str(features),
                 "--fixtures", str(catalog), "--log-level", "debug"]
         merged = json.loads(subprocess.check_output([str(binary), *args, "--show-config"], timeout=5))
-        assert merged["allowInsecure"] == ["*:session_discovery"] and merged["basePath"] == "/test"
+        assert merged["allowInsecure"] == ["*:session_discovery", "*:cors"] and merged["basePath"] == "/test"
         assert merged["logFormat"] == "json" and merged["fixtures"]["first"] == str(archive)
         with tempfile.TemporaryFile() as log:
             with running(binary, *args, output=log) as port:
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=4)) as client:
+                    client.request("OPTIONS", "/test/session", headers={"Origin": "https://example.com"})
+                    response = client.getresponse()
+                    assert response.status == 200 and response.getheader("Access-Control-Allow-Origin") == "*"
+                    assert "POST" in response.getheader("Access-Control-Allow-Methods")
+                    response.read()
                 sessions = []
                 for name, element_id in (("first", "from-zip"), ("second", "from-xml")):
                     body = {"capabilities": {"alwaysMatch": {"appium:app": name}}}

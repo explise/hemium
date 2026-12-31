@@ -42,3 +42,17 @@ pub fn app_policy(caps: str, rules: str) -> Reply {
     }
     ok("null")
 }
+
+// AppiumDriver.configureGlobalFeatures and bootstrap/main-helpers.ts.
+// Scope each feature independently. An explicit denial always takes priority.
+pub struct ServerFeatures {
+    pub discovery: bool
+    pub cors: bool
+}
+
+pub fn server_features(allow: Vec<str>, deny: Vec<str>, relaxed: bool, allow_cors: bool) -> ServerFeatures {
+    ServerFeatures {
+        discovery: hemium.policy.permitted("session_discovery", "appium", allow, deny, relaxed),
+        cors: hemium.policy.permitted("cors", "appium", allow, deny, relaxed || allow_cors),
+    }
+}

@@ -47,3 +47,18 @@ test "startup rejects disallowed app URLs before overriding sessions or making a
         assert app_policy("{\"otherApps\":\"['bad']\"}", rules).status == 400
     }
 }
+
+test "startup_features applies scoped CORS and discovery permissions independently" {
+    let defaults = server_features([], [], false, false)
+    assert !defaults.cors && !defaults.discovery
+    let allowed = server_features(["*:cors"], [], false, false)
+    assert allowed.cors && !allowed.discovery
+    let deny = server_features(["*:cors"], ["*:cors"], true, true)
+    assert !deny.cors && deny.discovery
+    let relaxed = server_features([], ["*:session_discovery"], true, false)
+    assert relaxed.cors && !relaxed.discovery
+    let alias = server_features([], [], false, true)
+    assert alias.cors && !alias.discovery
+    let driver_only = server_features(["xcuitest:cors"], [], false, false)
+    assert !driver_only.cors
+}

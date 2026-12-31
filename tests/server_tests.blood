@@ -123,3 +123,21 @@ test "httpboundary malformed compressed requests fail before session creation" {
         assert http.ClientStubCtrl.request_count() == 0
     }
 }
+
+test "startup_features extension, HEAD and preflight responses honor the configured CORS policy" {
+    let opts = Options { plugins: ["fake"], cors: true }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+              std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig {}), WebDriver(move opts) } {
+        for path in ["/fakedriver", "/fake", "/status"] {
+            let res = http.call_exchange(http.TestReq.get(path).header("Origin", "https://example.com"))
+            assert res.status == 200 && (res.header("Access-Control-Allow-Origin") ?? "") == "*"
+        }
+        let preflight = http.call_exchange(http.TestReq.options("/session").header("Origin", "https://example.com"))
+        assert preflight.status == 200 && (preflight.header("Access-Control-Allow-Methods") ?? "").contains("POST")
+        assert (preflight.header("Access-Control-Allow-Origin") ?? "") == "*"
+        let missing = http.call_exchange(http.TestReq.head("/unknown"))
+        assert missing.status == 404 && (missing.header("Access-Control-Allow-Origin") ?? "") == "*"
+        let forbidden = http.call_exchange(http.TestReq.get("/status").host("other.example:4723"))
+        assert forbidden.status == 403 && forbidden.header("Access-Control-Allow-Origin").is_none()
+    }
+}

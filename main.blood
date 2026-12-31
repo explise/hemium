@@ -17,7 +17,7 @@ Hemium • local WebDriver automation
   --driver-port N                Default local WebDriver for non-Fake sessions
   --driver-ports JSON            Map automation names to local WebDriver ports
   --use-plugins LIST             Comma-separated fake, images, storage, relaxed-caps, universal-xml
-  --allow-insecure LIST          Enable *:session_discovery explicitly
+  --allow-insecure LIST          Enable *:session_discovery or *:cors
   --deny-insecure LIST           Deny specific features even if enabled
   --allow-cors                   Allow browser-origin requests
   --use-drivers LIST             Limit sessions to these automation names
@@ -104,8 +104,7 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
     if !hemium.policy.validate_insecure_features(allow) || !hemium.policy.validate_insecure_features(deny) {
         return diagnostic("Feature names must be scoped, e.g. *:session_discovery")
     }
-    let discover = hemium.policy.permitted("session_discovery", "appium", allow, deny,
-        field(raw, "relaxedSecurity") == "true")
+    let permissions = server_features(allow, deny, field(raw, "relaxedSecurity") == "true", field(raw, "allowCors") == "true")
     let drivers = Vec.new<str>()
     for name in string_list(raw, "useDrivers") { drivers.push(lower(name)) }
     let level = text(raw, "logLevel")
@@ -117,8 +116,8 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
         file_level = pair[1].clone()
     }
     let options = Options {
-        port: port.to_u16(), backend: backend.to_u16(), backends: move backends, base: base.clone(), discover: discover,
-        cors: field(raw, "allowCors") == "true", relaxed: plugins.contains("relaxed-caps"),
+        port: port.to_u16(), backend: backend.to_u16(), backends: move backends, base: base.clone(), discover: permissions.discovery,
+        cors: permissions.cors, relaxed: plugins.contains("relaxed-caps"),
         plugins: move plugins, drivers: move drivers, override_sessions: field(raw, "sessionOverride") == "true",
         appium_home: std.sys.Env.var_non_empty("APPIUM_HOME") ?? "",
         fake_driver_args: hemium.objects.get_path(raw, "driver.fake", "{}"),

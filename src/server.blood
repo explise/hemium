@@ -14,6 +14,10 @@ pub fn response(reply: Reply, cors: bool) -> http.Response {
     let res = http.Response.text(reply.status.to_u16(), move raw)
         .with_content_type("application/json; charset=utf-8")
         .with_header("Cache-Control", "no-cache")
+    cors_headers(move res, cors)
+}
+
+priv fn cors_headers(move res: http.Response, cors: bool) -> http.Response {
     if cors {
         return res.with_header("Access-Control-Allow-Origin", "*")
             .with_header("Access-Control-Allow-Methods", "${hemium.middleware.CORS_METHODS}, PATCH")
@@ -41,15 +45,17 @@ pub fn Server.serve_request(mut server: Server, req: http.Request) -> http.Respo
             if !server.options.appium_home.is_empty() { args.insert("appiumHome", quote(server.options.appium_home)) }
             body = pack(args)
         }
-        return http.Response.text(200, move body)
+        let res = http.Response.text(200, move body)
             .with_content_type("application/json; charset=utf-8")
             .with_header("Cache-Control", "no-cache")
+        return cors_headers(move res, cors)
     }
     if server.options.plugins.contains("fake") && (path == "/fake" || path == "/unexpected" || path == "/cliArgs") {
         let static_reply = hemium.plugins.fake_serve_static(mut server.fake_plugin, path)
-        return http.Response.text(static_reply.status.to_u16(), static_reply.body.clone())
+        let res = http.Response.text(static_reply.status.to_u16(), static_reply.body.clone())
             .with_content_type("application/json; charset=utf-8")
             .with_header("Cache-Control", "no-cache")
+        return cors_headers(move res, cors)
     }
     if method == "HEAD" {
         let verbs = server.allowed_methods(path)
@@ -58,7 +64,7 @@ pub fn Server.serve_request(mut server: Server, req: http.Request) -> http.Respo
             .with_content_type("application/json; charset=utf-8")
             .with_header("Cache-Control", "no-cache")
         if !verbs.is_empty() { head = head.with_header("Allow", std.text.join(verbs, ", ")) }
-        return head
+        return cors_headers(move head, cors)
     }
     let parsed = hemium.middleware.parse_request_body(req.body_bytes(), req.header("Content-Encoding") ?? "")
     if !parsed.error_type.is_empty() {
