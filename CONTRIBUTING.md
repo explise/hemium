@@ -23,6 +23,7 @@ Use a trusted, clean Appium checkout at `2d6de5e09b2faf968e8ff7f733388845f205b5c
 
 ```sh
 node tools/routes.mjs /path/to/appium --check
+node tools/options.mjs /path/to/appium --check
 node tools/inventory.mjs /path/to/appium --check
 ```
 

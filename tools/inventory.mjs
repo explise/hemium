@@ -19,7 +19,8 @@ function map(pkg, paths, modules) {
 map('appium', 'appiumdriver', 'engine sessions');
 map('appium', 'bidi/commands', 'bidi plugins');
 map('appium', 'bidi/event-delivery bidi/event-routing bidi/events', 'websocket bidi subscriptions');
-map('appium', 'bidi/flow-control bidi/forwarded-subscriptions', 'subscriptions');
+map('appium', 'bidi/flow-control', 'subscriptions websocket');
+map('appium', 'bidi/forwarded-subscriptions', 'subscriptions');
 map('appium', 'bootstrap/config-file bootstrap/startup-config parser schema/cli-transformers', 'config');
 map('appium', 'cli/cli cli/extension doctor extension/driver-config extension/extension-command extension/extension-config extension/manifest-migrations extension/manifest-validator extension/manifest extension/plugin-config', 'extensions');
 map('appium', 'helpers/capability', 'caps');
@@ -65,6 +66,11 @@ map('base-driver', 'basedriver/helpers', 'helpers');
 map('driver-test-support', 'index', 'network');
 map('http-server', 'network', 'network');
 map('support', 'net', 'network');
+map('appium', 'bootstrap/appium-initializer', 'startup schema config');
+map('appium', 'bootstrap/main-helpers helpers/build', 'startup');
+map('appium', 'bootstrap/config-file-fixtures', 'config');
+map('appium', 'cli/schema-args schema/arg-spec schema/cli-args schema/format-errors schema/schema', 'schema');
+map('http-server', 'express/server', 'server');
 const groups = new Map();
 const keys = new Set();
 for (const file of (await readdir(root, {recursive: true})).sort()) {
