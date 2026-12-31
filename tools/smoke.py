@@ -11,18 +11,21 @@ from pathlib import Path
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import zipfile
 
 ELEMENT = "element-6066-11e4-a52e-4f735466cecf"
 
 
 @contextlib.contextmanager
-def running(binary, *flags):
+def running(binary, *flags, output=None):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    process = subprocess.Popen([str(binary), "--port", str(port), "--log-level", "silent", *flags])
+    process = subprocess.Popen([str(binary), "--port", str(port), "--log-level", "silent", *flags],
+                               stdout=output, stderr=output)
     try:
         for _ in range(100):
             if process.poll() is not None:
@@ -304,9 +307,60 @@ def check_backend(binary):
     print("Downstream WebDriver smoke passed")
 
 
+def check_configuration(binary):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        config = root / "server.yaml"
+        config.write_text("server:\n  base-path: /test\n  log-format: json\n", encoding="utf-8")
+        caps = root / "caps.json"
+        caps.write_text(json.dumps({"platformName": "Fake", "appium:automationName": "Fake"}))
+        features = root / "features.csv"
+        features.write_bytes(b"*:session_discovery\r\n")
+        archive = root / "archive.zip"
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+            bundle.writestr("__MACOSX/empty.xml", "<skip/>")
+            bundle.writestr("folder/app.xml", '<app><MockInputField id="from-zip"/></app>')
+        fixture = root / "second.xml"
+        fixture.write_text('<app><MockButton id="from-xml"/></app>')
+        catalog = root / "fixtures.json"
+        catalog.write_text(json.dumps({"first": str(archive), "second": str(fixture)}))
+        args = ["-c", str(config), "-dc", str(caps), "--allow-insecure", str(features),
+                "--fixtures", str(catalog), "--log-level", "debug"]
+        merged = json.loads(subprocess.check_output([str(binary), *args, "--show-config"], timeout=5))
+        assert merged["allowInsecure"] == ["*:session_discovery"] and merged["basePath"] == "/test"
+        assert merged["logFormat"] == "json" and merged["fixtures"]["first"] == str(archive)
+        with tempfile.TemporaryFile() as log:
+            with running(binary, *args, output=log) as port:
+                sessions = []
+                for name, element_id in (("first", "from-zip"), ("second", "from-xml")):
+                    body = {"capabilities": {"alwaysMatch": {"appium:app": name}}}
+                    created = call(port, "POST", "/test/session", body)
+                    sid = created["sessionId"]
+                    sessions.append(sid)
+                    response = call(port, "POST", f"/test/session/{sid}/element",
+                                    {"using": "id", "value": element_id})
+                    assert response[ELEMENT]
+                unknown = {"capabilities": {"alwaysMatch": {"appium:app": "unknown"}}}
+                call(port, "POST", "/test/session", unknown, status=400)
+                assert {row["id"] for row in call(port, "GET", "/test/appium/sessions")} == set(sessions)
+                for sid in sessions:
+                    call(port, "DELETE", f"/test/session/{sid}")
+            log.seek(0)
+            records = [json.loads(line) for line in log if line.strip()]
+            assert records[0]["level"] == "info" and "Hemium" in records[0]["message"]
+            assert any("createSession" in row["message"] for row in records)
+            assert all("from-zip" not in row["message"] for row in records)
+        broken = root / "invalid.zip"
+        broken.write_bytes(b"invalid")
+        result = subprocess.run([str(binary), "--fixture", str(broken)], capture_output=True, timeout=5)
+        assert result.returncode != 0 and b"Cannot load XML fixture" in result.stderr
+    print("Configuration, logging and fixtures smoke passed")
+
+
 def smoke(binary):
     info = json.loads(subprocess.check_output([str(binary), "--show-build-info"], timeout=5))
     assert info["appium"]["version"] == "4.2.0"
+    check_configuration(binary)
     with running(binary, "--base-path", "/wd/hub", "--use-plugins", "fake,storage,images",
                  "--bidi-heartbeat-interval", "1", "--driver-fake-silly-web-server-port=1234",
                  "--plugin-fake-host", "example") as port:
