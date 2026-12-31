@@ -1,0 +1,125 @@
+// Adapted from base-driver/basedriver/download-auth and support/internal/http-upload.
+// All requests use the in-memory Blood HTTP client.
+namespace hemium.transfer
+
+priv const TARGET: str = "http://127.0.0.1:4724/file"
+
+priv fn content(req: http.ClientRequest) -> str {
+    match req.body {
+        .Bytes { data } => std.text.from_utf8_slice(data) ?? "",
+        _ => "",
+    }
+}
+
+test "transfer download decodes userinfo once, including UTF-8 and escaped delimiters" {
+    let cases: Vec<str> = ["user:pass", "user%40example.com:p%40ss%3A%2F%20word",
+        "user%2540name:pass%252Fword", "%E3%83%A6%E3%83%BC%E3%82%B6%E3%83%BC:%E3%83%91%E3%82%B9%E3%83%AF%E3%83%BC%E3%83%89"]
+    let expected: Vec<str> = ["dXNlcjpwYXNz", "dXNlckBleGFtcGxlLmNvbTpwQHNzOi8gd29yZA==",
+        "dXNlciU0MG5hbWU6cGFzcyUyRndvcmQ=", "44Om44O844K244O8OuODkeOCueODr+ODvOODiQ=="]
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        http.ClientStubCtrl.on_get("/auth.apk", 200, "synthetic apk payload")
+        for item in cases {
+            let .Ok(bytes) = download("http://$item@127.0.0.1:4724/auth.apk") else { assert false; return }
+            assert std.text.from_utf8_slice(bytes)? == "synthetic apk payload"
+        }
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 4 && http.ClientStubCtrl.open_body_count() == 0
+        for i in 0..requests.len() {
+            assert requests[i].url == "http://127.0.0.1:4724/auth.apk"
+            assert (requests[i].headers.get("Authorization") ?? "") == "Basic ${expected[i]}"
+        }
+    }
+}
+
+test "transfer download stops on a blocked URL or a redirect and never reuses headers" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        http.ClientStubCtrl.on_get("/file", 302, "moved")
+        assert download("http://user:pass@127.0.0.1:4724/file", "{\"allowCredentials\":false}").is_err()
+        assert download(TARGET, "{\"httpsOnly\":true}").is_err()
+        assert download("http://outside.example/file").is_err()
+        assert http.ClientStubCtrl.request_count() == 0
+        assert download(TARGET).is_err()
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1 && !requests[0].headers.contains("authorization")
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "transfer upload accepts complete auth pairs and ignores incomplete values" {
+    for raw in [r#"{"user":"user","pass":"pass"}"#, r#"{"username":"user","password":"pass"}"#,
+                r#"{"user":"user","password":"pass"}"#] {
+        assert authorization(raw) == "Basic dXNlcjpwYXNz"
+    }
+    for raw in ["[]", "{}", "null", r#"{"user":"user"}"#, r#"{"user":"","pass":"pass"}"#,
+                r#"{"user":"user","password":false,"pass":"pass"}"#] {
+        assert authorization(raw).is_empty()
+    }
+}
+
+test "transfer default multipart uses the file basename, MIME type and final boundary" {
+    let .Ok(req) = prepare(TARGET, "/tmp/demo.txt", b"hello", Upload {}, "unit") else { assert false; return }
+    assert req.method is .Post
+    assert req.timeout.total_ms == 240000
+    assert (req.headers.get("Content-Type") ?? "") == "multipart/form-data; boundary=unit"
+    assert content(req) == "--unit\r\nContent-Disposition: form-data; name=\"file\"; filename=\"demo.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--unit--\r\n"
+}
+
+test "transfer form pairs preserve repeats and drop fields shadowing the file" {
+    let options = Upload {
+        method: "PUT", field: "archive", timeout_ms: 123,
+        form_fields: r#"[["tag","red"],["tag","blue"],["n",123],["ARCHIVE","drop"]]"#,
+        headers: r#"{"X-Test":"yes","Content-Type":"text/ignored"}"#,
+    }
+    let .Ok(req) = prepare(TARGET, "C:\\files\\demo.unknown", b"data", options, "test") else { assert false; return }
+    assert req.method is .Put
+    assert req.timeout.total_ms == 123
+    assert (req.headers.get("X-Test") ?? "") == "yes"
+    assert (req.headers.get("Content-Type") ?? "") == "multipart/form-data; boundary=test"
+    let body = content(req)
+    let parts = body.split("--test")
+    assert parts.len() == 6 && !body.contains("drop") && !body.contains("Content-Type:")
+    assert parts[1].ends_with("\r\n\r\nred\r\n") && parts[2].ends_with("\r\n\r\nblue\r\n")
+    assert parts[3].ends_with("\r\n\r\n123\r\n")
+    assert parts[4].contains("name=\"archive\"; filename=\"demo.unknown\"")
+}
+
+test "transfer object fields and attachments come before the final file" {
+    let options = Upload { form_fields: r#"{"tag":true,"File":"drop"}"#,
+        blobs: [Attachment { field: "extra", data: std.bytes.of_str("abc") }] }
+    let .Ok(req) = prepare(TARGET, "file.json", b"{}", options, "abc123") else { assert false; return }
+    let parts = content(req).split("--abc123")
+    assert parts.len() == 5 && parts[1].ends_with("\r\n\r\ntrue\r\n")
+    assert parts[2].contains("filename=\"blob\"") && parts[2].ends_with("\r\n\r\nabc\r\n")
+    assert parts[3].contains("Content-Type: application/json")
+}
+
+test "transfer raw body ignores form fields and preserves explicit type and authorization" {
+    let options = Upload { field: "", method: "PATCH", form_fields: "{\"a\":1}",
+        auth: r#"{"user":"user","pass":"pass"}"#, headers: r#"{"Content-Type":"image/jpeg"}"# }
+    let .Ok(req) = prepare(TARGET, "test.jpg", b"data", options, "") else { assert false; return }
+    assert req.method is .Patch
+    assert content(req) == "data"
+    assert (req.headers.get("Content-Type") ?? "") == "image/jpeg"
+    assert (req.headers.get("Authorization") ?? "") == "Basic dXNlcjpwYXNz"
+    let .Ok(bin) = prepare(TARGET, "foo.png", [0u8,255u8,12u8], Upload { field: "", headers: "[[\"a\",\"b\"]]" }, "") else { assert false; return }
+    assert bin.body.len() == 3 && bin.headers.is_empty()
+}
+
+test "transfer malformed fields and boundaries cannot alter request headers" {
+    for boundary in ["", "a\n", "a b", "a;"] { assert prepare(TARGET, "file", b"x", Upload {}, boundary).is_err() }
+    let opts = Upload { headers: r#"{"X-Foo":"ok\r\nOther: 1"}"# }
+    assert prepare(TARGET, "file", b"x", opts, "unit").is_err()
+    let .Ok(req) = prepare(TARGET, "a\"\nb.txt", b"", Upload { form_fields: "\"ignored\"" }, "unit") else { assert false; return }
+    assert content(req).contains("a%22%0Ab.txt") && !content(req).contains("ignored")
+}
+
+test "transfer upload closes both accepted and rejected HTTP responses" {
+    provide { std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        http.ClientStubCtrl.on_post("/file", 201, "ok")
+        http.ClientStubCtrl.on_post("/other", 400, "no")
+        let .Ok(code) = upload(TARGET, "demo.zip", b"content", Upload {}) else { assert false; return }
+        assert code == 201
+        assert upload("http://127.0.0.1:4724/other", "demo.txt", b"value", Upload { field: "" }).is_err()
+        assert http.ClientStubCtrl.request_count() == 2 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}

@@ -1,0 +1,189 @@
+// Adapted from support/lib/internal/http-upload.ts and base-driver's
+// configureApp download helper. Only an operator supplies a target and a
+// transport. No WebDriver method accepts a local path for this API.
+namespace hemium.transfer
+
+pub const LIMIT: u64 = 16777216
+pub const DEFAULT_TIMEOUT_MS: u64 = 240000
+
+pub struct Upload {
+    pub method: str = "POST"
+    pub timeout_ms: u64 = DEFAULT_TIMEOUT_MS
+    pub headers: str = "{}"
+    pub auth: str = ""
+    pub field: str = "file"
+    pub form_fields: str = ""
+    pub blobs: Vec<Attachment> = Vec.new<Attachment>()
+}
+
+pub struct Attachment {
+    pub field: str
+    pub mime: str = "application/octet-stream"
+    pub data: Vec<u8>
+}
+
+priv fn basic(user: str, password: str) -> str {
+    if user.is_empty() || password.is_empty() || user.contains(":") { return "" }
+    let bytes = std.bytes.of_str("$user:$password")
+    "Basic ${std.enc.base64_str(bytes, .Standard)}"
+}
+
+pub fn authorization(raw: str) -> str {
+    let values = hemium.obj(raw)
+    let first = if values.contains("username") { "username" } else { "user" }
+    let second = if values.contains("password") { "password" } else { "pass" }
+    basic(hemium.string(hemium.read(values, first)), hemium.string(hemium.read(values, second)))
+}
+
+priv fn endpoint(parts: Map<str,str>) -> bool {
+    if hemium.read(parts, "ok") != "1" { return false }
+    let scheme = hemium.read(parts, "scheme")
+    let host = hemium.read(parts, "host")
+    scheme == "https" || (scheme == "http" && (host == "127.0.0.1" || host == "::1"))
+}
+
+// Resolve URL-escaped components once. Each request has its own headers.
+// An HTTP redirect is a response, never a second authenticated request.
+pub fn download(url: str, rules: str = "{}") -> Result<Vec<u8>,str> needs { http.Client } {
+    let parts = hemium.policy.parse_url(url)
+    if !endpoint(parts) || !hemium.policy.validate_app_url_rules(rules) || !hemium.policy.app_url_allowed(rules, url) {
+        return .Err("Download URL is not allowed")
+    }
+    let user = hemium.policy.percent_decode(hemium.read(parts, "username"))
+    let password = hemium.policy.percent_decode(hemium.read(parts, "password"))
+    let auth = basic(user, password)
+    let req = http.ClientRequest.new(.Get, hemium.read(parts, "safe")).with_max_response_bytes(LIMIT)
+    if !auth.is_empty() {
+        if (try req.headers.set("Authorization", auth)).is_err() { return .Err("Invalid authorization header") }
+    }
+    let .Ok(res) = try http.Client.execute(req) else { return .Err("Download failed") }
+    if !res.is_ok() { return .Err("Download returned HTTP ${res.status}") }
+    .Ok(move res.body)
+}
+
+priv fn mime_type(filename: str) -> str {
+    let pieces = hemium.lower(filename).split(".")
+    if pieces.len() < 2 { return "" }
+    match pieces[pieces.len()-1] {
+        "txt" | "log" => "text/plain",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "zip" => "application/zip",
+        "apk" => "application/vnd.android.package-archive",
+        "xml" => "application/xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "mp4" => "video/mp4",
+        "pdf" => "application/pdf",
+        "bin" => "application/octet-stream",
+        _ => "",
+    }
+}
+
+priv fn disposition(name: str) -> str {
+    name.replace("\r", "%0D").replace("\n", "%0A").replace("\"", "%22")
+}
+
+priv fn add_part(mut buf: std.bytes.Bytes, boundary: str, name: str, data: [u8], filename: str, mime: str) -> bool {
+    if name.len() > 4096 || filename.len() > 4096 || mime.len() > 256 || mime.contains("\n") || mime.contains("\r") {
+        return false
+    }
+    let head = "--$boundary\r\nContent-Disposition: form-data; name=\"${disposition(name)}\""
+    if !filename.is_empty() { head.push("; filename=\"${disposition(filename)}\"") }
+    if !mime.is_empty() { head.push("\r\nContent-Type: $mime") }
+    if buf.len() + head.len() + data.len() + 6 > LIMIT { return false }
+    buf.push_str(head)
+    buf.push_str("\r\n\r\n")
+    buf.push_bytes(data)
+    buf.push_str("\r\n")
+    true
+}
+
+priv fn add_field(mut buf: std.bytes.Bytes, boundary: str, field: str, name: str, value: str) -> bool {
+    if hemium.lower(field) == hemium.lower(name) { return true }
+    let raw = if hemium.kind(value) == "string" { hemium.string(value) } else { value.clone() }
+    add_part(mut buf, boundary, name, std.bytes.of_str(raw), "", "")
+}
+
+priv fn multipart(boundary: str, path: str, data: [u8], opts: Upload) -> Result<Vec<u8>,str> {
+    if boundary.is_empty() || boundary.len() > 70 { return .Err("Invalid multipart boundary") }
+    for i in 0..boundary.len() {
+        let b = boundary.byte(i)
+        if b != 45 && b != 95 && !std.text.is_ascii_alnum(b) { return .Err("Invalid multipart boundary") }
+    }
+    let segments = path.replace("\\", "/").split("/")
+    let filename = segments[segments.len()-1].clone()
+    if filename.is_empty() { return .Err("Expected a file name") }
+    let buf = std.bytes.Bytes.new()
+    let fields = opts.form_fields.clone()
+    if fields.len() > LIMIT { return .Err("Form data too large") }
+    if hemium.kind(fields) == "array" {
+        for pair in hemium.array(fields) {
+            let items = hemium.array(pair)
+            if items.len() != 2 || hemium.kind(items[0]) != "string" { return .Err("Expected name/value pairs") }
+            if !add_field(mut buf, boundary, opts.field, hemium.string(items[0]), items[1]) { return .Err("Invalid form field") }
+        }
+    } else if hemium.kind(fields) == "object" {
+        let obj = hemium.obj(fields)
+        for key in obj.keys_view() {
+            if !add_field(mut buf, boundary, opts.field, key, hemium.read(obj, key)) { return .Err("Invalid form field") }
+        }
+    }
+    for blob in opts.blobs {
+        if hemium.lower(blob.field) == hemium.lower(opts.field) { continue }
+        if !add_part(mut buf, boundary, blob.field, blob.data, "blob", blob.mime) { return .Err("Invalid attachment") }
+    }
+    // Some upload destinations require the file to be the last part.
+    if !add_part(mut buf, boundary, opts.field, data, filename, mime_type(filename)) { return .Err("Invalid file part") }
+    buf.push_str("--$boundary--\r\n")
+    if buf.len() > LIMIT { return .Err("Upload exceeds the body limit") }
+    .Ok(std.bytes.Bytes.into_vec(move buf))
+}
+
+pub fn prepare(url: str, filename: str, data: [u8], opts: Upload, boundary: str) -> Result<http.ClientRequest,str> {
+    let parts = hemium.policy.parse_url(url)
+    if !endpoint(parts) || !hemium.read(parts, "username").is_empty() || !hemium.read(parts, "password").is_empty() {
+        return .Err("Expected an HTTPS or loopback upload URL without user information")
+    }
+    if data.len() > LIMIT { return .Err("Upload exceeds the body limit") }
+    let verb: http.Method = match hemium.lower(opts.method) {
+        "post" => .Post, "put" => .Put, "patch" => .Patch, _ => return .Err("Unsupported upload method"),
+    }
+    let ms = opts.timeout_ms
+    let limits = http.ClientTimeout { connect_ms: ms, headers_ms: ms, idle_ms: ms, total_ms: ms }
+    let req = http.ClientRequest.new(verb, url).with_timeout(limits).with_max_response_bytes(1048576)
+    if hemium.kind(opts.headers) == "object" {
+        let headers = hemium.obj(opts.headers)
+        for key in headers.keys_view() {
+            let name = hemium.lower(key)
+            if name == "content-length" || name == "transfer-encoding" || name == "host" { continue }
+            let value = hemium.read(headers, key)
+            if hemium.kind(value) != "string" { return .Err("Header values must be strings") }
+            if (try req.headers.set(key, hemium.string(value))).is_err() { return .Err("Invalid request header") }
+        }
+    }
+    let auth = authorization(opts.auth)
+    if !auth.is_empty() && (try req.headers.set("Authorization", auth)).is_err() { return .Err("Invalid authorization header") }
+    if opts.field.is_empty() {
+        let buf = std.bytes.Bytes.new()
+        buf.push_bytes(data)
+        return .Ok(req.with_bytes_body(std.bytes.Bytes.into_vec(move buf)))
+    }
+    let body = multipart(boundary, filename, data, opts)
+    let .Ok(bytes) = body else { return .Err("Invalid multipart data or body exceeds the limit") }
+    let content_type = "multipart/form-data; boundary=$boundary"
+    if (try req.headers.set("Content-Type", content_type)).is_err() { return .Err("Invalid boundary") }
+    .Ok(req.with_bytes_body(move bytes))
+}
+
+pub fn upload(url: str, filename: str, data: [u8], opts: Upload) -> Result<u16,str>
+    needs { http.Client, std.sys.Random } {
+    let .Ok(bytes) = try std.sys.Random.bytes(16) else { return .Err("Failed to generate multipart boundary") }
+    let boundary = "hemium-${hemium.support.hex_encode(bytes)}"
+    let result = prepare(url, filename, data, opts, boundary)
+    let .Ok(req) = result else { return .Err("Could not prepare upload") }
+    let .Ok(res) = try http.Client.execute(req) else { return .Err("Upload failed") }
+    if !res.is_ok() { return .Err("Upload returned HTTP ${res.status}") }
+    .Ok(res.status)
+}

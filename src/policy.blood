@@ -624,7 +624,7 @@ fn invalid_url_map() -> Map<str,str> {
   return out
 }
 
-fn parse_url(raw: str) -> Map<str,str> {
+pub fn parse_url(raw: str) -> Map<str,str> {
   let out = invalid_url_map()
   let n = raw.len()
   let ci = colon_index(raw)
@@ -1266,7 +1266,7 @@ fn hex_value(b: u8) -> Option<u64> {
   return .None
 }
 
-fn percent_decode(text: str) -> str {
+pub fn percent_decode(text: str) -> str {
   let buf = std.bytes.Bytes.new()
   let n = text.len()
   let i: u64 = 0
