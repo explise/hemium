@@ -1,0 +1,705 @@
+// Appium packages/support/lib/{plist,internal/plist-values}.ts
+// A property list is an indexed graph. Object references in binary archives
+// and shared branches in application values keep the same node index.
+namespace hemium.plist
+
+priv const MAX_BYTES: u64 = 16777216
+priv const MAX_NODES: u64 = 65536
+priv const MAX_EDGES: u64 = 262144
+priv const MAX_DEPTH: u64 = 96
+
+pub struct Error { pub message: str }
+
+@derive(Copy, Eq)
+pub enum Kind { Null, True, False, Integer, Real, Date, Text, Data, Array, Dictionary }
+
+/// Dictionaries use parallel keys and child indices. Dates are Unix milliseconds.
+pub struct Node {
+    pub kind: Kind
+    pub text: str = ""
+    pub integer: i64 = 0
+    pub real: f64 = 0.0
+    pub bytes: Vec<u8> = []
+    pub children: Vec<u64> = []
+    pub keys: Vec<str> = []
+}
+
+pub struct Document {
+    pub nodes: Vec<Node> = []
+    pub root: u64 = 0
+}
+
+pub fn Document.add(mut doc: Document, move node: Node) -> u64 fails { Error } {
+    let id = doc.nodes.len()
+    if id >= MAX_NODES { fail Error { message: "Too many property list objects" } }
+    doc.nodes.push(move node)
+    id
+}
+
+priv fn check_size(amount: u64, mut remaining: u64) fails { Error } {
+    if amount > remaining { fail Error { message: "Property list exceeds its size limit" } }
+    remaining -= amount
+}
+
+priv fn invalid() -> Error { Error { message: "Malformed property list" } }
+
+priv fn valid_uid(node: Node) -> bool {
+    if node.kind == .Integer { return node.integer >= 0 && node.integer <= 4294967295 }
+    node.kind == .Real && node.real >= 0.0 && node.real <= 4294967295.0 && node.real == std.f64.trunc(node.real)
+}
+
+@derive(Copy, Eq)
+priv enum Conversion { Check, ToCf, FromCf }
+
+// Traverse each node once. Mark all ancestors of a renamed dictionary as
+// changed so callers can reuse untouched objects when crossing a language API.
+priv fn visit(doc: Document, id: u64, depth: u64, mode: Conversion, mut marks: Vec<u8>,
+    mut replace: Vec<bool>) -> bool fails { Error } {
+    if id >= doc.nodes.len() || depth > MAX_DEPTH || marks[id] == 1 { fail invalid() }
+    if marks[id] != 0 { return marks[id] == 3 }
+    marks[id] = 1
+    let changed = false
+    for child in doc.nodes[id].children {
+        if visit(doc, child, depth + 1, mode, mut marks, mut replace)? { changed = true }
+    }
+    if doc.nodes[id].kind == .Dictionary && doc.nodes[id].keys.len() == 1 {
+        let child = doc.nodes[id].children[0]
+        let key = doc.nodes[id].keys[0]
+        let number = doc.nodes[child].kind == .Integer || doc.nodes[child].kind == .Real
+        if (mode == .ToCf && key == "UID" && valid_uid(doc.nodes[child])) ||
+           (mode == .FromCf && key == r"CF$UID" && number) {
+            replace[id] = true
+            changed = true
+        }
+    }
+    marks[id] = if changed { 3 } else { 2 }
+    changed
+}
+
+priv fn check(doc: Document, mode: Conversion, mut replace: Vec<bool>) -> Vec<u8> fails { Error } {
+    if doc.nodes.len() > MAX_NODES { fail invalid() }
+    let available = MAX_BYTES
+    let edges = MAX_EDGES
+    for node in doc.nodes {
+        if node.kind == .Dictionary {
+            if node.children.len() != node.keys.len() { fail invalid() }
+        } else if !node.keys.is_empty() || (node.kind != .Array && !node.children.is_empty()) {
+            fail invalid()
+        }
+        if node.kind == .Real && !std.f64.is_finite(node.real) { fail invalid() }
+        if node.kind == .Date && (node.integer < -9223372036854 || node.integer > 9223372036854) { fail invalid() }
+        check_size(node.text.len(), mut available)?
+        check_size(node.bytes.len(), mut available)?
+        check_size(node.children.len(), mut edges)?
+        for child in node.children { if child >= doc.nodes.len() { fail invalid() } }
+        for key in node.keys { check_size(key.len(), mut available)? }
+    }
+    let marks = Vec.filled<u8>(doc.nodes.len(), 0)
+    let _ = visit(doc, doc.root, 0, mode, mut marks, mut replace)?
+    marks
+}
+
+pub fn Document.validate(doc: Document) fails { Error } {
+    let replace = Vec.new<bool>()
+    let _ = check(doc, .Check, mut replace)?
+}
+
+pub fn Document.convert_uids(mut doc: Document, to_cf: bool) -> Vec<bool> fails { Error } {
+    if doc.nodes.len() > MAX_NODES { fail invalid() }
+    let replace = Vec.filled<bool>(doc.nodes.len(), false)
+    let mode: Conversion = if to_cf { .ToCf } else { .FromCf }
+    let marks = check(doc, mode, mut replace)?
+    for i in 0..doc.nodes.len() {
+        if replace[i] { doc.nodes[i].keys[0] = if to_cf { r"CF$UID" } else { "UID" } }
+        replace[i] = marks[i] == 3
+    }
+    replace
+}
+
+priv fn load_unsigned(input: [u8], at: u64, width: u64) -> u64 fails { Error } {
+    if width == 0 || width > 8 || at > input.len() || width > input.len() - at { fail invalid() }
+    let n: u64 = 0
+    for i in 0..width { n = (n << 8) | input[at + i].to_u64() }
+    n
+}
+
+priv fn length(input: [u8], mut pos: u64, info: u8) -> u64 fails { Error } {
+    if info < 15 { return info.to_u64() }
+    if pos >= input.len() || input[pos] < 16 || input[pos] > 19 { fail invalid() }
+    let width: u64 = 1u64 << (input[pos] - 16).to_u64()
+    pos += 1
+    let count = load_unsigned(input, pos, width)?
+    pos += width
+    count
+}
+
+priv struct Limits {
+    priv bytes: u64 = MAX_BYTES
+    priv edges: u64 = MAX_EDGES
+}
+
+priv fn binary_node(input: [u8], offset: u64, ref_size: u64, count: u64, mut doc: Document,
+    mut keys: Vec<u64>, mut limits: Limits) -> Node fails { Error } {
+    if offset < 8 || offset >= input.len() { fail invalid() }
+    let tag = input[offset]
+    let info = tag & 15
+    let pos = offset + 1
+    if tag == 0 { return Node { kind: .Null } }
+    if tag == 8 || tag == 9 { return Node { kind: if tag == 9 { .True } else { .False } } }
+    if tag >= 16 && tag <= 19 {
+        let width: u64 = 1u64 << info.to_u64()
+        let number = load_unsigned(input, pos, width)?
+        let value = if width == 8 { std.bytes.load_i64_be(input, pos) } else { number.to_i64() }
+        return Node { kind: .Integer, integer: value }
+    }
+    if tag == 34 || tag == 35 || tag == 51 {
+        let value = if tag == 34 {
+            std.f32.from_bits(load_unsigned(input, pos, 4)?.to_u32()).to_f64()
+        } else {
+            std.f64.from_bits(load_unsigned(input, pos, 8)?)
+        }
+        if !std.f64.is_finite(value) { fail invalid() }
+        if tag == 51 {
+            let ms = (value + 978307200.0) * 1000.0
+            if ms < -9223372036854.0 || ms > 9223372036854.0 { fail invalid() }
+            return Node { kind: .Date, integer: ms.round().to_i64() }
+        }
+        return Node { kind: .Real, real: value }
+    }
+    if tag >= 128 && tag <= 135 {
+        let value = load_unsigned(input, pos, info.to_u64() + 1)?
+        if value > 0x7fff_ffff_ffff_ffff { fail invalid() }
+        let child = doc.add(Node { kind: .Integer, integer: value.to_i64() })?
+        return Node { kind: .Dictionary, keys: [r"CF$UID"], children: [child] }
+    }
+    let family = tag >> 4
+    let n = length(input, mut pos, info)?
+    if family == 4 || family == 5 || family == 6 || family == 7 {
+        let stride: u64 = if family == 6 { 2 } else { 1 }
+        if n > (input.len() - pos) / stride { fail invalid() }
+        check_size(n * stride, mut limits.bytes)?
+        if family == 4 { return Node { kind: .Data, bytes: input[pos..pos+n].to_vec() } }
+        if family == 6 {
+            let units = Vec.new<u16>()
+            for i in 0..n { units.push(std.bytes.load_u16_be(input, pos + i * 2)) }
+            return Node { kind: .Text, text: std.utf16.utf16_to_utf8_lossy(units) }
+        }
+        let .Ok(text) = try std.text.from_utf8_slice(input[pos..pos+n]) else { fail invalid() }
+        return Node { kind: .Text, text }
+    }
+    if family != 10 && family != 12 && family != 13 { fail invalid() }
+    let dict = family == 13
+    let stride = if dict { ref_size * 2 } else { ref_size }
+    if n > (input.len() - pos) / stride { fail invalid() }
+    check_size(n, mut limits.edges)?
+    let children = Vec.new<u64>()
+    if dict {
+        for i in 0..n {
+            let index = load_unsigned(input, pos + i * ref_size, ref_size)?
+            if index >= count { fail invalid() }
+            keys.push(index)
+        }
+        pos += n * ref_size
+    }
+    for i in 0..n {
+        let index = load_unsigned(input, pos + i * ref_size, ref_size)?
+        if index >= count { fail invalid() }
+        children.push(index)
+    }
+    Node { kind: if dict { .Dictionary } else { .Array }, children }
+}
+
+/// Read the native bplist00 object table before Appium's UID conversion.
+pub fn parse_binary(input: [u8]) -> Document fails { Error } {
+    if input.len() < 40 || input.len() > MAX_BYTES || !std.bytes.starts_with(input, "bplist00") { fail invalid() }
+    let end = input.len() - 32
+    let width = input[end + 6].to_u64()
+    let ref_size = input[end + 7].to_u64()
+    let count = std.bytes.load_u64_be(input, end + 8)
+    let root = std.bytes.load_u64_be(input, end + 16)
+    let table = std.bytes.load_u64_be(input, end + 24)
+    if width == 0 || width > 8 || ref_size == 0 || ref_size > 8 || count > MAX_NODES ||
+       root >= count || table < 8 || table > end || count > (end - table) / width { fail invalid() }
+    let limits = Limits {}
+    let doc = Document { root, nodes: Vec.filled<Node>(count, Node { kind: .Null }) }
+    let all_keys = Vec.new<Vec<u64>>()
+    for i in 0..count {
+        let keys = Vec.new<u64>()
+        let offset = load_unsigned(input, table + i * width, width)?
+        let node = binary_node(input[0..table], offset, ref_size, count, mut doc, mut keys, mut limits)?
+        doc.nodes[i] = move node
+        all_keys.push(move keys)
+    }
+    for i in 0..count {
+        for index in all_keys[i] {
+            if doc.nodes[index].kind != .Text { fail invalid() }
+            check_size(doc.nodes[index].text.len(), mut limits.bytes)?
+            let key = doc.nodes[index].text.clone()
+            doc.nodes[i].keys.push(move key)
+        }
+    }
+    doc.validate()?
+    doc
+}
+
+pub fn parse_binary_plist(input: [u8]) -> Vec<Document> fails { Error } {
+    let doc = parse_binary(input)?
+    let _ = doc.convert_uids(false)?
+    [move doc]
+}
+
+priv fn reachable(doc: Document) -> Document fails { Error } {
+    let unused = Vec.new<bool>()
+    let marks = check(doc, .Check, mut unused)?
+    let renumber = Vec.filled<u64>(marks.len(), 0)
+    let copy = Document {}
+    for i in 0..marks.len() {
+        if marks[i] == 0 { continue }
+        renumber[i] = copy.nodes.len()
+        copy.nodes.push(doc.nodes[i].clone())
+    }
+    for i in 0..copy.nodes.len() {
+        for k in 0..copy.nodes[i].children.len() {
+            let child = copy.nodes[i].children[k]
+            copy.nodes[i].children[k] = renumber[child]
+        }
+    }
+    copy.root = renumber[doc.root]
+    copy
+}
+
+priv fn count_tag(mut out: std.bytes.Bytes, prefix: u8, count: u64) {
+    if count < 15 { out.push_byte(prefix | count.to_u8()) }
+    else {
+        out.push_byte(prefix | 15)
+        out.push_byte(18)
+        out.push_u32_be(count.to_u32())
+    }
+}
+
+priv fn write_text(mut out: std.bytes.Bytes, text: str) {
+    if std.text.is_ascii(text) {
+        count_tag(mut out, 80, text.len())
+        out.push_str(text)
+    } else {
+        let units = std.utf16.utf8_to_utf16(text)
+        count_tag(mut out, 96, units.len())
+        for unit in units { out.push_u16_be(unit) }
+    }
+}
+
+priv fn write_node(mut out: std.bytes.Bytes, doc: Document, node: Node, index: Map<str,u64>) {
+    match node.kind {
+        .Null => out.push_byte(0),
+        .True => out.push_byte(9),
+        .False => out.push_byte(8),
+        .Integer => {
+            out.push_byte(19)
+            let signed = node.integer
+            let bits = if signed < 0 { std.u64.MAX - (-(signed + 1)).to_u64() } else { signed.to_u64() }
+            out.push_u64_be(bits)
+        },
+        .Real => {
+            out.push_byte(35)
+            out.push_u64_be(node.real.to_bits())
+        },
+        .Date => {
+            out.push_byte(51)
+            let absolute = node.integer.to_f64() / 1000.0 - 978307200.0
+            out.push_u64_be(absolute.to_bits())
+        },
+        .Data => {
+            count_tag(mut out, 64, node.bytes.len())
+            out.push_bytes(node.bytes)
+        },
+        .Text => write_text(mut out, node.text),
+        .Array => {
+            count_tag(mut out, 160, node.children.len())
+            for child in node.children { out.push_u32_be(child.to_u32()) }
+        },
+        .Dictionary => {
+            if node.keys.len() == 1 && node.keys[0] == r"CF$UID" && valid_uid(doc.nodes[node.children[0]]) {
+                let uid = doc.nodes[node.children[0]]
+                out.push_byte(131)
+                out.push_u32_be(if uid.kind == .Real { uid.real.to_u32() } else { uid.integer.to_u32() })
+            } else {
+                count_tag(mut out, 208, node.children.len())
+                for key in node.keys { out.push_u32_be((index.lookup(key) ?? 0).to_u32()) }
+                for child in node.children { out.push_u32_be(child.to_u32()) }
+            }
+        },
+    }
+}
+
+/// Four-byte references and offsets cover the bounded archive. Reuse strings
+/// already in the object table for dictionary keys, including when rewriting.
+pub fn create_binary_plist(doc: Document) -> Vec<u8> fails { Error } {
+    let copy = reachable(doc)?
+    let _ = copy.convert_uids(true)?
+    let index = Map.new<str,u64>()
+    let extra = Vec.new<str>()
+    for i in 0..copy.nodes.len() {
+        if copy.nodes[i].kind == .Text { index.insert(copy.nodes[i].text.clone(), i) }
+    }
+    for node in copy.nodes {
+        for key in node.keys {
+            if !index.contains(key) {
+                index.insert(key.clone(), copy.nodes.len() + extra.len())
+                extra.push(key.clone())
+            }
+        }
+    }
+    let total = copy.nodes.len() + extra.len()
+    if total > MAX_NODES { fail invalid() }
+    let out = std.bytes.Bytes.new()
+    let offsets = Vec.new<u64>()
+    out.push_str("bplist00")
+    for node in copy.nodes {
+        offsets.push(out.len())
+        write_node(mut out, copy, node, index)
+    }
+    for key in extra {
+        offsets.push(out.len())
+        write_text(mut out, key)
+    }
+    let table = out.len()
+    if table + total * 4 + 32 > MAX_BYTES { fail invalid() }
+    for offset in offsets { out.push_u32_be(offset.to_u32()) }
+    out.push_u64_be(0x0404)
+    out.push_u64_be(total)
+    out.push_u64_be(copy.root)
+    out.push_u64_be(table)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn xml_text(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+priv fn write_xml(mut out: str, doc: Document, id: u64, depth: u64) fails { Error } {
+    if depth > MAX_DEPTH || out.len() > MAX_BYTES { fail invalid() }
+    let node = doc.nodes[id]
+    match node.kind {
+        .Null => {},
+        .True => out.push("<true/>"),
+        .False => out.push("<false/>"),
+        .Integer => out.push("<integer>${node.integer}</integer>"),
+        .Real => out.push("<real>${node.real}</real>"),
+        .Date => {
+            let timestamp = std.time.Timestamp { ns: node.integer * 1000000 }
+            out.push("<date>${std.time.format_rfc3339(timestamp)}</date>")
+        },
+        .Text => out.push("<string>${xml_text(node.text)}</string>"),
+        .Data => out.push("<data>${std.enc.base64_str(node.bytes, .Standard)}</data>"),
+        .Array | .Dictionary => {
+            let dict = node.kind == .Dictionary
+            out.push(if dict { "<dict>" } else { "<array>" })
+            for i in 0..node.children.len() {
+                let child = node.children[i]
+                if doc.nodes[child].kind == .Null { continue }
+                if dict { out.push("<key>${xml_text(node.keys[i])}</key>") }
+                write_xml(mut out, doc, child, depth + 1)?
+            }
+            out.push(if dict { "</dict>" } else { "</array>" })
+        },
+    }
+}
+
+pub fn create_xml_plist(doc: Document) -> str fails { Error } {
+    let copy = reachable(doc)?
+    let _ = copy.convert_uids(true)?
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    out.push("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    out.push("<plist version=\"1.0\">")
+    write_xml(mut out, copy, copy.root, 0)?
+    out.push("</plist>\n")
+    if out.len() > MAX_BYTES { fail invalid() }
+    out
+}
+
+pub fn create_plist(doc: Document, binary: bool = false) -> Vec<u8> fails { Error } {
+    if binary { return create_binary_plist(doc)? }
+    std.bytes.of_str(create_xml_plist(doc)?)
+}
+
+priv struct Scanner {
+    text: str
+    pos: u64 = 0
+}
+
+priv fn Scanner.take(mut s: Scanner, token: str) -> bool {
+    if !hemium.elements.starts_with_at(s.text, s.pos, token) { return false }
+    s.pos += token.len()
+    true
+}
+
+priv fn Scanner.expect(mut s: Scanner, token: str) fails { Error } {
+    if !s.take(token) { fail invalid() }
+}
+
+priv fn Scanner.until(mut s: Scanner, token: str) -> str fails { Error } {
+    let .Ok(end) = try s.text.find_from(token, s.pos) else { fail invalid() }
+    let value = s.text[s.pos..end].clone()
+    s.pos = end + token.len()
+    value
+}
+
+priv fn Scanner.skip(mut s: Scanner, xml: bool) fails { Error } {
+    loop {
+        while s.pos < s.text.len() && std.text.is_ascii_space(s.text.byte(s.pos)) { s.pos += 1 }
+        if xml && s.take("<!--") { let _ = s.until("-->")? }
+        else if xml && s.take("<?") { let _ = s.until("?>")? }
+        else if !xml && s.take("/*") { let _ = s.until("*/")? }
+        else if !xml && s.take("//") {
+            while s.pos < s.text.len() && s.text.byte(s.pos) != 10 { s.pos += 1 }
+        } else { break }
+    }
+}
+
+priv fn compact(text: str) -> str {
+    let out = ""
+    for ch in text.chars() {
+        let scalar: u32 = ch
+        if scalar >= 128 || !std.text.is_ascii_space(scalar.to_u8()) { std.text.push_char(mut out, ch) }
+    }
+    out
+}
+
+priv fn xml_value(tag: str, text: str) -> Node fails { Error } {
+    match tag {
+        "string" => Node { kind: .Text, text: text.clone() },
+        "true" | "false" | "null" => {
+            if !text.trim().is_empty() { fail invalid() }
+            Node { kind: if tag == "true" { .True } else if tag == "false" { .False } else { .Null } }
+        },
+        "integer" => {
+            let parsed: Option<i64> = try std.num.parse_i64(text.trim())
+            let .Some(integer) = parsed else { fail invalid() }
+            Node { kind: .Integer, integer }
+        },
+        "real" => {
+            let .Ok(real) = try std.num.parse_f64(text.trim()) else { fail invalid() }
+            Node { kind: .Real, real }
+        },
+        "date" => {
+            let .Ok(t) = try std.time.parse_rfc3339(text.trim()) else { fail invalid() }
+            Node { kind: .Date, integer: t.ns / 1000000 }
+        },
+        "data" => {
+            let .Ok(bytes) = try std.enc.base64_decode_vec(compact(text), .Standard) else { fail invalid() }
+            Node { kind: .Data, bytes }
+        },
+        _ => fail invalid(),
+    }
+}
+
+priv fn Scanner.xml_text_body(mut s: Scanner, tag: str) -> str fails { Error } {
+    let out = ""
+    loop {
+        let fragment = s.until("<")?
+        out.push(hemium.elements.decode_entities(fragment))
+        if s.take("!--") { let _ = s.until("-->")? }
+        else if s.take("![CDATA[") { out.push(s.until("]]>")?) }
+        else {
+            s.expect("/$tag>")?
+            return out
+        }
+    }
+}
+
+priv fn Scanner.xml_node(mut s: Scanner, mut doc: Document, depth: u64) -> u64 fails { Error } {
+    if depth > MAX_DEPTH { fail invalid() }
+    s.skip(true)?
+    s.expect("<")?
+    let start = s.until(">")?.trim()
+    let empty = start.ends_with("/")
+    let tag = if empty { start[0..start.len()-1].trim() } else { start.clone() }
+    if tag != "dict" && tag != "array" {
+        let text = if empty { "" } else { s.xml_text_body(tag)? }
+        return doc.add(xml_value(tag, text)?)?
+    }
+    let dict = tag == "dict"
+    let node = Node { kind: if dict { .Dictionary } else { .Array } }
+    if !empty {
+        loop {
+            s.skip(true)?
+            if s.take("</$tag>") { break }
+            if dict {
+                if s.take("<key/>") { node.keys.push("") }
+                else {
+                    s.expect("<key>")?
+                    node.keys.push(s.xml_text_body("key")?)
+                }
+            }
+            node.children.push(s.xml_node(mut doc, depth + 1)?)
+        }
+    }
+    doc.add(move node)?
+}
+
+priv fn Scanner.xml_root(mut s: Scanner, mut doc: Document) -> u64 fails { Error } {
+    s.skip(true)?
+    if s.take("<!DOCTYPE") {
+        // The plist DTD is descriptive only. Never resolve or expand entities.
+        let declaration = s.until(">")?
+        if !declaration.trim().starts_with("plist") || declaration.contains("[") { fail invalid() }
+        s.skip(true)?
+    }
+    s.expect("<plist")?
+    let attributes = s.until(">")?
+    if !attributes.is_empty() && !std.text.is_ascii_space(attributes.byte(0)) { fail invalid() }
+    let root = s.xml_node(mut doc, 0)?
+    s.skip(true)?
+    s.expect("</plist>")?
+    s.skip(true)?
+    root
+}
+
+priv fn Scanner.word(mut s: Scanner) -> str fails { Error } {
+    s.skip(false)?
+    if s.take("\"") {
+        let value = ""
+        while s.pos < s.text.len() {
+            let from = s.pos
+            while s.pos < s.text.len() && s.text.byte(s.pos) != 34 && s.text.byte(s.pos) != 92 { s.pos += 1 }
+            value.push(s.text[from..s.pos])
+            if s.take("\"") { return value }
+            s.expect("\\")?
+            if s.take("n") { value.push("\n") }
+            else if s.take("r") { value.push("\r") }
+            else if s.take("t") { value.push("\t") }
+            else if s.take("\\") { value.push("\\") }
+            else if s.take("\"") { value.push("\"") }
+            else if s.take("U") {
+                if s.pos + 4 > s.text.len() { fail invalid() }
+                for i in 0..4 {
+                    if !std.text.is_ascii_hexdigit(s.text.byte(s.pos + i)) { fail invalid() }
+                }
+                let scalar = std.num.parse_u64_radix(s.text[s.pos..s.pos+4], 16) ?? 0
+                if scalar >= 0xd800 && scalar <= 0xdfff { fail invalid() }
+                std.text.push_scalar(mut value, scalar.to_u32())
+                s.pos += 4
+            } else { fail invalid() }
+        }
+        fail invalid()
+    }
+    let start = s.pos
+    while s.pos < s.text.len() {
+        let b = s.text.byte(s.pos)
+        if std.text.is_ascii_space(b) || std.bytes.find_byte_opt("{}(),;=<>\"", b).is_some() { break }
+        s.pos += 1
+    }
+    if s.pos == start { fail invalid() }
+    s.text[start..s.pos].clone()
+}
+
+priv fn Scanner.openstep(mut s: Scanner, mut doc: Document, depth: u64) -> u64 fails { Error } {
+    if depth > MAX_DEPTH { fail invalid() }
+    s.skip(false)?
+    if s.take("{") {
+        let node = Node { kind: .Dictionary }
+        loop {
+            s.skip(false)?
+            if s.take("}") { break }
+            node.keys.push(s.word()?)
+            s.skip(false)?
+            s.expect("=")?
+            node.children.push(s.openstep(mut doc, depth + 1)?)
+            s.skip(false)?
+            s.expect(";")?
+        }
+        return doc.add(move node)?
+    }
+    if s.take("(") {
+        let node = Node { kind: .Array }
+        loop {
+            s.skip(false)?
+            if s.take(")") { break }
+            node.children.push(s.openstep(mut doc, depth + 1)?)
+            s.skip(false)?
+            if s.take(")") { break }
+            s.expect(",")?
+        }
+        return doc.add(move node)?
+    }
+    if s.take("<") {
+        let .Ok(bytes) = try std.enc.hex_decode_vec(compact(s.until(">")?)) else { fail invalid() }
+        return doc.add(Node { kind: .Data, bytes })?
+    }
+    doc.add(Node { kind: .Text, text: s.word()? })?
+}
+
+pub fn parse_plist(input: [u8]) -> Document fails { Error } {
+    if input.len() > MAX_BYTES { fail invalid() }
+    if std.bytes.starts_with(input, "bplist00") {
+        let doc = parse_binary(input)?
+        let _ = doc.convert_uids(false)?
+        return doc
+    }
+    let .Ok(text) = try std.text.from_utf8_slice(input) else { fail invalid() }
+    let s = Scanner { text }
+    if std.bytes.starts_with(input, [0xef, 0xbb, 0xbf]) { s.pos = 3 }
+    while s.pos < s.text.len() && std.text.is_ascii_space(s.text.byte(s.pos)) { s.pos += 1 }
+    let doc = Document {}
+    let root = if hemium.elements.starts_with_at(s.text, s.pos, "<") {
+        s.xml_root(mut doc)?
+    } else if hemium.elements.starts_with_at(s.text, s.pos, "{") ||
+              hemium.elements.starts_with_at(s.text, s.pos, "(") {
+        let id = s.openstep(mut doc, 0)?
+        s.skip(false)?
+        id
+    } else { fail Error { message: "Not a plist" } }
+    if s.pos != s.text.len() { fail invalid() }
+    doc.root = root
+    doc.validate()?
+    doc
+}
+
+pub fn parse_plist_file(path: str, must_exist: bool = true) -> Document
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let info = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            if must_exist { fail Error { message: "Plist file doesn't exist: '$path'" } }
+            return Document { nodes: [Node { kind: .Dictionary }] }
+        },
+        _ => ?,
+    }
+    if info.kind != .File || info.len > MAX_BYTES { fail invalid() }
+    let content = std.sys.Fs.read(path)?
+    parse_plist(content) catch {
+        Error { message } => fail Error { message: "Could not parse plist file '$path': $message" },
+    }
+}
+
+/// Merge top-level fields, remapping shared children as one graph. Unreachable
+/// objects are dropped before serialization, including any overwritten values.
+pub fn update_plist_file(path: str, fields: Document, binary: bool = true, must_exist: bool = true)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let doc = parse_plist_file(path, must_exist)?
+    fields.validate()?
+    let base = doc.nodes.len()
+    let dest = doc.nodes[doc.root].clone()
+    let patch = fields.nodes[fields.root]
+    if dest.kind != .Dictionary || patch.kind != .Dictionary || base + fields.nodes.len() > MAX_NODES {
+        fail Error { message: "Plist update requires two dictionaries within the object limit" }
+    }
+    for node in fields.nodes {
+        let copy = node.clone()
+        for i in 0..copy.children.len() { copy.children[i] += base }
+        doc.nodes.push(move copy)
+    }
+    let positions = Map.new<str,u64>()
+    for i in 0..dest.keys.len() { positions.insert(dest.keys[i].clone(), i) }
+    for i in 0..patch.keys.len() {
+        let key = patch.keys[i]
+        let child = base + patch.children[i]
+        if positions.lookup(key) is .Some(existing) { dest.children[existing] = child }
+        else {
+            positions.insert(key.clone(), dest.keys.len())
+            dest.keys.push(key.clone())
+            dest.children.push(child)
+        }
+    }
+    doc.nodes[doc.root] = move dest
+    std.sys.Fs.write(path, create_plist(doc, binary)?)?
+}

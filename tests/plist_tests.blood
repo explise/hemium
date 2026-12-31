@@ -1,0 +1,123 @@
+// Adapted from packages/support/test/unit/{plist,internal/plist-values}.spec.ts
+namespace hemium.plist
+
+test "plistport UID conversion identifies changed nodes once in a shared graph" {
+    let doc = Document { nodes: [
+        Node { kind: .Array, children: [1, 1, 4] },
+        Node { kind: .Array, children: [2] },
+        Node { kind: .Dictionary, keys: [r"CF$UID"], children: [3] },
+        Node { kind: .Integer, integer: 1 },
+        Node { kind: .Text, text: "unaffected" },
+    ] }
+    let changed = doc.convert_uids(false)?
+    assert changed == [true, true, true, false, false]
+    assert doc.nodes[2].keys[0] == "UID"
+    assert doc.nodes[0].children == [1u64, 1u64, 4u64]
+    assert doc.convert_uids(false)? == [false, false, false, false, false]
+    assert doc.convert_uids(true)? == changed
+}
+
+test "plistport invalid references and truncated binary headers fail" {
+    let doc = Document { nodes: [Node { kind: .Array, children: [0] }] }
+    assert (try doc.validate()).is_err()
+    doc.nodes[0].children[0] = 1
+    assert (try doc.validate()).is_err()
+    assert (try parse_binary("bplist00")).is_err()
+    assert (try parse_binary("bplist00---------------------------------------")).is_err()
+}
+
+test "plistport binary round trip keeps dates, unicode, numbers and nested byte strings" {
+    let doc = Document { nodes: [
+        Node { kind: .Dictionary, keys: ["a long property key 🐈", "ref"], children: [1, 7] },
+        Node { kind: .Array, children: [2, 3, 4, 5, 6, 9] },
+        Node { kind: .Integer, integer: -2 },
+        Node { kind: .Real, real: 1.5 },
+        Node { kind: .Data, bytes: [0, 255, 8] },
+        Node { kind: .Null },
+        Node { kind: .Date, integer: 1700000000000 },
+        Node { kind: .Dictionary, keys: ["UID"], children: [8] },
+        Node { kind: .Integer, integer: 4294967295 },
+        Node { kind: .Integer, integer: 1152921504606846976 },
+    ] }
+    let data = create_binary_plist(doc)?
+    assert std.bytes.starts_with(data, "bplist00")
+    let raw = parse_binary(data)?
+    assert raw.nodes[7].keys[0] == r"CF$UID"
+    let parsed = parse_binary_plist(data)?
+    let nodes = parsed[0].nodes
+    assert nodes[0].keys == doc.nodes[0].keys
+    assert nodes[2].integer == -2
+    assert nodes[3].real == 1.5
+    assert nodes[4].bytes == doc.nodes[4].bytes
+    assert nodes[5].kind == .Null
+    assert nodes[6].integer == 1700000000000
+    assert nodes[7].keys[0] == "UID"
+    assert nodes[nodes[7].children[0]].integer == 4294967295
+    assert nodes[9].integer == 1152921504606846976
+    assert create_xml_plist(doc)?.contains("<key>CF$$UID</key>")
+}
+
+test "plistport XML strings preserve whitespace, entities, data and dates" {
+    let doc = parse_plist(r"<plist><dict><key>x</key><array><string> a&amp;&lt; <![CDATA[<b>]]></string><data>QQBC</data><date>2001-01-01T00:00:00Z</date><true/></array></dict></plist>")?
+    assert doc.nodes[0].text == " a&< <b>"
+    assert doc.nodes[1].bytes == [65u8, 0u8, 66u8]
+    assert doc.nodes[2].integer == 978307200000
+    let copy = parse_plist(create_plist(doc)?)?
+    assert copy.nodes[0].text == doc.nodes[0].text
+    assert copy.nodes[1].bytes == doc.nodes[1].bytes
+    assert copy.nodes[2].integer == doc.nodes[2].integer
+    assert (try parse_plist("<plist><array></dict></plist>")).is_err()
+    assert (try parse_plist("<!DOCTYPE plist [<!ENTITY x 'hi'>]><plist><string>&x;</string></plist>")).is_err()
+}
+
+test "plistport OpenStep dictionaries and arrays accept strings and comments" {
+    let doc = parse_plist(" { a = ( /* note */ 1, \"two words\", <0a ff> ); }")?
+    assert doc.nodes[0].text == "1"
+    assert doc.nodes[1].text == "two words"
+    assert doc.nodes[2].bytes == [10u8, 255u8]
+    assert doc.nodes[doc.root].keys[0] == "a"
+    for input in ["word", "k = v;", "/* ... */", "(a,", "{k=v}", "(a) x"] {
+        assert (try parse_plist(input)).is_err()
+    }
+}
+
+test "plistport a keyed archive UID uses the binary UID marker and a bounded reference" {
+    let doc = Document { nodes: [
+        Node { kind: .Dictionary, keys: ["UID"], children: [1] },
+        Node { kind: .Integer, integer: 42 },
+    ] }
+    let data = create_binary_plist(doc)?
+    // Marker 0x8n encodes an unsigned integer occupying n+1 bytes.
+    assert data[8] == 0x83
+    assert std.bytes.load_u32_be(data, 9) == 42
+    doc.nodes[1].integer = 4294967296
+    let dictionary = create_binary_plist(doc)?
+    assert dictionary[8] == 0xd1
+    doc.nodes[1].integer = -1
+    assert create_binary_plist(doc)?[8] == 0xd1
+    // Corrupt the root reference in the trailer and then the offset size.
+    data[data.len() - 9] = 255
+    assert (try parse_binary(data)).is_err()
+    data[data.len() - 9] = 0
+    data[data.len() - 26] = 0
+    assert (try parse_binary(data)).is_err()
+}
+
+test "plistport in-memory updates merge fields, remove replaced data and support XML output" {
+    provide { std.sys.MemFs } {
+        let name = "/unit.plist"
+        let missing: Option<Document> = try parse_plist_file(name)
+        assert missing.is_none()
+        assert parse_plist_file(name, false)?.nodes[0].keys.is_empty()
+        update_plist_file(name, parse_plist("{a=oldValue;b=other;}")?, true, false)?
+        update_plist_file(name, parse_plist("{a=newValue;}")?)?
+        let bytes = std.sys.Fs.read(name)?
+        assert std.bytes.starts_with(bytes, "bplist00")
+        assert std.bytes.find(bytes, 0, bytes.len(), "oldValue") == bytes.len()
+        let doc = parse_plist_file(name)?
+        assert doc.nodes[doc.root].keys == ["a", "b"]
+        assert doc.nodes[doc.nodes[doc.root].children[0]].text == "newValue"
+        update_plist_file(name, parse_plist("{}")?, false)?
+        assert std.sys.Fs.read_text(name)?.contains("<string>other</string>")
+    }
+}
