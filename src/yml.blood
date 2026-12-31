@@ -1,0 +1,80 @@
+// Data-only configuration loader for .appiumrc.yaml and .yml files.
+// Both languages feed the same JSON validator, including extension schemas.
+namespace hemium.yml
+
+priv fn scalar(doc: yaml.Doc, id: yaml.NodeId, mkdocs: bool) -> str {
+    let raw = doc.as_str(id) ?? ""
+    if !(doc.scalar_style(id) is .Plain) { return hemium.quote(raw) }
+    if mkdocs {
+        let token = hemium.lower(raw)
+        if token == "yes" || token == "on" { return "true" }
+        if token == "no" || token == "off" { return "false" }
+    }
+    if doc.is_null(id) { return "null" }
+    if doc.as_bool(id) is .Some(value) { return if value { "true" } else { "false" } }
+    if hemium.kind(raw) == "number" { return raw }
+    if doc.as_i64(id) is .Some(value) { return "$value" }
+    if doc.as_f64(id) is .Some(value) {
+        if !std.f64.is_finite(value) { return "" }
+        return std.json.encode(value)
+    }
+    hemium.quote(raw)
+}
+
+priv fn render(doc: yaml.Doc, id: yaml.NodeId, depth: u64, mkdocs: bool, mut budget: u64, mut out: str) -> bool {
+    if depth >= 64 || budget == 0 || out.len() > 4194304 { return false }
+    budget -= 1
+    match doc.kind(id) {
+        .Scalar => {
+            let token = scalar(doc, id, mkdocs)
+            if token.is_empty() { return false }
+            out.push(token)
+        },
+        .Alias => {
+            let .Some(node) = doc.resolve_with_budget(id, mut budget) else { return false }
+            return render(doc, node, depth + 1, mkdocs, mut budget, mut out)
+        },
+        .Seq => {
+            out.push("[")
+            let current = doc.first_child(id)
+            let first = true
+            while current is .Some(item) {
+                if !first { out.push(",") }
+                first = false
+                if !render(doc, item, depth + 1, mkdocs, mut budget, mut out) { return false }
+                current = doc.next_child(id, item)
+            }
+            out.push("]")
+        },
+        .Map => {
+            out.push("{")
+            let current = doc.first_child(id)
+            let first = true
+            while current is .Some(key) {
+                if !(doc.kind(key) is .Scalar) { return false }
+                let .Some(name) = doc.as_str(key) else { return false }
+                let .Some(value) = doc.next_child(id, key) else { return false }
+                if !first { out.push(",") }
+                first = false
+                out.push(hemium.quote(name))
+                out.push(":")
+                if !render(doc, value, depth + 1, mkdocs, mut budget, mut out) { return false }
+                current = doc.next_child(id, value)
+            }
+            out.push("}")
+        },
+        .Doc => return false,
+    }
+    out.len() <= 4194304
+}
+
+pub fn to_json(source: str, mkdocs: bool = false) -> str {
+    let opts = yaml.Options { max_depth: 64, max_nodes: 65536, max_input_bytes: 2097152,
+        max_decoded_bytes: 4194304, allow_duplicate_keys: false, validate_aliases: true, max_alias_expansions: 1024 }
+    let .Ok(doc) = try yaml.parse_with(source, opts) else { return "" }
+    let .Some(root) = doc.root_id() else { return "" }
+    let budget: u64 = 65536
+    let out = ""
+    if !render(doc, root, 0, mkdocs, mut budget, mut out) { return "" }
+    out
+}

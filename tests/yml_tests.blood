@@ -1,0 +1,48 @@
+// YAML equivalent of appium/test/fixtures/config/appium-config-good.yaml.
+namespace hemium.yml
+
+test "yml preserves booleans, quoted names, arrays and nested settings" {
+    let source = """
+server:
+  address: '0.0.0.0'
+  port: 31337
+  allow-insecure: []
+  base-path: /
+  log-level: info
+  log-timestamp: false
+  default-capabilities: {}
+  keep-alive-timeout: 600
+  relaxed-security: true # overrides the default
+  use-plugins:
+    - all
+  webhook: 'http://localhost/hook'
+"""
+    let raw = to_json(source)
+    let parsed = hemium.config.parse(["--port=4724"], raw)
+    assert parsed.status == 200
+    assert hemium.field(parsed.body, "port") == "4724"
+    assert hemium.field(parsed.body, "usePlugins") == "[\"all\"]"
+    assert hemium.field(parsed.body, "logTimestamp") == "false"
+    assert hemium.field(parsed.body, "relaxedSecurity") == "true"
+    assert hemium.text(parsed.body, "webhook") == "http://localhost/hook"
+}
+
+test "yml retains quoted primitive values and expands bounded aliases" {
+    let raw = to_json("server:\n  port: '4723'\n  log: &name 'false'\n  tmp: *name\n  blank: null\n  nested: [1, 2.5, false]\n")
+    let section = hemium.field(raw, "server")
+    assert hemium.text(section, "port") == "4723"
+    assert hemium.text(section, "tmp") == "false"
+    assert hemium.field(section, "blank") == "null"
+    assert hemium.field(section, "nested") == "[1,2.5,false]"
+}
+
+test "yml rejects duplicate configuration keys, bad syntax and multiple documents" {
+    for bad in ["port: 1234\nport: 4444", "server: [1, 2", "port: *missing", "a: 1\n---\nb: 2"] {
+        assert to_json(bad).is_empty()
+    }
+}
+
+test "yml distinguishes MkDocs legacy booleans from quoted values and keys" {
+    assert to_json("yes: On\nno: 'OFF'\n", true) == "{\"yes\":true,\"no\":\"OFF\"}"
+    assert to_json("yes: On\nno: 'OFF'\n") == "{\"yes\":\"On\",\"no\":\"OFF\"}"
+}
