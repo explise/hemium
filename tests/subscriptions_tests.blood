@@ -49,10 +49,12 @@ test "subscriptions reserve downstream records only until a forwarded request re
   assert reservation_count(state) == 0 && raw_record_count(state) == 0
 }
 
-test "subscriptions reject empty events and enforce per-connection limits" {
+test "subscriptions forward malformed events untouched and enforce per-connection limits" {
   let state = new_state_with_limits(1, 1)
   let bad = plan(mut state, "{\"id\":0,\"method\":\"session.subscribe\",\"params\":{\"events\":[]}}")
-  assert hemium.text(bad[0].body, "error") == "invalid argument"
+  assert bad.len() == 1 && bad[0].kind == "forward"
+  assert hemium.field(hemium.field(bad[0].body, "params"), "events") == "[]"
+  assert state.pending.is_empty() && reservation_count(state) == 0
   let start = plan(mut state, SUB)
   let _ = complete(mut state, start[0].seq, true, "{\"subscription\":\"abc\"}")
   let extra = plan(mut state, SUB)

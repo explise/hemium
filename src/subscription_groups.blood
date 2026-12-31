@@ -1,0 +1,649 @@
+// Acknowledged replacements and retry groups from appium/lib/bidi/
+// forwarded-subscriptions.ts, subscription-helpers.ts and removal-retry.ts.
+namespace hemium.subscriptions
+
+pub struct Group {
+  pub events: Vec<str> = []
+  pub contexts: Vec<str> = []
+  pub missing: Vec<str> = []
+}
+
+pub struct Coverage {
+  pub event: str
+  pub context: str
+  pub source: str
+  pub missing: Vec<str> = []
+}
+
+// A serialized removal owns this transaction until all acknowledgements have
+// arrived. Raw forwards are observed independently by sequence number.
+pub struct Removal {
+  pub by_id: bool = false
+  pub id: str = ""
+  pub channel: str = ""
+  pub key: str = ""
+  pub owners: Vec<str> = []
+  pub names: Vec<str> = []
+  pub remote: Vec<str> = []
+  pub contexts: Vec<str> = []
+  pub index: u64 = 0
+  pub driver_ids: Vec<str> = []
+  pub next: Vec<EventScope> = []
+  pub groups: Vec<Group> = []
+  pub fallback: bool = false
+  pub failed: bool = false
+  pub failure: str = ""
+  pub upstream_error: str = ""
+  pub remaining_ids: Vec<str> = []
+  pub restores: Vec<RestorePending> = []
+  pub legacy: bool = false
+  pub empty_contexts: bool = false
+  pub current: str = ""
+}
+
+pub struct Skipped {
+  pub method: str
+  pub count: u64
+}
+
+priv fn add_group(mut groups: Vec<Group>, name: str, contexts: Vec<str>) {
+  for group in mut groups {
+    if group.contexts == contexts {
+      push_unique(mut group.events, name)
+      return
+    }
+  }
+  groups.push(Group { events: [name.clone()], contexts: contexts.clone() })
+}
+
+priv fn scope_groups(scopes: Vec<EventScope>) -> Vec<Group> {
+  let groups = Vec.new<Group>()
+  for scope in scopes { add_group(mut groups, scope.name, sorted_unique(scope.contexts)) }
+  groups
+}
+
+priv fn combined_group(scopes: Vec<EventScope>) -> Group {
+  let group = Group {}
+  for scope in scopes {
+    group.events.push(scope.name.clone())
+    for context in scope.contexts { push_unique(mut group.contexts, context) }
+  }
+  if group.contexts.contains("") { group.contexts = [""] }
+  group
+}
+
+priv fn without(values: Vec<str>, removed: Vec<str>) -> Vec<str> {
+  let kept = Vec.new<str>()
+  for value in values { if !removed.contains(value) { kept.push(value.clone()) } }
+  kept
+}
+
+priv fn intersect(a: Vec<str>, b: Vec<str>) -> Vec<str> {
+  let kept = Vec.new<str>()
+  for value in a { if b.contains(value) { push_unique(mut kept, value) } }
+  kept
+}
+
+priv fn local_request(mut state: State, mut out: Vec<Action>, kind: str, method: str, params: str) {
+  let id = state.removal.id.clone()
+  let channel = state.removal.channel.clone()
+  let _ = alloc_request(mut state, mut out, kind, id, channel, "local", "driver", method, params)
+}
+
+priv fn remote_request(mut state: State, mut out: Vec<Action>, kind: str, channel: str, method: str, params: str) {
+  let id = state.removal.id.clone()
+  let _ = alloc_request(mut state, mut out, kind, id, channel, "execute", "upstream", method, params)
+}
+
+priv fn commit_scopes(mut state: State, oi: u64, scopes: Vec<EventScope>) {
+  let channel = state.owned[oi].channel.clone()
+  let old = state.owned[oi].events.clone()
+  for scope in old { remove_event_refs(mut state, channel, [scope.name.clone()], scope.contexts) }
+  state.owned[oi].events = scopes.clone()
+  for scope in scopes { add_event_refs(mut state, channel, [scope.name.clone()], scope.contexts) }
+}
+
+priv fn finish_removal(mut state: State, mut out: Vec<Action>) {
+  let id = state.removal.id.clone()
+  let channel = state.removal.channel.clone()
+  let key = state.removal.key.clone()
+  let owners = state.removal.owners.clone()
+  if !state.removal.failure.is_empty() {
+    send_error(mut out, channel, id, "unknown error", state.removal.failure)
+  } else if state.removal.by_id {
+    finalize_unsub_ids(mut state, mut out, id, channel, owners, key)
+    return
+  } else {
+    delete_name_retry(mut state, key)
+    send_success(mut out, channel, id, "{}")
+  }
+  finish_command(mut state, mut out)
+}
+
+priv fn advance_local(mut state: State, mut out: Vec<Action>) {
+  while state.removal.index < state.removal.owners.len() {
+    let owner = state.removal.owners[state.removal.index].clone()
+    let .Some(oi) = owned_find(state, owner) else { state.removal.index += 1; continue }
+    state.removal.next.clear()
+    state.removal.failed = false
+    state.removal.fallback = false
+    let changed = state.removal.by_id
+    if !state.removal.by_id {
+      for scope in state.owned[oi].events.clone() {
+        let contexts = scope.contexts.clone()
+        if state.removal.names.contains(scope.name) {
+          contexts = without(contexts, state.removal.contexts)
+          if contexts.len() != scope.contexts.len() { changed = true }
+        }
+        if !contexts.is_empty() {
+          state.removal.next.push(EventScope { name: scope.name.clone(), contexts: move contexts })
+        }
+      }
+    }
+    if !changed { state.removal.index += 1; continue }
+    state.removal.driver_ids = state.owned[oi].driver_ids.clone()
+    state.removal.groups = scope_groups(state.removal.next)
+    if drive_local(mut state, mut out, oi) { return }
+  }
+  finish_removal(mut state, mut out)
+}
+
+// Return true when waiting for the real driver. A failed group is cleaned up
+// before a single wider subscription is attempted. Routing stays exact.
+priv fn drive_local(mut state: State, mut out: Vec<Action>, oi: u64) -> bool {
+  if !state.removal.driver_ids.is_empty() {
+    let params = params_unsubscribe_ids([state.removal.driver_ids[0].clone()])
+    local_request(mut state, mut out, "remove_driver", "session.unsubscribe", params)
+    return true
+  }
+  if !state.removal.failed && !state.removal.groups.is_empty() {
+    let group = state.removal.groups[0]
+    let params = params_subscribe(group.events, group.contexts, state.owned[oi].user_contexts)
+    local_request(mut state, mut out, "renew_driver", "session.subscribe", params)
+    return true
+  }
+  if !state.removal.failed {
+    let scopes = state.removal.next.clone()
+    commit_scopes(mut state, oi, scopes)
+  }
+  state.removal.index += 1
+  false
+}
+
+priv fn fail_local(mut state: State, message: str) {
+  state.removal.failed = true
+  if state.removal.failure.is_empty() {
+    state.removal.failure = if message.is_empty() { "Driver subscription failed" } else { message.clone() }
+  }
+}
+
+priv fn receive_local(mut state: State, mut out: Vec<Action>, kind: str, ok: bool, body: str) {
+  let owner = state.removal.owners[state.removal.index].clone()
+  let .Some(oi) = owned_find(state, owner) else { advance_local(mut state, mut out); return }
+  if kind == "remove_driver" {
+    let removed = state.removal.driver_ids.try_remove(0) ?? ""
+    if ok || error_code(body) == "invalid argument" {
+      let existing = state.owned[oi].driver_ids.clone()
+      state.owned[oi].driver_ids = without(existing, [removed.clone()])
+    } else {
+      fail_local(mut state, error_message(body))
+    }
+  } else {
+    let new_id = hemium.text(body, "subscription")
+    if ok && !new_id.is_empty() {
+      state.owned[oi].driver_ids.push(new_id.clone())
+      let _ = state.removal.groups.try_remove(0)
+    } else if !state.removal.fallback {
+      state.removal.driver_ids = state.owned[oi].driver_ids.clone()
+      state.removal.groups = [combined_group(state.removal.next)]
+      state.removal.fallback = true
+    } else {
+      fail_local(mut state, error_message(body))
+    }
+  }
+  if !drive_local(mut state, mut out, oi) { advance_local(mut state, mut out) }
+}
+
+priv fn restore_name_retries(mut state: State, channel: str, events: Vec<str>, contexts: Vec<str>, source: str) {
+  let normalized = normalized_contexts(contexts)
+  for retry in mut state.removed_by_name {
+    if retry.key.is_empty() || retry.channel != channel { continue }
+    let overlap_contexts = intersect(retry.contexts, normalized)
+    for context in overlap_contexts {
+      for name in events {
+        for original in retry.events.clone() {
+          if !event_overlaps(original, name) { continue }
+          let event = if name.contains(".") { name.clone() } else { original.clone() }
+          let known = false
+          for pair in mut retry.restored {
+            if pair.context == context && pair.event == event && pair.source == source {
+              pair.missing.clear()
+              known = true
+            }
+          }
+          if !known {
+            retry.restored.push(Coverage { event: event.clone(), context: context.clone(), source: source.clone() })
+          }
+        }
+      }
+    }
+  }
+}
+
+priv fn forget_coverage(mut state: State, channel: str, names: Vec<str>, contexts: Vec<str>, ids: Vec<str>) {
+  for retry in mut state.removed_by_name {
+    if retry.key.is_empty() || (ids.is_empty() && retry.channel != channel) { continue }
+    let i = retry.restored.len()
+    while i > 0 {
+      i -= 1
+      let drop = ids.contains(retry.restored[i].source)
+      if contexts.contains(retry.restored[i].context) {
+        for name in names {
+          if event_matches(name, retry.restored[i].event) { drop = true }
+          else if event_matches(retry.restored[i].event, name) { push_unique(mut retry.restored[i].missing, name) }
+        }
+      }
+      if drop { let _ = retry.restored.try_remove(i) }
+    }
+  }
+}
+
+// Only restored coverage is resent. Regroup after every upstream response to
+// account for raw commands accepted while earlier groups were pending.
+priv fn retry_group(retry: NameRetry) -> Group {
+  let group = Group {}
+  for context in retry.contexts {
+    let names = Vec.new<str>()
+    let missing = Vec.new<str>()
+    for pair in retry.restored {
+      if pair.context == context { push_unique(mut names, pair.event) }
+    }
+    if names.is_empty() { continue }
+    for pair in retry.restored {
+      if pair.context != context { continue }
+      for member in pair.missing {
+        if names.contains(member) { continue }
+        let all_missing = true
+        for source in retry.restored {
+          if source.context == context && source.event == pair.event && !source.missing.contains(member) {
+            all_missing = false
+          }
+        }
+        if all_missing { push_unique(mut missing, member) }
+      }
+    }
+    names.sort()
+    missing.sort()
+    if group.events.is_empty() {
+      group.events = names.clone()
+      group.missing = missing.clone()
+    }
+    if names == group.events && missing == group.missing { group.contexts.push(context.clone()) }
+  }
+  group
+}
+
+priv fn begin_name_removal(mut state: State, mut out: Vec<Action>) {
+  let op = state.removal
+  if op.remote.is_empty() { advance_local(mut state, mut out); return }
+  let group = Group { events: op.remote.clone(), contexts: op.contexts.clone() }
+  if name_find(state, op.key) is .Some(i) { group = retry_group(state.removed_by_name[i]) }
+  if group.events.is_empty() { advance_local(mut state, mut out); return }
+  let channel = op.channel.clone()
+  let repair = !group.missing.is_empty()
+  let params = if repair { params_subscribe(group.missing, group.contexts, []) }
+    else if op.empty_contexts { "{\"events\":${json_string_array(group.events)},\"contexts\":[]}" }
+    else { params_unsubscribe_events(group.events, group.contexts) }
+  state.removal.groups = [move group]
+  if repair { remote_request(mut state, mut out, "repair_module", channel, "session.subscribe", params) }
+  else { remote_request(mut state, mut out, "remove_names", channel, "session.unsubscribe", params) }
+}
+
+priv fn receive_name_removal(mut state: State, mut out: Vec<Action>, kind: str, body: str) {
+  let group = state.removal.groups[0].clone()
+  let channel = state.removal.channel.clone()
+  if kind == "repair_module" {
+    restore_name_retries(mut state, channel, group.missing, group.contexts, hemium.text(body, "subscription"))
+    let params = params_unsubscribe_events(group.events, group.contexts)
+    remote_request(mut state, mut out, "remove_names", channel, "session.unsubscribe", params)
+    return
+  }
+  let key = state.removal.key.clone()
+  if name_find(state, key).is_none() {
+    state.removed_by_name.push(NameRetry { key: key.clone(), channel: channel.clone(),
+      events: state.removal.remote.clone(), contexts: state.removal.contexts.clone(), missing: [] })
+  }
+  drop_partner_events(mut state, channel, group.events, group.contexts)
+  begin_name_removal(mut state, mut out)
+}
+
+priv fn partner_contexts(entry: Owned, name: str) -> Vec<str> {
+  for scope in entry.partner_contexts { if scope.name == name { return scope.contexts.clone() } }
+  let module_name = event_first(name)
+  for scope in entry.partner_contexts { if scope.name == module_name { return scope.contexts.clone() } }
+  normalized_contexts(entry.partner_scope_contexts)
+}
+
+priv fn cut_scope(mut entry: Owned, name: str, contexts: Vec<str>) {
+  let current = partner_contexts(entry, name)
+  let left = without(current, contexts)
+  if left.len() == current.len() { return }
+  for scope in mut entry.partner_contexts {
+    if scope.name == name { scope.contexts = left.clone(); return }
+  }
+  entry.partner_contexts.push(ContextOverride { name: name.clone(), contexts: left.clone() })
+}
+
+priv fn cut_partner(mut entry: Owned, names: Vec<str>, contexts: Vec<str>) {
+  let events = entry.partner_events.clone()
+  for name in names {
+    for event in events {
+      if event_matches(name, event) { cut_scope(mut entry, event, contexts) }
+      else if event_matches(event, name) { cut_scope(mut entry, name, contexts) }
+    }
+    for scope in mut entry.partner_contexts {
+      if event_matches(name, scope.name) { scope.contexts = without(scope.contexts, contexts) }
+    }
+  }
+  entry.partner_events.clear()
+  for event in events {
+    if !partner_contexts(entry, event).is_empty() { entry.partner_events.push(event.clone()) }
+  }
+  if entry.partner_events.is_empty() { entry.partner_contexts.clear() }
+}
+
+priv fn drop_partner_events(mut state: State, channel: str, names: Vec<str>, contexts: Vec<str>) {
+  let removal = removal_contexts(contexts)
+  forget_coverage(mut state, channel, names, removal, [])
+  for entry in mut state.owned {
+    if entry.channel == channel && !entry.partner_events.is_empty() {
+      cut_partner(mut entry, names, removal)
+    }
+  }
+  for record in mut state.raw {
+    if record.key.is_empty() || record.channel != channel { continue }
+    let context = record.contexts.get_cloned(0) ?? ""
+    if !removal.contains(context) { continue }
+    let left = Vec.new<str>()
+    for event in record.events.clone() {
+      let drop = false
+      for name in names {
+        if event_matches(name, event) { drop = true }
+        else if event_matches(event, name) { push_unique(mut record.missing, name) }
+      }
+      if !drop { left.push(event.clone()) }
+    }
+    record.events = left
+    if record.events.is_empty() { record.key = "" }
+  }
+}
+
+priv fn remember_restore(mut state: State, owner: str, part: str, channel: str, event: str, contexts: Vec<str>, users: Vec<str>) {
+  for item in mut state.removal.restores {
+    if !item.exclude && item.part_key == part && item.contexts == contexts {
+      push_unique(mut item.events, event)
+      push_unique(mut item.owners, owner)
+      return
+    }
+  }
+  state.removal.restores.push(RestorePending { owner: owner.clone(), owners: [owner.clone()], part_key: part.clone(),
+    channel: channel.clone(), events: [event.clone()], contexts: contexts.clone(), users: users.clone() })
+}
+
+priv fn overlap_any(names: Vec<str>, event: str) -> bool {
+  for name in names { if event_overlaps(name, event) { return true } }
+  false
+}
+
+priv fn collect_survivors(mut state: State, owner: str, channel: str, events: Vec<str>, contexts: Vec<str>) {
+  for i in 0..state.owned.len() {
+    if state.owned[i].id.is_empty() || state.owned[i].channel != channel ||
+       state.removal.owners.contains(state.owned[i].id) { continue }
+    let other = state.owned[i].clone()
+    for name in other.partner_events {
+      if !overlap_any(events, name) { continue }
+      let scope = partner_contexts(other, name)
+      if !intersect(scope, contexts).is_empty() {
+        remember_restore(mut state, owner, "owned:${other.id}", channel, name, scope, other.partner_scope_user)
+      }
+    }
+  }
+  for i in 0..state.raw.len() {
+    if state.raw[i].key.is_empty() || state.raw[i].channel != channel { continue }
+    let raw = state.raw[i].clone()
+    let scope = normalized_contexts(raw.contexts)
+    if intersect(scope, contexts).is_empty() { continue }
+    for name in raw.events {
+      if overlap_any(events, name) { remember_restore(mut state, owner, raw.key, channel, name, scope, raw.user_contexts) }
+    }
+  }
+}
+
+priv fn begin_partners(mut state: State, mut out: Vec<Action>) {
+  let partners = Vec.new<str>()
+  for id in state.removal.owners {
+    if owned_find(state, id) is .Some(oi) {
+      if !state.owned[oi].partner.is_empty() { push_unique(mut partners, state.owned[oi].partner) }
+      if !state.owned[oi].partner_events.is_empty() { state.removal.legacy = true }
+    }
+  }
+  if !partners.is_empty() {
+    let channel = state.removal.channel.clone()
+    let params = params_unsubscribe_ids(partners)
+    state.removal.remaining_ids = partners
+    remote_request(mut state, mut out, "partner_batch", channel, "session.unsubscribe", params)
+    return
+  }
+  advance_legacy(mut state, mut out)
+}
+
+priv fn receive_partner_ids(mut state: State, mut out: Vec<Action>, kind: str, ok: bool, body: str) {
+  let ids = Vec.new<str>()
+  if kind == "partner_batch" {
+    if ok {
+      ids = state.removal.remaining_ids.clone()
+      state.removal.remaining_ids.clear()
+    }
+  } else {
+    let id = state.removal.remaining_ids.try_remove(0) ?? ""
+    if ok || error_code(body) == "invalid argument" { ids.push(id.clone()) }
+    else if state.removal.upstream_error.is_empty() { state.removal.upstream_error = body.clone() }
+  }
+  for entry in mut state.owned { if ids.contains(entry.partner) { entry.partner = "" } }
+  forget_coverage(mut state, "", [], [], ids)
+  if !state.removal.remaining_ids.is_empty() {
+    let params = params_unsubscribe_ids([state.removal.remaining_ids[0].clone()])
+    let channel = state.removal.channel.clone()
+    remote_request(mut state, mut out, "partner_one", channel, "session.unsubscribe", params)
+    return
+  }
+  advance_legacy(mut state, mut out)
+}
+
+priv fn advance_legacy(mut state: State, mut out: Vec<Action>) {
+  if state.removal.upstream_error.is_empty() {
+    for owner in state.removal.owners.clone() {
+      let .Some(oi) = owned_find(state, owner) else { continue }
+      if state.owned[oi].partner_events.is_empty() { continue }
+      let entry = state.owned[oi].clone()
+      let groups = Vec.new<Group>()
+      for scope in entry.partner_contexts {
+        let module_name = event_first(scope.name)
+        if scope.name == module_name || !entry.partner_events.contains(module_name) { continue }
+        let missing = without(partner_contexts(entry, module_name), scope.contexts)
+        if missing.is_empty() { continue }
+        let params = params_subscribe([scope.name.clone()], missing, entry.partner_scope_user)
+        state.removal.groups = [Group { events: [scope.name.clone()], contexts: missing }]
+        state.removal.current = entry.id.clone()
+        remote_request(mut state, mut out, "legacy_repair", entry.channel, "session.subscribe", params)
+        return
+      }
+      for name in entry.partner_events { add_group(mut groups, name, partner_contexts(entry, name)) }
+      state.removal.current = entry.id.clone()
+      state.removal.groups = groups
+      send_legacy(mut state, mut out, entry.channel)
+      return
+    }
+  }
+  let i = state.pending_restores.len()
+  while i > 0 {
+    i -= 1
+    if !state.removal.legacy && intersect(state.pending_restores[i].owners, state.removal.owners).is_empty() { continue }
+    let .Some(pending) = state.pending_restores.try_remove(i) else { continue }
+    for owner in pending.owners {
+      for event in pending.events {
+        remember_restore(mut state, owner, pending.part_key, pending.channel, event, pending.contexts, pending.users)
+      }
+    }
+  }
+  advance_restore(mut state, mut out)
+}
+
+priv fn send_legacy(mut state: State, mut out: Vec<Action>, channel: str) {
+  let group = state.removal.groups[0]
+  let params = params_unsubscribe_events(group.events, group.contexts)
+  remote_request(mut state, mut out, "legacy_remove", channel, "session.unsubscribe", params)
+}
+
+priv fn receive_legacy(mut state: State, mut out: Vec<Action>, kind: str, ok: bool, body: str) {
+  let owner = state.removal.current.clone()
+  let .Some(oi) = owned_find(state, owner) else { advance_legacy(mut state, mut out); return }
+  let channel = state.owned[oi].channel.clone()
+  let .Some(group) = state.removal.groups.try_remove(0) else { return }
+  let gone = !ok && error_code(body) == "no such frame"
+  let absent = !ok && error_code(body) == "invalid argument"
+  if kind == "legacy_repair" {
+    if ok || gone {
+      let i = state.owned[oi].partner_contexts.len()
+      while i > 0 {
+        i -= 1
+        if group.events.contains(state.owned[oi].partner_contexts[i].name) {
+          let _ = state.owned[oi].partner_contexts.try_remove(i)
+        }
+      }
+    } else { state.removal.upstream_error = body.clone() }
+  } else if gone && group.contexts.len() > 1 {
+    for context in group.contexts {
+      state.removal.groups.push(Group { events: group.events.clone(), contexts: [context.clone()] })
+    }
+  } else if absent && group.events.len() > 1 {
+    for name in group.events {
+      state.removal.groups.push(Group { events: [name.clone()], contexts: group.contexts.clone() })
+    }
+  } else if ok || absent || gone {
+    cut_partner(mut state.owned[oi], group.events, group.contexts)
+    forget_coverage(mut state, channel, group.events, group.contexts, [])
+    if !gone { collect_survivors(mut state, owner, channel, group.events, group.contexts) }
+  } else if state.removal.upstream_error.is_empty() { state.removal.upstream_error = body.clone() }
+  if !state.removal.groups.is_empty() { send_legacy(mut state, mut out, channel); return }
+  advance_legacy(mut state, mut out)
+}
+
+priv fn still_held(state: State, restore: RestorePending, event: str) -> bool {
+  if restore.part_key.starts_with("owned:") {
+    let owner = restore.part_key[6..restore.part_key.len()].clone()
+    if state.removal.owners.contains(owner) { return false }
+    let .Some(i) = owned_find(state, owner) else { return false }
+    return state.owned[i].partner_events.contains(event) &&
+      !intersect(partner_contexts(state.owned[i], event), restore.contexts).is_empty()
+  }
+  let .Some(i) = raw_find(state, restore.part_key) else { return false }
+  state.raw[i].events.contains(event)
+}
+
+priv fn advance_restore(mut state: State, mut out: Vec<Action>) {
+  while !state.removal.restores.is_empty() {
+    let item = state.removal.restores[0].clone()
+    if item.exclude {
+      let params = params_unsubscribe_events(item.events, item.contexts)
+      remote_request(mut state, mut out, "restore_survivor", item.channel, "session.unsubscribe", params)
+      return
+    }
+    let held = Vec.new<str>()
+    for event in item.events { if still_held(state, item, event) { held.push(event.clone()) } }
+    if held.is_empty() { let _ = state.removal.restores.try_remove(0); continue }
+    state.removal.restores[0].events = held.clone()
+    let params = params_subscribe(held, item.contexts, item.users)
+    remote_request(mut state, mut out, "restore_survivor", item.channel, "session.subscribe", params)
+    return
+  }
+  if !state.removal.upstream_error.is_empty() {
+    let body = state.removal.upstream_error.clone()
+    send_error(mut out, state.removal.channel, state.removal.id, error_code(body), error_message(body))
+    finish_command(mut state, mut out)
+    return
+  }
+  advance_local(mut state, mut out)
+}
+
+priv fn receive_restore(mut state: State, mut out: Vec<Action>, ok: bool, body: str) {
+  let .Some(item) = state.removal.restores.try_remove(0) else { return }
+  if ok {
+    if item.exclude {
+      forget_coverage(mut state, item.channel, item.events, item.contexts, [])
+    } else if item.users.is_empty() {
+      restore_name_retries(mut state, item.channel, item.events, item.contexts, hemium.text(body, "subscription"))
+    }
+    if !item.exclude { restore_exclusions(mut state, item) }
+  } else if error_code(body) == "no such frame" {
+    if item.contexts.len() > 1 {
+      for context in item.contexts {
+        let one = item.clone()
+        one.contexts = [context.clone()]
+        state.removal.restores.push(move one)
+      }
+    }
+  } else {
+    if !intersect(item.owners, state.removal.owners).is_empty() && state.removal.upstream_error.is_empty() {
+      state.removal.upstream_error = body.clone()
+    }
+    state.pending_restores.push(move item)
+  }
+  advance_restore(mut state, mut out)
+}
+
+// Re-adding a module also re-adds its removed members. Undo those additions
+// while preserving explicit subscriptions held by other parties.
+priv fn restore_exclusions(mut state: State, item: RestorePending) {
+  let excluded = Vec.new<Group>()
+  if item.part_key.starts_with("owned:") {
+    let id = item.part_key[6..item.part_key.len()].clone()
+    let .Some(oi) = owned_find(state, id) else { return }
+    for scope in state.owned[oi].partner_contexts {
+      if scope.name.contains(".") && item.events.contains(event_first(scope.name)) {
+        let missing = without(item.contexts, scope.contexts)
+        if !missing.is_empty() { add_group(mut excluded, scope.name, missing) }
+      }
+    }
+  } else if raw_find(state, item.part_key) is .Some(ri) {
+    for member in state.raw[ri].missing {
+      if item.events.contains(event_first(member)) { add_group(mut excluded, member, item.contexts) }
+    }
+  }
+  for group in excluded {
+    let cut = item.clone()
+    cut.exclude = true
+    cut.events = group.events.clone()
+    cut.contexts = group.contexts.clone()
+    state.removal.restores.push(move cut)
+    for event in group.events {
+      for i in 0..state.owned.len() {
+        let other = state.owned[i].clone()
+        if other.channel != item.channel || !other.partner_events.contains(event) ||
+           state.removal.owners.contains(other.id) { continue }
+        let allowed = intersect(group.contexts, partner_contexts(other, event))
+        if !allowed.is_empty() {
+          let key = "owned:"
+          key.push(other.id)
+          remember_restore(mut state, item.owner, key, item.channel, event, allowed, other.partner_scope_user)
+        }
+      }
+      for i in 0..state.raw.len() {
+        let raw = state.raw[i].clone()
+        if raw.key.is_empty() || raw.channel != item.channel || !raw.events.contains(event) { continue }
+        let allowed = intersect(group.contexts, normalized_contexts(raw.contexts))
+        if !allowed.is_empty() { remember_restore(mut state, item.owner, raw.key, item.channel, event, allowed, raw.user_contexts) }
+      }
+    }
+  }
+}

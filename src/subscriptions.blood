@@ -25,6 +25,7 @@ pub struct Owned {
 }
 
 pub struct RawRecord {
+  pub missing: Vec<str> = []
   pub key: str
   pub channel: str
   pub events: Vec<str>
@@ -44,6 +45,7 @@ pub struct RemovedBatch {
 }
 
 pub struct NameRetry {
+  pub restored: Vec<Coverage> = []
   pub key: str
   pub channel: str
   pub events: Vec<str>
@@ -58,6 +60,9 @@ pub struct RemovedName {
 }
 
 pub struct RestorePending {
+  pub exclude: bool = false
+  pub users: Vec<str> = []
+  pub owners: Vec<str> = []
   pub owner: str
   pub part_key: str
   pub channel: str
@@ -73,6 +78,8 @@ pub struct RefCount {
 }
 
 pub struct FlowState {
+  pub congested: bool = false
+  pub skipping: Map<str,Skipped> = Map.new()
   pub max_in_flight: u64
   pub in_flight: u64
   pub max_event_bytes: u64
@@ -86,6 +93,7 @@ pub struct FlowState {
 }
 
 pub struct Pending {
+  pub candidates: Vec<u64> = []
   pub seq: u64
   pub kind: str
   pub cmd_id: str
@@ -117,6 +125,11 @@ pub struct QueuedEvent {
 }
 
 pub struct State {
+  pub declared: Vec<str> = ["log.entryAdded"]
+  pub removal: Removal = Removal {}
+  pub session_ended: bool = false
+  pub response_gate: bool = false
+  pub channel_key: str = "channel"
   pub owned: Vec<Owned>
   pub orphans: Vec<Owned>
   pub raw: Vec<RawRecord>
@@ -249,9 +262,21 @@ priv fn response_error(id: str, code: str, message: str) -> str {
 }
 
 priv fn with_channel(body: str, channel: str) -> str {
-  if channel == "" || body.len() == 0 { return body.clone() }
-  let rest = body[1..body.len()].clone()
-  "{\"channel\":${hemium.quote(channel)},${rest}"
+  if channel.is_empty() { return body.clone() }
+  let obj = hemium.obj(body)
+  obj.insert("channel", hemium.quote(channel))
+  hemium.pack(obj)
+}
+
+priv fn tag_actions(state: State, mut actions: Vec<Action>) {
+  if state.channel_key == "channel" { return }
+  for action in mut actions {
+    if action.channel.is_empty() || (action.kind != "send" && action.kind != "deliver") { continue }
+    let obj = hemium.obj(action.body)
+    let _ = obj.remove("channel")
+    obj.insert(state.channel_key.clone(), hemium.quote(action.channel))
+    action.body = hemium.pack(obj)
+  }
 }
 
 priv fn send_success(mut out: Vec<Action>, channel: str, id: str, result: str) {
@@ -317,49 +342,35 @@ priv fn event_overlaps(a: str, b: str) -> bool {
   a == b || event_first(a) == b || event_first(b) == a
 }
 
-priv fn event_route(name: str) -> str {
-  if name.starts_with("appium.") || name.starts_with("appium:") { return "local" }
-  if name == "log.entryAdded" { return "both" }
-  "remote"
-}
-
-priv fn is_local_event(name: str, local_only: bool) -> bool {
-  let r = event_route(name)
-  if r == "local" { return true }
-  if r == "both" && !local_only { return true }
-  false
-}
-
 priv fn check_events(events: Vec<str>) -> str {
   if events.len() == 0 { return "events must be a non-empty array" }
-  if events.len() > 64 { return "Too many event names" }
+  if events.len() > 1000 { return "Too many event names" }
   for i in 0..events.len() {
-    if events[i] == "" || events[i].len() > 128 { return "Invalid event name" }
+    if events[i] == "" || hemium.support.utf8_char_count(events[i]) > 256 { return "Invalid event name" }
   }
   ""
 }
 
 priv fn check_contexts(contexts: Vec<str>) -> str {
-  if contexts.len() > 64 { return "Too many contexts" }
+  if contexts.len() > 1000 { return "Too many contexts" }
   for i in 0..contexts.len() {
-    if contexts[i] == "" { return "Invalid context" }
+    if hemium.support.utf8_char_count(contexts[i]) > 256 { return "Invalid context" }
   }
   ""
 }
 
 priv fn check_ids(ids: Vec<str>) -> str {
   if ids.len() == 0 { return "subscriptions must be a non-empty array" }
-  if ids.len() > 64 { return "Too many subscription ids" }
+  if ids.len() > 1000 { return "Too many subscription ids" }
   for i in 0..ids.len() {
-    if ids[i] == "" { return "Invalid subscription id" }
+    if ids[i] == "" || hemium.support.utf8_char_count(ids[i]) > 256 { return "Invalid subscription id" }
   }
   ""
 }
 
 priv fn raw_key(channel: str, user: Vec<str>, context: str) -> str {
   let u = sorted_unique(user)
-  let us = std.text.join(u, ",")
-  "${channel}|${us}|${context}"
+  "[${hemium.quote(channel)},${json_string_array(u)},${hemium.quote(context)}]"
 }
 
 priv fn raw_keys(channel: str, user: Vec<str>, contexts: Vec<str>) -> Vec<str> {
@@ -507,24 +518,6 @@ priv fn remove_event_refs(mut state: State, channel: str, events: Vec<str>, cont
   }
 }
 
-priv fn owned_contexts(state: State, oi: u64, event: str) -> Vec<str> {
-  let entry = state.owned[oi]
-  for i in 0..entry.events.len() {
-    if entry.events[i].name == event { return clone_strings(entry.events[i].contexts) }
-  }
-  for i in 0..entry.partner_contexts.len() {
-    if entry.partner_contexts[i].name == event { return clone_strings(entry.partner_contexts[i].contexts) }
-  }
-  let first = event_first(event)
-  for i in 0..entry.partner_events.len() {
-    if entry.partner_events[i] == event || entry.partner_events[i] == first {
-      if entry.partner_scope_contexts.len() > 0 { return clone_strings(entry.partner_scope_contexts) }
-      return vec_single("")
-    }
-  }
-  vec_single("")
-}
-
 priv fn remove_owned_refs(mut state: State, oi: u64) {
   let channel = state.owned[oi].channel.clone()
   for i in 0..state.owned[oi].events.len() {
@@ -532,11 +525,6 @@ priv fn remove_owned_refs(mut state: State, oi: u64) {
     for j in 0..state.owned[oi].events[i].contexts.len() {
       dec_ref(mut state, channel, name, state.owned[oi].events[i].contexts[j])
     }
-  }
-  for i in 0..state.owned[oi].partner_events.len() {
-    let ev = state.owned[oi].partner_events[i].clone()
-    let ctxs = owned_contexts(state, oi, ev)
-    for j in 0..ctxs.len() { dec_ref(mut state, channel, ev, ctxs[j]) }
   }
 }
 
@@ -560,6 +548,13 @@ priv fn record_raw(mut state: State, channel: str, user: Vec<str>, norm_ctx: Vec
     let found = raw_find(state, key)
     if found is .Some(ri) {
       for j in 0..events.len() { push_unique(mut state.raw[ri].events, events[j]) }
+      let left = Vec.new<str>()
+      for name in state.raw[ri].missing {
+        let keep = true
+        for event in events { if event_matches(event, name) { keep = false } }
+        if keep { left.push(name.clone()) }
+      }
+      state.raw[ri].missing = left
     } else {
       let evs = Vec.new<str>()
       for j in 0..events.len() { push_unique(mut evs, events[j]) }
@@ -567,7 +562,7 @@ priv fn record_raw(mut state: State, channel: str, user: Vec<str>, norm_ctx: Vec
       if ctx != "" { push_str(mut cs, ctx) }
       state.raw.push(RawRecord { key: key.clone(), channel: channel.clone(), events: evs.clone(), contexts: cs, user_contexts: clone_strings(user) })
     }
-    for j in 0..events.len() { add_ref(mut state, channel, events[j], ctx) }
+
   }
 }
 
@@ -575,13 +570,10 @@ priv fn prune_raw_dead(mut state: State) -> u64 {
   let removed = 0
   for i in 0..state.raw.len() {
     if state.raw[i].key == "" { continue }
-    let channel = state.raw[i].channel.clone()
     if state.raw[i].contexts.len() == 0 { continue }
     let ctx = state.raw[i].contexts[0].clone()
     if ctx == "" { continue }
     if !vec_has(state.live_contexts, ctx) {
-      let evs = clone_strings(state.raw[i].events)
-      for j in 0..evs.len() { dec_ref(mut state, channel, evs[j], ctx) }
       state.raw[i].key = ""
       state.raw[i].events.clear()
       state.raw[i].contexts.clear()
@@ -641,247 +633,51 @@ priv fn delete_batch(mut state: State, key: str) {
 }
 
 priv fn batch_key(ids: Vec<str>) -> str {
-  std.text.join(sorted_unique(ids), ",")
+  json_string_array(sorted_unique(ids))
 }
 
 priv fn name_request_key(channel: str, events: Vec<str>, contexts: Vec<str>) -> str {
-  let evs = std.text.join(sorted_unique(events), ",")
-  let ctxs = std.text.join(removal_contexts(contexts), ",")
-  "${channel}|${evs}|${ctxs}"
-}
-
-priv fn restore_name_retries(mut state: State, channel: str, events: Vec<str>, contexts: Vec<str>) {
-  for i in 0..state.removed_by_name.len() {
-    if state.removed_by_name[i].key == "" { continue }
-    if state.removed_by_name[i].channel != channel { continue }
-    let left = Vec.new<str>()
-    for j in 0..state.removed_by_name[i].missing.len() {
-      let miss = state.removed_by_name[i].missing[j].clone()
-      let covered = false
-      for k in 0..events.len() {
-        if events[k] == miss || event_first(miss) == events[k] { covered = true }
-      }
-      if !covered { push_str(mut left, miss) }
-    }
-    state.removed_by_name[i].missing = left
-  }
-}
-
-priv fn missing_for_retry(state: State, channel: str, events: Vec<str>, contexts: Vec<str>) -> Vec<str> {
-  let out = Vec.new<str>()
-  let rctx = removal_contexts(contexts)
-  for i in 0..state.removed_history.len() {
-    let h = state.removed_history[i]
-    if h.channel != channel { continue }
-    for j in 0..h.events.len() {
-      let old = h.events[j].clone()
-      for k in 0..events.len() {
-        let ev = events[k]
-        if ev != old && ev == event_first(old) {
-          let shared = false
-          for c in 0..h.contexts.len() {
-            if vec_has(rctx, h.contexts[c]) { shared = true }
-          }
-          if shared { push_unique(mut out, old) }
-        }
-      }
-    }
-  }
-  out
-}
-
-priv fn upsert_name_retry(mut state: State, key: str, channel: str, events: Vec<str>, contexts: Vec<str>, missing: Vec<str>) {
-  let found = name_find(state, key)
-  if found is .Some(ni) {
-    for i in 0..missing.len() { push_unique(mut state.removed_by_name[ni].missing, missing[i]) }
-  } else {
-    state.removed_by_name.push(NameRetry { key: key.clone(), channel: channel.clone(), events: clone_strings(events), contexts: removal_contexts(contexts), missing: clone_strings(missing) })
-  }
+  "[${hemium.quote(channel)},${json_string_array(sorted_unique(events))},${json_string_array(removal_contexts(contexts))}]"
 }
 
 priv fn delete_name_retry(mut state: State, key: str) {
-  let found = name_find(state, key)
-  if found is .Some(ni) { state.removed_by_name[ni].key = "" }
+  if name_find(state, key) is .Some(i) { let _ = state.removed_by_name.try_remove(i) }
 }
 
-priv fn record_removed_history(mut state: State, channel: str, events: Vec<str>, contexts: Vec<str>) {
-  state.removed_history.push(RemovedName { channel: channel.clone(), events: clone_strings(events), contexts: removal_contexts(contexts) })
-}
-
-priv fn drop_partner_events(mut state: State, channel: str, names: Vec<str>, contexts: Vec<str>) {
-  let rctx = removal_contexts(contexts)
-  for ri in 0..state.raw.len() {
-    if state.raw[ri].key == "" || state.raw[ri].channel != channel { continue }
-    let ctx = if state.raw[ri].contexts.len() > 0 { state.raw[ri].contexts[0].clone() } else { "" }
-    if !vec_has(rctx, ctx) { continue }
-    let left = Vec.new<str>()
-    for i in 0..state.raw[ri].events.len() {
-      let ev = state.raw[ri].events[i].clone()
-      let hit = false
-      for j in 0..names.len() { if event_overlaps(names[j], ev) { hit = true } }
-      if hit { dec_ref(mut state, channel, ev.clone(), ctx) } else { push_str(mut left, ev) }
-    }
-    if left.len() == 0 {
-      state.raw[ri].key = ""
-      state.raw[ri].events.clear()
-      state.raw[ri].contexts.clear()
-    } else { state.raw[ri].events = left }
+priv fn evictable(state: State) -> Option<u64> {
+  for i in 0..state.owned.len() {
+    let entry = state.owned[i]
+    if entry.id.is_empty() || !entry.events.is_empty() || !entry.driver_ids.is_empty() ||
+       !entry.partner.is_empty() || !entry.partner_events.is_empty() { continue }
+    let pending = false
+    for restore in state.pending_restores { if restore.owners.contains(entry.id) { pending = true } }
+    if !pending { return .Some(i) }
   }
-  for oi in 0..state.owned.len() {
-    if state.owned[oi].id == "" || state.owned[oi].channel != channel || state.owned[oi].partner != "" { continue }
-    let left = Vec.new<str>()
-    for i in 0..state.owned[oi].partner_events.len() {
-      let ev = state.owned[oi].partner_events[i].clone()
-      let cs = owned_contexts(state, oi, ev)
-      let mut_shared = false
-      for j in 0..cs.len() { if vec_has(rctx, cs[j]) { mut_shared = true } }
-      let hit = false
-      if mut_shared {
-        for j in 0..names.len() { if event_overlaps(names[j], ev) { hit = true } }
-      }
-      if hit {
-        for j in 0..cs.len() { dec_ref(mut state, channel, ev, cs[j]) }
-      } else { push_str(mut left, ev) }
-    }
-    state.owned[oi].partner_events = left
-  }
-}
-
-priv fn restore_survivors(mut state: State, mut out: Vec<Action>, channel: str, owner_key: str, removed_events: Vec<str>, contexts: Vec<str>) {
-  let rctx = removal_contexts(contexts)
-  for oi in 0..state.owned.len() {
-    if state.owned[oi].id == "" || state.owned[oi].channel != channel || state.owned[oi].partner != "" { continue }
-    if state.owned[oi].id == owner_key { continue }
-    let missing = Vec.new<str>()
-    for i in 0..state.owned[oi].partner_events.len() {
-      let ev = state.owned[oi].partner_events[i].clone()
-      let cs = owned_contexts(state, oi, ev)
-      let shared = false
-      for j in 0..cs.len() { if vec_has(rctx, cs[j]) { shared = true } }
-      if !shared { continue }
-      for j in 0..removed_events.len() { if event_overlaps(removed_events[j], ev) { push_unique(mut missing, ev) } }
-    }
-    if missing.len() > 0 {
-      let entry_id = state.owned[oi].id.clone()
-      let user = clone_strings(state.owned[oi].partner_scope_user)
-      let p = new_pending(state.next_seq, "restore_survivor", "", channel)
-      let seq = p.seq
-      state.next_seq += 1
-      let p2 = p
-      p2.entry_id = entry_id
-      p2.events = clone_strings(missing)
-      p2.contexts = clone_strings(rctx)
-      p2.key = owner_key.clone()
-      state.pending.push(p2)
-      emit_action(mut out, seq, "execute", "upstream", "session.subscribe", channel, params_subscribe(missing, rctx, user))
-    }
-  }
-  for ri in 0..state.raw.len() {
-    if state.raw[ri].key == "" || state.raw[ri].channel != channel { continue }
-    let key = state.raw[ri].key.clone()
-    if key == owner_key { continue }
-    let ctx = if state.raw[ri].contexts.len() > 0 { state.raw[ri].contexts[0].clone() } else { "" }
-    if !vec_has(rctx, ctx) { continue }
-    let missing = Vec.new<str>()
-    for i in 0..state.raw[ri].events.len() {
-      let ev = state.raw[ri].events[i].clone()
-      for j in 0..removed_events.len() { if event_overlaps(removed_events[j], ev) { push_unique(mut missing, ev) } }
-    }
-    if missing.len() > 0 {
-      let p = new_pending(state.next_seq, "restore_survivor", "", channel)
-      let seq = p.seq
-      state.next_seq += 1
-      let p2 = p
-      p2.key = key.clone()
-      p2.entry_id = ""
-      p2.events = clone_strings(missing)
-      p2.contexts = clone_strings(rctx)
-      state.pending.push(p2)
-      emit_action(mut out, seq, "execute", "upstream", "session.subscribe", channel, params_subscribe(missing, rctx, Vec.new<str>()))
-    }
-  }
-}
-
-priv fn emit_local_unsub_entry(mut state: State, mut out: Vec<Action>, oi: u64) {
-  let ids = clone_strings(state.owned[oi].driver_ids)
-  if ids.len() > 0 {
-    emit_action(mut out, 0, "local", "driver", "session.unsubscribe", state.owned[oi].channel.clone(), params_unsubscribe_ids(ids))
-  }
-}
-
-priv fn apply_local_event_removal(mut state: State, mut out: Vec<Action>, channel: str, local: Vec<str>, contexts: Vec<str>) {
-  let rctx = removal_contexts(contexts)
-  for oi in 0..state.owned.len() {
-    if state.owned[oi].id == "" || state.owned[oi].channel != channel { continue }
-    let new_events = Vec.new<EventScope>()
-    let changed = false
-    for i in 0..state.owned[oi].events.len() {
-      let scope = state.owned[oi].events[i]
-      let hit = false
-      for j in 0..local.len() { if local[j] == scope.name { hit = true } }
-      if !hit {
-        new_events.push(EventScope { name: scope.name.clone(), contexts: clone_strings(scope.contexts) })
-        continue
-      }
-      let left = Vec.new<str>()
-      for j in 0..scope.contexts.len() {
-        let c = scope.contexts[j].clone()
-        if vec_has(rctx, c) {
-          dec_ref(mut state, channel, scope.name, c)
-          changed = true
-        } else { push_str(mut left, c) }
-      }
-      if left.len() > 0 {
-        new_events.push(EventScope { name: scope.name.clone(), contexts: left })
-      }
-    }
-    if !changed { continue }
-    let old_ids = clone_strings(state.owned[oi].driver_ids)
-    if old_ids.len() > 0 {
-      emit_action(mut out, 0, "local", "driver", "session.unsubscribe", channel, params_unsubscribe_ids(old_ids))
-    }
-    state.owned[oi].events = new_events
-    state.owned[oi].driver_ids = Vec.new<str>()
-    if state.owned[oi].events.len() > 0 {
-      let ev_names = Vec.new<str>()
-      let all_ctx = Vec.new<str>()
-      let mut_global = false
-      for i in 0..state.owned[oi].events.len() {
-        push_unique(mut ev_names, state.owned[oi].events[i].name)
-        if vec_has(state.owned[oi].events[i].contexts, "") { mut_global = true }
-        else {
-          for j in 0..state.owned[oi].events[i].contexts.len() { push_unique(mut all_ctx, state.owned[oi].events[i].contexts[j]) }
-        }
-      }
-      let sub_ctx = if mut_global { Vec.new<str>() } else { all_ctx }
-      emit_action(mut out, 0, "local", "driver", "session.subscribe", channel, params_subscribe(ev_names, sub_ctx, Vec.new<str>()))
-      let new_id = "local-${state.next_seq}"
-      state.next_seq += 1
-      state.owned[oi].driver_ids = vec_single(new_id)
-    }
-  }
+  .None
 }
 
 priv fn prune_emptied(mut state: State) {
   if active_owned_count(state) <= state.max_subs { return }
-  for i in 0..state.owned.len() {
-    if state.owned[i].id == "" { continue }
-    if state.owned[i].events.len() == 0 && state.owned[i].driver_ids.len() == 0 && state.owned[i].partner == "" && state.owned[i].partner_events.len() == 0 {
-      let id = state.owned[i].id.clone()
-      clear_owned(mut state, i)
-      forget_removed_owners(mut state, vec_single(id))
-      return
-    }
+  if evictable(state) is .Some(i) {
+    let id = state.owned[i].id.clone()
+    clear_owned(mut state, i)
+    forget_removed_owners(mut state, [id.clone()])
   }
 }
 
 priv fn finish_command(mut state: State, mut out: Vec<Action>) {
   state.busy = false
-  state.flow.gate_open = true
-  flush_events(mut state, mut out)
-  if state.queue_head < state.queue.len() {
-    let raw = state.queue[state.queue_head].clone()
-    state.queue_head += 1
+  state.removal = Removal {}
+  if state.response_gate {
+    state.response_gate = false
+    state.flow.gate_open = true
+    flush_events(mut state, mut out)
+  }
+}
+
+priv fn drain_queue(mut state: State, mut out: Vec<Action>) {
+  while !state.closed && !state.busy && !state.queue.is_empty() {
+    let raw = state.queue.try_remove(0) ?? ""
     plan_into(mut state, mut out, raw)
   }
 }
@@ -898,24 +694,25 @@ priv fn alloc_request(mut state: State, mut out: Vec<Action>, kind: str, cmd_id:
 pub fn plan(mut state: State, raw: str) -> Vec<Action> {
   let out = Vec.new<Action>()
   plan_into(mut state, mut out, raw)
+  tag_actions(state, mut out)
   out
 }
 
 priv fn plan_into(mut state: State, mut out: Vec<Action>, raw: str) {
-  if state.closed { return }
+  if state.closed || state.flow.guard_closed { return }
   let method = hemium.text(raw, "method")
   let id_raw = hemium.field(raw, "id")
   let params_raw = hemium.field(raw, "params")
-  let channel = hemium.text(raw, "channel")
+  let channel = hemium.text(raw, state.channel_key)
   if method != "session.subscribe" && method != "session.unsubscribe" {
     emit_action(mut out, 0, "forward", "upstream", method, channel, raw)
     return
   }
-  if !is_uint(id_raw) || hemium.kind(params_raw) != "object" {
+  if !is_uint(id_raw) || (std.num.parse_u64(id_raw) ?? std.u64.MAX) > 9007199254740991 || hemium.kind(params_raw) != "object" {
     emit_action(mut out, 0, "forward", "upstream", method, channel, raw)
     return
   }
-  if state.busy {
+  if state.busy && must_serialize(state, method, params_raw) {
     if state.queue.len() - state.queue_head >= state.max_subs {
       send_error(mut out, channel, id_raw, "unknown error", "Subscription queue full")
       return
@@ -927,10 +724,24 @@ priv fn plan_into(mut state: State, mut out: Vec<Action>, raw: str) {
   else { handle_unsubscribe(mut state, mut out, id_raw, channel, params_raw, raw) }
 }
 
+priv fn must_serialize(state: State, method: str, params: str) -> bool {
+  let raw_ids = hemium.field(params, "subscriptions")
+  if method == "session.unsubscribe" && !raw_ids.is_empty() {
+    for id in decode_strings(raw_ids) { if owned_find(state, id).is_some() { return true } }
+    return false
+  }
+  let user = method == "session.subscribe" && hemium.kind(hemium.field(params, "userContexts")) == "array"
+  for event in decode_strings(hemium.field(params, "events")) {
+    let route = hemium.bidi.classify_event_route(event, state.declared)
+    if route == "local" || (route == "both" && !user) { return true }
+  }
+  false
+}
+
 priv fn handle_subscribe(mut state: State, mut out: Vec<Action>, id: str, channel: str, params: str, raw: str) {
   let ev_raw = hemium.field(params, "events")
-  if hemium.kind(ev_raw) != "array" || !all_strings(ev_raw) {
-    send_error(mut out, channel, id, "invalid argument", "events must be an array of strings")
+  if !all_strings(ev_raw) || hemium.array(ev_raw).is_empty() {
+    emit_action(mut out, 0, "forward", "upstream", "session.subscribe", channel, raw)
     return
   }
   let events = decode_strings(ev_raw)
@@ -960,10 +771,11 @@ priv fn handle_subscribe(mut state: State, mut out: Vec<Action>, id: str, channe
   if badc != "" { send_error(mut out, channel, id, "invalid argument", badc); return }
   let local = Vec.new<str>()
   let remote = Vec.new<str>()
-  let local_only = user.len() > 0
+  let local_only = hemium.kind(u_raw) == "array"
   for i in 0..events.len() {
-    if is_local_event(events[i], local_only) { push_unique(mut local, events[i]) }
-    else { push_unique(mut remote, events[i]) }
+    let route = hemium.bidi.classify_event_route(events[i], state.declared)
+    if route == "local" || (route == "both" && !local_only) { push_unique(mut local, events[i]) }
+    if route != "local" { push_unique(mut remote, events[i]) }
   }
   if local.len() == 0 {
     if state.server_ids == 2 {
@@ -980,11 +792,20 @@ priv fn handle_subscribe(mut state: State, mut out: Vec<Action>, id: str, channe
     }
     let keys = raw_keys(channel, user, contexts)
     if unique_key_count(state, keys) > state.max_raw {
-      prune_raw_dead(mut state)
-      if unique_key_count(state, keys) > state.max_raw {
+      let request = new_pending(state.next_seq, "lookup_tree", id, channel)
+      request.raw = raw.clone()
+      request.ids = keys.clone()
+      for i in 0..state.raw.len() {
+        if !state.raw[i].key.is_empty() && !state.raw[i].contexts.is_empty() { request.candidates.push(i) }
+      }
+      if request.candidates.is_empty() {
         send_error(mut out, channel, id, "invalid argument", "Too many subscriptions")
         return
       }
+      emit_action(mut out, request.seq, "execute", "upstream", "browsingContext.getTree", channel, "{}")
+      state.next_seq += 1
+      state.pending.push(move request)
+      return
     }
     for i in 0..keys.len() { reserve_key(mut state, keys[i]) }
     let p = new_pending(state.next_seq, "raw_forward", id, channel)
@@ -1000,11 +821,13 @@ priv fn handle_subscribe(mut state: State, mut out: Vec<Action>, id: str, channe
     emit_action(mut out, seq, "forward", "upstream", "session.subscribe", channel, raw)
     return
   }
-  if active_owned_count(state) >= state.max_subs {
+  if active_owned_count(state) >= state.max_subs && evictable(state).is_none() {
     send_error(mut out, channel, id, "invalid argument", "Too many subscriptions")
     return
   }
   state.busy = true
+  state.response_gate = state.flow.gate_open
+  state.flow.gate_open = false
   let p = new_pending(state.next_seq, "subscribe_local", id, channel)
   let seq = p.seq
   state.next_seq += 1
@@ -1014,18 +837,24 @@ priv fn handle_subscribe(mut state: State, mut out: Vec<Action>, id: str, channe
   p2.contexts = clone_strings(contexts)
   p2.user_contexts = clone_strings(user)
   state.pending.push(p2)
-  emit_action(mut out, seq, "local", "driver", "session.subscribe", channel, params_subscribe(local, contexts, user))
+  let local_params = hemium.obj(params)
+  local_params.insert("events", json_string_array(local))
+  emit_action(mut out, seq, "local", "driver", "session.subscribe", channel, hemium.pack(local_params))
 }
 
 priv fn handle_unsubscribe(mut state: State, mut out: Vec<Action>, id: str, channel: str, params: str, raw: str) {
   let subs_raw = hemium.field(params, "subscriptions")
-  if subs_raw != "" && hemium.kind(subs_raw) != "null" {
+  if subs_raw != "" {
     if hemium.kind(subs_raw) == "array" && all_strings(subs_raw) && hemium.field(params, "events") == "" && hemium.field(params, "contexts") == "" {
       let ids = decode_strings(subs_raw)
       let mut_owned = false
       for i in 0..ids.len() { if owned_find(state, ids[i]).is_some() { mut_owned = true } }
       if mut_owned { handle_unsubscribe_ids(mut state, mut out, id, channel, ids) }
-      else { emit_action(mut out, 0, "forward", "upstream", "session.unsubscribe", channel, raw) }
+      else {
+        let _ = alloc_request(mut state, mut out, "observe_ids", id, channel, "forward", "upstream", "session.unsubscribe", raw)
+        let last = state.pending.len() - 1
+        state.pending[last].ids = ids.clone()
+      }
       return
     }
     emit_action(mut out, 0, "forward", "upstream", "session.unsubscribe", channel, raw)
@@ -1047,66 +876,42 @@ priv fn handle_unsubscribe(mut state: State, mut out: Vec<Action>, id: str, chan
     let c = decode_strings(ctx_raw)
     for i in 0..c.len() { push_str(mut contexts, c[i]) }
   }
-  let bade = check_events(events)
-  if bade != "" { emit_action(mut out, 0, "forward", "upstream", "session.unsubscribe", channel, raw); return }
-  let badc = check_contexts(contexts)
-  if badc != "" { emit_action(mut out, 0, "forward", "upstream", "session.unsubscribe", channel, raw); return }
   let local = Vec.new<str>()
   let remote = Vec.new<str>()
-  for i in 0..events.len() {
-    if is_local_event(events[i], false) { push_unique(mut local, events[i]) }
-    else { push_unique(mut remote, events[i]) }
+  for event in events {
+    let route = hemium.bidi.classify_event_route(event, state.declared)
+    if route != "upstream" { push_unique(mut local, event) }
+    if route != "local" { push_unique(mut remote, event) }
   }
-  if local.len() == 0 {
-    emit_action(mut out, 0, "forward", "upstream", "session.unsubscribe", channel, raw)
+  if local.is_empty() {
+    let _ = alloc_request(mut state, mut out, "observe_names", id, channel, "forward", "upstream", "session.unsubscribe", raw)
+    let last = state.pending.len() - 1
+    state.pending[last].events = events.clone()
+    state.pending[last].contexts = contexts.clone()
     return
   }
-  if remote.len() > 0 && contexts.len() > 0 && state.server_ids != 1 {
+  let bad = check_events(events)
+  if !bad.is_empty() { send_error(mut out, channel, id, "invalid argument", bad); return }
+  let badc = check_contexts(contexts)
+  if !badc.is_empty() { send_error(mut out, channel, id, "invalid argument", badc); return }
+  if !remote.is_empty() && !contexts.is_empty() && state.server_ids != 1 {
     send_error(mut out, channel, id, "invalid argument", "Use subscription IDs to remove scoped browser events")
     return
   }
-  state.busy = true
-  if remote.len() == 0 {
-    apply_local_event_removal(mut state, mut out, channel, local, contexts)
-    prune_emptied(mut state)
-    send_success(mut out, channel, id, "{}")
-    finish_command(mut state, mut out)
-    return
-  }
-  let rctx = removal_contexts(contexts)
-  let key = name_request_key(channel, events, rctx)
-  let prev = name_find(state, key)
-  if prev is .None && active_name_retries(state) >= state.max_subs {
+  let key = name_request_key(channel, events, contexts)
+  if !remote.is_empty() && name_find(state, key).is_none() && active_name_retries(state) >= state.max_subs {
     send_error(mut out, channel, id, "invalid argument", "Too many pending subscription removals by name")
     return
   }
-  if prev is .Some(ni) {
-    let missing = clone_strings(state.removed_by_name[ni].missing)
-    if missing.len() > 0 {
-      let p = new_pending(state.next_seq, "unsub_events_restore", id, channel)
-      let seq = p.seq
-      state.next_seq += 1
-      let p2 = p
-      p2.key = key.clone()
-      p2.events = clone_strings(missing)
-      p2.remote = clone_strings(remote)
-      p2.local = clone_strings(local)
-      p2.contexts = clone_strings(rctx)
-      state.pending.push(p2)
-      emit_action(mut out, seq, "execute", "upstream", "session.subscribe", channel, params_subscribe(missing, rctx, Vec.new<str>()))
-      return
-    }
+  let owners = Vec.new<str>()
+  for entry in state.owned {
+    if !entry.id.is_empty() && entry.channel == channel { owners.push(entry.id.clone()) }
   }
-  let p = new_pending(state.next_seq, "unsub_events_upstream", id, channel)
-  let seq = p.seq
-  state.next_seq += 1
-  let p2 = p
-  p2.key = key.clone()
-  p2.remote = clone_strings(remote)
-  p2.local = clone_strings(local)
-  p2.contexts = clone_strings(rctx)
-  state.pending.push(p2)
-  emit_action(mut out, seq, "execute", "upstream", "session.unsubscribe", channel, params_unsubscribe_events(remote, rctx))
+  state.busy = true
+  state.removal = Removal { id: id.clone(), channel: channel.clone(), key: key.clone(),
+    owners: move owners, names: move local, remote: move remote, contexts: removal_contexts(contexts),
+    empty_contexts: !ctx_raw.is_empty() && contexts.is_empty() }
+  begin_name_removal(mut state, mut out)
 }
 
 priv fn handle_unsubscribe_ids(mut state: State, mut out: Vec<Action>, id: str, channel: str, requested: Vec<str>) {
@@ -1129,6 +934,8 @@ priv fn handle_unsubscribe_ids(mut state: State, mut out: Vec<Action>, id: str, 
   if found is .Some(bi) { let r = clone_strings(state.removed_upstream[bi].removed); for i in 0..r.len() { push_str(mut removed, r[i]) } }
   let sent = Vec.new<str>()
   for i in 0..rest.len() { if !vec_has(removed, rest[i]) { push_str(mut sent, rest[i]) } }
+  state.busy = true
+  state.removal = Removal { by_id: true, id: id.clone(), channel: channel.clone(), key: batch.clone(), owners: local.clone() }
   if sent.len() > 0 {
     let p = new_pending(state.next_seq, "unsub_ids_upstream", id, channel)
     let seq = p.seq
@@ -1141,80 +948,7 @@ priv fn handle_unsubscribe_ids(mut state: State, mut out: Vec<Action>, id: str, 
     emit_action(mut out, seq, "execute", "upstream", "session.unsubscribe", channel, params_unsubscribe_ids(sent))
     return
   }
-  begin_remove_partners_for_ids(mut state, mut out, id, channel, local, batch)
-}
-
-priv fn begin_remove_partners_for_ids(mut state: State, mut out: Vec<Action>, cmd_id: str, channel: str, local: Vec<str>, batch: str) {
-  let pids = Vec.new<str>()
-  for i in 0..local.len() {
-    let idx = owned_find(state, local[i])
-    if idx is .Some(oi) {
-      if state.owned[oi].partner != "" { push_unique(mut pids, state.owned[oi].partner) }
-    }
-  }
-  if pids.len() > 0 {
-    let p = new_pending(state.next_seq, "unsub_ids_partners", cmd_id, channel)
-    let seq = p.seq
-    state.next_seq += 1
-    let p2 = p
-    p2.key = batch.clone()
-    p2.local = clone_strings(local)
-    p2.ids = clone_strings(pids)
-    state.pending.push(p2)
-    emit_action(mut out, seq, "execute", "upstream", "session.unsubscribe", channel, params_unsubscribe_ids(pids))
-    return
-  }
-  for i in 0..local.len() {
-    let idx = owned_find(state, local[i])
-    if idx is .Some(oi) {
-      if state.owned[oi].partner_events.len() > 0 {
-        let first = state.owned[oi].partner_events[0].clone()
-        let cs = owned_contexts(state, oi, first)
-        let batch_ev = Vec.new<str>()
-        for j in 0..state.owned[oi].partner_events.len() {
-          let ev = state.owned[oi].partner_events[j].clone()
-          let ec = owned_contexts(state, oi, ev)
-          if ec == cs { push_unique(mut batch_ev, ev) }
-        }
-        let p = new_pending(state.next_seq, "unsub_ids_partner_events", cmd_id, channel)
-        let seq = p.seq
-        state.next_seq += 1
-        let p2 = p
-        p2.entry_id = state.owned[oi].id.clone()
-        p2.events = clone_strings(batch_ev)
-        p2.contexts = clone_strings(cs)
-        p2.local = clone_strings(local)
-        p2.key = batch.clone()
-        state.pending.push(p2)
-        emit_action(mut out, seq, "execute", "upstream", "session.unsubscribe", channel, params_unsubscribe_events(batch_ev, cs))
-        return
-      }
-    }
-  }
-  begin_remove_local_ids(mut state, mut out, cmd_id, channel, local, batch)
-}
-
-priv fn begin_remove_local_ids(mut state: State, mut out: Vec<Action>, cmd_id: str, channel: str, local: Vec<str>, batch: str) {
-  let driver_ids = Vec.new<str>()
-  for i in 0..local.len() {
-    let idx = owned_find(state, local[i])
-    if idx is .Some(oi) {
-      for j in 0..state.owned[oi].driver_ids.len() { push_unique(mut driver_ids, state.owned[oi].driver_ids[j]) }
-    }
-  }
-  if driver_ids.len() == 0 {
-    finalize_unsub_ids(mut state, mut out, cmd_id, channel, local, batch)
-    return
-  }
-  let p = new_pending(state.next_seq, "unsub_ids_local", cmd_id, channel)
-  let seq = p.seq
-  state.next_seq += 1
-  let p2 = p
-  p2.key = batch.clone()
-  p2.local = clone_strings(local)
-  p2.ids = clone_strings(driver_ids)
-  state.pending.push(p2)
-  emit_action(mut out, seq, "local", "driver", "session.unsubscribe", channel, params_unsubscribe_ids(driver_ids))
+  begin_partners(mut state, mut out)
 }
 
 priv fn finalize_unsub_ids(mut state: State, mut out: Vec<Action>, cmd_id: str, channel: str, local: Vec<str>, batch: str) {
@@ -1231,28 +965,98 @@ priv fn finalize_unsub_ids(mut state: State, mut out: Vec<Action>, cmd_id: str, 
   finish_command(mut state, mut out)
 }
 
+priv fn tree_ids(raw: str, mut ids: Vec<str>) {
+  for node in hemium.array(raw) {
+    let id = hemium.text(node, "context")
+    if !id.is_empty() { push_unique(mut ids, id) }
+    let children = hemium.field(node, "children")
+    if hemium.kind(children) == "array" { tree_ids(children, mut ids) }
+  }
+}
+
+priv fn finish_lookup(mut state: State, mut out: Vec<Action>, request: Pending, ok: bool, body: str) {
+  let nodes = hemium.field(body, "contexts")
+  if state.server_ids != 2 && ok && hemium.kind(nodes) == "array" {
+    let ids = Vec.new<str>()
+    tree_ids(nodes, mut ids)
+    state.live_contexts = ids.clone()
+    for i in request.candidates {
+      if i >= state.raw.len() || state.raw[i].key.is_empty() || state.raw[i].contexts.is_empty() { continue }
+      if !ids.contains(state.raw[i].contexts[0]) { state.raw[i].key = "" }
+    }
+  }
+  if state.server_ids != 2 && unique_key_count(state, request.ids) > state.max_raw {
+    send_error(mut out, request.channel, request.cmd_id, "invalid argument", "Too many subscriptions")
+    return
+  }
+  plan_into(mut state, mut out, request.raw)
+}
+
+priv fn compact(mut state: State) {
+  let i = state.reserved.len()
+  while i > 0 { i -= 1; if state.reserved[i].count == 0 { let _ = state.reserved.try_remove(i) } }
+  i = state.refcounts.len()
+  while i > 0 { i -= 1; if state.refcounts[i].count == 0 { let _ = state.refcounts.try_remove(i) } }
+  i = state.owned.len()
+  while i > 0 { i -= 1; if state.owned[i].id.is_empty() { let _ = state.owned.try_remove(i) } }
+  i = state.removed_upstream.len()
+  while i > 0 { i -= 1; if state.removed_upstream[i].key.is_empty() { let _ = state.removed_upstream.try_remove(i) } }
+  for request in state.pending { if request.kind == "lookup_tree" { return } }
+  i = state.raw.len()
+  while i > 0 { i -= 1; if state.raw[i].key.is_empty() { let _ = state.raw.try_remove(i) } }
+}
+
 pub fn complete(mut state: State, seq: u64, ok: bool, body: str) -> Vec<Action> {
   let out = Vec.new<Action>()
-  complete_into(mut state, mut out, seq, ok, body)
+  let .Some(i) = pending_find(state, seq) else { return out }
+  let .Some(request) = state.pending.try_remove(i) else { return out }
+  if state.closed || state.flow.guard_closed {
+    if !state.session_ended && ok && (request.kind == "subscribe_local" || request.kind == "renew_driver") {
+      let id = hemium.text(body, "subscription")
+      if !id.is_empty() {
+        emit_action(mut out, 0, "local", "driver", "session.unsubscribe", request.channel, params_unsubscribe_ids([id.clone()]))
+      }
+    }
+    return out
+  }
+  complete_into(mut state, mut out, request, ok, body)
+  compact(mut state)
+  drain_queue(mut state, mut out)
+  tag_actions(state, mut out)
   out
 }
 
-priv fn complete_into(mut state: State, mut out: Vec<Action>, seq: u64, ok: bool, body: str) {
-  let found = pending_find(state, seq)
-  if found is .None { return }
-  let pi = found.unwrap_or(0)
-  let kind = state.pending[pi].kind.clone()
-  state.pending[pi].kind = "done"
+priv fn complete_into(mut state: State, mut out: Vec<Action>, request: Pending, ok: bool, body: str) {
+  let kind = request.kind.clone()
+  if kind == "lookup_tree" { finish_lookup(mut state, mut out, request, ok, body); return }
+  if kind == "observe_names" {
+    if ok { drop_partner_events(mut state, request.channel, request.events, request.contexts) }
+    return
+  }
+  if kind == "observe_ids" {
+    if ok { forget_coverage(mut state, "", [], [], request.ids) }
+    return
+  }
+  if kind == "rollback_local" {
+    if ok || error_code(body) == "invalid argument" {
+      for i in 0..state.orphans.len() {
+        if state.orphans[i].id == request.entry_id { let _ = state.orphans.try_remove(i); break }
+      }
+    }
+    send_error(mut out, request.channel, request.cmd_id, error_code(request.failure), error_message(request.failure))
+    finish_command(mut state, mut out)
+    return
+  }
   if kind == "subscribe_local" {
-    let cmd_id = state.pending[pi].cmd_id.clone()
-    let channel = state.pending[pi].channel.clone()
+    let cmd_id = request.cmd_id.clone()
+    let channel = request.channel.clone()
     if !ok { send_error(mut out, channel, cmd_id, error_code(body), error_message(body)); finish_command(mut state, mut out); return }
     let local_id = hemium.text(body, "subscription")
     if local_id == "" { send_error(mut out, channel, cmd_id, "unknown error", "local subscription failed"); finish_command(mut state, mut out); return }
-    let contexts = clone_strings(state.pending[pi].contexts)
-    let user = clone_strings(state.pending[pi].user_contexts)
-    let local = clone_strings(state.pending[pi].local)
-    let remote = clone_strings(state.pending[pi].remote)
+    let contexts = clone_strings(request.contexts)
+    let user = clone_strings(request.user_contexts)
+    let local = clone_strings(request.local)
+    let remote = clone_strings(request.remote)
     let entry_events = Vec.new<EventScope>()
     let eff = normalized_contexts(contexts)
     for i in 0..local.len() {
@@ -1280,18 +1084,25 @@ priv fn complete_into(mut state: State, mut out: Vec<Action>, seq: u64, ok: bool
     return
   }
   if kind == "subscribe_upstream" {
-    let cmd_id = state.pending[pi].cmd_id.clone()
-    let channel = state.pending[pi].channel.clone()
-    let entry_id = state.pending[pi].entry_id.clone()
-    let remote = clone_strings(state.pending[pi].remote)
-    let contexts = clone_strings(state.pending[pi].contexts)
-    let user = clone_strings(state.pending[pi].user_contexts)
+    let cmd_id = request.cmd_id.clone()
+    let channel = request.channel.clone()
+    let entry_id = request.entry_id.clone()
+    let remote = clone_strings(request.remote)
+    let contexts = clone_strings(request.contexts)
+    let user = clone_strings(request.user_contexts)
     if !ok {
       let idx = owned_find(state, entry_id)
       if idx is .Some(oi) {
-        emit_local_unsub_entry(mut state, mut out, oi)
+        let orphan = state.owned[oi].clone()
         remove_owned_refs(mut state, oi)
         clear_owned(mut state, oi)
+        let params = params_unsubscribe_ids(orphan.driver_ids)
+        state.orphans.push(move orphan)
+        let _ = alloc_request(mut state, mut out, "rollback_local", cmd_id, channel, "local", "driver", "session.unsubscribe", params)
+        let last = state.pending.len() - 1
+        state.pending[last].entry_id = entry_id.clone()
+        state.pending[last].failure = body.clone()
+        return
       }
       send_error(mut out, channel, cmd_id, error_code(body), error_message(body))
       finish_command(mut state, mut out)
@@ -1310,7 +1121,7 @@ priv fn complete_into(mut state: State, mut out: Vec<Action>, seq: u64, ok: bool
         state.owned[oi].partner_scope_user = clone_strings(user)
         state.owned[oi].partner_contexts = Vec.new<ContextOverride>()
       }
-      add_event_refs(mut state, channel, remote, contexts)
+      if user.is_empty() { restore_name_retries(mut state, channel, remote, contexts, partner) }
     }
     let result = "{\"subscription\":${hemium.quote(entry_id)}}"
     send_success(mut out, channel, cmd_id, result)
@@ -1318,266 +1129,63 @@ priv fn complete_into(mut state: State, mut out: Vec<Action>, seq: u64, ok: bool
     finish_command(mut state, mut out)
     return
   }
-  if kind == "raw_forward" {
-    let channel = state.pending[pi].channel.clone()
-    let keys = clone_strings(state.pending[pi].ids)
-    let events = clone_strings(state.pending[pi].events)
-    let contexts = clone_strings(state.pending[pi].contexts)
-    let user = clone_strings(state.pending[pi].user_contexts)
-    for i in 0..keys.len() { release_reserved(mut state, keys[i]) }
+  if kind == "raw_forward" || kind == "observe_subscribe" {
+    for key in request.ids { release_reserved(mut state, key) }
     if ok {
       let partner = hemium.text(body, "subscription")
-      if partner != "" {
-        state.server_ids = 2
-        add_event_refs(mut state, channel, events, contexts)
-      } else {
-        state.server_ids = 1
-        let norm = normalized_contexts(contexts)
-        record_raw(mut state, channel, user, norm, keys, events)
+      state.server_ids = if partner.is_empty() { 1 } else { 2 }
+      if partner.is_empty() {
+        let norm = normalized_contexts(request.contexts)
+        let keys = raw_keys(request.channel, request.user_contexts, request.contexts)
+        record_raw(mut state, request.channel, request.user_contexts, norm, keys, request.events)
       }
-      restore_name_retries(mut state, channel, events, contexts)
+      if request.user_contexts.is_empty() {
+        restore_name_retries(mut state, request.channel, request.events, request.contexts, partner)
+      }
     }
     return
   }
-  if kind == "observe_subscribe" {
-    let channel = state.pending[pi].channel.clone()
-    let events = clone_strings(state.pending[pi].events)
-    let contexts = clone_strings(state.pending[pi].contexts)
-    let user = clone_strings(state.pending[pi].user_contexts)
-    if ok {
-      let partner = hemium.text(body, "subscription")
-      if partner != "" {
-        state.server_ids = 2
-        add_event_refs(mut state, channel, events, contexts)
-      } else {
-        state.server_ids = 1
-        let norm = normalized_contexts(contexts)
-        let keys = raw_keys(channel, user, contexts)
-        record_raw(mut state, channel, user, norm, keys, events)
-      }
-      restore_name_retries(mut state, channel, events, contexts)
-    }
+  if kind == "partner_batch" || kind == "partner_one" {
+    receive_partner_ids(mut state, mut out, kind, ok, body)
+    return
+  }
+  if kind == "legacy_remove" || kind == "legacy_repair" {
+    receive_legacy(mut state, mut out, kind, ok, body)
+    return
+  }
+  if kind == "restore_survivor" { receive_restore(mut state, mut out, ok, body); return }
+  if kind == "remove_driver" || kind == "renew_driver" {
+    receive_local(mut state, mut out, kind, ok, body)
+    return
+  }
+  if !ok {
+    send_error(mut out, request.channel, request.cmd_id, error_code(body), error_message(body))
+    finish_command(mut state, mut out)
     return
   }
   if kind == "unsub_ids_upstream" {
-    let cmd_id = state.pending[pi].cmd_id.clone()
-    let channel = state.pending[pi].channel.clone()
-    let key = state.pending[pi].key.clone()
-    let sent = clone_strings(state.pending[pi].ids)
-    let local = clone_strings(state.pending[pi].local)
-    if !ok { send_error(mut out, channel, cmd_id, error_code(body), error_message(body)); finish_command(mut state, mut out); return }
-    upsert_removed_batch(mut state, key.clone(), sent, local.clone())
-    begin_remove_partners_for_ids(mut state, mut out, cmd_id, channel, local, key)
+    forget_coverage(mut state, "", [], [], request.ids)
+    upsert_removed_batch(mut state, request.key, request.ids, request.local)
+    begin_partners(mut state, mut out)
     return
   }
-  if kind == "unsub_ids_partners" {
-    let cmd_id = state.pending[pi].cmd_id.clone()
-    let channel = state.pending[pi].channel.clone()
-    let key = state.pending[pi].key.clone()
-    let local = clone_strings(state.pending[pi].local)
-    if !ok && error_code(body) != "invalid argument" {
-      send_error(mut out, channel, cmd_id, error_code(body), error_message(body))
-      finish_command(mut state, mut out)
-      return
-    }
-    for i in 0..local.len() {
-      let idx = owned_find(state, local[i])
-      if idx is .Some(oi) {
-        if state.owned[oi].partner != "" {
-          let p = state.owned[oi].partner.clone()
-          state.owned[oi].partner = ""
-          dec_ref_partner(mut state, channel, p)
-        }
-      }
-    }
-    begin_remove_partners_for_ids(mut state, mut out, cmd_id, channel, local, key)
-    return
+  if kind == "remove_names" || kind == "repair_module" {
+    receive_name_removal(mut state, mut out, kind, body)
   }
-  if kind == "unsub_ids_partner_events" {
-    let cmd_id = state.pending[pi].cmd_id.clone()
-    let channel = state.pending[pi].channel.clone()
-    let key = state.pending[pi].key.clone()
-    let local = clone_strings(state.pending[pi].local)
-    let entry_id = state.pending[pi].entry_id.clone()
-    let events = clone_strings(state.pending[pi].events)
-    let contexts = clone_strings(state.pending[pi].contexts)
-    if ok {
-      remove_partner_event_list(mut state, entry_id, events, contexts)
-      restore_survivors(mut state, mut out, channel, entry_id, events, contexts)
-      begin_remove_partners_for_ids(mut state, mut out, cmd_id, channel, local, key)
-      return
-    }
-    if error_code(body) == "invalid argument" {
-      let p = new_pending(state.next_seq, "unsub_ids_partner_one", cmd_id, channel)
-      let ns = p.seq
-      state.next_seq += 1
-      let p2 = p
-      p2.entry_id = entry_id.clone()
-      p2.events = clone_strings(events)
-      p2.ids = clone_strings(events)
-      p2.contexts = clone_strings(contexts)
-      p2.local = clone_strings(local)
-      p2.key = key.clone()
-      p2.cursor = 1
-      p2.failure = ""
-      state.pending.push(p2)
-      emit_action(mut out, ns, "execute", "upstream", "session.unsubscribe", channel, params_unsubscribe_events(vec_single(events[0]), contexts))
-      return
-    }
-    send_error(mut out, channel, cmd_id, error_code(body), error_message(body))
-    finish_command(mut state, mut out)
-    return
-  }
-  if kind == "unsub_ids_partner_one" {
-    let cmd_id = state.pending[pi].cmd_id.clone()
-    let channel = state.pending[pi].channel.clone()
-    let key = state.pending[pi].key.clone()
-    let local = clone_strings(state.pending[pi].local)
-    let entry_id = state.pending[pi].entry_id.clone()
-    let ids = clone_strings(state.pending[pi].ids)
-    let contexts = clone_strings(state.pending[pi].contexts)
-    let cursor = state.pending[pi].cursor
-    let failure = state.pending[pi].failure.clone()
-    let processed = if cursor > 0 && cursor <= ids.len() { ids[cursor - 1].clone() } else { "" }
-    let new_failure = failure
-    if ok || error_code(body) == "invalid argument" {
-      remove_partner_event_list(mut state, entry_id.clone(), vec_single(processed), contexts)
-    } else { new_failure = error_message(body) }
-    if cursor < ids.len() {
-      let p = new_pending(state.next_seq, "unsub_ids_partner_one", cmd_id, channel)
-      let ns = p.seq
-      state.next_seq += 1
-      let p2 = p
-      p2.entry_id = entry_id.clone()
-      p2.events = clone_strings(ids)
-      p2.ids = clone_strings(ids)
-      p2.contexts = clone_strings(contexts)
-      p2.local = clone_strings(local)
-      p2.key = key.clone()
-      p2.cursor = cursor + 1
-      p2.failure = new_failure.clone()
-      state.pending.push(p2)
-      emit_action(mut out, ns, "execute", "upstream", "session.unsubscribe", channel, params_unsubscribe_events(vec_single(ids[cursor]), contexts))
-      return
-    }
-    if new_failure != "" {
-      send_error(mut out, channel, cmd_id, "unknown error", new_failure)
-      finish_command(mut state, mut out)
-      return
-    }
-    restore_survivors(mut state, mut out, channel, entry_id, ids, contexts)
-    begin_remove_partners_for_ids(mut state, mut out, cmd_id, channel, local, key)
-    return
-  }
-  if kind == "unsub_ids_local" {
-    let cmd_id = state.pending[pi].cmd_id.clone()
-    let channel = state.pending[pi].channel.clone()
-    let key = state.pending[pi].key.clone()
-    let local = clone_strings(state.pending[pi].local)
-    if !ok && error_code(body) != "invalid argument" {
-      send_error(mut out, channel, cmd_id, error_code(body), error_message(body))
-      finish_command(mut state, mut out)
-      return
-    }
-    finalize_unsub_ids(mut state, mut out, cmd_id, channel, local, key)
-    return
-  }
-  if kind == "unsub_events_restore" {
-    let cmd_id = state.pending[pi].cmd_id.clone()
-    let channel = state.pending[pi].channel.clone()
-    let key = state.pending[pi].key.clone()
-    let remote = clone_strings(state.pending[pi].remote)
-    let local = clone_strings(state.pending[pi].local)
-    let contexts = clone_strings(state.pending[pi].contexts)
-    if !ok { send_error(mut out, channel, cmd_id, error_code(body), error_message(body)); finish_command(mut state, mut out); return }
-    let foundn = name_find(state, key)
-    if foundn is .Some(ni) { state.removed_by_name[ni].missing.clear() }
-    let p = new_pending(state.next_seq, "unsub_events_upstream", cmd_id, channel)
-    let ns = p.seq
-    state.next_seq += 1
-    let p2 = p
-    p2.key = key.clone()
-    p2.remote = clone_strings(remote)
-    p2.local = clone_strings(local)
-    p2.contexts = clone_strings(contexts)
-    state.pending.push(p2)
-    emit_action(mut out, ns, "execute", "upstream", "session.unsubscribe", channel, params_unsubscribe_events(remote, contexts))
-    return
-  }
-  if kind == "unsub_events_upstream" {
-    let cmd_id = state.pending[pi].cmd_id.clone()
-    let channel = state.pending[pi].channel.clone()
-    let key = state.pending[pi].key.clone()
-    let remote = clone_strings(state.pending[pi].remote)
-    let local = clone_strings(state.pending[pi].local)
-    let contexts = clone_strings(state.pending[pi].contexts)
-    if !ok {
-      let code = error_code(body)
-      if code == "invalid argument" {
-        let missing = missing_for_retry(state, channel, remote, contexts)
-        upsert_name_retry(mut state, key.clone(), channel, remote.clone(), contexts.clone(), missing.clone())
-        send_error(mut out, channel, cmd_id, code, error_message(body))
-        finish_command(mut state, mut out)
-        return
-      }
-      send_error(mut out, channel, cmd_id, code, error_message(body))
-      finish_command(mut state, mut out)
-      return
-    }
-    record_removed_history(mut state, channel, remote, contexts)
-    delete_name_retry(mut state, key)
-    drop_partner_events(mut state, channel, remote.clone(), contexts.clone())
-    restore_survivors(mut state, mut out, channel, "", remote.clone(), contexts.clone())
-    apply_local_event_removal(mut state, mut out, channel, local, contexts)
-    prune_emptied(mut state)
-    send_success(mut out, channel, cmd_id, "{}")
-    finish_command(mut state, mut out)
-    return
-  }
-  if kind == "restore_survivor" {
-    let channel = state.pending[pi].channel.clone()
-    let entry_id = state.pending[pi].entry_id.clone()
-    let key = state.pending[pi].key.clone()
-    let events = clone_strings(state.pending[pi].events)
-    let contexts = clone_strings(state.pending[pi].contexts)
-    if !ok {
-      let part = if entry_id != "" { entry_id } else { key }
-      state.pending_restores.push(RestorePending { owner: "${state.pending[pi].seq}", part_key: part, channel: channel, events: events, contexts: contexts })
-    }
-    return
-  }
-}
-
-priv fn dec_ref_partner(mut state: State, channel: str, partner: str) {
-  // partner ids are not ref-counted directly; keep the hook deterministic
-  let dummy = partner
-  if dummy == "" { return }
-}
-
-priv fn remove_partner_event_list(mut state: State, entry_id: str, events: Vec<str>, contexts: Vec<str>) {
-  let idx = owned_find(state, entry_id)
-  if idx is .None { return }
-  let oi = idx.unwrap_or(0)
-  let left = Vec.new<str>()
-  for i in 0..state.owned[oi].partner_events.len() {
-    let ev = state.owned[oi].partner_events[i].clone()
-    if vec_has(events, ev) {
-      let cs = owned_contexts(state, oi, ev)
-      for j in 0..cs.len() { dec_ref(mut state, state.owned[oi].channel.clone(), ev, cs[j]) }
-    } else { push_str(mut left, ev) }
-  }
-  state.owned[oi].partner_events = left
 }
 
 pub fn open_gate(mut state: State) -> Vec<Action> {
   let out = Vec.new<Action>()
+  if state.closed || state.response_gate { return out }
   state.flow.gate_open = true
   flush_events(mut state, mut out)
+  tag_actions(state, mut out)
   out
 }
 
 pub fn close_gate(mut state: State) {
   state.flow.gate_open = false
+  state.response_gate = false
 }
 
 pub fn guard_close(mut state: State) {
@@ -1585,7 +1193,7 @@ pub fn guard_close(mut state: State) {
   state.flow.dropped += q
   state.event_queue.clear()
   state.flow.guard_closed = true
-  state.closed = true
+  state.flow.skipping.clear()
 }
 
 pub fn ack_delivery(mut state: State, n: u64) -> u64 {
@@ -1602,16 +1210,44 @@ pub fn track_event(mut state: State, source: str, consumer: str) -> str {
 }
 
 pub fn serialize_event(event_json: str) -> str {
-  event_json.clone()
+  if hemium.field(event_json, "delivery").is_empty() { return event_json.clone() }
+  let payload = hemium.obj(event_json)
+  let _ = payload.remove("delivery")
+  hemium.pack(payload)
+}
+
+// Mirror the socket's soft and resume thresholds. A zero byte limit disables
+// congestion. A skipped chain still needs a sync point to resume.
+pub fn update_buffer(mut state: State, buffered: u64, limit: u64) -> bool {
+  let soft = std.num.min(2097152, limit / 2)
+  state.flow.congested = limit > 0 && (if state.flow.congested { buffered > soft / 2 } else { buffered >= soft })
+  state.flow.congested
+}
+
+priv fn admit(mut state: State, method: str, delivery: str) -> bool {
+  if hemium.text(delivery, "policy") != "droppable" { return true }
+  let chain = hemium.field(delivery, "chain")
+  let key = if chain.is_empty() { "method:$method" } else { "chain:$chain" }
+  let sync = hemium.field(delivery, "syncPoint") == "true"
+  if !state.flow.congested && (!state.flow.skipping.contains(key) || chain.is_empty() || sync) {
+    let _ = state.flow.skipping.remove(key)
+    return true
+  }
+  let previous = state.flow.skipping.remove(key) ?? Skipped { method: method.clone(), count: 0 }
+  previous.count += 1
+  state.flow.skipping.insert(key.clone(), move previous)
+  false
 }
 
 priv fn event_context(event_json: str) -> str {
+  let direct = hemium.text(event_json, "context")
+  if !direct.is_empty() { return direct }
   let params = hemium.field(event_json, "params")
   if params != "" && hemium.kind(params) == "object" {
     let c = hemium.text(params, "context")
     if c != "" { return c }
   }
-  hemium.text(event_json, "context")
+  ""
 }
 
 pub fn deliver(mut state: State, event_json: str) -> Vec<Action> {
@@ -1629,29 +1265,43 @@ pub fn deliver(mut state: State, event_json: str) -> Vec<Action> {
     return out
   }
   deliver_now(mut state, mut out, event_json)
+  tag_actions(state, mut out)
   out
 }
 
 priv fn deliver_now(mut state: State, mut out: Vec<Action>, event_json: str) {
   let method = hemium.text(event_json, "method")
-  if method == "" { return }
+  if method == "" || hemium.field(event_json, "params") == "null" { return }
   let context = event_context(event_json)
   let channels = Vec.new<str>()
+  let wanted = false
   for i in 0..state.refcounts.len() {
     let r = state.refcounts[i]
     if r.count == 0 { continue }
     if !event_matches(r.event, method) { continue }
+    wanted = true
     let match_ctx = r.context == "" || r.context == context
     if !match_ctx { continue }
     push_unique(mut channels, r.channel)
   }
-  if channels.len() == 0 { state.flow.dropped += 1; return }
+  if !wanted {
+    for key in state.flow.skipping.keys() {
+      if state.flow.skipping.get_view(key) is .Some(item) {
+        if item.method == method { let _ = state.flow.skipping.remove(key) }
+      }
+    }
+  }
+  if channels.is_empty() || !admit(mut state, method, hemium.field(event_json, "delivery")) {
+    state.flow.dropped += 1
+    return
+  }
+  let data = serialize_event(event_json)
   for i in 0..channels.len() {
     if state.flow.in_flight >= state.flow.max_in_flight {
       state.flow.dropped += channels.len() - i
       return
     }
-    emit_action(mut out, 0, "deliver", "client", method, channels[i], with_channel(event_json, channels[i]))
+    emit_action(mut out, 0, "deliver", "client", method, channels[i], with_channel(data, channels[i]))
     state.flow.delivered += 1
     state.flow.in_flight += 1
   }
@@ -1673,7 +1323,31 @@ pub fn close(mut state: State, session_ended: bool) -> Vec<Action> {
   state.flow.guard_closed = true
   state.flow.dropped += state.event_queue.len()
   state.event_queue.clear()
-  if session_ended { return out }
+  state.session_ended = session_ended
+  state.busy = false
+  state.queue.clear()
+  state.queue_head = 0
+  state.removal = Removal {}
+  state.flow.skipping.clear()
+  state.removed_by_name.clear()
+  state.removed_upstream.clear()
+  state.pending_restores.clear()
+  state.raw.clear()
+  state.reserved.clear()
+  state.refcounts.clear()
+  let i = state.pending.len()
+  while i > 0 {
+    i -= 1
+    let kind = state.pending[i].kind.clone()
+    if session_ended || (kind != "subscribe_local" && kind != "renew_driver") {
+      let _ = state.pending.try_remove(i)
+    }
+  }
+  if session_ended {
+    state.owned.clear()
+    state.orphans.clear()
+    return out
+  }
   for i in 0..state.owned.len() {
     if state.owned[i].id == "" { continue }
     if state.owned[i].driver_ids.len() > 0 {
@@ -1688,7 +1362,6 @@ pub fn close(mut state: State, session_ended: bool) -> Vec<Action> {
     }
   }
   state.orphans.clear()
-  state.raw.clear()
-  state.reserved.clear()
+  state.owned.clear()
   out
 }

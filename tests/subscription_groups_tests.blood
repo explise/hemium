@@ -1,0 +1,454 @@
+// Adapted from appium/test/unit/bidi/{forwarded-subscriptions,flow-control}.spec.ts.
+namespace hemium.subscriptions
+
+priv const CLOCK: str = "appium:clock.currentTime"
+priv const PLUGIN: str = "appium:fake.pluginThingRetrieved"
+priv const NETWORK: str = "network.beforeRequestSent"
+priv const RESPONSE: str = "network.responseCompleted"
+priv const FAILURE: str = "{\"error\":\"unknown error\",\"message\":\"try later\"}"
+priv const ABSENT: str = "{\"error\":\"invalid argument\",\"message\":\"already gone\"}"
+
+priv fn command(method: str, channel: str, params: str) -> str {
+  "{\"id\":14,\"channel\":\"$channel\",\"method\":\"$method\",\"params\":$params}"
+}
+
+priv fn single(actions: Vec<Action>, kind: str, method: str) -> Action {
+  assert actions.len() == 1
+  assert actions[0].kind == kind
+  assert actions[0].method == method
+  actions[0].clone()
+}
+
+priv fn answer(actions: Vec<Action>, expected: str) {
+  let reply = single(actions, "send", "")
+  assert hemium.text(reply.body, "type") == expected
+}
+
+priv fn receipt(id: str) -> str {
+  if id.is_empty() { return "{}" }
+  "{\"subscription\":\"$id\"}"
+}
+
+priv fn subscribe_as(mut state: State, names: Vec<str>, contexts: Vec<str>, local: str, upstream: str) {
+  let raw = command("session.subscribe", "A", params_subscribe(names, contexts, []))
+  let started = plan(mut state, raw)
+  let driver = single(started, "local", "session.subscribe")
+  let reply = complete(mut state, driver.seq, true, receipt(local))
+  if reply[0].kind == "execute" {
+    let remote = single(reply, "execute", "session.subscribe")
+    reply = complete(mut state, remote.seq, true, receipt(upstream))
+  }
+  answer(reply, "success")
+  assert hemium.text(hemium.field(reply[0].body, "result"), "subscription") == local
+}
+
+priv fn remove_ids(mut state: State, ids: Vec<str>) -> Vec<Action> {
+  plan(mut state, command("session.unsubscribe", "A", params_unsubscribe_ids(ids)))
+}
+
+priv fn remove_names(mut state: State, names: Vec<str>, contexts: Vec<str>) -> Vec<Action> {
+  plan(mut state, command("session.unsubscribe", "A", params_unsubscribe_events(names, contexts)))
+}
+
+priv fn raw_subscription(mut state: State, channel: str, names: Vec<str>, contexts: Vec<str>) -> Action {
+  let raw = command("session.subscribe", channel, params_subscribe(names, contexts, []))
+  let forwarded = single(plan(mut state, raw), "forward", "session.subscribe")
+  assert forwarded.body == raw
+  forwarded
+}
+
+priv fn local_event(method: str, context: str) -> str {
+  "{\"type\":\"event\",\"method\":\"$method\",\"context\":\"$context\",\"params\":{}}"
+}
+
+test "forwarding shared W3C events split by declaration and user contexts stay upstream" {
+  let state = new_state()
+  state.declared = ["log.entryAdded", "vendor.changed"]
+  for shared in ["log", "log.entryAdded"] {
+    let params = params_subscribe([CLOCK, shared.clone(), NETWORK, "vendor.changed"], [], [])
+    let local = single(plan(mut state, command("session.subscribe", "A", params)), "local", "session.subscribe")
+    assert decode_strings(hemium.field(local.body, "events")) == [CLOCK, shared.clone(), "vendor.changed"]
+    let remote = single(complete(mut state, local.seq, true, receipt(shared)), "execute", "session.subscribe")
+    assert decode_strings(hemium.field(remote.body, "events")) == [shared.clone(), NETWORK]
+    answer(complete(mut state, remote.seq, true, receipt("remote-$shared")), "success")
+  }
+  assert deliver(mut state, local_event("log.entryAdded", "")).len() == 1
+  assert deliver(mut state, local_event(NETWORK, "")).is_empty()
+  let raw = command("session.subscribe", "A", params_subscribe(["log.entryAdded"], [], ["u"]))
+  assert single(plan(mut state, raw), "forward", "session.subscribe").body == raw
+}
+
+test "forwarding split subscription responds before queued events on the configured channel" {
+  let state = new_state()
+  state.channel_key = "test:channel"
+  let raw = "{\"id\":0,\"method\":\"session\\u002esubscribe\",\"test:channel\":\"blue\",\"params\":{\"events\":[\"$CLOCK\",\"$NETWORK\"]}}"
+  let start = single(plan(mut state, raw), "local", "session.subscribe")
+  let next = single(complete(mut state, start.seq, true, receipt("local")), "execute", "session.subscribe")
+  assert next.channel == "blue"
+  assert deliver(mut state, local_event(CLOCK, "")).is_empty()
+  let forwarded = raw_subscription(mut state, "A", [NETWORK], [])
+  assert complete(mut state, forwarded.seq, true, receipt("external")).is_empty()
+  let actions = complete(mut state, next.seq, true, receipt("browser"))
+  assert actions.len() == 2
+  assert actions[0].kind == "send" && actions[1].kind == "deliver"
+  for action in actions {
+    assert hemium.text(action.body, "test:channel") == "blue"
+    assert hemium.field(action.body, "channel").is_empty()
+  }
+}
+
+test "forwarding rejected upstream subscriptions await rollback and retry failed cleanup on close" {
+  let state = new_state()
+  let raw = command("session.subscribe", "A", params_subscribe([CLOCK, NETWORK], [], []))
+  let start = single(plan(mut state, raw), "local", "session.subscribe")
+  let next = single(complete(mut state, start.seq, true, receipt("local")), "execute", "session.subscribe")
+  assert deliver(mut state, local_event(CLOCK, "")).is_empty()
+  let rollback = single(complete(mut state, next.seq, false, ABSENT), "local", "session.unsubscribe")
+  assert rollback.seq != 0 && rollback.body == params_unsubscribe_ids(["local"])
+  assert subscription_count(state) == 0
+  assert event_refcount(state, "A", CLOCK, "") == 0
+  let result = single(complete(mut state, rollback.seq, false, FAILURE), "send", "")
+  assert hemium.text(result.body, "error") == "invalid argument"
+  let cleanup = single(close(mut state, false), "local", "session.unsubscribe")
+  assert cleanup.body == rollback.body
+  assert close(mut state, false).is_empty()
+}
+
+test "forwarding precise renewals wait for every receipt and retain the actual replacement IDs" {
+  let state = new_state()
+  subscribe_as(mut state, [CLOCK, PLUGIN], ["x", "y"], "driver", "")
+  let remove = single(remove_names(mut state, [CLOCK], ["x"]), "local", "session.unsubscribe")
+  assert remove.body == params_unsubscribe_ids(["driver"])
+  let first = single(complete(mut state, remove.seq, true, "{}"), "local", "session.subscribe")
+  assert first.body == params_subscribe([CLOCK], ["y"], [])
+  let second = single(complete(mut state, first.seq, true, receipt("new-a")), "local", "session.subscribe")
+  assert second.body == params_subscribe([PLUGIN], ["x", "y"], [])
+  assert event_refcount(state, "A", CLOCK, "x") == 1
+  answer(complete(mut state, second.seq, true, receipt("new-b")), "success")
+  assert event_refcount(state, "A", CLOCK, "x") == 0
+  assert event_refcount(state, "A", CLOCK, "y") == 1
+  assert event_refcount(state, "A", PLUGIN, "x") == 1
+  let old = single(remove_ids(mut state, ["driver"]), "local", "session.unsubscribe")
+  assert old.body == params_unsubscribe_ids(["new-a"])
+  let newer = single(complete(mut state, old.seq, true, "{}"), "local", "session.unsubscribe")
+  assert newer.body == params_unsubscribe_ids(["new-b"])
+  answer(complete(mut state, newer.seq, true, "{}"), "success")
+  assert state.owned.is_empty() && state.refcounts.is_empty()
+}
+
+test "forwarding quota fallback rolls back partially created groups while retaining exact delivery" {
+  let state = new_state()
+  subscribe_as(mut state, [CLOCK, PLUGIN], ["x", "y"], "driver", "")
+  let remove = single(remove_names(mut state, [CLOCK], ["x"]), "local", "session.unsubscribe")
+  let first = single(complete(mut state, remove.seq, true, "{}"), "local", "session.subscribe")
+  let second = single(complete(mut state, first.seq, true, receipt("part")), "local", "session.subscribe")
+  let clean = single(complete(mut state, second.seq, false, FAILURE), "local", "session.unsubscribe")
+  assert clean.body == params_unsubscribe_ids(["part"])
+  let fallback = single(complete(mut state, clean.seq, true, "{}"), "local", "session.subscribe")
+  assert decode_strings(hemium.field(fallback.body, "events")) == [CLOCK, PLUGIN]
+  answer(complete(mut state, fallback.seq, true, receipt("combined")), "success")
+  assert deliver(mut state, local_event(CLOCK, "x")).is_empty()
+  assert deliver(mut state, local_event(PLUGIN, "x")).len() == 1
+  assert state.owned[0].driver_ids == ["combined"]
+}
+
+test "forwarding mixed ID batches preserve browser successes and retry only the failed driver ID" {
+  let state = new_state()
+  subscribe_as(mut state, [CLOCK], [], "a", "")
+  subscribe_as(mut state, [CLOCK], [], "b", "")
+  let browser = single(remove_ids(mut state, ["b", "outside", "a", "a"]), "execute", "session.unsubscribe")
+  assert browser.body == params_unsubscribe_ids(["outside"])
+  let first = single(complete(mut state, browser.seq, true, "{}"), "local", "session.unsubscribe")
+  let second = single(complete(mut state, first.seq, false, FAILURE), "local", "session.unsubscribe")
+  answer(complete(mut state, second.seq, true, "{}"), "error")
+  assert event_refcount(state, "A", CLOCK, "") == 1
+  let retry = single(remove_ids(mut state, ["a", "b", "outside"]), "local", "session.unsubscribe")
+  assert retry.body == first.body
+  answer(complete(mut state, retry.seq, true, "{}"), "success")
+  assert subscription_count(state) == 0 && state.removed_upstream.is_empty()
+}
+
+test "forwarding partner batch splits after rejection and keeps only a failed partner for retry" {
+  let state = new_state()
+  subscribe_as(mut state, [CLOCK, NETWORK], [], "a", "up-a")
+  subscribe_as(mut state, [PLUGIN, RESPONSE], [], "b", "up-b")
+  let batch = single(remove_ids(mut state, ["a", "b"]), "execute", "session.unsubscribe")
+  assert batch.body == params_unsubscribe_ids(["up-a", "up-b"])
+  let first = single(complete(mut state, batch.seq, false, ABSENT), "execute", "session.unsubscribe")
+  assert first.body == params_unsubscribe_ids(["up-a"])
+  let second = single(complete(mut state, first.seq, false, ABSENT), "execute", "session.unsubscribe")
+  assert second.body == params_unsubscribe_ids(["up-b"])
+  answer(complete(mut state, second.seq, false, FAILURE), "error")
+  assert subscription_count(state) == 2
+  let retry = single(remove_ids(mut state, ["a", "b"]), "execute", "session.unsubscribe")
+  assert retry.body == second.body
+  let local = single(complete(mut state, retry.seq, true, "{}"), "local", "session.unsubscribe")
+  let next = single(complete(mut state, local.seq, true, "{}"), "local", "session.unsubscribe")
+  answer(complete(mut state, next.seq, true, "{}"), "success")
+}
+
+test "forwarding by name retry sends only restored events in the original channel and contexts" {
+  let state = new_state()
+  let names: Vec<str> = [CLOCK, NETWORK, RESPONSE]
+  subscribe_as(mut state, names, ["x", "y"], "local", "")
+  let remote = single(remove_names(mut state, names, ["x", "y"]), "execute", "session.unsubscribe")
+  let local = single(complete(mut state, remote.seq, true, "{}"), "local", "session.unsubscribe")
+  answer(complete(mut state, local.seq, false, FAILURE), "error")
+  let other = raw_subscription(mut state, "B", [RESPONSE], ["y"])
+  let _ = complete(mut state, other.seq, true, "{}")
+  let same = raw_subscription(mut state, "A", [NETWORK], ["x", "z"])
+  let _ = complete(mut state, same.seq, true, "{}")
+  let retry = single(remove_names(mut state, names, ["y", "x"]), "execute", "session.unsubscribe")
+  assert retry.body == params_unsubscribe_events([NETWORK], ["x"])
+  let last = single(complete(mut state, retry.seq, true, "{}"), "local", "session.unsubscribe")
+  answer(complete(mut state, last.seq, true, "{}"), "success")
+  assert raw_record_count(state) == 2
+  assert state.removed_by_name.is_empty()
+}
+
+test "forwarding by name retry skips the upstream step if nothing was restored" {
+  let state = new_state()
+  let names: Vec<str> = [CLOCK, NETWORK]
+  subscribe_as(mut state, names, [], "local", "partner")
+  let remote = single(remove_names(mut state, names, []), "execute", "session.unsubscribe")
+  let local = single(complete(mut state, remote.seq, true, "{}"), "local", "session.unsubscribe")
+  answer(complete(mut state, local.seq, false, FAILURE), "error")
+  let other = raw_subscription(mut state, "A", [NETWORK], [])
+  let _ = complete(mut state, other.seq, false, FAILURE)
+  let retry = single(remove_names(mut state, names, []), "local", "session.unsubscribe")
+  answer(complete(mut state, retry.seq, true, "{}"), "success")
+}
+
+test "forwarding legacy batch restores each surviving part once and waits before driver cleanup" {
+  let state = new_state()
+  for id in ["a", "b", "c"] { subscribe_as(mut state, [CLOCK, NETWORK], [], id, "") }
+  let first = single(remove_ids(mut state, ["a", "b"]), "execute", "session.unsubscribe")
+  let second = single(complete(mut state, first.seq, true, "{}"), "execute", "session.unsubscribe")
+  assert first.body == second.body
+  let restore = single(complete(mut state, second.seq, true, "{}"), "execute", "session.subscribe")
+  assert restore.body == params_subscribe([NETWORK], [], [])
+  let driver = single(complete(mut state, restore.seq, true, "{}"), "local", "session.unsubscribe")
+  let next = single(complete(mut state, driver.seq, true, "{}"), "local", "session.unsubscribe")
+  answer(complete(mut state, next.seq, true, "{}"), "success")
+  assert subscription_count(state) == 1
+  assert event_refcount(state, "A", CLOCK, "") == 1
+}
+
+test "forwarding legacy failed restore retries the survivor without repeating removal" {
+  let state = new_state()
+  subscribe_as(mut state, [CLOCK, NETWORK], ["x"], "mixed", "")
+  let browser = raw_subscription(mut state, "A", [NETWORK], ["x"])
+  let _ = complete(mut state, browser.seq, true, "{}")
+  let remove = single(remove_ids(mut state, ["mixed"]), "execute", "session.unsubscribe")
+  let restore = single(complete(mut state, remove.seq, true, "{}"), "execute", "session.subscribe")
+  answer(complete(mut state, restore.seq, false, FAILURE), "error")
+  assert subscription_count(state) == 1 && state.pending_restores.len() == 1
+  let retry = single(remove_ids(mut state, ["mixed"]), "execute", "session.subscribe")
+  assert retry.body == restore.body
+  let local = single(complete(mut state, retry.seq, true, "{}"), "local", "session.unsubscribe")
+  answer(complete(mut state, local.seq, true, "{}"), "success")
+  assert state.pending_restores.is_empty() && raw_record_count(state) == 1
+}
+
+test "forwarding raw removals narrow legacy partner scopes only after success" {
+  let state = new_state()
+  subscribe_as(mut state, [CLOCK, NETWORK, RESPONSE], ["x", "y"], "mixed", "")
+  let raw = single(remove_names(mut state, [NETWORK], ["x"]), "forward", "session.unsubscribe")
+  let _ = complete(mut state, raw.seq, true, "{}")
+  let rejected = single(remove_names(mut state, [RESPONSE], ["x"]), "forward", "session.unsubscribe")
+  let _ = complete(mut state, rejected.seq, false, FAILURE)
+  let first = single(remove_ids(mut state, ["mixed"]), "execute", "session.unsubscribe")
+  assert first.body == params_unsubscribe_events([NETWORK], ["y"])
+  let next = single(complete(mut state, first.seq, true, "{}"), "execute", "session.unsubscribe")
+  assert next.body == params_unsubscribe_events([RESPONSE], ["x", "y"])
+  let local = single(complete(mut state, next.seq, true, "{}"), "local", "session.unsubscribe")
+  answer(complete(mut state, local.seq, true, "{}"), "success")
+}
+
+test "forwarding legacy removal recovers missing module members and handles closed contexts" {
+  let state = new_state()
+  subscribe_as(mut state, [CLOCK, "network"], ["x", "y"], "mixed", "")
+  let raw = single(remove_names(mut state, [NETWORK], ["x"]), "forward", "session.unsubscribe")
+  let _ = complete(mut state, raw.seq, true, "{}")
+  let repair = single(remove_ids(mut state, ["mixed"]), "execute", "session.subscribe")
+  assert repair.body == params_subscribe([NETWORK], ["x"], [])
+  let remove = single(complete(mut state, repair.seq, true, "{}"), "execute", "session.unsubscribe")
+  assert remove.body == params_unsubscribe_events(["network"], ["x", "y"])
+  let gone = "{\"error\":\"no such frame\"}"
+  let x = single(complete(mut state, remove.seq, false, gone), "execute", "session.unsubscribe")
+  assert x.body == params_unsubscribe_events(["network"], ["x"])
+  let y = single(complete(mut state, x.seq, false, gone), "execute", "session.unsubscribe")
+  assert y.body == params_unsubscribe_events(["network"], ["y"])
+  let driver = single(complete(mut state, y.seq, true, "{}"), "local", "session.unsubscribe")
+  answer(complete(mut state, driver.seq, true, "{}"), "success")
+}
+
+test "forwarding reservations protect raw scope slots and quota reclaims only dead tree nodes" {
+  let state = new_state_with_limits(2, 8)
+  let first = raw_subscription(mut state, "A", [NETWORK], ["dead", "child", "child"])
+  assert reservation_count(state) == 2
+  let raw = command("session.subscribe", "A", params_subscribe([NETWORK], ["other"], []))
+  answer(plan(mut state, raw), "error")
+  let _ = complete(mut state, first.seq, true, "{}")
+  let lookup = single(plan(mut state, raw), "execute", "browsingContext.getTree")
+  let tree = "{\"contexts\":[{\"context\":\"root\",\"children\":[{\"context\":\"child\"}]}]}"
+  let forwarded = single(complete(mut state, lookup.seq, true, tree), "forward", "session.subscribe")
+  assert forwarded.body == raw
+  let _ = complete(mut state, forwarded.seq, true, "{}")
+  assert raw_record_count(state) == 2 && reservation_count(state) == 0
+  assert raw_find(state, raw_key("A", [], "child")).is_some()
+  assert raw_find(state, raw_key("A", [], "dead")).is_none()
+}
+
+test "forwarding quota lookup cannot prune new records and honors a newly learned subscription ID" {
+  let state = new_state_with_limits(1, 8)
+  let first = raw_subscription(mut state, "A", [NETWORK], ["x"])
+  let _ = complete(mut state, first.seq, true, "{}")
+  let raw = command("session.subscribe", "A", params_subscribe([NETWORK], ["y"], []))
+  let check = single(plan(mut state, raw), "execute", "browsingContext.getTree")
+  let remove = single(remove_names(mut state, [NETWORK], ["x"]), "forward", "session.unsubscribe")
+  let _ = complete(mut state, remove.seq, true, "{}")
+  let fresh = raw_subscription(mut state, "A", [NETWORK], ["x"])
+  let _ = complete(mut state, fresh.seq, true, "{}")
+  answer(complete(mut state, check.seq, true, "{\"contexts\":[]}"), "error")
+  assert raw_record_count(state) == 1
+  let check2 = single(plan(mut state, raw), "execute", "browsingContext.getTree")
+  let learned = raw_subscription(mut state, "A", [NETWORK], ["x"])
+  let _ = complete(mut state, learned.seq, true, receipt("remote"))
+  let resumed = single(complete(mut state, check2.seq, false, FAILURE), "forward", "session.subscribe")
+  assert resumed.body == raw
+}
+
+test "forwarding close skips queued commands and cleans up real IDs returned after closure" {
+  for session_ended in [false, true] {
+    let state = new_state()
+    let raw = command("session.subscribe", "A", params_subscribe([CLOCK], [], []))
+    let first = single(plan(mut state, raw), "local", "session.subscribe")
+    assert plan(mut state, raw).is_empty()
+    assert close(mut state, session_ended).is_empty()
+    let late = complete(mut state, first.seq, true, receipt("late"))
+    if session_ended { assert late.is_empty() }
+    else { assert single(late, "local", "session.unsubscribe").body == params_unsubscribe_ids(["late"]) }
+    assert state.pending.is_empty() && state.queue.is_empty()
+    assert !state.busy && state.closed
+  }
+}
+
+test "forwarding renewal preserves user scope and releases a late replacement on close" {
+  let state = new_state()
+  let raw = command("session.subscribe", "A", params_subscribe([CLOCK, PLUGIN], [], ["u"]))
+  let begin = single(plan(mut state, raw), "local", "session.subscribe")
+  answer(complete(mut state, begin.seq, true, receipt("local")), "success")
+  let remove = single(remove_names(mut state, [CLOCK], []), "local", "session.unsubscribe")
+  let renew = single(complete(mut state, remove.seq, true, "{}"), "local", "session.subscribe")
+  assert renew.body == params_subscribe([PLUGIN], [], ["u"])
+  assert close(mut state, false).is_empty()
+  let late = single(complete(mut state, renew.seq, true, receipt("late")), "local", "session.unsubscribe")
+  assert late.body == params_unsubscribe_ids(["late"])
+}
+
+priv fn droppable(chain: str, sync: bool, context: str) -> str {
+  "{\"method\":\"$CLOCK\",\"context\":\"$context\",\"params\":{},\"delivery\":{\"policy\":\"droppable\",\"chain\":\"$chain\",\"syncPoint\":$sync}}"
+}
+
+test "forwarding flow control strips hints and skips chains until individual sync points" {
+  let state = new_state()
+  subscribe_as(mut state, [CLOCK], [], "s", "")
+  assert update_buffer(mut state, 50, 100)
+  assert deliver(mut state, droppable("a", false, "")).is_empty()
+  assert deliver(mut state, droppable("b", true, "")).is_empty()
+  assert state.flow.skipping.len() == 2
+  assert deliver(mut state, local_event(CLOCK, "")).len() == 1
+  assert update_buffer(mut state, 26, 100)
+  assert deliver(mut state, droppable("a", true, "")).is_empty()
+  assert !update_buffer(mut state, 25, 100)
+  assert deliver(mut state, droppable("a", false, "")).is_empty()
+  let message = single(deliver(mut state, droppable("a", true, "")), "deliver", CLOCK)
+  assert hemium.field(message.body, "delivery").is_empty()
+  assert state.flow.skipping.len() == 1
+  assert deliver(mut state, droppable("b", false, "")).is_empty()
+  assert deliver(mut state, droppable("b", true, "")).len() == 1
+  assert state.flow.skipping.is_empty()
+  assert !update_buffer(mut state, 9000, 0)
+  assert deliver(mut state, droppable("a", false, "")).len() == 1
+}
+
+test "forwarding skipped chains survive an unrelated context and clear when no subscription remains" {
+  let state = new_state()
+  subscribe_as(mut state, [CLOCK], ["x"], "s", "")
+  assert update_buffer(mut state, 70, 100)
+  assert deliver(mut state, droppable("a", false, "x")).is_empty()
+  assert !update_buffer(mut state, 0, 100)
+  assert deliver(mut state, droppable("a", true, "other")).is_empty()
+  assert deliver(mut state, droppable("a", false, "x")).is_empty()
+  assert state.flow.skipping.len() == 1
+  let remove = single(remove_ids(mut state, ["s"]), "local", "session.unsubscribe")
+  answer(complete(mut state, remove.seq, true, "{}"), "success")
+  assert deliver(mut state, droppable("a", false, "x")).is_empty()
+  assert state.flow.skipping.is_empty()
+}
+
+test "forwarding restored browser modules keep explicitly removed members excluded" {
+  let state = new_state()
+  let browser = raw_subscription(mut state, "A", ["network"], [])
+  let _ = complete(mut state, browser.seq, true, "{}")
+  let raw = single(remove_names(mut state, [NETWORK], []), "forward", "session.unsubscribe")
+  let _ = complete(mut state, raw.seq, true, "{}")
+  subscribe_as(mut state, [CLOCK, RESPONSE], [], "mixed", "")
+  let remove = single(remove_ids(mut state, ["mixed"]), "execute", "session.unsubscribe")
+  let restore = single(complete(mut state, remove.seq, true, "{}"), "execute", "session.subscribe")
+  assert restore.body == params_subscribe(["network"], [], [])
+  let cut = single(complete(mut state, restore.seq, true, "{}"), "execute", "session.unsubscribe")
+  assert cut.body == params_unsubscribe_events([NETWORK], [])
+  let local = single(complete(mut state, cut.seq, true, "{}"), "local", "session.unsubscribe")
+  answer(complete(mut state, local.seq, true, "{}"), "success")
+}
+
+test "forwarding leaves malformed subscribe frames untouched and never reserves slots for them" {
+  let state = new_state()
+  for raw in ["not json but mentions session.subscribe",
+              "{\"id\":1,\"method\":\"session.subscribe\",\"params\":{\"events\":42}}",
+              "{\"id\":1,\"method\":\"session.subscribe\",\"params\":{\"events\":[1]}}",
+              "{\"id\":9007199254740992,\"method\":\"session.subscribe\",\"params\":{\"events\":[\"$CLOCK\"]}}"] {
+    let actions = plan(mut state, raw)
+    assert actions.len() == 1 && actions[0].kind == "forward" && actions[0].body == raw
+  }
+  assert state.pending.is_empty() && reservation_count(state) == 0
+}
+
+test "forwarding failed renewal can be retried after both replacement attempts fail" {
+  let state = new_state()
+  subscribe_as(mut state, [CLOCK, PLUGIN], [], "a", "")
+  let remove = single(remove_names(mut state, [CLOCK], []), "local", "session.unsubscribe")
+  let renew = single(complete(mut state, remove.seq, true, "{}"), "local", "session.subscribe")
+  let fallback = single(complete(mut state, renew.seq, false, FAILURE), "local", "session.subscribe")
+  answer(complete(mut state, fallback.seq, false, FAILURE), "error")
+  assert state.owned[0].driver_ids.is_empty()
+  let retry = single(remove_names(mut state, [CLOCK], []), "local", "session.subscribe")
+  assert retry.body == params_subscribe([PLUGIN], [], [])
+  answer(complete(mut state, retry.seq, true, receipt("b")), "success")
+  assert event_refcount(state, "A", CLOCK, "") == 0
+  assert event_refcount(state, "A", PLUGIN, "") == 1
+}
+
+test "forwarding closed guards stop further work and preserve driver cleanup" {
+  let state = new_state()
+  subscribe_as(mut state, [CLOCK], [], "a", "")
+  guard_close(mut state)
+  assert deliver(mut state, local_event(CLOCK, "")).is_empty()
+  assert remove_ids(mut state, ["a"]).is_empty()
+  let action = single(close(mut state, false), "local", "session.unsubscribe")
+  assert action.body == params_unsubscribe_ids(["a"])
+}
+
+test "forwarding empty owners are evicted only after a replacement succeeds" {
+  let state = new_state_with_limits(1, 1)
+  subscribe_as(mut state, [CLOCK], [], "a", "")
+  let remove = single(remove_names(mut state, [CLOCK], []), "local", "session.unsubscribe")
+  answer(complete(mut state, remove.seq, true, "{}"), "success")
+  let replace = single(plan(mut state, command("session.subscribe", "A", params_subscribe([PLUGIN], [], []))), "local", "session.subscribe")
+  answer(complete(mut state, replace.seq, false, FAILURE), "error")
+  assert owned_find(state, "a").is_some()
+  subscribe_as(mut state, [CLOCK], [], "b", "")
+  assert owned_find(state, "a").is_none() && owned_find(state, "b").is_some()
+}
