@@ -1,0 +1,80 @@
+// Derived from Appium server BiDi subscriptions, event forwarding and flow control tests.
+namespace hemium.subscriptions
+
+priv const SUB: str = "{\"id\":1,\"method\":\"session.subscribe\",\"channel\":\"A\",\"params\":{\"events\":[\"appium:clock.currentTime\"]}}"
+priv const EVENT: str = "{\"type\":\"event\",\"method\":\"appium:clock.currentTime\",\"params\":{\"time\":10}}"
+
+test "subscriptions delegate local events then deliver only to the subscribed channel" {
+  let state = new_state()
+  let actions = plan(mut state, SUB)
+  assert actions.len() == 1
+  assert actions[0].kind == "local" && actions[0].target == "driver"
+  let answer = complete(mut state, actions[0].seq, true, "{\"subscription\":\"abc\"}")
+  assert answer.len() == 1 && answer[0].kind == "send"
+  assert hemium.text(answer[0].body, "type") == "success"
+  assert subscription_count(state) == 1
+  assert event_refcount(state, "A", "appium:clock.currentTime", "") == 1
+  let messages = deliver(mut state, EVENT)
+  assert messages.len() == 1 && messages[0].channel == "A"
+  assert hemium.text(messages[0].body, "channel") == "A"
+  assert ack_delivery(mut state, 1) == 0
+  assert deliver(mut state, "{\"method\":\"appium:other\"}").is_empty()
+  let removal = plan(mut state, "{\"id\":2,\"method\":\"session.unsubscribe\",\"channel\":\"A\",\"params\":{\"subscriptions\":[\"abc\"]}}")
+  assert removal.len() == 1 && removal[0].kind == "local"
+  let _ = complete(mut state, removal[0].seq, true, "{}")
+  assert subscription_count(state) == 0
+  assert deliver(mut state, EVENT).is_empty()
+}
+
+test "subscriptions failure rolls back and allows the next queued operation" {
+  let state = new_state()
+  let start = plan(mut state, SUB)
+  assert plan(mut state, SUB).is_empty()
+  let actions = complete(mut state, start[0].seq, false, "{\"error\":\"invalid argument\",\"message\":\"bad\"}")
+  assert actions.len() == 2
+  assert hemium.text(actions[0].body, "error") == "invalid argument"
+  assert actions[1].kind == "local"
+  assert subscription_count(state) == 0
+  assert complete(mut state, start[0].seq, true, "{}").is_empty()
+}
+
+test "subscriptions reserve downstream records only until a forwarded request returns" {
+  let state = new_state()
+  let raw = "{\"id\":3,\"method\":\"session.subscribe\",\"params\":{\"events\":[\"network.beforeRequestSent\"]}}"
+  let start = plan(mut state, raw)
+  assert start.len() == 1 && start[0].kind == "forward"
+  assert start[0].body == raw
+  assert reservation_count(state) == 1
+  let _ = complete(mut state, start[0].seq, false, "{}")
+  assert reservation_count(state) == 0 && raw_record_count(state) == 0
+}
+
+test "subscriptions reject empty events and enforce per-connection limits" {
+  let state = new_state_with_limits(1, 1)
+  let bad = plan(mut state, "{\"id\":0,\"method\":\"session.subscribe\",\"params\":{\"events\":[]}}")
+  assert hemium.text(bad[0].body, "error") == "invalid argument"
+  let start = plan(mut state, SUB)
+  let _ = complete(mut state, start[0].seq, true, "{\"subscription\":\"abc\"}")
+  let extra = plan(mut state, SUB)
+  assert hemium.text(extra[0].body, "error") == "invalid argument"
+  assert subscription_count(state) == 1
+}
+
+test "subscriptions bound queued events, in-flight deliveries and serialized bytes" {
+  let state = new_state()
+  state.flow = resolve_flow_options(1, EVENT.len())
+  let start = plan(mut state, SUB)
+  let _ = complete(mut state, start[0].seq, true, "{\"subscription\":\"abc\"}")
+  close_gate(mut state)
+  assert deliver(mut state, EVENT).is_empty()
+  assert deliver(mut state, EVENT).is_empty()
+  assert state.event_queue.len() == 1
+  assert open_gate(mut state).len() == 1
+  assert deliver(mut state, EVENT).is_empty()
+  assert ack_delivery(mut state, 10) == 0
+  assert deliver(mut state, "$EVENT ").is_empty()
+  assert state.flow.dropped == 3
+  guard_close(mut state)
+  assert deliver(mut state, EVENT).is_empty()
+  assert plan(mut state, SUB).is_empty()
+}
