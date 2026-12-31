@@ -263,7 +263,7 @@ def check_backend(binary):
     """Act as a separate WebDriver and inspect the actual downstream wire protocol."""
     seen = []
     png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-    source = "<hierarchy><android.widget.Button text='OK' resource-id='demo:id/ok'/></hierarchy>"
+    source = "<hierarchy index='0'><android.widget.Button text='OK' resource-id='demo:id/ok'/></hierarchy>"
 
     class Driver(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -325,7 +325,11 @@ def check_backend(binary):
                 assert "<Button" in call(port, "GET", base + "/source")
                 query = {"using": "xpath", "value": "//Button"}
                 assert call(port, "POST", base + "/element", query)[ELEMENT] == "button-1"
-                assert "android.widget.Button" in seen[-1][2]["value"]
+                assert seen[-1][2] == {"using": "xpath", "value": "/*[1]/*[1]"}, seen[-1]
+                missing = {"using": "xpath", "value": "//Missing"}
+                assert call(port, "POST", base + "/elements", missing) == []
+                assert call(port, "POST", base + "/element", missing, status=404)["error"] == "no such element"
+                assert seen[-1][:2] == ("GET", "/session/remote-1/source")
                 template = {"using": "-image", "value": png}
                 found = call(port, "POST", base + "/element/button-1/element", template)
                 assert found[ELEMENT].startswith("appium-image-element-")

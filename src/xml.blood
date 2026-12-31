@@ -1,10 +1,5 @@
+// Adapted from packages/universal-xml-plugin/lib/{source,transformers,attr-map,node-map,plugin}.ts.
 namespace hemium.xml
-
-priv struct Cursor {
-  pub src: str
-  pub pos: u64
-  pub n: u64
-}
 
 priv fn is_ws(c: u8) -> bool {
   if c == 32 { return true }
@@ -44,83 +39,16 @@ priv fn is_attr_name_end(c: u8) -> bool {
 }
 
 priv fn at(src: str, pos: u64, pat: str) -> bool {
-  let n = src.len()
-  let m = pat.len()
-  if pos + m > n { return false }
-  let i: u64 = 0
-  while i < m {
-    if src.byte(pos + i) != pat.byte(i) { return false }
-    i += 1
-  }
-  true
+  hemium.elements.starts_with_at(src, pos, pat)
 }
 
 priv fn find_seq(src: str, pat: str, start: u64) -> u64 {
-  let n = src.len()
-  let m = pat.len()
-  if m == 0 { return start }
-  let i = start
-  while i + m <= n {
-    if at(src, i, pat) { return i }
-    i += 1
-  }
-  n
+  src.find_from(pat, start) ?? src.len()
 }
 
 priv fn find_byte(src: str, b: u8, start: u64) -> u64 {
-  let n = src.len()
-  let i = start
-  while i < n {
-    if src.byte(i) == b { return i }
-    i += 1
-  }
-  n
-}
-
-priv fn indent_str(depth: u64) -> str {
-  let out = ""
-  let count = depth * 2
-  let i: u64 = 0
-  while i < count {
-    out.push(" ")
-    i += 1
-  }
-  out
-}
-
-priv fn entity_str(ent: str) -> str {
-  if ent == "amp" { return "&" }
-  if ent == "lt" { return "<" }
-  if ent == "gt" { return ">" }
-  if ent == "quot" { return "\"" }
-  if ent == "apos" { return "'" }
-  ""
-}
-
-priv fn decode_xml(s: str) -> str {
-  let out = ""
-  let n = s.len()
-  let last: u64 = 0
-  let i: u64 = 0
-  while i < n {
-    if s.byte(i) == 38 {
-      let semi = find_byte(s, 59, i + 1)
-      if semi < n && semi - i <= 12 {
-        let ent = s[i + 1..semi]
-        let rep = entity_str(ent)
-        if rep.len() > 0 {
-          if last < i { out.push(s[last..i]) }
-          out.push(rep.clone())
-          i = semi + 1
-          last = i
-          continue
-        }
-      }
-    }
-    i += 1
-  }
-  if last < n { out.push(s[last..n]) }
-  out
+  if start >= src.len() { return src.len() }
+  std.text.find_byte_in(src, start, src.len(), b)
 }
 
 priv fn escape_attr(s: str) -> str {
@@ -229,6 +157,7 @@ priv fn is_removed_attr(name: str) -> bool {
 
 priv fn build_attr_map(platform: str) -> Map<str,str> {
   let m: Map<str,str> = Map.new()
+  if platform != "android" && platform != "ios" { return m }
   m.insert("x", "x")
   m.insert("y", "y")
   m.insert("width", "width")
@@ -393,344 +322,249 @@ priv fn build_node_map(platform: str) -> Map<str,str> {
   m
 }
 
-priv fn collect_keys_owned(m: Map<str,str>) -> Vec<str> {
-  let out: Vec<str> = Vec.new()
-  let ks = m.keys_view()
-  let i: u64 = 0
-  while i < ks.len() {
-    out.push(ks[i].clone())
-    i += 1
-  }
-  out
+pub struct TransformedSource {
+  pub xml: str = ""
+  pub unknown_nodes: Vec<str> = []
+  pub unknown_attrs: Vec<str> = []
 }
 
-priv fn key_in_vec(keys: Vec<str>, name: str) -> bool {
-  let i: u64 = 0
-  while i < keys.len() {
-    let k = keys.get_cloned(i) ?? ""
-    if k == name { return true }
-    i += 1
-  }
-  false
+priv struct SourceFrame {
+  pub tag: str = ""
+  pub original: str = ""
+  pub path: str = ""
+  pub child_count: u64 = 0
+  pub complex: bool = false
+  pub text: str = ""
 }
 
-priv fn transform_attrs(attrs: Map<str,str>, orig_keys: Vec<str>, amap: Map<str,str>) -> Map<str,str> {
-  let out: Map<str,str> = Map.new()
-  let rn: Vec<str> = Vec.new()
-  let rv: Vec<str> = Vec.new()
-  let i: u64 = 0
-  while i < orig_keys.len() {
-    let key = orig_keys.get_cloned(i) ?? ""
-    if key.len() > 0 && !is_removed_attr(key) {
-      let val = attrs.lookup(key.clone()) ?? ""
-      let mapped = amap.lookup(key.clone()) ?? ""
-      if mapped.len() == 0 {
-        out.insert(key.clone(), val.clone())
-      } else if mapped == key {
-        out.insert(mapped.clone(), val.clone())
-      } else {
-        rn.push(mapped.clone())
-        rv.push(val.clone())
-      }
-    }
-    i += 1
-  }
-  let ks = attrs.keys_view()
-  let j: u64 = 0
-  while j < ks.len() {
-    let key = ks[j].clone()
-    if !key_in_vec(orig_keys, key) {
-      let val = attrs.lookup(key.clone()) ?? ""
-      let mapped = amap.lookup(key.clone()) ?? key.clone()
-      if !is_removed_attr(mapped) {
-        out.insert(mapped.clone(), val.clone())
-      }
-    }
-    j += 1
-  }
-  let r: u64 = 0
-  while r < rn.len() {
-    let n = rn.get_cloned(r) ?? ""
-    let v = rv.get_cloned(r) ?? ""
-    if n.len() > 0 { out.insert(n.clone(), v.clone()) }
-    r += 1
-  }
-  out
+pub fn universal_node_name(name: str, platform: str) -> Option<str> {
+  build_node_map(hemium.lower(platform)).lookup(name)
 }
 
-priv fn parse_bounds_values(b: str) -> Vec<u64> {
-  let out: Vec<u64> = Vec.new()
-  let n = b.len()
-  let i: u64 = 0
-  while i < n {
-    let c = b.byte(i)
-    if c >= 48 && c <= 57 {
-      let start = i
-      while i < n && b.byte(i) >= 48 && b.byte(i) <= 57 { i += 1 }
-      let part = b[start..i]
-      let v = std.num.parse_u64(part) ?? 0
-      out.push(v)
-    } else {
-      i += 1
-    }
-  }
-  out
+pub fn universal_attr_name(name: str, platform: str) -> Option<str> {
+  build_attr_map(hemium.lower(platform)).lookup(name)
 }
 
-priv fn apply_android(mut attrs: Map<str,str>, pkg: str) {
-  let rid = attrs.lookup("resource-id") ?? ""
-  if rid.len() > 0 {
-    let marker = ":id/"
-    let idx = find_seq(rid, marker, 0)
-    if idx < rid.len() {
-      let start = idx + marker.len()
-      if pkg.len() > 0 {
-        let prefix = "${pkg}:id/"
-        if rid.starts_with(prefix) {
-          start = pkg.len() + marker.len()
-        }
-      }
-      let stripped = rid[start..rid.len()]
-      attrs.insert("resource-id", stripped.clone())
+priv fn parse_bounds_values(bounds: str) -> Vec<i64> {
+  let parts = bounds.replace("][", ",")
+  if !parts.starts_with("[") || !parts.ends_with("]") { return [] }
+  let values = Vec.new<i64>()
+  let coords = parts[1..parts.len() - 1].clone()
+  for part in coords.split(",") {
+    let parsed: Option<i64> = try std.num.parse_i64(part.trim())
+    let .Some(number) = parsed else { return [] }
+    values.push(number)
+  }
+  return values
+}
+
+priv fn apply_android(mut attrs: Map<str,str>, pkg: str, infer: bool) {
+  let rid = hemium.read(attrs, "resource-id")
+  if !rid.is_empty() {
+    let prefix = "$pkg:id/"
+    if !pkg.is_empty() && rid.starts_with(prefix) {
+      attrs.insert("resource-id", rid[prefix.len()..rid.len()].clone())
+    } else if infer && pkg.is_empty() {
+      let marker = rid.find(":id/") ?? rid.len()
+      if marker < rid.len() { attrs.insert("resource-id", rid[marker + 4..rid.len()].clone()) }
     }
   }
-  let bounds = attrs.lookup("bounds") ?? ""
-  if bounds.len() > 0 {
-    let nums = parse_bounds_values(bounds)
-    if nums.len() >= 4 {
-      let x = nums.get_cloned(0) ?? 0
-      let y = nums.get_cloned(1) ?? 0
-      let x2 = nums.get_cloned(2) ?? 0
-      let y2 = nums.get_cloned(3) ?? 0
-      let w = if x2 >= x { x2 - x } else { 0 }
-      let h = if y2 >= y { y2 - y } else { 0 }
-      attrs.insert("x", "${x}")
-      attrs.insert("y", "${y}")
-      attrs.insert("width", "${w}")
-      attrs.insert("height", "${h}")
+  let nums = parse_bounds_values(hemium.read(attrs, "bounds"))
+  if nums.len() == 4 {
+    let .Ok(width) = try std.i64.checked_sub(nums[2], nums[0]) else { return }
+    let .Ok(height) = try std.i64.checked_sub(nums[3], nums[1]) else { return }
+    attrs.insert("x", "${nums[0]}")
+    attrs.insert("y", "${nums[1]}")
+    attrs.insert("width", "$width")
+    attrs.insert("height", "$height")
+  }
+}
+
+priv fn transform_attrs(mut attrs: Map<str,str>, original: Vec<str>, mapping: Map<str,str>, mut unknowns: std.Set<str>) {
+  // Renamed fields appear after unchanged and derived fields in insertion order.
+  for key in original {
+    if is_removed_attr(key) {
+      attrs.shift_remove(key)
+      continue
+    }
+    let .Some(mapped) = mapping.lookup(key) else {
+      unknowns.insert(key.clone())
+      continue
+    }
+    if mapped != key {
+      let value = attrs.shift_remove(key) ?? ""
+      attrs.insert(move mapped, move value)
     }
   }
 }
 
-priv fn parse_element(mut p: Cursor, platform: str, nodes: Map<str,str>, attr_map: Map<str,str>, pkg: str, depth: u64) -> str {
-  let src = p.src.clone()
-  let n = p.n
-  if p.pos < n && src.byte(p.pos) == 60 { p.pos += 1 }
-  let name_start = p.pos
-  while p.pos < n && !is_tag_name_end(src.byte(p.pos)) { p.pos += 1 }
-  let orig_name = src[name_start..p.pos]
-  let attrs: Map<str,str> = Map.new()
-  let self_close = false
-  let tag_done = false
-  while p.pos < n && !tag_done {
-    while p.pos < n && is_ws(src.byte(p.pos)) { p.pos += 1 }
-    if p.pos >= n { tag_done = true }
-    else {
-      let c = src.byte(p.pos)
-      if c == 62 {
-        p.pos += 1
-        tag_done = true
-      } else if c == 47 {
-        if p.pos + 1 < n && src.byte(p.pos + 1) == 62 {
-          self_close = true
-          p.pos += 2
-          tag_done = true
+priv fn read_attributes(src: str, mut pos: u64, mut attrs: Map<str,str>) -> bool {
+  let n = src.len()
+  while pos < n {
+    while pos < n && is_ws(src.byte(pos)) { pos += 1 }
+    if pos == n { break }
+    if src.byte(pos) == 62 { pos += 1; break }
+    if src.byte(pos) == 47 {
+      pos += 1
+      if pos < n && src.byte(pos) == 62 { pos += 1; return true }
+      continue
+    }
+    let start = pos
+    while pos < n && !is_attr_name_end(src.byte(pos)) { pos += 1 }
+    let name = src[start..pos]
+    while pos < n && is_ws(src.byte(pos)) { pos += 1 }
+    let value = ""
+    if pos < n && src.byte(pos) == 61 {
+      pos += 1
+      while pos < n && is_ws(src.byte(pos)) { pos += 1 }
+      if pos < n {
+        let quote = src.byte(pos)
+        if quote == 34 || quote == 39 {
+          pos += 1
+          let end = find_byte(src, quote, pos)
+          value = hemium.elements.decode_entities(src[pos..end])
+          pos = end
+          if pos < n { pos += 1 }
         } else {
-          p.pos += 1
-        }
-      } else {
-        let ns = p.pos
-        while p.pos < n && !is_attr_name_end(src.byte(p.pos)) { p.pos += 1 }
-        let aname = src[ns..p.pos]
-        while p.pos < n && is_ws(src.byte(p.pos)) { p.pos += 1 }
-        let aval = ""
-        if p.pos < n && src.byte(p.pos) == 61 {
-          p.pos += 1
-          while p.pos < n && is_ws(src.byte(p.pos)) { p.pos += 1 }
-          if p.pos < n {
-            let q = src.byte(p.pos)
-            if q == 34 || q == 39 {
-              p.pos += 1
-              let vs = p.pos
-              while p.pos < n && src.byte(p.pos) != q { p.pos += 1 }
-              aval = decode_xml(src[vs..p.pos])
-              if p.pos < n { p.pos += 1 }
-            } else {
-              let vs = p.pos
-              while p.pos < n && !is_ws(src.byte(p.pos)) && src.byte(p.pos) != 62 && src.byte(p.pos) != 47 { p.pos += 1 }
-              aval = decode_xml(src[vs..p.pos])
-            }
-          }
-        }
-        if aname.len() > 0 {
-          attrs.insert(aname.clone(), aval.clone())
+          let first = pos
+          while pos < n && !is_tag_name_end(src.byte(pos)) { pos += 1 }
+          value = hemium.elements.decode_entities(src[first..pos])
         }
       }
     }
+    if !name.is_empty() { attrs.insert(name.clone(), move value) }
   }
-  let orig_keys = collect_keys_owned(attrs)
-  if platform == "android" {
-    apply_android(mut attrs, pkg)
-  }
-  let final_attrs = transform_attrs(attrs, orig_keys, attr_map)
-  let uname = nodes.lookup(orig_name.clone()) ?? orig_name.clone()
-  let indent = indent_str(depth)
-  let out = ""
-  out.push(indent.clone())
-  out.push("<")
-  out.push(uname.clone())
-  push_attrs(mut out, final_attrs)
-  if self_close {
-    out.push("></")
-    out.push(uname.clone())
-    out.push(">")
-    return out
-  }
-  out.push(">")
-  let items: Vec<str> = Vec.new()
-  let inline = ""
-  let has_complex = false
-  let done = false
-  while p.pos < n && !done {
-    if at(src, p.pos, "<!--") {
-      let e = find_seq(src, "-->", p.pos + 4)
-      if e < n { p.pos = e + 3 } else { p.pos = n }
-      continue
-    }
-    if at(src, p.pos, "<![CDATA[") {
-      let e = find_seq(src, "]]>", p.pos + 9)
-      let cs = p.pos + 9
-      let ce = if e < n { e } else { n }
-      let content = src[cs..ce].trim()
-      if content.len() > 0 {
-        let esc = escape_text(content)
-        inline.push(esc.clone())
-        let line = indent_str(depth + 1)
-        line.push(esc.clone())
-        items.push(line.clone())
-      }
-      if e < n { p.pos = e + 3 } else { p.pos = n }
-      continue
-    }
-    if at(src, p.pos, "<?") {
-      let e = find_seq(src, "?>", p.pos + 2)
-      let pe = if e < n { e + 2 } else { n }
-      let raw = src[p.pos..pe].trim()
-      if raw.len() > 0 {
-        let line = indent_str(depth + 1)
-        line.push(raw.clone())
-        items.push(line.clone())
-        has_complex = true
-      }
-      p.pos = pe
-      continue
-    }
-    if at(src, p.pos, "</") {
-      p.pos += 2
-      while p.pos < n && src.byte(p.pos) != 62 { p.pos += 1 }
-      if p.pos < n { p.pos += 1 }
-      done = true
-      continue
-    }
-    if at(src, p.pos, "<!") {
-      let e = find_byte(src, 62, p.pos + 2)
-      if e < n { p.pos = e + 1 } else { p.pos = n }
-      continue
-    }
-    if p.pos < n && src.byte(p.pos) == 60 {
-      let child = parse_element(mut p, platform, nodes, attr_map, pkg, depth + 1)
-      items.push(child.clone())
-      has_complex = true
-      continue
-    }
-    let ts = p.pos
-    while p.pos < n && src.byte(p.pos) != 60 { p.pos += 1 }
-    let rawt = src[ts..p.pos]
-    let trimmed = rawt.trim()
-    if trimmed.len() > 0 {
-      let dec = decode_xml(trimmed)
-      let esc = escape_text(dec)
-      inline.push(esc.clone())
-      let line = indent_str(depth + 1)
-      line.push(esc.clone())
-      items.push(line.clone())
-    }
-  }
-  if !has_complex {
-    if inline.len() > 0 { out.push(inline.clone()) }
-    out.push("</")
-    out.push(uname.clone())
-    out.push(">")
-    return out
-  }
-  out.push("\n")
-  let body = std.text.join(items, "\n")
-  out.push(body.clone())
-  out.push("\n")
-  out.push(indent.clone())
-  out.push("</")
-  out.push(uname.clone())
-  out.push(">")
-  out
+  return false
 }
 
-pub fn transform(source: str, platform: str) -> str {
-  let nodes = build_node_map(platform)
-  let amap = build_attr_map(platform)
-  let pkg = infer_package(source)
-  let src = source.clone()
-  let p = Cursor { src: source.clone(), pos: 0, n: source.len() }
-  let roots: Vec<str> = Vec.new()
-  while p.pos < p.n {
-    if is_ws(src.byte(p.pos)) {
-      p.pos += 1
-      continue
+priv fn start_line(mut xml: str, depth: u64) {
+  xml.push("\n")
+  xml.push(std.text.repeat("  ", depth))
+}
+
+priv fn start_child(mut xml: str, mut stack: Vec<SourceFrame>) {
+  let depth = stack.len()
+  if depth > 0 {
+    let idx = depth - 1
+    stack[idx].complex = true
+    if !stack[idx].text.is_empty() {
+      start_line(mut xml, depth)
+      xml.push(stack[idx].text)
+      stack[idx].text = ""
     }
-    if at(src, p.pos, "<!--") {
-      let e = find_seq(src, "-->", p.pos + 4)
-      if e < p.n { p.pos = e + 3 } else { p.pos = p.n }
-      continue
-    }
-    if at(src, p.pos, "<?xml ") || at(src, p.pos, "<?xml?") {
-      let e = find_seq(src, "?>", p.pos + 2)
-      if e < p.n { p.pos = e + 2 } else { p.pos = p.n }
-      continue
-    }
-    if at(src, p.pos, "<?") {
-      let e = find_seq(src, "?>", p.pos + 2)
-      let pe = if e < p.n { e + 2 } else { p.n }
-      let raw = src[p.pos..pe].trim()
-      if raw.len() > 0 { roots.push(raw.clone()) }
-      p.pos = pe
-      continue
-    }
-    if at(src, p.pos, "<![CDATA[") {
-      let e = find_seq(src, "]]>", p.pos + 9)
-      if e < p.n { p.pos = e + 3 } else { p.pos = p.n }
-      continue
-    }
-    if at(src, p.pos, "</") {
-      p.pos += 2
-      while p.pos < p.n && src.byte(p.pos) != 62 { p.pos += 1 }
-      if p.pos < p.n { p.pos += 1 }
-      continue
-    }
-    if at(src, p.pos, "<!") {
-      let e = find_byte(src, 62, p.pos + 2)
-      if e < p.n { p.pos = e + 1 } else { p.pos = p.n }
-      continue
-    }
-    if src.byte(p.pos) == 60 {
-      let el = parse_element(mut p, platform, nodes, amap, pkg, 0)
-      roots.push(el.clone())
-      continue
-    }
-    while p.pos < p.n && src.byte(p.pos) != 60 { p.pos += 1 }
   }
-  let body = std.text.join(roots, "\n")
-  let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-  out.push(body.clone())
-  out
+  start_line(mut xml, depth)
+}
+
+priv fn close_element(mut xml: str, mut stack: Vec<SourceFrame>, names: Map<str,str>, mut unknowns: std.Set<str>) {
+  if stack.is_empty() { return }
+  let frame = stack.pop() ?? SourceFrame {}
+  if !names.contains(frame.original) { unknowns.insert(frame.original.clone()) }
+  if frame.complex { start_line(mut xml, stack.len()) }
+  else { xml.push(frame.text) }
+  xml.push("</${frame.tag}>")
+}
+
+priv fn render(source: str, platform: str, add_index_path: bool, app_package: str, infer: bool) -> TransformedSource {
+  let names = build_node_map(platform)
+  let mapping = build_attr_map(platform)
+  let unknown_nodes = std.Set.new<str>()
+  let unknown_attrs = std.Set.new<str>()
+  let stack = Vec.new<SourceFrame>()
+  let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+  let n = source.len()
+  let pos: u64 = 0
+  let roots: u64 = 0
+  while pos < n {
+    let cdata = at(source, pos, "<![CDATA[")
+    if cdata || source.byte(pos) != 60 {
+      if cdata { pos += 9 }
+      let end = if cdata { find_seq(source, "]]>", pos) } else { find_byte(source, 60, pos) }
+      let raw = source[pos..end].trim()
+      if !stack.is_empty() && !raw.is_empty() {
+        let value = if cdata { escape_text(raw) } else { escape_text(hemium.elements.decode_entities(raw)) }
+        let i = stack.len() - 1
+        if stack[i].complex {
+          start_line(mut xml, stack.len())
+          xml.push(value)
+        } else { stack[i].text.push(value) }
+      }
+      pos = end
+      if cdata && pos < n { pos += 3 }
+      continue
+    }
+    if at(source, pos, "<!--") {
+      pos = find_seq(source, "-->", pos + 4)
+      if pos < n { pos += 3 }
+      continue
+    }
+    if at(source, pos, "<?") {
+      let end = find_seq(source, "?>", pos + 2)
+      let after = if end < n { end + 2 } else { n }
+      if !at(source, pos, "<?xml ") && !at(source, pos, "<?xml?") {
+        start_child(mut xml, mut stack)
+        xml.push(source[pos..after])
+      }
+      pos = after
+      continue
+    }
+    if at(source, pos, "</") || at(source, pos, "<!") {
+      if source.byte(pos + 1) == 47 {
+        close_element(mut xml, mut stack, names, mut unknown_nodes)
+      }
+      pos = find_byte(source, 62, pos + 2)
+      if pos < n { pos += 1 }
+      continue
+    }
+    pos += 1
+    let start = pos
+    while pos < n && !is_tag_name_end(source.byte(pos)) { pos += 1 }
+    let original = source[start..pos]
+    let attrs = Map.new<str,str>()
+    let closed = read_attributes(source, mut pos, mut attrs)
+    if original.is_empty() { continue }
+    let original_keys = attrs.keys()
+    let path = ""
+    let position = roots
+    if stack.is_empty() { roots += 1 }
+    else {
+      let parent = stack.len() - 1
+      position = stack[parent].child_count
+      stack[parent].child_count += 1
+      if add_index_path { path = stack[parent].path.clone() }
+    }
+    // The native iOS driver omits the attribute-free AppiumAUT wrapper.
+    // Accessibility indices can skip hidden children, so count visible elements.
+    if add_index_path && !attrs.is_empty() {
+      path.push("/$position")
+      attrs.insert("indexPath", path.clone())
+    }
+    if platform == "android" { apply_android(mut attrs, app_package, infer) }
+    transform_attrs(mut attrs, original_keys, mapping, mut unknown_attrs)
+    let tag = names.lookup(original) ?? original.clone()
+    start_child(mut xml, mut stack)
+    xml.push("<$tag")
+    push_attrs(mut xml, attrs)
+    xml.push(">")
+    stack.push(SourceFrame { tag: move tag, original: original.clone(), path: move path })
+    if closed { close_element(mut xml, mut stack, names, mut unknown_nodes) }
+  }
+  while !stack.is_empty() { close_element(mut xml, mut stack, names, mut unknown_nodes) }
+  return TransformedSource {
+    xml: move xml,
+    unknown_nodes: unknown_nodes.items_view().to_vec(),
+    unknown_attrs: unknown_attrs.items_view().to_vec(),
+  }
+}
+
+pub fn transform_source(source: str, platform: str, add_index_path: bool = false, app_package: str = "") -> TransformedSource {
+  render(source, hemium.lower(platform), add_index_path, app_package, false)
+}
+
+// Preserve the standalone helper's package inference for callers without driver metadata.
+pub fn transform(source: str, platform: str) -> str {
+  let result = render(source, hemium.lower(platform), false, infer_package(source), true)
+  return result.xml
 }
 
 priv fn reverse_attr(universal: str, platform: str) -> str {

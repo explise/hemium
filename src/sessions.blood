@@ -171,14 +171,18 @@ pub fn Session.remote_command(mut s: Session, options: Options, method: str, pat
     if translate && (xpath || cmd == "getPageSource") {
         let ctx = s.forward(port, "GET", "/session/${s.id}/appium/context", "{}")
         if ctx.status == 200 && string(ctx.body) == "NATIVE_APP" {
-            if xpath {
-                let payload = obj(body)
-                payload.insert("value", quote(hemium.xml.xpath(text(body, "value"), platform)))
-                return s.forward(port, method, path, pack(payload))
-            }
-            let result = s.forward(port, method, path, body)
-            if result.status != 200 || kind(result.body) != "string" { return result }
-            return ok(quote(hemium.xml.transform(string(result.body), platform)))
+            let caps = read(s.state, "caps")
+            let app = text(caps, "appium:appPackage")
+            if app.is_empty() { app = text(caps, "appPackage") }
+            let source = if xpath { "/session/${s.id}/source" } else { path.clone() }
+            let result = s.forward(port, "GET", source, "{}")
+            if result.status != 200 { return result }
+            if kind(result.body) != "string" { return err("unknown error", "Driver supplied an invalid page source") }
+            let xml = string(result.body)
+            if !xpath { return ok(quote(hemium.xml.transform_source(xml, platform, false, app).xml)) }
+            let rewritten = hemium.xml.translate_find(body, xml, platform, cmd == "findElements", app)
+            if rewritten.status != 200 || rewritten.body == "[]" { return rewritten }
+            return s.forward(port, method, path, rewritten.body)
         }
     }
     s.forward(port, method, path, body)

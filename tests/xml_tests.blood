@@ -1,3 +1,4 @@
+// Adapted from packages/universal-xml-plugin/test/unit/{node-map,attr-map,source,plugin}.spec.ts.
 namespace hemium.xml
 
 test "ios source maps nodes and attributes" {
@@ -163,4 +164,411 @@ test "universal XML execute methods set a boolean on the current session only" {
   assert toggle(mut android, get, "[]").body == "false"
   assert toggle(mut android, set, "[{\"enabled\":true}]").status == 200
   assert toggle(mut android, get, "[]").body == "true"
+}
+
+// Upstream test/fixtures/android-siblings.xml and android-siblings-transformed.xml (Apache-2.0).
+priv const ANDROID_SIBLINGS: str = """
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy index="0" class="hierarchy" rotation="0" width="1080" height="1920">
+  <android.widget.LinearLayout index="0" class="android.widget.LinearLayout" text="">
+    <android.widget.Button index="0" class="android.widget.Button" text="Cancel" />
+    <android.widget.TextView index="1" class="android.widget.TextView" text="Title" />
+    <android.widget.ImageButton index="2" class="android.widget.ImageButton" text="" content-desc="Share" />
+    <android.widget.Button index="3" class="android.widget.Button" text="OK" />
+  </android.widget.LinearLayout>
+</hierarchy>
+"""
+
+test "xmlport android-siblings source matches upstream output in device order" {
+  let expected = """
+<?xml version="1.0" encoding="UTF-8"?>
+<UI width="1080" height="1920">
+  <View text="">
+    <Button text="Cancel"></Button>
+    <Text text="Title"></Text>
+    <Button text="" axId="Share"></Button>
+    <Button text="OK"></Button>
+  </View>
+</UI>
+"""
+  let result = transform_source(ANDROID_SIBLINGS, "android")
+  assert result.xml == expected.trim()
+  assert result.unknown_nodes.is_empty() && result.unknown_attrs.is_empty()
+}
+
+// Upstream test/fixtures/android-nested.xml and android-nested-transformed.xml (Apache-2.0).
+priv const ANDROID_NESTED: str = """
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy index="0" class="hierarchy" rotation="0" width="1080" height="1920">
+  <android.widget.FrameLayout index="0" class="android.widget.FrameLayout" text="" />
+  <android.widget.LinearLayout index="1" class="android.widget.LinearLayout" text="">
+    <android.widget.Button index="0" class="android.widget.Button" text="Sign in" />
+  </android.widget.LinearLayout>
+  <android.widget.FrameLayout index="2" class="android.widget.FrameLayout" text="">
+    <android.widget.Button index="0" class="android.widget.Button" text="Help" />
+  </android.widget.FrameLayout>
+</hierarchy>
+"""
+
+test "xmlport android-nested source matches upstream output in device order" {
+  let expected = """
+<?xml version="1.0" encoding="UTF-8"?>
+<UI width="1080" height="1920">
+  <View text=""></View>
+  <View text="">
+    <Button text="Sign in"></Button>
+  </View>
+  <View text="">
+    <Button text="Help"></Button>
+  </View>
+</UI>
+"""
+  let result = transform_source(ANDROID_NESTED, "android")
+  assert result.xml == expected.trim()
+  assert result.unknown_nodes.is_empty() && result.unknown_attrs.is_empty()
+}
+
+// Upstream test/fixtures/ios-siblings.xml and ios-siblings-transformed.xml (Apache-2.0).
+priv const IOS_SIBLINGS: str = """
+<?xml version="1.0" encoding="UTF-8"?><AppiumAUT><XCUIElementTypeApplication type="XCUIElementTypeApplication" name="TheApp" label="TheApp" enabled="true" visible="true" index="0">
+  <XCUIElementTypeNavigationBar type="XCUIElementTypeNavigationBar" enabled="true" visible="true" index="0">
+    <XCUIElementTypeButton type="XCUIElementTypeButton" name="Cancel" label="Cancel" enabled="true" visible="true" index="0"/>
+    <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" name="Title" label="Title" enabled="true" visible="true" index="1"/>
+    <XCUIElementTypeButton type="XCUIElementTypeButton" name="Share" label="Share" enabled="true" visible="true" index="2"/>
+    <XCUIElementTypeButton type="XCUIElementTypeButton" name="OK" label="OK" enabled="true" visible="true" index="3"/>
+  </XCUIElementTypeNavigationBar>
+</XCUIElementTypeApplication></AppiumAUT>
+"""
+
+test "xmlport ios-siblings source matches upstream output in device order" {
+  let expected = """
+<?xml version="1.0" encoding="UTF-8"?>
+<UI>
+  <App enabled="true" visible="true" axId="TheApp" text="TheApp">
+    <Nav enabled="true" visible="true">
+      <Button enabled="true" visible="true" axId="Cancel" text="Cancel"></Button>
+      <Text enabled="true" visible="true" axId="Title" text="Title"></Text>
+      <Button enabled="true" visible="true" axId="Share" text="Share"></Button>
+      <Button enabled="true" visible="true" axId="OK" text="OK"></Button>
+    </Nav>
+  </App>
+</UI>
+"""
+  let result = transform_source(IOS_SIBLINGS, "ios")
+  assert result.xml == expected.trim()
+  assert result.unknown_nodes.is_empty() && result.unknown_attrs.is_empty()
+}
+
+// Upstream test/fixtures/ios.xml (Apache-2.0).
+priv const IOS_SOURCE: str = """
+<?xml version="1.0" encoding="UTF-8"?><AppiumAUT><XCUIElementTypeApplication type="XCUIElementTypeApplication" name="TheApp" label="TheApp" enabled="true" visible="true" x="0" y="0" width="414" height="896" index="0">
+  <XCUIElementTypeWindow type="XCUIElementTypeWindow" enabled="true" visible="true" x="0" y="0" width="414" height="896" index="0">
+    <XCUIElementTypeOther type="XCUIElementTypeOther" enabled="true" visible="true" x="0" y="0" width="414" height="896" index="0">
+      <XCUIElementTypeNavigationBar type="XCUIElementTypeNavigationBar" name="RCCView" enabled="true" visible="true" x="0" y="48" width="414" height="44" index="0">
+        <XCUIElementTypeButton type="XCUIElementTypeButton" name="The App" label="The App" enabled="true" visible="true" x="0" y="48" width="96" height="44" index="0"/>
+      </XCUIElementTypeNavigationBar>
+      <XCUIElementTypeOther type="XCUIElementTypeOther" enabled="true" visible="true" x="0" y="0" width="414" height="896" index="1">
+        <XCUIElementTypeOther type="XCUIElementTypeOther" enabled="true" visible="true" x="0" y="0" width="414" height="896" index="0">
+          <XCUIElementTypeOther type="XCUIElementTypeOther" enabled="true" visible="true" x="0" y="92" width="414" height="804" index="0">
+            <XCUIElementTypeOther type="XCUIElementTypeOther" name="Login username password loginBtn" label="Login username password loginBtn" enabled="true" visible="true" x="0" y="92" width="414" height="804" index="0">
+              <XCUIElementTypeOther type="XCUIElementTypeOther" name="Login username password loginBtn" label="Login username password loginBtn" enabled="true" visible="true" x="0" y="92" width="414" height="804" index="0">
+                <XCUIElementTypeOther type="XCUIElementTypeOther" name="Login username password loginBtn" label="Login username password loginBtn" enabled="true" visible="true" x="0" y="92" width="414" height="804" index="0">
+                  <XCUIElementTypeOther type="XCUIElementTypeOther" name="Login username password loginBtn" label="Login username password loginBtn" enabled="true" visible="true" x="0" y="92" width="414" height="273" index="0">
+                    <XCUIElementTypeStaticText type="XCUIElementTypeStaticText" value="Login" name="Login" label="Login" enabled="true" visible="true" x="157" y="132" width="101" height="51" index="0"/>
+                    <XCUIElementTypeOther type="XCUIElementTypeOther" name="username" label="username" enabled="true" visible="true" x="50" y="183" width="314" height="40" index="1">
+                      <XCUIElementTypeOther type="XCUIElementTypeOther" name="username" label="username" enabled="true" visible="true" x="50" y="183" width="314" height="40" index="0">
+                        <XCUIElementTypeOther type="XCUIElementTypeOther" name="username" label="username" enabled="true" visible="true" x="50" y="185" width="314" height="51" index="0">
+                          <XCUIElementTypeTextField type="XCUIElementTypeTextField" value="alice" name="username" label="username" enabled="true" visible="true" x="50" y="185" width="314" height="51" index="0"/>
+                          <XCUIElementTypeTab type="XCUIElementTypeTab" name="fakeTab" label="" enabled="" visible="true" x="50" y="185" width="314" height="51" index="1"/>
+                          <XCUIElementTypeKey type="XCUIElementTypeKey" name="fakeKey" label="" enabled="" visible="true" x="50" y="185" width="314" height="51" index="2"/>
+                        </XCUIElementTypeOther>
+                      </XCUIElementTypeOther>
+                    </XCUIElementTypeOther>
+                    <XCUIElementTypeOther type="XCUIElementTypeOther" name="password" label="password" enabled="true" visible="true" x="50" y="223" width="314" height="40" index="2">
+                      <XCUIElementTypeOther type="XCUIElementTypeOther" name="password" label="password" enabled="true" visible="true" x="50" y="223" width="314" height="40" index="0">
+                        <XCUIElementTypeOther type="XCUIElementTypeOther" name="password" label="password" enabled="true" visible="true" x="50" y="225" width="314" height="51" index="0">
+                          <XCUIElementTypeSecureTextField type="XCUIElementTypeSecureTextField" value="•••••••••" name="password" label="password" enabled="true" visible="true" x="50" y="225" width="314" height="51" index="0"/>
+                        </XCUIElementTypeOther>
+                      </XCUIElementTypeOther>
+                    </XCUIElementTypeOther>
+                    <XCUIElementTypeOther type="XCUIElementTypeOther" name="loginBtn" label="loginBtn" enabled="true" visible="true" x="177" y="263" width="60" height="102" index="3">
+                      <XCUIElementTypeOther type="XCUIElementTypeOther" name="loginBtn" label="loginBtn" enabled="true" visible="true" x="177" y="327" width="60" height="38" index="0"/>
+                    </XCUIElementTypeOther>
+                  </XCUIElementTypeOther>
+                </XCUIElementTypeOther>
+              </XCUIElementTypeOther>
+            </XCUIElementTypeOther>
+          </XCUIElementTypeOther>
+        </XCUIElementTypeOther>
+      </XCUIElementTypeOther>
+    </XCUIElementTypeOther>
+  </XCUIElementTypeWindow>
+  <XCUIElementTypeWindow type="XCUIElementTypeWindow" enabled="true" visible="false" x="0" y="0" width="414" height="896" index="1">
+    <XCUIElementTypeOther type="XCUIElementTypeOther" enabled="true" visible="false" x="0" y="0" width="414" height="896" index="0">
+      <XCUIElementTypeOther type="XCUIElementTypeOther" enabled="true" visible="false" x="0" y="0" width="414" height="896" index="0"/>
+      <XCUIElementTypeOther type="XCUIElementTypeOther" enabled="true" visible="false" x="0" y="896" width="414" height="71" index="1">
+        <XCUIElementTypeOther type="XCUIElementTypeOther" enabled="true" visible="false" x="0" y="896" width="414" height="71" index="0"/>
+      </XCUIElementTypeOther>
+    </XCUIElementTypeOther>
+  </XCUIElementTypeWindow>
+</XCUIElementTypeApplication></AppiumAUT>
+"""
+
+test "xmlport ios source matches upstream ios-transformed-path fixture" {
+  let expected = """
+<?xml version="1.0" encoding="UTF-8"?>
+<UI>
+  <App enabled="true" visible="true" x="0" y="0" width="414" height="896" indexPath="/0" axId="TheApp" text="TheApp">
+    <Window enabled="true" visible="true" x="0" y="0" width="414" height="896" indexPath="/0/0">
+      <Element enabled="true" visible="true" x="0" y="0" width="414" height="896" indexPath="/0/0/0">
+        <Nav enabled="true" visible="true" x="0" y="48" width="414" height="44" indexPath="/0/0/0/0" axId="RCCView">
+          <Button enabled="true" visible="true" x="0" y="48" width="96" height="44" indexPath="/0/0/0/0/0" axId="The App" text="The App"></Button>
+        </Nav>
+        <Element enabled="true" visible="true" x="0" y="0" width="414" height="896" indexPath="/0/0/0/1">
+          <Element enabled="true" visible="true" x="0" y="0" width="414" height="896" indexPath="/0/0/0/1/0">
+            <Element enabled="true" visible="true" x="0" y="92" width="414" height="804" indexPath="/0/0/0/1/0/0">
+              <Element enabled="true" visible="true" x="0" y="92" width="414" height="804" indexPath="/0/0/0/1/0/0/0" axId="Login username password loginBtn" text="Login username password loginBtn">
+                <Element enabled="true" visible="true" x="0" y="92" width="414" height="804" indexPath="/0/0/0/1/0/0/0/0" axId="Login username password loginBtn" text="Login username password loginBtn">
+                  <Element enabled="true" visible="true" x="0" y="92" width="414" height="804" indexPath="/0/0/0/1/0/0/0/0/0" axId="Login username password loginBtn" text="Login username password loginBtn">
+                    <Element enabled="true" visible="true" x="0" y="92" width="414" height="273" indexPath="/0/0/0/1/0/0/0/0/0/0" axId="Login username password loginBtn" text="Login username password loginBtn">
+                      <Text value="Login" enabled="true" visible="true" x="157" y="132" width="101" height="51" indexPath="/0/0/0/1/0/0/0/0/0/0/0" axId="Login" text="Login"></Text>
+                      <Element enabled="true" visible="true" x="50" y="183" width="314" height="40" indexPath="/0/0/0/1/0/0/0/0/0/0/1" axId="username" text="username">
+                        <Element enabled="true" visible="true" x="50" y="183" width="314" height="40" indexPath="/0/0/0/1/0/0/0/0/0/0/1/0" axId="username" text="username">
+                          <Element enabled="true" visible="true" x="50" y="185" width="314" height="51" indexPath="/0/0/0/1/0/0/0/0/0/0/1/0/0" axId="username" text="username">
+                            <TextInput value="alice" enabled="true" visible="true" x="50" y="185" width="314" height="51" indexPath="/0/0/0/1/0/0/0/0/0/0/1/0/0/0" axId="username" text="username"></TextInput>
+                            <Button enabled="" visible="true" x="50" y="185" width="314" height="51" indexPath="/0/0/0/1/0/0/0/0/0/0/1/0/0/1" axId="fakeTab" text=""></Button>
+                            <Button enabled="" visible="true" x="50" y="185" width="314" height="51" indexPath="/0/0/0/1/0/0/0/0/0/0/1/0/0/2" axId="fakeKey" text=""></Button>
+                          </Element>
+                        </Element>
+                      </Element>
+                      <Element enabled="true" visible="true" x="50" y="223" width="314" height="40" indexPath="/0/0/0/1/0/0/0/0/0/0/2" axId="password" text="password">
+                        <Element enabled="true" visible="true" x="50" y="223" width="314" height="40" indexPath="/0/0/0/1/0/0/0/0/0/0/2/0" axId="password" text="password">
+                          <Element enabled="true" visible="true" x="50" y="225" width="314" height="51" indexPath="/0/0/0/1/0/0/0/0/0/0/2/0/0" axId="password" text="password">
+                            <TextInput value="•••••••••" enabled="true" visible="true" x="50" y="225" width="314" height="51" indexPath="/0/0/0/1/0/0/0/0/0/0/2/0/0/0" axId="password" text="password"></TextInput>
+                          </Element>
+                        </Element>
+                      </Element>
+                      <Element enabled="true" visible="true" x="177" y="263" width="60" height="102" indexPath="/0/0/0/1/0/0/0/0/0/0/3" axId="loginBtn" text="loginBtn">
+                        <Element enabled="true" visible="true" x="177" y="327" width="60" height="38" indexPath="/0/0/0/1/0/0/0/0/0/0/3/0" axId="loginBtn" text="loginBtn"></Element>
+                      </Element>
+                    </Element>
+                  </Element>
+                </Element>
+              </Element>
+            </Element>
+          </Element>
+        </Element>
+      </Element>
+    </Window>
+    <Window enabled="true" visible="false" x="0" y="0" width="414" height="896" indexPath="/0/1">
+      <Element enabled="true" visible="false" x="0" y="0" width="414" height="896" indexPath="/0/1/0">
+        <Element enabled="true" visible="false" x="0" y="0" width="414" height="896" indexPath="/0/1/0/0"></Element>
+        <Element enabled="true" visible="false" x="0" y="896" width="414" height="71" indexPath="/0/1/0/1">
+          <Element enabled="true" visible="false" x="0" y="896" width="414" height="71" indexPath="/0/1/0/1/0"></Element>
+        </Element>
+      </Element>
+    </Window>
+  </App>
+</UI>
+"""
+  let result = transform_source(IOS_SOURCE, "iOS", true)
+  assert result.xml == expected.trim()
+  assert result.unknown_nodes.is_empty() && result.unknown_attrs.is_empty()
+}
+
+// Upstream test/fixtures/android.xml (Apache-2.0).
+priv const ANDROID_SOURCE: str = """
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy index="0" class="hierarchy" rotation="0" width="1080" height="1920">
+  <android.widget.FrameLayout index="0" package="io.cloudgrey.the_app" class="android.widget.FrameLayout" text="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" long-clickable="false" password="false" scrollable="false" selected="false" bounds="[0,0][1080,1920]" displayed="true">
+    <android.widget.LinearLayout index="0" package="io.cloudgrey.the_app" class="android.widget.LinearLayout" text="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" long-clickable="false" password="false" scrollable="false" selected="false" bounds="[0,0][1080,1920]" displayed="true">
+      <android.widget.FrameLayout index="0" package="io.cloudgrey.the_app" class="android.widget.FrameLayout" text="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" long-clickable="false" password="false" scrollable="false" selected="false" bounds="[0,72][1080,1920]" displayed="true">
+        <android.widget.LinearLayout index="0" package="io.cloudgrey.the_app" class="android.widget.LinearLayout" text="" resource-id="io.cloudgrey.the_app:id/action_bar_root" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" long-clickable="false" password="false" scrollable="false" selected="false" bounds="[0,72][1080,1920]" displayed="true">
+          <android.widget.FrameLayout index="0" package="io.cloudgrey.the_app" class="android.widget.FrameLayout" text="" resource-id="android:id/content" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" long-clickable="false" password="false" scrollable="false" selected="false" bounds="[0,72][1080,1920]" displayed="true">
+            <android.widget.RelativeLayout index="0" package="io.cloudgrey.the_app" class="android.widget.RelativeLayout" text="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" long-clickable="false" password="false" scrollable="false" selected="false" bounds="[0,72][1080,1920]" displayed="true">
+              <android.view.ViewGroup index="0" package="io.cloudgrey.the_app" class="android.view.ViewGroup" text="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" long-clickable="false" password="false" scrollable="false" selected="false" bounds="[0,72][1080,1920]" displayed="true" />
+              <android.widget.RelativeLayout index="1" package="io.cloudgrey.the_app" class="android.widget.RelativeLayout" text="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" long-clickable="false" password="false" scrollable="false" selected="false" bounds="[0,72][1080,1920]" displayed="true">
+                <android.widget.LinearLayout index="0" package="io.cloudgrey.the_app" class="android.widget.LinearLayout" text="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" long-clickable="false" password="false" scrollable="false" selected="false" bounds="[0,72][1080,240]" displayed="true">
+                  <android.widget.FrameLayout index="0" package="io.cloudgrey.the_app" class="android.widget.FrameLayout" text="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" long-clickable="false" password="false" scrollable="false" selected="false" bounds="[0,72][1080,240]" displayed="true">
+                    <android.view.ViewGroup index="0" package="io.cloudgrey.the_app" class="android.view.ViewGroup" text="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" long-clickable="false" password="false" scrollable="false" selected="false" bounds="[0,72][1080,240]" displayed="true">
+                      <android.widget.ImageButton index="0" package="io.cloudgrey.the_app" class="android.widget.ImageButton" text="" checkable="false" checked="false" clickable="true" enabled="true" focusable="true" focused="false" long-clickable="false" password="false" scrollable="false" selected="false" bounds="[0,72][168,240]" displayed="true" />
+                    </android.view.ViewGroup>
+                  </android.widget.FrameLayout>
+                </android.widget.LinearLayout>
+                <android.widget.FrameLayout index="1" package="io.cloudgrey.the_app" class="android.widget.FrameLayout" text="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" long-clickable="false" password="false" scrollable="false" selected="false" bounds="[0,240][1080,1920]" displayed="true">
+                  <android.widget.TextView index="0" package="io.cloudgrey.the_app" class="android.widget.TextView" text="Login" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" long-clickable="false" password="false" scrollable="false" selected="false" bounds="[413,360][668,496]" displayed="true" />
+                  <android.view.ViewGroup index="1" package="io.cloudgrey.the_app" class="android.view.ViewGroup" text="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" long-clickable="false" password="false" scrollable="false" selected="false" bounds="[150,496][930,616]" displayed="true">
+                    <android.widget.EditText index="0" package="io.cloudgrey.the_app" class="android.widget.EditText" text="alice" content-desc="username" checkable="false" checked="false" clickable="true" enabled="true" focusable="true" focused="false" long-clickable="true" password="false" scrollable="false" selected="false" bounds="[150,504][930,616]" displayed="true" />
+                  </android.view.ViewGroup>
+                  <android.view.ViewGroup index="2" package="io.cloudgrey.the_app" class="android.view.ViewGroup" text="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" long-clickable="false" password="false" scrollable="false" selected="false" bounds="[150,616][930,736]" displayed="true">
+                    <android.widget.EditText index="0" package="io.cloudgrey.the_app" class="android.widget.EditText" text="•••••••••" content-desc="password" checkable="false" checked="false" clickable="true" enabled="true" focusable="true" focused="false" long-clickable="true" password="true" scrollable="false" selected="false" bounds="[150,624][930,736]" displayed="true" />
+                  </android.view.ViewGroup>
+                  <android.view.ViewGroup index="3" package="io.cloudgrey.the_app" class="android.view.ViewGroup" text="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" long-clickable="false" password="false" scrollable="false" selected="false" bounds="[456,736][624,849]" displayed="true">
+                    <android.view.ViewGroup index="0" package="io.cloudgrey.the_app" class="android.view.ViewGroup" text="" content-desc="loginBtn" checkable="false" checked="false" clickable="false" enabled="true" focusable="true" focused="false" long-clickable="false" password="false" scrollable="false" selected="false" bounds="[456,736][624,849]" displayed="true">
+                      <android.widget.TextView index="0" package="io.cloudgrey.the_app" class="android.widget.TextView" text="Login" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" long-clickable="false" password="false" scrollable="false" selected="false" bounds="[456,736][624,849]" displayed="true" />
+                    </android.view.ViewGroup>
+                  </android.view.ViewGroup>
+                </android.widget.FrameLayout>
+              </android.widget.RelativeLayout>
+            </android.widget.RelativeLayout>
+          </android.widget.FrameLayout>
+        </android.widget.LinearLayout>
+      </android.widget.FrameLayout>
+    </android.widget.LinearLayout>
+  </android.widget.FrameLayout>
+</hierarchy>
+"""
+
+test "xmlport android source matches upstream android-transformed fixture" {
+  let expected = """
+<?xml version="1.0" encoding="UTF-8"?>
+<UI width="1080" height="1920">
+  <View text="" enabled="true" x="0" y="0" width="1080" height="1920" visible="true">
+    <View text="" enabled="true" x="0" y="0" width="1080" height="1920" visible="true">
+      <View text="" enabled="true" x="0" y="72" width="1080" height="1848" visible="true">
+        <View text="" enabled="true" x="0" y="72" width="1080" height="1848" id="action_bar_root" visible="true">
+          <View text="" enabled="true" x="0" y="72" width="1080" height="1848" id="android:id/content" visible="true">
+            <View text="" enabled="true" x="0" y="72" width="1080" height="1848" visible="true">
+              <View text="" enabled="true" x="0" y="72" width="1080" height="1848" visible="true"></View>
+              <View text="" enabled="true" x="0" y="72" width="1080" height="1848" visible="true">
+                <View text="" enabled="true" x="0" y="72" width="1080" height="168" visible="true">
+                  <View text="" enabled="true" x="0" y="72" width="1080" height="168" visible="true">
+                    <View text="" enabled="true" x="0" y="72" width="1080" height="168" visible="true">
+                      <Button text="" enabled="true" x="0" y="72" width="168" height="168" visible="true"></Button>
+                    </View>
+                  </View>
+                </View>
+                <View text="" enabled="true" x="0" y="240" width="1080" height="1680" visible="true">
+                  <Text text="Login" enabled="true" x="413" y="360" width="255" height="136" visible="true"></Text>
+                  <View text="" enabled="true" x="150" y="496" width="780" height="120" visible="true">
+                    <TextInput text="alice" enabled="true" x="150" y="504" width="780" height="112" axId="username" visible="true"></TextInput>
+                  </View>
+                  <View text="" enabled="true" x="150" y="616" width="780" height="120" visible="true">
+                    <TextInput text="•••••••••" enabled="true" x="150" y="624" width="780" height="112" axId="password" visible="true"></TextInput>
+                  </View>
+                  <View text="" enabled="true" x="456" y="736" width="168" height="113" visible="true">
+                    <View text="" enabled="true" x="456" y="736" width="168" height="113" axId="loginBtn" visible="true">
+                      <Text text="Login" enabled="true" x="456" y="736" width="168" height="113" visible="true"></Text>
+                    </View>
+                  </View>
+                </View>
+              </View>
+            </View>
+          </View>
+        </View>
+      </View>
+    </View>
+  </View>
+</UI>
+"""
+  let result = transform_source(ANDROID_SOURCE, "Android", false, "io.cloudgrey.the_app")
+  assert result.xml == expected.trim()
+  assert result.unknown_nodes.is_empty() && result.unknown_attrs.is_empty()
+}
+
+// Upstream test/fixtures/ios-edge.xml (Apache-2.0).
+priv const IOS_EDGE_SOURCE: str = """
+<?xml version="1.0" encoding="UTF-8"?>
+<AppiumAUT>
+  <XCUIElementTypeApplication type="XCUIElementTypeApplication" name="TheApp" label="TheApp" enabled="true" visible="true" x="0" y="0" width="414" height="896" index="0">
+    <SomeRandoElement type="blah" oddAttribute="odd" />
+    <SomeRandoElement type="blah" oddAttribute="odd" />
+    <XCUIElementTypeOther type="XCUIElementTypeOther" name="username" label="username" enabled="true" visible="true" x="50" y="185" width="314" height="51" index="0">
+      <XCUIElementTypeTextField type="XCUIElementTypeTextField" value="alice" name="username" label="username" enabled="true" visible="true" x="50" y="185" width="314" height="51" index="0"/>
+      <XCUIElementTypeTab type="XCUIElementTypeTab" name="fakeTab" label="" enabled="" visible="true" x="50" y="185" width="314" height="51" index="1"/>
+      <XCUIElementTypeTab type="XCUIElementTypeTab" name="fakeTab" label="" enabled="" visible="true" x="50" y="185" width="314" height="51" index="2"/>
+      <XCUIElementTypeKey type="XCUIElementTypeKey" name="fakeKey" label="" enabled="" visible="true" x="50" y="185" width="314" height="51" index="3">
+        <XCUIElementTypeOther type="XCUIElementTypeOther" name="fakeOther" label="" enabled="" visible="true" x="1" y="2" width="3" height="4" index="0"/>
+      </XCUIElementTypeKey>
+      <XCUIElementTypeKey type="XCUIElementTypeKey" name="fakeKey" label="" enabled="" visible="true" x="50" y="185" width="314" height="51" index="4"/>
+    </XCUIElementTypeOther>
+  </XCUIElementTypeApplication>
+</AppiumAUT>
+"""
+
+test "xmlport ios-edge source matches upstream ios-transformed-edge fixture" {
+  let expected = """
+<?xml version="1.0" encoding="UTF-8"?>
+<UI>
+  <App enabled="true" visible="true" x="0" y="0" width="414" height="896" axId="TheApp" text="TheApp">
+    <SomeRandoElement oddAttribute="odd"></SomeRandoElement>
+    <SomeRandoElement oddAttribute="odd"></SomeRandoElement>
+    <Element enabled="true" visible="true" x="50" y="185" width="314" height="51" axId="username" text="username">
+      <TextInput value="alice" enabled="true" visible="true" x="50" y="185" width="314" height="51" axId="username" text="username"></TextInput>
+      <Button enabled="" visible="true" x="50" y="185" width="314" height="51" axId="fakeTab" text=""></Button>
+      <Button enabled="" visible="true" x="50" y="185" width="314" height="51" axId="fakeTab" text=""></Button>
+      <Button enabled="" visible="true" x="50" y="185" width="314" height="51" axId="fakeKey" text="">
+        <Element enabled="" visible="true" x="1" y="2" width="3" height="4" axId="fakeOther" text=""></Element>
+      </Button>
+      <Button enabled="" visible="true" x="50" y="185" width="314" height="51" axId="fakeKey" text=""></Button>
+    </Element>
+  </App>
+</UI>
+"""
+  let result = transform_source(IOS_EDGE_SOURCE, "ios")
+  assert result.xml == expected.trim()
+  assert result.unknown_nodes.len() == 1 && result.unknown_nodes[0] == "SomeRandoElement"
+  assert result.unknown_attrs.len() == 1 && result.unknown_attrs[0] == "oddAttribute"
+}
+
+// Upstream test/fixtures/android-hidden-siblings.xml (Apache-2.0).
+priv const ANDROID_HIDDEN_SIBLINGS_SOURCE: str = """
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy index="0" class="hierarchy" rotation="0" width="1080" height="1920">
+  <android.widget.LinearLayout index="0" class="android.widget.LinearLayout" text="">
+    <android.widget.Button index="0" class="android.widget.Button" text="Cancel" />
+    <android.widget.ImageButton index="2" class="android.widget.ImageButton" text="" content-desc="Share" />
+    <android.widget.Button index="3" class="android.widget.Button" text="OK" />
+  </android.widget.LinearLayout>
+</hierarchy>
+"""
+
+test "xmlport platform maps are disjoint from removed attributes and other platforms" {
+  assert (universal_attr_name("content-desc", "Android") ?? "") == "axId"
+  assert (universal_attr_name("name", "iOS") ?? "") == "axId"
+  assert (universal_attr_name("label", "iOS") ?? "") == "text"
+  assert (universal_attr_name("text", "android") ?? "") == "text"
+  assert universal_attr_name("label", "android").is_none()
+  assert universal_attr_name("resource-id", "ios").is_none()
+  assert universal_attr_name("label", "windows").is_none()
+  assert universal_attr_name("not-a-real-attr", "android").is_none()
+  for platform in ["ios", "android"] {
+    let attrs = build_attr_map(platform)
+    assert attrs.len() == 9
+    for name in attrs.keys_view() {
+      assert !is_removed_attr(name)
+    }
+  }
+}
+
+test "xmlport native names of equivalent controls resolve per platform" {
+  assert build_node_map("ios").len() == 84
+  assert build_node_map("android").len() == 53
+  assert (universal_node_name("XCUIElementTypeKey", "ios") ?? "") == "Button"
+  assert (universal_node_name("XCUIElementTypeTab", "ios") ?? "") == "Button"
+  assert (universal_node_name("android.widget.ImageButton", "Android") ?? "") == "Button"
+  assert (universal_node_name("android.widget.Button", "android") ?? "") == "Button"
+  assert universal_node_name("android.widget.Button", "iOS").is_none()
+  assert universal_node_name("XCUIElementTypeTab", "android").is_none()
+  assert universal_node_name("XCUIElementTypeKey", "windows").is_none()
+}
+
+test "xmlport metadata narrows package stripping and preserves signed bounds" {
+  let native = "<hierarchy index='0'><android.widget.Button resource-id='mine:id/save' bounds='[-8,-11][42,9]'/><android.widget.Button resource-id='other:id/save'/></hierarchy>"
+  let translated = transform_source(native, "Android", true, "mine")
+  assert translated.xml.contains("indexPath=\"/0/0\" x=\"-8\" y=\"-11\" width=\"50\" height=\"20\" id=\"save\"")
+  assert translated.xml.contains("id=\"other:id/save\"")
+  assert transform_source(native, "Android").xml.contains("id=\"mine:id/save\"")
+}
+
+test "xmlport repeated unknown names are retained and reported once" {
+  let native = "<AppiumAUT>"
+  native.push(std.text.repeat("<Unknown odd='a' label='b'/>", 500))
+  native.push("<android.widget.Button text='Hi'/></AppiumAUT>")
+  let result = transform_source(native, "ios", true)
+  assert result.unknown_nodes.len() == 2 && result.unknown_nodes[0] == "Unknown"
+  assert result.unknown_nodes[1] == "android.widget.Button"
+  assert result.unknown_attrs.len() == 2 && result.unknown_attrs[0] == "odd"
+  assert result.unknown_attrs[1] == "text"
+  assert result.xml.contains("<Unknown odd=\"a\" indexPath=\"/499\" text=\"b\"></Unknown>")
 }

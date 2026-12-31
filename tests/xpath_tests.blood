@@ -1,0 +1,160 @@
+// Adapted from packages/universal-xml-plugin/test/unit/{xpath,plugin}.spec.ts.
+namespace hemium.xml
+
+test "xmlport path numbers and siblings follow device order" {
+  let xml = transform_source(ANDROID_SIBLINGS, "android", true)
+  assert hemium.string(transform_query("//Button[2]", xml.xml, false).body) == "/*[1]/*[1]/*[3]"
+  assert hemium.string(transform_query("//Button[last()]", xml.xml, false).body) == "/*[1]/*[1]/*[4]"
+  assert hemium.string(transform_query("//Text[@text='Title']/following-sibling::*[1]", xml.xml, false).body) == "/*[1]/*[1]/*[3]"
+}
+
+priv fn translated(xml: str, query: str, multiple: bool = false) -> str {
+  let reply = transform_query(query, xml, multiple)
+  assert reply.status == 200
+  return hemium.string(reply.body)
+}
+
+priv fn checked_native_match(source: str, selector: str, attr: str) -> str {
+  let parsed = hemium.elements.parse_xpath(selector)
+  assert parsed.valid
+  let nodes = hemium.elements.parse_xml(source)
+  let found = hemium.elements.xpath_run(nodes, std.u64.MAX, parsed.segs)
+  assert found.len() == 1
+  if attr.is_empty() { return nodes[found[0]].tag.clone() }
+  return hemium.elements.node_attr(nodes, found[0], attr)
+}
+
+test "xmlport iOS selectors map actual nested input and multiple windows to the device" {
+  let result = transform_source(IOS_SOURCE, "ios", true)
+  let xml = result.xml
+  let username = translated(xml, "//TextInput")
+  assert username == "/*[1]/*[1]/*[1]/*[2]/*[1]/*[1]/*[1]/*[1]/*[1]/*[1]/*[2]/*[1]/*[1]/*[1]"
+  assert translated(xml, "//Window", true) == "/*[1]/*[1] | /*[1]/*[2]"
+  assert translated(xml, "//TextInput[@axId='username']") == username
+  let source = IOS_SOURCE.replace("<AppiumAUT>", "").replace("</AppiumAUT>", "")
+  assert checked_native_match(source, username, "") == "XCUIElementTypeTextField"
+  assert checked_native_match(source, username, "value") == "alice"
+}
+
+test "xmlport unindexed iOS wrapper is excluded from native path unions" {
+  let result = transform_source(IOS_SOURCE, "ios", true)
+  assert transform_query("//UI", result.xml, false).body == "null"
+  assert transform_query("//UI", result.xml, true).body == "null"
+  let all = translated(result.xml, "//*", true)
+  let branches = all.split(" | ")
+  assert branches.len() == 30 && branches[0] == "/*[1]"
+  assert hemium.elements.parse_xml(IOS_SOURCE).len() == 31
+}
+
+test "xmlport iOS sibling axes use nearest visible sibling in either direction" {
+  let xml = transform_source(IOS_SIBLINGS, "ios", true)
+  assert translated(xml.xml, "//Text[@text='Title']/following-sibling::*[1]") == "/*[1]/*[1]/*[3]"
+  assert translated(xml.xml, "//Text[@text='Title']/preceding-sibling::*[1]") == "/*[1]/*[1]/*[1]"
+  assert translated(xml.xml, "//Button[last()]/preceding-sibling::Button[1]") == "/*[1]/*[1]/*[3]"
+  assert translated(xml.xml, "//Button[last()]/preceding-sibling::Button[last()]") == "/*[1]/*[1]/*[1]"
+}
+
+test "xmlport nested Android views share universal names without changing order" {
+  let xml = transform_source(ANDROID_NESTED, "android", true)
+  assert translated(xml.xml, "//Button") == "/*[1]/*[2]/*[1]"
+  assert translated(xml.xml, "//View[3]/Button") == "/*[1]/*[3]/*[1]"
+  assert translated(xml.xml, "//Button", true) == "/*[1]/*[2]/*[1] | /*[1]/*[3]/*[1]"
+  assert translated(xml.xml, "//Button[1]", true) == translated(xml.xml, "//Button", true)
+  assert translated(xml.xml, "//Button[@text='Help']/ancestor::View[1]") == "/*[1]/*[3]"
+  assert translated(xml.xml, "//Button[@text='Help']/../Button") == "/*[1]/*[3]/*[1]"
+}
+
+test "xmlport Android hidden sibling gaps translate back to the original native node" {
+  let xml = transform_source(ANDROID_HIDDEN_SIBLINGS_SOURCE, "Android", true)
+  let share = translated(xml.xml, "//Button[2]")
+  let ok = translated(xml.xml, "//Button[last()]")
+  assert share == "/*[1]/*[1]/*[2]" && ok == "/*[1]/*[1]/*[3]"
+  assert checked_native_match(ANDROID_HIDDEN_SIBLINGS_SOURCE, share, "content-desc") == "Share"
+  assert checked_native_match(ANDROID_HIDDEN_SIBLINGS_SOURCE, ok, "text") == "OK"
+}
+
+test "xmlport processing instructions and mixed text do not consume sibling positions" {
+  let source = "<hierarchy index='0' class='hierarchy'><?pi target='x'?><android.widget.Button index='0' text='A'/>plain<!--ignore--><![CDATA[A&B]]><android.widget.Button index='1' text='B'/></hierarchy>"
+  let xml = transform_source(source, "android", true)
+  let second = translated(xml.xml, "//Button[2]")
+  assert second == "/*[1]/*[2]"
+  assert checked_native_match(source, second, "text") == "B"
+  assert xml.xml.contains("A&amp;B") && !xml.xml.contains("ignore")
+}
+
+test "xmlport non-element matches skipped and duplicate union nodes returned in document order" {
+  let source = "<hierarchy index='0'><android.widget.Button text='OK'>OK</android.widget.Button></hierarchy>"
+  let xml = transform_source(source, "android", true)
+  for selector in ["//Button/@text", "//Button/text()", "/", "//blah"] {
+    assert transform_query(selector, xml.xml, false).body == "null"
+    assert transform_query(selector, xml.xml, true).body == "null"
+  }
+  assert translated(xml.xml, "//Button/@text | //Button", true) == "/*[1]/*[1]"
+  assert translated(xml.xml, "//Button | //UI | //Button", true) == "/*[1] | /*[1]/*[1]"
+  assert translated(xml.xml, "//node()", true) == "/*[1] | /*[1]/*[1]"
+}
+
+test "xmlport invalid selector failures distinguish syntax errors and unknown functions" {
+  let invalid = transform_query("//XCUIElementTypeTextField[", IOS_SOURCE, false)
+  assert invalid.status == 400 && hemium.text(invalid.body, "error") == "invalid selector"
+  assert hemium.text(invalid.body, "message").ends_with("Invalid XPath selector: //XCUIElementTypeTextField[")
+  let unknown = transform_query("//*[foo()]", IOS_SOURCE, false)
+  assert unknown.status == 400 && hemium.text(unknown.body, "error") == "invalid selector"
+  assert hemium.text(unknown.body, "message").ends_with("Invalid XPath selector: //*[foo()] (Unknown function foo)")
+}
+
+test "xmlport compound filters keep operators inside literals intact" {
+  let source = "<hierarchy index='0'><android.widget.Button text='a/b | c and d' enabled='false'/><android.widget.Button text='Next' enabled='true'/></hierarchy>"
+  let xml = transform_source(source, "android", true)
+  assert translated(xml.xml, "//Button[@text='a/b | c and d' and not(@enabled='true')]") == "/*[1]/*[1]"
+  assert translated(xml.xml, "//Button[@enabled='true' or contains(@text,'/b')][position()=2]") == "/*[1]/*[2]"
+  assert translated(xml.xml, "/UI/descendant::Button[starts-with(@text,'Next')]") == "/*[1]/*[2]"
+}
+
+test "xmlport Android find forwards translated xpath and remaining payload fields" {
+  let disabled = ANDROID_SOURCE.replace("content-desc=\"username\" checkable=\"false\" checked=\"false\" clickable=\"true\" enabled=\"true\"", "content-desc=\"username\" checkable=\"false\" checked=\"false\" clickable=\"true\" enabled=\"false\"")
+  let body = "{\"using\":\"xpath\",\"value\":\"//TextInput[@enabled='false']\",\"other\":true}"
+  let reply = translate_find(body, disabled, "Android", false, "io.cloudgrey.the_app")
+  assert reply.status == 200 && hemium.field(reply.body, "other") == "true"
+  assert hemium.text(reply.body, "using") == "xpath"
+  let selector = hemium.text(reply.body, "value")
+  assert checked_native_match(disabled, selector, "") == "android.widget.EditText"
+  assert checked_native_match(disabled, selector, "content-desc") == "username"
+  assert checked_native_match(disabled, selector, "enabled") == "false"
+}
+
+test "xmlport find distinguishes no match singular plural invalid and bypass" {
+  let bypass = "{\"using\":\"id\",\"value\":\"username\"}"
+  assert translate_find(bypass, IOS_SOURCE, "iOS", true).body == bypass
+  let body = "{\"using\":\"XPath\",\"value\":\"//NoSuchElement\"}"
+  let one = translate_find(body, IOS_SIBLINGS, "ios", false)
+  assert one.status == 404 && hemium.text(one.body, "error") == "no such element"
+  assert translate_find(body, IOS_SIBLINGS, "ios", true).body == "[]"
+  let broken = body.replace("//NoSuchElement", "//Window[")
+  assert translate_find(broken, IOS_SIBLINGS, "ios", true).status == 400
+}
+
+test "xmlport grouped filters address the full result set before following more steps" {
+  let xml = transform_source(ANDROID_NESTED, "android", true)
+  assert translated(xml.xml, "(//Button)[2]") == "/*[1]/*[3]/*[1]"
+  assert translated(xml.xml, "(//Button)[last()]/parent::View") == "/*[1]/*[3]"
+  assert translated(xml.xml, "(//Button[@text='Help'] | //Button)[1]") == "/*[1]/*[2]/*[1]"
+  assert translated(xml.xml, "(//View)[2]//Button") == "/*[1]/*[2]/*[1]"
+  assert transform_query("//Button[2]", xml.xml, true).body == "null"
+}
+
+test "xmlport absent and empty attributes differ for node lookup and inequality" {
+  let xml = transform_source(ANDROID_SIBLINGS, "android", true)
+  let nodes = hemium.elements.parse_xml(xml.xml)
+  assert (node_attribute(nodes[4], "axId") ?? "") == "Share"
+  assert (node_attribute(nodes[4], "text") ?? "missing") == ""
+  assert node_attribute(nodes[4], "foo").is_none()
+  assert translated(xml.xml, "//Button[@axId!='Save']", true) == "/*[1]/*[1]/*[3]"
+  assert translated(xml.xml, "//Button[not(@axId='Share')]", true) == "/*[1]/*[1]/*[1] | /*[1]/*[1]/*[4]"
+}
+
+test "xmlport validates every step even after an empty result" {
+  for query in ["//Missing/invalid-axis::*", "//Missing/@", "//Missing///Button", "//Button | "] {
+    assert transform_query(query, ANDROID_SIBLINGS, false).status == 400
+  }
+}
