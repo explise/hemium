@@ -1,7 +1,7 @@
 // Connection-local subscriptions share the driver's application state with HTTP.
 namespace hemium
 
-priv fn with_channel(raw: str, channel: str) -> str {
+pub fn with_channel(raw: str, channel: str) -> str {
     if channel.is_empty() { return raw.clone() }
     let record = obj(raw)
     record.insert("channel", quote(channel))
@@ -9,7 +9,13 @@ priv fn with_channel(raw: str, channel: str) -> str {
 }
 
 priv fn SocketState.emit_event(mut ws: SocketState, method: str, params: str, context: str = "", user: str = "") {
-    if ws.channels.is_empty() { return }
+    if !ws.has_local_subscribers() { return }
+    if !ws.relay.target.is_empty() {
+        let event = "{\"type\":\"event\",\"method\":${quote(method)},\"params\":$params}"
+        let actions = hemium.subscriptions.deliver(mut ws.relay.subscriptions, event)
+        for action in actions { ws.send_text(action.body) }
+        return
+    }
     let ids = hemium.bidi.matching_subscriptions(ws.local, method, context, user)
     let sent = Vec.new<str>()
     for id in ids {
@@ -22,7 +28,7 @@ priv fn SocketState.emit_event(mut ws: SocketState, method: str, params: str, co
 }
 
 pub fn SocketState.send_clock(mut ws: SocketState, server: Server, now: u64) needs { std.sys.Clock } {
-    if ws.channels.is_empty() || now < ws.last_event { return }
+    if !ws.has_local_subscribers() || now < ws.last_event { return }
     let .Some(session) = server.sessions.get_view(ws.session) else { return }
     let plugin = server.options.plugins.contains("fake")
     if !plugin && read(session.state, "clockRunning") != "true" { return }
@@ -113,8 +119,16 @@ pub fn SocketState.bidi_command(mut ws: SocketState, mut server: Server, raw: st
         let method = text(raw, "method")
         if method != "session.new" && method != "session.end" && !method.is_empty() &&
             kind(field(raw, "params")) == "object" && (std.num.parse_u64(field(raw, "id")) ?? std.u64.MAX) <= 9007199254740991 {
-            ws.queue_driver(mut server, raw, now)
-            return
+            let plugin = server.options.plugins.contains("fake")
+            if plugin && (method == "session.subscribe" || method == "session.unsubscribe") {
+                ws.plan_subscription(mut server, raw, now)
+                return
+            }
+            if !plugin || (method != "appium:fake.getPluginThing" && method != "appium:fake.setPluginThing" &&
+                method != "appium:fake.getFakeThing" && method != "appium:fake.doSomeMath2") {
+                ws.queue_driver(mut server, raw, now)
+                return
+            }
         }
     }
     let method = text(raw, "method")
@@ -181,7 +195,7 @@ priv fn SocketState.publish(mut ws: SocketState, mut server: Server, method: str
 }
 
 pub fn SocketState.deliver_notices(mut ws: SocketState, messages: Vec<Notice>) {
-    if ws.closing || ws.session.is_empty() || ws.channels.is_empty() { return }
+    if ws.closing || ws.session.is_empty() || !ws.has_local_subscribers() { return }
     for item in messages {
         if item.sender == ws.ticket || item.session != ws.session { continue }
         ws.emit_event(item.method, item.params, item.context, item.user)

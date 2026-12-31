@@ -1,0 +1,125 @@
+// Live dispatch cases from appium/test/unit/bidi/forwarded-subscriptions.spec.ts.
+namespace hemium
+
+priv fn bridge_server() -> Server {
+    let server = Server.new(Options { plugins: ["fake"], backend: 8200 })
+    let session = Session { id: "outer", remote: "driver", driver_path: "/ws", created: 0, last: 0 }
+    session.state.insert("fakePlugin", "true")
+    server.sessions.insert("outer", move session)
+    server
+}
+
+priv fn bridge_socket(ticket: u64) -> SocketState {
+    SocketState { session: "outer", ticket, relay: RelayQueue { target: "/ws" } }
+}
+
+priv fn relay_frame(mut ws: SocketState) -> str {
+    let .Frame { frame, consumed } = http.ws_decode_frame(ws.tx.view_of(), 1048576) else { return "" }
+    ws.tx.consume(consumed)
+    std.text.from_utf8_slice(frame.payload) ?? ""
+}
+
+priv fn split_request() -> str {
+    r#"{"id":42,"channel":"alpha","method":"session.subscribe","params":{"events":["appium:fake.pluginThingRetrieved","log.entryAdded"]}}"#
+}
+
+test "relay_subscriptions emits a single receipt and removes both sides of a mixed subscription" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = bridge_server()
+        let ws = bridge_socket(1)
+        ws.bidi_command(mut server, split_request(), 1)
+        assert ws.tx.len() == 0 && ws.relay.outgoing.len() == 1
+        let sent = ws.relay.outgoing[0].clone()
+        let seq = field(sent, "id")
+        assert text(sent, "channel") == "alpha" && seq != "42"
+        assert field(field(sent, "params"), "events") == "[\"log.entryAdded\"]"
+        ws.driver_reply(mut server, "{\"type\":\"success\",\"id\":$seq,\"result\":{\"subscription\":\"remote42\"}}", 2)
+        let reply = relay_frame(mut ws)
+        let id = text(field(reply, "result"), "subscription")
+        assert !id.is_empty() && id != "remote42"
+        assert field(reply, "id") == "42" && text(reply, "channel") == "alpha"
+        assert ws.tx.len() == 0 && ws.relay.pending.is_empty()
+        let end = "{\"id\":43,\"method\":\"session.unsubscribe\",\"params\":{\"subscriptions\":[${quote(id)}]}}"
+        ws.bidi_command(mut server, end, 3)
+        let remove = ws.relay.outgoing[1].clone()
+        assert text(remove, "method") == "session.unsubscribe"
+        assert field(field(remove, "params"), "subscriptions") == "[\"remote42\"]"
+        let end_seq = field(remove, "id")
+        ws.driver_reply(mut server, "{\"type\":\"success\",\"id\":$end_seq,\"result\":{}}", 4)
+        let final_reply = relay_frame(mut ws)
+        assert field(final_reply, "id") == "43" && text(final_reply, "type") == "success"
+        assert !ws.has_local_subscribers() && ws.relay.receipts.is_empty()
+        assert obj(read(ws.local, "subs")).is_empty()
+    }
+}
+
+test "relay_subscriptions buffers events until acknowledgement and isolates connections" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = bridge_server()
+        let ws = bridge_socket(1)
+        let peer = bridge_socket(2)
+        ws.bidi_command(mut server, split_request(), 1)
+        peer.bidi_command(mut server, r#"{"id":3,"method":"appium:fake.getPluginThing","params":{}}"#, 2)
+        assert field(relay_frame(mut peer), "id") == "3" && peer.tx.len() == 0
+        ws.deliver_notices(server.broadcasts)
+        assert ws.tx.len() == 0 && ws.relay.subscriptions.event_queue.len() == 1
+        let seq = field(ws.relay.outgoing[0], "id")
+        ws.driver_reply(mut server, "{\"type\":\"success\",\"id\":$seq,\"result\":{\"subscription\":\"r\"}}", 3)
+        assert field(relay_frame(mut ws), "id") == "42"
+        let event = relay_frame(mut ws)
+        assert text(event, "method") == "appium:fake.pluginThingRetrieved" && text(event, "channel") == "alpha"
+        assert ws.tx.len() == 0 && peer.tx.len() == 0
+        ws.release_driver(mut server, 4)
+        assert ws.local.is_empty() && !ws.has_local_subscribers()
+    }
+}
+
+test "relay_subscriptions failed split restores local state and keeps driver errors" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = bridge_server()
+        let ws = bridge_socket(1)
+        ws.bidi_command(mut server, split_request(), 1)
+        let seq = field(ws.relay.outgoing[0], "id")
+        let error = "{\"type\":\"error\",\"id\":$seq,\"error\":\"invalid argument\",\"message\":\"bad event\"}"
+        ws.driver_reply(mut server, error, 2)
+        let reply = relay_frame(mut ws)
+        assert text(reply, "error") == "invalid argument" && text(reply, "message") == "bad event"
+        assert field(reply, "id") == "42" && text(reply, "channel") == "alpha"
+        assert ws.tx.len() == 0 && !ws.has_local_subscribers() && ws.relay.pending.is_empty()
+        assert obj(read(ws.local, "subs")).is_empty()
+    }
+}
+
+test "relay_subscriptions private request IDs do not consume reused client IDs" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = bridge_server()
+        let ws = bridge_socket(1)
+        ws.bidi_command(mut server, split_request(), 1)
+        let seq = field(ws.relay.outgoing[0], "id")
+        ws.bidi_command(mut server, "{\"id\":$seq,\"method\":\"script.getRealms\",\"params\":{}}", 2)
+        let client = field(ws.relay.outgoing[1], "id")
+        assert seq != client
+        ws.driver_reply(mut server, "{\"type\":\"success\",\"id\":$client,\"result\":{\"realms\":[]}}", 3)
+        assert field(relay_frame(mut ws), "id") == seq
+        assert ws.relay.pending.len() == 1 && ws.relay.receipts.len() == 1
+        ws.driver_reply(mut server, "{\"type\":\"success\",\"id\":$seq,\"result\":{}}", 4)
+        assert field(relay_frame(mut ws), "id") == "42"
+        assert ws.relay.pending.is_empty() && ws.relay.receipts.is_empty()
+    }
+}
+
+test "relay_subscriptions a pass-through subscription keeps the original ID and result" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = bridge_server()
+        let ws = bridge_socket(1)
+        let raw = r#"{"id":5,"method":"session.subscribe","channel":"r","params":{"events":["network"]}}"#
+        ws.bidi_command(mut server, raw, 1)
+        let seq = field(ws.relay.outgoing[0], "id")
+        ws.driver_reply(mut server, "{\"type\":\"success\",\"id\":$seq,\"result\":{\"subscription\":\"original\"}}", 2)
+        let reply = relay_frame(mut ws)
+        assert field(reply, "id") == "5" && text(reply, "channel") == "r"
+        assert text(field(reply, "result"), "subscription") == "original"
+        assert ws.tx.len() == 0 && !ws.has_local_subscribers() && ws.relay.receipts.is_empty()
+        assert hemium.subscriptions.reservation_count(ws.relay.subscriptions) == 0
+    }
+}

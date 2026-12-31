@@ -1,0 +1,84 @@
+// Transport adapter for packages/appium/lib/bidi/forwarded-subscriptions.
+// A mixed subscription has one public ID. Private driver calls require
+// independent wire IDs so their results cannot complete a client command.
+namespace hemium
+
+pub struct RelayReceipt {
+    pub seq: u64
+    pub original: str
+    pub channel: str
+    pub internal: bool
+}
+
+pub fn RelayQueue.next_id(mut relay: RelayQueue) -> str {
+    loop {
+        if relay.serial == 0 { relay.serial = 9007199254740991 }
+        let id = "${relay.serial}"
+        relay.serial -= 1
+        if !relay.pending.contains(id) { return id }
+    }
+}
+
+pub fn SocketState.plan_subscription(mut ws: SocketState, mut server: Server, raw: str, now: u64) {
+    if !server.sessions.contains(ws.session) {
+        ws.send_text(hemium.bidi.error_response(field(raw, "id"), "invalid session id", "No such session"))
+        return
+    }
+    // Local event producers are plugin modules. Standard browser events are
+    // owned entirely by the connected driver.
+    ws.relay.subscriptions.declared.clear()
+    let queued: u64 = 0
+    for item in ws.relay.subscriptions.queue { queued += item.len() }
+    if queued + raw.len() > 1048576 { ws.finish_socket(1009); return }
+    let actions = hemium.subscriptions.plan(mut ws.relay.subscriptions, raw)
+    ws.apply_subscription(mut server, move actions, now)
+}
+
+priv fn action_request(action: hemium.subscriptions.Action) -> str {
+    let method = quote(action.method)
+    let request = "{\"id\":0,\"method\":$method,\"params\":${action.body}}"
+    with_channel(request, action.channel)
+}
+
+pub fn SocketState.apply_subscription(mut ws: SocketState, mut server: Server,
+                                      move work: Vec<hemium.subscriptions.Action>, now: u64) {
+    work.reverse()
+    while !work.is_empty() && !ws.closing {
+        let .Some(action) = work.try_pop() else { break }
+        if action.target == "client" {
+            ws.send_text(action.body)
+        } else if action.kind == "forward" {
+            ws.queue_driver(mut server, action.body, now, action.seq)
+        } else if action.kind == "execute" {
+            ws.queue_driver(mut server, action_request(action), now, action.seq, true)
+        } else if action.kind == "local" {
+            let result = hemium.bidi.dispatch(mut ws.local, action_request(action))
+            let success = text(result, "type") == "success"
+            let data = if success { field(result, "result") } else { result.clone() }
+            let next = hemium.subscriptions.complete(mut ws.relay.subscriptions, action.seq, success, data)
+            while next.try_pop() is .Some(more) { work.push(move more) }
+        }
+    }
+    adjust_pending(mut server, ws.session, true, 0, now)
+}
+
+pub fn SocketState.complete_subscription(mut ws: SocketState, mut server: Server, receipt: RelayReceipt,
+                                         raw: str, now: u64) {
+    // A pass-through command has a client-visible reply. Its completion
+    // also lets the planner track legacy driver IDs and failed retries.
+    if !receipt.internal {
+        let full = obj(raw)
+        full.insert("id", receipt.original.clone())
+        if !receipt.channel.is_empty() { full.insert("channel", quote(receipt.channel)) }
+        ws.send_text(pack(full))
+    }
+    if receipt.seq == 0 || ws.closing { return }
+    let success = text(raw, "type") == "success"
+    let data = if success { field(raw, "result") } else { raw.clone() }
+    let actions = hemium.subscriptions.complete(mut ws.relay.subscriptions, receipt.seq, success, data)
+    ws.apply_subscription(mut server, move actions, now)
+}
+
+pub fn SocketState.has_local_subscribers(ws: SocketState) -> bool {
+    !ws.channels.is_empty() || !ws.relay.subscriptions.refcounts.is_empty()
+}

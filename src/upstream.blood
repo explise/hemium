@@ -32,9 +32,12 @@ pub struct RelayQueue {
     pub pending: Vec<str> = []
     pub outgoing: Vec<str> = []
     pub queued_bytes: u64 = 0
+    pub serial: u64 = 9007199254740991
+    pub receipts: Map<str,RelayReceipt> = Map.new()
+    pub subscriptions: hemium.subscriptions.State = hemium.subscriptions.new_state()
 }
 
-priv fn adjust_pending(mut server: Server, id: str, add: bool, count: u64, now: u64) {
+pub fn adjust_pending(mut server: Server, id: str, add: bool, count: u64, now: u64) {
     let .Some(s) = server.sessions.remove(id) else { return }
     s.last = now
     if add { s.in_flight += count }
@@ -43,14 +46,27 @@ priv fn adjust_pending(mut server: Server, id: str, add: bool, count: u64, now: 
     server.sessions.insert(id.clone(), move s)
 }
 
-pub fn SocketState.queue_driver(mut ws: SocketState, mut server: Server, raw: str, now: u64) {
+pub fn SocketState.queue_driver(mut ws: SocketState, mut server: Server, raw: str, now: u64,
+                                seq: u64 = 0, internal: bool = false) {
     if ws.relay.pending.len() >= 128 || ws.relay.queued_bytes + raw.len() > 1048576 {
         ws.finish_socket(1009)
         return
     }
-    ws.relay.pending.push(field(raw, "id"))
-    ws.relay.outgoing.push(raw.clone())
-    ws.relay.queued_bytes += raw.len()
+    let original = field(raw, "id")
+    let rewrite = internal || seq > 0 || ws.relay.receipts.contains(original)
+    let id = if rewrite { ws.relay.next_id() } else { original.clone() }
+    let payload = if rewrite {
+        let fields = obj(raw)
+        fields.insert("id", id.clone())
+        pack(fields)
+    } else { raw.clone() }
+    if ws.relay.queued_bytes + payload.len() > 1048576 { ws.finish_socket(1009); return }
+    if rewrite {
+        ws.relay.receipts.insert(id.clone(), RelayReceipt { seq, original: move original, channel: text(raw, "channel"), internal })
+    }
+    ws.relay.pending.push(move id)
+    ws.relay.queued_bytes += payload.len()
+    ws.relay.outgoing.push(move payload)
     adjust_pending(mut server, ws.session, true, 1, now)
 }
 
@@ -62,6 +78,10 @@ pub fn SocketState.driver_reply(mut ws: SocketState, mut server: Server, raw: st
             if ws.relay.pending[i] == id {
                 let _ = ws.relay.pending.try_remove(i)
                 adjust_pending(mut server, ws.session, false, 1, now)
+                if ws.relay.receipts.remove(id) is .Some(receipt) {
+                    ws.complete_subscription(mut server, receipt, raw, now)
+                    return
+                }
                 break
             }
         }
@@ -72,6 +92,10 @@ pub fn SocketState.driver_reply(mut ws: SocketState, mut server: Server, raw: st
 pub fn SocketState.release_driver(mut ws: SocketState, mut server: Server, now: u64) {
     if !ws.relay.pending.is_empty() {
         adjust_pending(mut server, ws.session, false, ws.relay.pending.len(), now)
+    }
+    if !ws.relay.target.is_empty() {
+        let _ = hemium.subscriptions.close(mut ws.relay.subscriptions, !server.sessions.contains(ws.session))
+        ws.local.clear()
     }
     ws.relay = RelayQueue {}
 }

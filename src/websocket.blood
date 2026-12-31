@@ -230,6 +230,9 @@ pub fn SocketState.check_flow(mut ws: SocketState, options: Options, now: u64) -
     if ws.closing || !ws.upload.is_empty() { return true }
     let bytes = ws.tx.len()
     let limit = options.buffered_bytes
+    if !ws.relay.target.is_empty() {
+        let _ = hemium.subscriptions.update_buffer(mut ws.relay.subscriptions, bytes, limit)
+    }
     if limit > 0 {
         let soft = if limit / 2 < 2097152 { limit / 2 } else { 2097152 }
         if bytes <= soft / 2 { ws.congested = false }
@@ -285,9 +288,9 @@ priv fn pump_peer(mut peer: Peer, mut server: Server, now: u64) -> bool
     }
     if !peer.state.closing {
         if !peer.state.relay.target.is_empty() { peer.pump_driver(mut server, now) }
-        else if peer.state.upload.is_empty() {
+        if !peer.state.closing && peer.state.upload.is_empty() {
             if !peer.state.congested { peer.state.send_clock(server, now) }
-        } else { peer.state.upload_notice(server) }
+        } else if !peer.state.closing { peer.state.upload_notice(server) }
     }
     if !peer.state.check_flow(server.options, now) { return false }
     if peer.state.tx.len() > 0 {
@@ -295,6 +298,9 @@ priv fn pump_peer(mut peer: Peer, mut server: Server, now: u64) -> bool
             .Ok(n) => {
                 if n == 0 { return false }
                 peer.state.tx.consume(n)
+                if peer.state.tx.len() == 0 && !peer.state.relay.target.is_empty() {
+                    let _ = hemium.subscriptions.ack_delivery(mut peer.state.relay.subscriptions, std.u64.MAX)
+                }
                 peer.state.last_progress = now
             },
             .Err(e) => { if !(e.kind is .WouldBlock) { return false } },

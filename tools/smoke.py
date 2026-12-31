@@ -206,7 +206,17 @@ def driver_socket(handler):
         assert len(data) < 126
         handler.wfile.write(bytes([0x81, len(data)]) + data)
 
-    requests = [receive(), receive()]
+    first = receive()
+    if first["method"] == "session.subscribe":
+        assert first["params"] == {"events": ["log.entryAdded"]} and first["channel"] == "both"
+        send({"type": "success", "id": first["id"], "result": {"subscription": "remote-id"}})
+        send({"type": "event", "method": "log.entryAdded", "channel": "both", "params": {"text": "driver"}})
+        end = receive()
+        assert end["method"] == "session.unsubscribe" and end["params"] == {"subscriptions": ["remote-id"]}
+        send({"type": "success", "id": end["id"], "result": {}})
+        handler.wfile.write(b"\x88\x02\x03\xe8")
+        return
+    requests = [first, receive()]
     assert [item["method"] for item in requests] == ["script.getRealms", "browsingContext.getTree"]
     for item in reversed(requests):
         send({"type": "success", "id": item["id"], "channel": item["channel"], "result": item["params"]})
@@ -227,6 +237,26 @@ def check_driver_socket(port, endpoint, caps=None):
         assert receive(8) == b"\x03\xe8"
     if caps:
         call(port, "DELETE", "/session/" + created["sessionId"])
+
+
+def check_mixed_socket(binary, driver_port):
+    with running(binary, "--driver-port", str(driver_port), "--use-plugins", "fake") as port:
+        caps = {"platformName": "Android", "appium:automationName": "UiAutomator2", "webSocketUrl": True}
+        session = call(port, "POST", "/session", {"capabilities": {"alwaysMatch": caps}})
+        sid = session["sessionId"]
+        with websocket(port, "/bidi/" + sid) as (_, receive, command):
+            method = "appium:fake.pluginThingRetrieved"
+            result = command(8, "session.subscribe", {"events": [method, "log.entryAdded"]}, channel="both")
+            assert result["subscription"] and result["subscription"] != "remote-id"
+            assert receive() == {"type": "event", "method": "log.entryAdded", "channel": "both",
+                                 "params": {"text": "driver"}}
+            command(9, "appium:fake.setPluginThing", {"thing": "local"})
+            assert command(10, "appium:fake.getPluginThing") == "local"
+            assert receive() == {"type": "event", "method": method, "channel": "both", "params": {}}
+            command(11, "session.unsubscribe", {"subscriptions": [result["subscription"]]}, channel="both")
+            assert receive(8) == b"\x03\xe8"
+        call(port, "DELETE", "/session/" + sid)
+    print("Mixed driver and plugin subscriptions smoke passed")
 
 
 def check_backend(binary):
@@ -329,6 +359,7 @@ def check_backend(binary):
                 check_driver_socket(port, "/bidi", caps)
                 assert not call(port, "GET", "/appium/sessions")
                 print("Downstream BiDi smoke passed")
+            check_mixed_socket(binary, upstream.server_port)
         finally:
             upstream.shutdown()
             thread.join(timeout=3)
