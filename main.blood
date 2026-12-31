@@ -157,7 +157,7 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
             return diagnostic("Cannot read screenshot or it exceeds the input limit")
         }
         let data = std.bytes.Bytes.into_vec(move file)
-        if hemium.images.image_from_bytes(data).width == 0 {
+        if data.len() < 8 || data[0] != 137 || hemium.images.image_from_bytes(data).width == 0 {
             return diagnostic("Cannot load PNG screenshot")
         }
         options.screenshot = std.enc.base64_str(data, .Standard)

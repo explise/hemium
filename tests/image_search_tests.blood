@@ -1,0 +1,49 @@
+namespace hemium.images
+
+test "image_search places a high-detail icon at the far edge of a phone-sized screenshot" {
+    let screen = blank_image(400, 852)
+    fill_image(mut screen, 65, 65, 65)
+    let icon = blank_image(80, 91)
+    fill_image(mut icon, 230, 230, 230)
+    for y in 0..91 {
+        for x in 0..80 {
+            if (x + y) % 7 == 0 { set_pixel(mut icon, x, y, 20, 40, 60) }
+        }
+    }
+    blit_image(mut screen, icon, 320, 761)
+    set_pixel(mut screen, 320, 761, 123, 40, 60)
+    let best = find_best_match(screen, icon)
+    assert best.rect.x == 320 && best.rect.y == 761
+    assert best.rect.width == 80 && best.rect.height == 91
+    assert best.score > 0.999 && best.score < 1.0
+}
+
+test "image_search returns separated hits in raster order and filters at the full score" {
+    let screen = blank_image(300, 300)
+    fill_image(mut screen, 45, 45, 45)
+    let icon = blank_image(50, 50)
+    fill_image(mut icon, 230, 230, 230)
+    set_pixel(mut icon, 25, 3, 0, 0, 0)
+    for x in [0u64, 125u64, 250u64] { blit_image(mut screen, icon, x, x) }
+    set_pixel(mut screen, 150, 128, 100, 100, 100)
+    let matches = find_all_matches(screen, icon, 1.0, 3)
+    assert matches.len() == 2
+    assert matches[0].rect.x == 0 && matches[0].rect.y == 0
+    assert matches[1].rect.x == 250 && matches[1].rect.y == 250
+    assert matches[0].score == 1.0 && matches[1].score == 1.0
+}
+
+test "image_search bounds work for tall and wide one-dimensional templates" {
+    let vertical = blank_image(1, 24002)
+    let needle = blank_image(1, 12000)
+    fill_image(mut needle, 155, 155, 155)
+    blit_image(mut vertical, needle, 0, 12001)
+    let v = find_best_match(vertical, needle)
+    assert v.rect.y == 12001 && v.score == 1.0
+    let horizontal = blank_image(24002, 1)
+    let h_needle = blank_image(12000, 1)
+    fill_image(mut h_needle, 155, 155, 155)
+    blit_image(mut horizontal, h_needle, 12002, 0)
+    let h = find_best_match(horizontal, h_needle)
+    assert h.rect.x == 12002 && h.score == 1.0
+}

@@ -223,7 +223,7 @@ test "handle compareImages multiple matchTemplate" {
   blit_image(mut hay, tpl, 8, 4)
   let hb = image_to_base64(hay)
   let tb = image_to_base64(tpl)
-  let body = "{\"mode\":\"matchTemplate\",\"firstImage\":${hemium.quote(hb)},\"secondImage\":${hemium.quote(tb)},\"options\":{\"multiple\":true,\"threshold\":0.99}}"
+  let body = "{\"mode\":\"matchTemplate\",\"firstImage\":${hemium.quote(hb)},\"secondImage\":${hemium.quote(tb)},\"options\":{\"multiple\":true,\"threshold\":0.99,\"matchNeighbourThreshold\":2}}"
   let state = Map.new<str, str>()
   let params = Map.new<str, str>()
   let reply = handle(mut state, "compareImages", params, body)

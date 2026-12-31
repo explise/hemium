@@ -1,0 +1,258 @@
+// Image comparison for the HTTP plugin. The location API uses non-overlapping
+// rectangles ranked by confidence. compareImages instead samples in raster
+// order and suppresses results by the distance between their origins.
+namespace hemium.images
+
+@derive(Copy, Eq)
+priv enum Metric { Coeff, CoeffNorm, Cross, CrossNorm, Square, SquareNorm }
+
+priv fn parse_metric(body: str) -> Option<Metric> {
+    let raw = option_raw(body, "method")
+    if raw.is_empty() { return .Some(.CoeffNorm) }
+    match hemium.string(raw) {
+        "TM_CCOEFF" => .Some(.Coeff),
+        "TM_CCOEFF_NORMED" => .Some(.CoeffNorm),
+        "TM_CCORR" => .Some(.Cross),
+        "TM_CCORR_NORMED" => .Some(.CrossNorm),
+        "TM_SQDIFF" => .Some(.Square),
+        "TM_SQDIFF_NORMED" => .Some(.SquareNorm),
+        _ => .None,
+    }
+}
+
+@derive(Copy)
+priv struct Pattern {
+    priv method: Metric
+    priv width: u64
+    priv height: u64
+    priv count: f64
+    priv sum: f64
+    priv energy: f64
+    priv variance: f64
+}
+
+priv fn pattern(pixels: Vec<u8>, width: u64, height: u64, method: Metric) -> Pattern {
+    let sum: u64 = 0
+    let squares: u64 = 0
+    for px in pixels {
+        let v = px.to_u64()
+        sum += v
+        squares += v*v
+    }
+    let count = (width*height).to_f64()
+    let energy = squares.to_f64()
+    let total = sum.to_f64()
+    Pattern { method, width, height, count, sum: total, energy, variance: energy - total*total / count }
+}
+
+priv fn measure(p: Pattern, pixels: Vec<u8>, stride: u64, needle: Vec<u8>, x: u64, y: u64) -> f64 {
+    // Correlation is undefined on a constant patch. Keep one-pixel and
+    // solid-color locators meaningful by scoring absolute error instead.
+    if p.method == .CoeffNorm && p.variance <= 0.0 {
+        return template_score(pixels, stride, pixels.len()/stride, needle, p.width, p.height, x, y)
+    }
+    let sum: u64 = 0
+    let squares: u64 = 0
+    let product: u64 = 0
+    for row in 0..p.height {
+        let offset = (y + row)*stride + x
+        let start = row*p.width
+        for col in 0..p.width {
+            let v = pixels[offset + col].to_u64()
+            sum += v
+            squares += v*v
+            product += v*needle[start + col].to_u64()
+        }
+    }
+    let energy = squares.to_f64()
+    let dot = product.to_f64()
+    if p.method == .Cross { return dot }
+    if p.method == .Square { return energy + p.energy - 2.0*dot }
+    if p.method == .CrossNorm || p.method == .SquareNorm {
+        let denominator = std.f64.sqrt(energy * p.energy)
+        if p.method == .SquareNorm {
+            if denominator == 0.0 { return 1.0 }
+            return clamp_unit((energy + p.energy - 2.0*dot) / denominator)
+        }
+        if denominator == 0.0 { return 0.0 }
+        return clamp_unit(dot / denominator)
+    }
+    let total = sum.to_f64()
+    let centered = dot - total*p.sum / p.count
+    if p.method == .Coeff { return centered }
+    let variance = energy - total*total / p.count
+    if variance <= 0.0 { return 0.0 }
+    if energy + p.energy == 2.0*dot { return 1.0 }
+    let score = centered / std.f64.sqrt(variance*p.variance)
+    if score < -1.0 { return -1.0 }
+    if score > 1.0 { return 1.0 }
+    score
+}
+
+priv fn difference_visual(first: Image, second: Image) -> str {
+    let width = first.width
+    let result = blank_image(width * 2, first.height)
+    if result.width == 0 { return "" }
+    blit_image(mut result, second, 0, 0)
+    blit_image(mut result, first, width, 0)
+    let diff = Vec.new<u8>()
+    let counts = Vec.filled<u64>(256, 0)
+    let total: u64 = 0
+    let n = width * first.height
+    for i in 0..n {
+        let j = i * 4
+        let r = abs_i64(first.pixels[j].to_i64() - second.pixels[j].to_i64()).to_u64()
+        let g = abs_i64(first.pixels[j+1].to_i64() - second.pixels[j+1].to_i64()).to_u64()
+        let b = abs_i64(first.pixels[j+2].to_i64() - second.pixels[j+2].to_i64()).to_u64()
+        let d = (299*r + 587*g + 114*b + 500)/1000
+        diff.push(d.to_u8())
+        counts[d] += 1
+        total += d
+    }
+    // Otsu's threshold separates the noise floor from changed regions.
+    let threshold: u64 = 0
+    let low: u64 = 0
+    let sum: u64 = 0
+    let best: f64 = 0.0
+    for i in 0..256 {
+        low += counts[i]
+        sum += i * counts[i]
+        if low == 0 || low == n { continue }
+        let delta = sum.to_f64()/low.to_f64() - (total-sum).to_f64()/(n-low).to_f64()
+        let score = low.to_f64() * (n-low).to_f64() * delta * delta
+        if score > best { threshold = i; best = score }
+    }
+    // Visit connected components once. Highlight their bounds in both panes.
+    let pending = Vec.new<u64>()
+    for i in 0..n {
+        if diff[i].to_u64() <= threshold { continue }
+        let left = i % width
+        let right = left
+        let top = i / width
+        let bottom = top
+        pending.push(i)
+        diff[i] = 0
+        while !pending.is_empty() {
+            let j = pending.pop() ?? 0
+            let x = j % width
+            let y = j / width
+            left = std.num.min(left, x)
+            top = std.num.min(top, y)
+            right = std.num.max(right, x)
+            bottom = std.num.max(bottom, y)
+            let x0 = if x == 0 { 0u64 } else { x-1 }
+            let y0 = if y == 0 { 0u64 } else { y-1 }
+            for row in y0..=std.num.min(first.height-1, y+1) {
+                for col in x0..=std.num.min(width-1, x+1) {
+                    let k = row*width + col
+                    if diff[k].to_u64() > threshold {
+                        diff[k] = 0
+                        pending.push(k)
+                    }
+                }
+            }
+        }
+        let bounds = Rect { x: left, y: top, width: right-left+1, height: bottom-top+1 }
+        draw_rect(mut result, bounds, 255, 0, 0)
+        bounds.x += width
+        draw_rect(mut result, bounds, 255, 0, 0)
+    }
+    image_to_base64(result)
+}
+
+priv fn similarity(first: Image, second: Image, method: Metric) -> f64 {
+    let reference = gray_pixels(second)
+    let template = gray_pixels(first)
+    let p = pattern(template, first.width, first.height, method)
+    measure(p, reference, second.width, template, 0, 0)
+}
+
+pub fn get_images_similarity(first: Image, second: Image) -> f64 {
+    if first.width == 0 || first.height == 0 || first.width != second.width || first.height != second.height { return 0.0 }
+    similarity(first, second, .CoeffNorm)
+}
+
+priv fn compare_similarity(first: Image, second: Image, method: Metric, visualize: bool) -> hemium.Reply {
+    if first.width != second.width || first.height != second.height {
+        return hemium.err("invalid argument", "Both images are expected to have the same size to calculate similarity")
+    }
+    let score = similarity(first, second, method)
+    if !visualize { return hemium.ok("{\"score\":$score}") }
+    let png = difference_visual(first, second)
+    if png.is_empty() { return hemium.err("invalid argument", "Requested visualization exceeds the image limit") }
+    hemium.ok("{\"score\":$score,\"visualization\":${hemium.quote(png)}}")
+}
+
+priv fn is_near(matches: Vec<Match>, x: u64, y: u64, radius: f64) -> bool {
+    for previous in matches {
+        let dx = previous.rect.x.to_f64() - x.to_f64()
+        let dy = previous.rect.y.to_f64() - y.to_f64()
+        if dx*dx + dy*dy <= radius*radius { return true }
+    }
+    false
+}
+
+priv fn compare_occurrences(first: Image, second: Image, method: Metric, body: str) -> hemium.Reply {
+    let threshold = match_threshold(body, 0.5)
+    let multiple = body_option_bool(body, "multiple", false)
+    let max_matches = body_option_u64(body, "maxMatches", 100)
+    let visualize = body_option_bool(body, "visualize", false)
+    if threshold < 0.0 || threshold > 1.0 { return hemium.err("invalid argument", "The match threshold must be in [0, 1]") }
+    if !within_budget(first, second, max_matches) || max_matches == 0 {
+        return hemium.err("invalid argument", "Template search exceeds the comparison limit")
+    }
+    if second.width > first.width || second.height > first.height {
+        return hemium.err("invalid argument", "Template is larger than the source")
+    }
+    let radius = body_option_f64(body, "matchNeighbourThreshold", 10.0)
+    if radius < 0.0 { return hemium.err("invalid argument", "matchNeighbourThreshold cannot be negative") }
+    let pixels = gray_pixels(first)
+    let needle = gray_pixels(second)
+    let p = pattern(needle, second.width, second.height, method)
+    let width = first.width - second.width + 1
+    let positions = width * (first.height - second.height + 1)
+    let origins = Vec.new<u64>()
+    if !exhaustive(first, second) {
+        for key in shortlist(pixels, first.width, first.height, needle, second.width, second.height) {
+            origins.push(key % positions)
+        }
+        origins.sort()
+    }
+    let count = if origins.is_empty() { positions } else { origins.len() }
+    let matches = Vec.new<Match>()
+    let best = Match { rect: Rect { x: 0, y: 0, width: second.width, height: second.height }, score: 0.0 }
+    let highest: f64 = 0.0
+    let squared = method == .Square || method == .SquareNorm
+    for i in 0..count {
+        let index = if origins.is_empty() { i } else { origins[i] }
+        let x = index % width
+        let y = index / width
+        let score = measure(p, pixels, first.width, needle, x, y)
+        if i == 0 || score > highest { highest = score }
+        if multiple {
+            if score < threshold || is_near(matches, x, y, radius) { continue }
+            matches.push(Match { rect: Rect { x, y, width: second.width, height: second.height }, score })
+            if matches.len() >= max_matches { break }
+        } else if i == 0 || (squared && score < best.score) || (!squared && score > best.score) {
+            best.rect.x = x
+            best.rect.y = y
+            best.score = score
+        }
+    }
+    // Appium uses minLoc for SQDIFF, but gates on and returns maxVal.
+    if !multiple && highest >= threshold {
+        best.score = highest
+        return hemium.ok(occurrence_json(first, best, visualize))
+    }
+    if matches.is_empty() {
+        return hemium.err("unknown error", "Cannot find any occurrences of the partial image in the full image. Match threshold: $threshold. Highest match value found was $highest")
+    }
+    let out = "["
+    for m in matches {
+        if out.len() > 1 { out.push(",") }
+        out.push(occurrence_json(first, m, visualize))
+        if out.len() > 33554432 { return hemium.err("invalid argument", "Requested visualizations exceed the response limit") }
+    }
+    out.push("]")
+    hemium.ok(out)
+}

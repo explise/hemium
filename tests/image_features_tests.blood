@@ -1,0 +1,48 @@
+namespace hemium.images
+
+priv fn corner_fixture() -> Image {
+    let img = blank_image(140, 130)
+    fill_image(mut img, 20, 20, 20)
+    for y in 38..92 {
+        for x in 42..98 { set_pixel(mut img, x, y, 246, 246, 246) }
+    }
+    img
+}
+
+test "image_features suppresses straight edges and excludes incomplete descriptor patches" {
+    let img = blank_image(110, 110)
+    for y in 0..110 {
+        for x in 55..110 { set_pixel(mut img, x, y, 255, 255, 255) }
+    }
+    assert compare_features(img, img, "{}").body == "{\"count\":0}"
+    let tiny = blank_image(62, 62)
+    set_pixel(mut tiny, 31, 31, 255, 255, 255)
+    assert get_images_matches(tiny, tiny) == 0
+}
+
+test "image_features returns keypoint pairs, their extent and an optional PNG" {
+    let img = corner_fixture()
+    let raw = compare_features(img, img, "{\"options\":{\"visualize\":true,\"matchFunc\":\"BruteForceHamming\"}}")
+    assert raw.status == 200
+    let total = parse_u64(hemium.field(raw.body, "totalCount"))
+    assert total >= 4 && total == parse_u64(hemium.field(raw.body, "count"))
+    assert hemium.array(hemium.field(raw.body, "points1")).len() == total
+    assert hemium.field(raw.body, "points1") == hemium.field(raw.body, "points2")
+    let rect = hemium.field(raw.body, "rect1")
+    assert parse_u64(hemium.field(rect, "width")) >= 50
+    assert parse_u64(hemium.field(rect, "height")) >= 50
+    let vis = image_from_base64(hemium.text(raw.body, "visualization"))
+    assert vis.width == 280 && vis.height == 130
+    let one = compare_features(img, img, "{\"options\":{\"goodMatchesFactor\":1}}")
+    assert hemium.field(one.body, "count") == "1" && parse_u64(hemium.field(one.body, "totalCount")) == total
+    assert hemium.array(hemium.field(one.body, "points2")).len() == 1
+    assert hemium.field(hemium.field(one.body, "rect2"), "width") == "0"
+    assert hemium.field(one.body, "visualization") == ""
+}
+
+test "image_features validates detector and matcher options even on a blank image" {
+    let img = blank_image(80, 80)
+    assert compare_features(img, img, "{\"options\":{\"detectorName\":\"unknown\"}}").status == 400
+    assert compare_features(img, img, "{\"options\":{\"matchFunc\":\"unknown\"}}").status == 400
+    assert compare_features(img, img, "{\"options\":{\"detectorName\":\"AKAZE\"}}").body == "{\"count\":0}"
+}

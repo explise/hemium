@@ -1,0 +1,233 @@
+// FAST-9 keypoints and oriented binary patch comparisons. This is a bounded
+// native implementation. Its sample pattern is independent of OpenCV.
+namespace hemium.images
+
+@derive(Copy)
+priv struct Descriptor {
+    priv point: Keypoint
+    priv bits: [u64; 4]
+}
+
+@derive(Copy)
+priv struct Pair {
+    priv left: Keypoint
+    priv right: Keypoint
+    priv distance: u64
+}
+
+priv fn corners(gray: Vec<u8>, w: u64, h: u64, margin: u64) -> Vec<Keypoint> {
+    let out = Vec.new<Keypoint>()
+    if w <= 2 * margin || h <= 2 * margin { return out }
+    let ring: [u64; 16] = [3, 4, w+5, 2*w+6, 3*w+6, 4*w+6, 5*w+5, 6*w+4,
+        6*w+3, 6*w+2, 5*w+1, 4*w, 3*w, 2*w, w+1, 2]
+    // Keep the best corner in each cell so dense textures do not displace
+    // features from other parts of the screenshot.
+    let cells = Vec.filled<Keypoint>(256, Keypoint { x: 0, y: 0, strength: 0 })
+    for y in margin..(h - margin) {
+        for x in margin..(w - margin) {
+            let p = y * w + x
+            let center = gray[p].to_i64()
+            let start = p - 3*w - 3
+            let bright: u64 = 0
+            let dark: u64 = 0
+            for i in 0..4 {
+                let delta = gray[start + ring[4*i]].to_i64() - center
+                if delta > 20 { bright += 1 }
+                if delta < -20 { dark += 1 }
+            }
+            if bright < 2 && dark < 2 { continue }
+            let high: u64 = 0
+            let low: u64 = 0
+            let score: u64 = 0
+            let corner = false
+            for i in 0..24 {
+                let delta = gray[start + ring[i % 16]].to_i64() - center
+                high = if delta > 20 { high + 1 } else { 0 }
+                low = if delta < -20 { low + 1 } else { 0 }
+                if high == 9 || low == 9 { corner = true }
+                if i < 16 { score += abs_i64(delta).to_u64() }
+            }
+            if !corner { continue }
+            let idx = (y - margin) * 16 / (h - 2*margin) * 16 + (x - margin) * 16 / (w - 2*margin)
+            if score > cells[idx].strength { cells[idx] = Keypoint { x, y, strength: score } }
+        }
+    }
+    for cell in cells {
+        if cell.strength != 0 { out.push(cell) }
+    }
+    out
+}
+
+// Intensity-centroid orientation over a circular patch of radius 15.
+priv fn orientation(gray: Vec<u8>, w: u64, point: Keypoint) -> f64 {
+    let mx: i64 = 0
+    let my: i64 = 0
+    for y in 0..31 {
+        for x in 0..31 {
+            let dx = x.to_i64() - 15
+            let dy = y.to_i64() - 15
+            if dx*dx + dy*dy > 225 { continue }
+            let v = gray[(point.y + y - 15)*w + point.x + x - 15].to_i64()
+            mx += dx*v
+            my += dy*v
+        }
+    }
+    if mx == 0 && my == 0 { return 0.0 }
+    std.f64.atan2(my.to_f64(), mx.to_f64())
+}
+
+priv fn sample(gray: Vec<u8>, w: u64, point: Keypoint, c: f64, s: f64, seed: u64) -> u64 {
+    let x = (seed % 21).to_f64() - 10.0
+    let y = (seed / 21 % 21).to_f64() - 10.0
+    let dx = (x*c - y*s).round().to_i64()
+    let dy = (x*s + y*c).round().to_i64()
+    let i = (point.y.to_i64() + dy).to_u64()*w + (point.x.to_i64() + dx).to_u64()
+    let sum: u64 = 0
+    for row in 0..3 {
+        let j = i + row*w - w
+        sum += gray[j - 1].to_u64() + gray[j].to_u64() + gray[j + 1].to_u64()
+    }
+    sum
+}
+
+priv fn descriptors(gray: Vec<u8>, w: u64, h: u64, margin: u64) -> Vec<Descriptor> {
+    let result = Vec.new<Descriptor>()
+    for point in corners(gray, w, h, margin) {
+        let a = orientation(gray, w, point)
+        let c = std.f64.cos(a)
+        let s = std.f64.sin(a)
+        let bits: [u64; 4] = [0u64; 4]
+        let seed: u64 = 761
+        for i in 0..256 {
+            // Use a stable, shared sample pattern on every rotated patch.
+            seed = seed * 48271 % 2147483647
+            let left = sample(gray, w, point, c, s, seed)
+            seed = seed * 48271 % 2147483647
+            let right = sample(gray, w, point, c, s, seed)
+            bits[i / 64] = (bits[i / 64] << 1) | (if left < right { 1u64 } else { 0u64 })
+        }
+        result.push(Descriptor { point, bits })
+    }
+    result
+}
+
+priv fn matching_pairs(first: Image, second: Image, margin: u64) -> Vec<Pair> {
+    let pairs = Vec.new<Pair>()
+    let g1 = gray_pixels(first)
+    let g2 = gray_pixels(second)
+    // For tiny icons a 31x31 orientation patch cannot fit. Use the
+    // mean-centered local intensity comparison on a three-pixel patch.
+    if first.width < 31 || first.height < 31 || second.width < 31 || second.height < 31 {
+        let left = extract_keypoints(g1, first.width, first.height, 48)
+        let right = extract_keypoints(g2, second.width, second.height, 48)
+        if right.is_empty() { return pairs }
+        for a in left {
+            let best = Pair { left: a, right: right[0], distance: std.u64.MAX }
+            for b in right {
+                let d = patch_distance(g1, first.width, first.height, a, g2, second.width, second.height, b)
+                if d < best.distance { best.right = b; best.distance = d }
+            }
+            pairs.push(best)
+        }
+        return pairs
+    }
+    let left = descriptors(g1, first.width, first.height, margin)
+    let right = descriptors(g2, second.width, second.height, margin)
+    if right.is_empty() { return pairs }
+    for a in left {
+        let best = Pair { left: a.point, right: right[0].point, distance: std.u64.MAX }
+        for b in right {
+            let d: u64 = 0
+            for i in 0..4 { d += std.u64.popcount(a.bits[i] ^ b.bits[i]) }
+            if d < best.distance || (d == best.distance && b.point.x == a.point.x && b.point.y == a.point.y) {
+                best.right = b.point
+                best.distance = d
+            }
+        }
+        pairs.push(best)
+    }
+    pairs
+}
+
+pub fn get_images_matches(first: Image, second: Image) -> u64 {
+    matching_pairs(first, second, 31).len()
+}
+
+priv fn point_fields(pairs: Vec<Pair>, left: bool) -> str {
+    let points = "["
+    let x: u64 = 0
+    let y: u64 = 0
+    let end_x: u64 = 0
+    let end_y: u64 = 0
+    for pair in pairs {
+        let p = if left { pair.left } else { pair.right }
+        if points.len() > 1 { points.push(",") } else { x = p.x; y = p.y }
+        points.push("{\"x\":${p.x},\"y\":${p.y}}")
+        x = std.num.min(x, p.x)
+        y = std.num.min(y, p.y)
+        end_x = std.num.max(end_x, p.x)
+        end_y = std.num.max(end_y, p.y)
+    }
+    points.push("]")
+    let r = rect_json(Rect { x, y, width: end_x - x, height: end_y - y })
+    let n: u64 = if left { 1 } else { 2 }
+    "\"points$n\":$points,\"rect$n\":$r"
+}
+
+priv fn visualize_pairs(first: Image, second: Image, pairs: Vec<Pair>) -> str {
+    let result = blank_image(first.width + second.width, std.num.max(first.height, second.height))
+    if result.width == 0 { return "" }
+    blit_image(mut result, first, 0, 0)
+    blit_image(mut result, second, first.width, 0)
+    for pair in pairs {
+        let a = pair.left
+        let b = pair.right
+        let x2 = first.width + b.x
+        let steps = std.num.min(4096, std.num.max(x2 - a.x, abs_i64(b.y.to_i64() - a.y.to_i64()).to_u64()))
+        for i in 0..=steps {
+            let x = (a.x * (steps - i) + x2 * i) / steps
+            let y = (a.y * (steps - i) + b.y * i) / steps
+            set_pixel(mut result, x, y, 8, 211, 131)
+        }
+        for j in 0..3 {
+            set_pixel(mut result, a.x, a.y + j - 1, 255, 68, 32)
+            set_pixel(mut result, x2, b.y + j - 1, 255, 68, 32)
+        }
+    }
+    image_to_base64(result)
+}
+
+priv fn compare_features(first: Image, second: Image, body: str) -> hemium.Reply {
+    let detector = hemium.string(option_raw(body, "detectorName"))
+    let matcher = hemium.string(option_raw(body, "matchFunc"))
+    let margin: u64 = match detector {
+        "" | "ORB" => 31,
+        "AKAZE" | "AGAST" | "BRISK" | "FAST" | "GFTT" | "KAZE" | "MSER" => 16,
+        _ => { return hemium.err("invalid argument", "'$detector' detector is unknown") },
+    }
+    let supported = match matcher {
+        "" | "FlannBased" | "BruteForce" | "BruteForceL1" | "BruteForceHamming" |
+        "BruteForceHammingLut" | "BruteForceSL2" => true,
+        _ => false,
+    }
+    if !supported { return hemium.err("invalid argument", "'$matcher' matching function is unknown") }
+    let all = matching_pairs(first, second, margin)
+    let total = all.len()
+    if total == 0 { return hemium.ok("{\"count\":0}") }
+    let limit = std.num.min(total, body_option_u64(body, "goodMatchesFactor", total))
+    let pairs = Vec.new<Pair>()
+    if limit < total {
+        let order = Vec.new<u64>()
+        for i in 0..total { order.push(all[i].distance * total + i) }
+        order.sort()
+        for i in 0..limit { pairs.push(all[order[i] % total]) }
+    } else { pairs = move all }
+    let result = "{\"count\":$limit,\"totalCount\":$total,${point_fields(pairs, true)},${point_fields(pairs, false)}"
+    if body_option_bool(body, "visualize", false) {
+        let png = visualize_pairs(first, second, pairs)
+        if png.is_empty() { return hemium.err("invalid argument", "Requested visualization exceeds the image limit") }
+        result.push(",\"visualization\":${hemium.quote(png)}")
+    }
+    result.push("}")
+    hemium.ok(result)
+}

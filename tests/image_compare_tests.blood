@@ -1,0 +1,73 @@
+namespace hemium.images
+
+priv fn gray_strip(values: Vec<u8>) -> Image {
+    let img = blank_image(values.len(), 1)
+    for x in 0..values.len() { set_pixel(mut img, x, 0, values[x], values[x], values[x]) }
+    img
+}
+
+test "image_compare coefficients track contrast and normalized cross-correlation" {
+    let a = gray_strip([1, 2, 3])
+    let b = gray_strip([3, 2, 1])
+    assert approx(get_images_similarity(a, b), -1.0)
+    assert approx(similarity(a, b, .Coeff), -2.0)
+    assert approx(similarity(a, b, .Cross), 10.0)
+    assert approx(similarity(a, b, .CrossNorm), 10.0 / 14.0)
+    assert approx(similarity(a, b, .Square), 8.0)
+    assert approx(similarity(a, b, .SquareNorm), 8.0 / 14.0)
+    let c = gray_strip([11, 21, 31])
+    assert approx(get_images_similarity(a, c), 1.0)
+    assert approx(get_images_similarity(a, a), 1.0)
+}
+
+test "image_compare methods parse exactly and unsupported options return invalid argument" {
+    let img = image_to_base64(gray_strip([1, 2, 3]))
+    for method in ["TM_CCOEFF", "TM_CCOEFF_NORMED", "TM_CCORR", "TM_CCORR_NORMED", "TM_SQDIFF", "TM_SQDIFF_NORMED"] {
+        let body = "{\"mode\":\"getSimilarity\",\"firstImage\":\"$img\",\"secondImage\":\"$img\",\"options\":{\"method\":\"$method\"}}"
+        assert handle_compare(body).status == 200
+    }
+    for mode in ["getSimilarity", "matchTemplate"] {
+        let body = "{\"mode\":\"$mode\",\"firstImage\":\"$img\",\"secondImage\":\"$img\",\"options\":{\"method\":\"UNKNOWN\"}}"
+        assert handle_compare(body).status == 400
+    }
+    assert compare_similarity(gray_strip([1, 2]), gray_strip([1]), .CoeffNorm, false).status == 400
+}
+
+test "image_compare visualizes disjoint differences in both panes" {
+    let img = blank_image(8, 7)
+    fill_image(mut img, 12, 12, 12)
+    let changed = clone_image(img)
+    set_pixel(mut changed, 1, 3, 185, 32, 21)
+    set_pixel(mut changed, 7, 6, 185, 32, 21)
+    let reply = compare_similarity(img, changed, .CoeffNorm, true)
+    assert reply.status == 200
+    let png = image_from_base64(hemium.text(reply.body, "visualization"))
+    assert png.width == 16 && png.height == 7
+    assert png.pixels[0] == 12
+    for x in [1u64, 9u64] { assert png.pixels[(3*16 + x)*4] == 255 }
+    for x in [7u64, 15u64] { assert png.pixels[(6*16 + x)*4] == 255 }
+    assert difference_visual(img, img) != ""
+}
+
+test "image_compare suppresses neighboring matches at the configured radius in raster order" {
+    let hay = gray_strip([255, 0, 255, 0, 255, 0, 255])
+    let needle = gray_strip([255])
+    let defaults = compare_occurrences(hay, needle, .CoeffNorm, "{\"multiple\":true,\"threshold\":1}")
+    assert hemium.array(defaults.body).len() == 1
+    let matches = compare_occurrences(hay, needle, .CoeffNorm, "{\"multiple\":true,\"threshold\":1,\"matchNeighbourThreshold\":2}")
+    assert matches.status == 200
+    let arr = hemium.array(matches.body)
+    assert arr.len() == 2
+    assert hemium.field(hemium.field(arr[0], "rect"), "x") == "0"
+    assert hemium.field(hemium.field(arr[1], "rect"), "x") == "4"
+    let all = compare_occurrences(hay, needle, .CoeffNorm, "{\"multiple\":true,\"threshold\":1,\"matchNeighbourThreshold\":0}")
+    assert hemium.array(all.body).len() == 4
+}
+
+test "image_compare SQDIFF locates the minimum and returns the upstream maximum score" {
+    let hay = gray_strip([14, 0, 2, 6])
+    let match_result = compare_occurrences(hay, gray_strip([2]), .Square, "{}")
+    assert match_result.status == 200
+    assert hemium.field(hemium.field(match_result.body, "rect"), "x") == "2"
+    assert approx(parse_f64(hemium.field(match_result.body, "score")), 144.0)
+}

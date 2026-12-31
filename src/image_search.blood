@@ -1,0 +1,103 @@
+// A full raster scan of a phone screenshot times an icon can require billions
+// of comparisons. Rank promising origins by block sums, then use the regular
+// full-resolution score. No source images or intermediate files are written.
+namespace hemium.images
+
+priv struct Tile {
+    priv tl: u64
+    priv tr: u64
+    priv bl: u64
+    priv br: u64
+    priv sum: u64
+}
+
+// The 4,194,304-pixel input limit keeps every cumulative sum below 2^31.
+// Zero padding simplifies the top row and left column of every rectangle.
+priv fn integral(pixels: Vec<u8>, width: u64, height: u64) -> Vec<u32> {
+    let stride = width + 1
+    let sums = Vec.filled<u32>(stride * (height + 1), 0)
+    for y in 0..height {
+        let row: u32 = 0
+        for x in 0..width {
+            row += pixels[y * width + x].to_u32()
+            let i = y * stride + x + 1
+            sums[i + stride] = sums[i] + row
+        }
+    }
+    sums
+}
+
+priv fn tiles(template: Vec<u8>, width: u64, height: u64, stride: u64, limit: u64) -> Vec<Tile> {
+    let cols = std.num.min(width, std.num.min(6, limit))
+    let rows = std.num.min(height, limit / cols)
+    cols = std.num.min(width, limit / rows)
+    let out = Vec.new<Tile>()
+    for r in 0..rows {
+        let y0 = r * height / rows
+        let y1 = (r + 1) * height / rows
+        for c in 0..cols {
+            let x0 = c * width / cols
+            let x1 = (c + 1) * width / cols
+            let sum: u64 = 0
+            for y in y0..y1 {
+                for x in x0..x1 { sum += template[y * width + x].to_u64() }
+            }
+            out.push(Tile { tl: y0 * stride + x0, tr: y0 * stride + x1,
+                bl: y1 * stride + x0, br: y1 * stride + x1, sum })
+        }
+    }
+    out
+}
+
+// Each tile's absolute difference of sums bounds its pixel error from below.
+// If the best proven lower bound is already worse than an accepted hit we
+// can stop. A fixed shortlist bounds the work even on repetitive textures.
+priv fn shortlist(source: Vec<u8>, sw: u64, sh: u64, needle: Vec<u8>, tw: u64, th: u64) -> Vec<u64> {
+    let width = sw - tw + 1
+    let height = sh - th + 1
+    let positions = width * height
+    let sums = integral(source, sw, sh)
+    let blocks = tiles(needle, tw, th, sw + 1, std.num.min(36, 40000000 / positions))
+    let used = sw * sh + tw * th + positions * blocks.len()
+    let limit = std.num.min(4096, (MAX_SAMPLES - used) / (tw * th))
+    let best = std.BinaryHeap.new<u64>()
+    for y in 0..height {
+        for x in 0..width {
+            let start = y * (sw + 1) + x
+            let index = y * width + x
+            let error: u64 = 0
+            let worst = if best.len() == limit { best.peek_cloned() ?? std.u64.MAX } else { std.u64.MAX }
+            for block in blocks {
+                let sum = sums[start + block.br] + sums[start + block.tl] - sums[start + block.tr] - sums[start + block.bl]
+                let value = sum.to_u64()
+                error += if value > block.sum { value - block.sum } else { block.sum - value }
+                if error * positions + index >= worst { break }
+            }
+            let key = error * positions + index
+            if best.len() < limit { best.push(key) }
+            else if key < worst { best.replace_top(key) }
+        }
+    }
+    std.BinaryHeap.into_sorted_vec(move best)
+}
+
+priv fn refine(source: Vec<u8>, sw: u64, sh: u64, needle: Vec<u8>, tw: u64, th: u64,
+        threshold: f64, single: bool) -> Vec<u64> {
+    let width = sw - tw + 1
+    let positions = width * (sh - th + 1)
+    let denominator = (tw * th * 255).to_f64()
+    let ranked = std.BinaryHeap.new<u64>()
+    let best = std.u64.MAX
+    for estimate in shortlist(source, sw, sh, needle, tw, th) {
+        if single && estimate >= best { break }
+        if 1.0 - (estimate / positions).to_f64() / denominator < threshold { break }
+        let index = estimate % positions
+        let score = template_score(source, sw, sh, needle, tw, th, index % width, index / width)
+        if score < threshold { continue }
+        let rank = ((1.0 - score) * denominator).round().to_u64() * positions + index
+        if rank < best { best = rank }
+        if !single { ranked.push(rank) }
+    }
+    if single && best != std.u64.MAX { ranked.push(best) }
+    std.BinaryHeap.into_sorted_vec(move ranked)
+}
