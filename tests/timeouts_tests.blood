@@ -68,3 +68,357 @@ test "concurrent command completion restarts the timer only after the last comma
     assert !command_timeout_expired(state, 2999)
     assert command_timeout_expired(state, 3000)
 }
+
+test "timeoutport New Session initializes partial and nullable standard timeouts and ignores custom fields" {
+    for raw in ["null", "{}", "{\"unknown\":\"ignored\",\"command\":123}"] {
+        let state = Map.new<str,str>()
+        assert init(mut state, "{\"timeouts\":$raw,\"newCommandTimeout\":42}").status == 200
+        assert timeouts_json(state) == "{\"script\":30000,\"pageLoad\":300000,\"implicit\":0,\"command\":42000}"
+    }
+    let state = Map.new<str,str>()
+    assert init(mut state, "{\"timeouts\":{\"script\":1e3,\"pageLoad\":2.0,\"implicit\":-0}}").status == 200
+    assert timeouts_json(state) == "{\"script\":1000,\"pageLoad\":2,\"implicit\":0,\"command\":60000}"
+    assert init(mut state, "{\"timeouts\":{\"script\":null,\"pageLoad\":null,\"implicit\":null}}").status == 200
+    for key in ["script", "pageLoad", "implicit"] { assert hemium.read(state, key) == "null" }
+}
+
+test "timeoutport blank null zero decimal and exponential command capabilities keep units" {
+    let state = Map.new<str,str>()
+    for value in ["null", "\"\"", "\"  \""] {
+        assert init(mut state, "{\"newCommandTimeout\":$value}").status == 200
+        assert command_timeout_ms(state) == 60000
+    }
+    for value in ["1.1", "\"1.1\"", "11e-1"] {
+        assert init(mut state, "{\"newCommandTimeout\":$value}").status == 200
+        assert command_timeout_ms(state) == 1100
+    }
+    assert init(mut state, "{\"newCommandTimeout\":0}").status == 200
+    assert command_timeout_ms(state) == 0
+    let prior = hemium.pack(state)
+    let rejected = init(mut state, "{\"timeouts\":{\"script\":null},\"newCommandTimeout\":-1}")
+    assert rejected.status == 400
+    assert hemium.text(rejected.body, "message") == "Invalid newCommandTimeout value '-1'"
+    assert hemium.pack(state) == prior
+}
+
+test "timeoutport reject malformed capability timeouts without mutating state" {
+    let state = Map.new<str,str>()
+    state.insert("custom", "1")
+    let original = hemium.pack(state)
+    for raw in ["false", "100", "\"100\"", "[]", "{\"script\":\"100\"}", "{\"pageLoad\":true}", "{\"implicit\":-1}", "{\"implicit\":9007199254740992}", "{\"script\":{}}"] {
+        assert !validate_timeout_capability(raw).is_empty()
+        let result = init(mut state, "{\"timeouts\":$raw}")
+        assert result.status == 400 && hemium.text(result.body, "error") == "invalid argument"
+        assert hemium.pack(state) == original
+    }
+}
+
+test "timeoutport managed drivers receive only supplied W3C fields including explicit nulls" {
+    let state = Map.new<str,str>()
+    let children: Vec<Map<str,str>> = [Map.new<str,str>(), Map.new<str,str>()]
+    for child in mut children { child.insert("sessionId", "other") }
+    for key in ["script", "pageLoad", "implicit"] {
+        assert handle_managed_timeouts(mut state, mut children, "{\"script\":100,\"pageLoad\":200,\"implicit\":300,\"command\":400}").status == 200
+        assert timeouts_json(state) == "{\"script\":100,\"pageLoad\":200,\"implicit\":300,\"command\":400}"
+        assert handle_managed_timeouts(mut state, mut children, "{\"$key\":null}").status == 200
+        assert handle_managed_timeouts(mut state, mut children, "{}").status == 200
+        assert handle_managed_timeouts(mut state, mut children, "{\"command\":42}").status == 200
+        for child in children {
+            assert hemium.read(child, key) == "null"
+            assert hemium.read(child, "sessionId") == "other"
+            assert timeouts_json(child) == timeouts_json(state)
+        }
+        assert handle_managed_timeouts(mut state, mut children, "{\"$key\":42}").status == 200
+        for child in children { assert hemium.read(child, key) == "42" }
+    }
+}
+
+test "timeoutport invalid W3C values and command fail before any managed setter runs" {
+    let state = Map.new<str,str>()
+    let child = Map.new<str,str>()
+    assert init(mut state, "{}").status == 200
+    assert init(mut child, "{\"timeouts\":{\"implicit\":42}}").status == 200
+    let before = timeouts_json(state)
+    let managed_before = timeouts_json(child)
+    let children: Vec<Map<str,str>> = [child]
+    for name in ["script", "pageLoad", "implicit"] {
+        for raw in ["\"100\"", "\"10ms\"", "\"\"", "true", "false", "[]", "{}", "{\"toString\":null}", "-1", "-0.5", "2.5", "9007199254740992", "1e21"] {
+            let body = "{\"$name\":$raw,\"command\":400}"
+            let result = handle_managed_timeouts(mut state, mut children, body)
+            assert result.status == 400
+            assert hemium.text(result.body, "message").contains("Invalid $name timeout value")
+            assert timeouts_json(state) == before
+            assert timeouts_json(children[0]) == managed_before
+        }
+    }
+    let bad = "{\"script\":null,\"pageLoad\":null,\"implicit\":null,\"command\":-1}"
+    assert handle_managed_timeouts(mut state, mut children, bad).status == 400
+    assert timeouts_json(state) == before && timeouts_json(children[0]) == managed_before
+    assert invalid_timeout_message("script", "\"100\"") == "Invalid script timeout value '100': expected null or a non-negative safe integer"
+    assert invalid_timeout_message("script", "{\"toString\":null}").contains("{ toString: null }")
+}
+
+test "timeoutport legacy JSONWP setters preserve numeric strings and reject unknown types" {
+    let state = Map.new<str,str>()
+    let children: Vec<Map<str,str>> = [Map.new<str,str>()]
+    for name in ["script", "implicit", "page load", "command"] {
+        let key = if name == "page load" { "pageLoad" } else { name.clone() }
+        for raw in ["42", "\"42\"", "\"+42ms\"", "4.2e1"] {
+            let result = handle_managed_timeouts(mut state, mut children, "{\"type\":\"$name\",\"ms\":$raw}")
+            assert result.status == 200
+            assert hemium.field(timeouts_json(state), key) == "42"
+            assert hemium.field(timeouts_json(children[0]), key) == "42"
+        }
+    }
+    let unsupported = handle_timeouts(mut state, "{\"type\":\"unknown\",\"ms\":\"howdy\"}")
+    assert unsupported.status == 400 && hemium.text(unsupported.body, "message").contains("type is not supported")
+    assert handle_timeouts(mut state, "{\"type\":\"script\",\"ms\":-42}").status == 400
+}
+
+test "timeoutport command durations beyond u64 survive round trips while timers stay bounded" {
+    let state = Map.new<str,str>()
+    for raw in ["1e21", "1.7976931348623157e308", "2592000000"] {
+        assert handle_timeouts(mut state, "{\"command\":$raw}").status == 200
+        assert hemium.field(timeouts_json(state), "command") == raw
+        assert effective_command_timeout_ms(state) == max_timer_delay_ms()
+        assert command_timeout_warning(state).is_some()
+        start_new_command_timeout(mut state, 10)
+        assert !command_timeout_expired(state, max_timer_delay_ms() + 9)
+        assert command_timeout_expired(state, max_timer_delay_ms() + 10)
+    }
+    assert (command_timeout_warning(state) ?? "").contains("2592000 seconds")
+    set_new_command_timeout_ms(mut state, max_timer_delay_ms())
+    assert command_timeout_warning(state).is_none()
+}
+
+priv fn active_session() -> hemium.Session {
+    let session = hemium.Session { id: "s1", created: 0, last: 0 }
+    session.state.insert("sessionId", "s1")
+    set_new_command_timeout_ms(mut session.state, 1000)
+    start_new_command_timeout(mut session.state, 0)
+    session
+}
+
+test "timeoutport implicit waits probe once at zero and include the finite boundary" {
+    for duration in ["0", "1000", "1250"] {
+        let state = Map.new<str,str>()
+        state.insert("implicit", duration.clone())
+        set_new_command_timeout_ms(mut state, 1000)
+        let wait = ImplicitWait.new(state, 20)
+        let calls: u64 = 0
+        let now: u64 = 20
+        let limit = parse_nonneg_decimal(duration) ?? 0
+        loop {
+            start_new_command_timeout(mut state, now)
+            let result = wait.poll(mut state, now, { => calls += 1; false })
+            assert command_deadline_ms(state).is_none()
+            if result is .TimedOut { break }
+            let .RetryIn { ms } = result else { assert false; return }
+            assert ms > 0 && ms <= 500
+            now += ms
+            assert now <= 20 + limit
+        }
+        assert now == 20 + limit
+        assert calls == 1 + (limit + 499) / 500
+        assert wait.poll(mut state, now + 100, { => true }) is .TimedOut
+    }
+}
+
+test "timeoutport null implicit waits continue indefinitely and skip early ticks" {
+    let state = Map.new<str,str>()
+    state.insert("implicit", "null")
+    let wait = ImplicitWait.new(state, 0)
+    let calls: u64 = 0
+    for i in 0..61 {
+        let result = wait.poll(mut state, i * 100, { => calls += 1; i * 100 >= 6000 })
+        if i < 60 { assert result is .RetryIn { .. } }
+        else { assert result is .Satisfied }
+    }
+    assert calls == 13
+    assert wait.poll(mut state, 6500, { => false }) is .Satisfied
+    assert implicit_remaining_ms(state, 0, 6000).is_none()
+}
+
+test "timeoutport implicit poll propagates exceptions and honors success on the deadline" {
+    let state = Map.new<str,str>()
+    state.insert("implicit", "0")
+    let wait = ImplicitWait.new(state, 0)
+    let failed = try wait.poll(mut state, 0, { => fail std.NotFound {} })
+    assert failed.is_err()
+    assert wait.poll(mut state, 0, { => true }) is .Satisfied
+}
+
+test "timeoutport command activity releases and rearms on setup or command failure" {
+    provide { std.sys.Clock.Test } {
+        for fail_clear in [true, false] {
+            std.sys.Clock.Test.reset()
+            let session = active_session()
+            let calls: u64 = 0
+            let starts: u64 = 0
+            let result = try run_with_command_hooks(mut session,
+                { current =>
+                    assert has_running_commands(current.state)
+                    if fail_clear { fail std.NotFound {} }
+                },
+                { current =>
+                    assert !has_running_commands(current.state)
+                    starts += 1
+                    true
+                },
+                { current =>
+                    calls += 1
+                    assert has_running_commands(current.state)
+                    if !fail_clear { fail std.NotFound {} }
+                    false
+                })
+            assert result.is_err()
+            assert calls == (if fail_clear { 0 } else { 1 })
+            assert !has_running_commands(session.state) && session.in_flight == 0 && starts == 1
+            assert command_timeout_expired(session.state, session.last + 1000)
+            let value = run_with_command_timeout(mut session, true, { current =>
+                assert has_running_commands(current.state)
+                assert command_deadline_ms(current.state).is_none()
+                "recovered"
+            })
+            assert value == "recovered" && session.in_flight == 0
+            assert !has_running_commands(session.state)
+        }
+    }
+}
+
+test "timeoutport overlapping commands suppress expiry until the last success or failure" {
+    provide { std.sys.Clock.Test } {
+        for reject in [true, false] {
+            std.sys.Clock.Test.reset()
+            let session = active_session()
+            let result = try run_with_command_timeout(mut session, true, { outer =>
+                assert outer.in_flight == 1
+                run_with_command_timeout(mut outer, true, { inner =>
+                    assert inner.in_flight == 2 && active_command_count(inner.state) == 2
+                })
+                start_new_command_timeout(mut outer.state, 0)
+                std.sys.Clock.Test.advance(std.time.millis(2000))
+                assert !outer.expired(2000) && !command_timeout_expired(outer.state, 2000)
+                if reject { fail std.NotFound {} }
+            })
+            assert result.is_err() == reject
+            assert !has_running_commands(session.state) && session.in_flight == 0
+            assert session.last >= 2000
+            assert !command_timeout_expired(session.state, session.last + 999)
+            assert command_timeout_expired(session.state, session.last + 1000)
+            assert !session.expired(session.last + 999)
+            assert session.expired(session.last + 1000)
+        }
+    }
+}
+
+test "timeoutport no restart for ended sessions shutdown disabled queue or explicit opt out" {
+    provide { std.sys.Clock.Test } {
+        for reason in ["missing", "empty", "shutdown", "queue", "restart", "disabled"] {
+            let session = active_session()
+            run_with_command_timeout(mut session, reason != "restart", { current =>
+                if reason == "missing" { let _ = current.state.remove("sessionId") }
+                if reason == "empty" { current.state.insert("sessionId", "") }
+                if reason == "shutdown" { current.state.insert("shutdownUnexpectedly", "true") }
+                if reason == "queue" { current.state.insert("commandsQueueEnabled", "false") }
+                if reason == "disabled" { set_new_command_timeout_ms(mut current.state, 0) }
+            })
+            assert !has_running_commands(session.state)
+            assert command_deadline_ms(session.state).is_none()
+        }
+    }
+}
+
+test "timeoutport named setters and state inspection preserve disabled and bounded deadlines" {
+    let state = Map.new<str,str>()
+    state.insert("sessionId", "s")
+    let params = Map.new<str,str>()
+    assert init(mut state, "{}").status == 200
+    assert handle(mut state, "setNewCommandTimeout", params, r#"{"ms":400}"#).status == 200
+    assert handle(mut state, "setImplicitWait", params, r#"{"ms":0}"#).status == 200
+    assert handle(mut state, "setScriptTimeout", params, r#"{"script":null}"#).status == 200
+    assert handle(mut state, "setPageLoadTimeout", params, r#"{"pageLoad":300}"#).status == 200
+    let result = handle(mut state, "getTimeouts", params, "{}")
+    assert result.body == r#"{"script":null,"pageLoad":300,"implicit":0,"command":400}"#
+    assert handle(mut state, "startNewCommandTimeout", params, r#"{"nowMs":100}"#).status == 200
+    let timing = handle(mut state, "commandTimeoutState", params, r#"{"nowMs":300}"#)
+    assert hemium.field(timing.body, "remaining") == "200"
+    assert hemium.field(timing.body, "deadline") == "500"
+    assert handle(mut state, "setNewCommandTimeout", params, r#"{"command":0}"#).status == 200
+    start_new_command_timeout(mut state, 500)
+    assert command_deadline_ms(state).is_none()
+    assert handle(mut state, "setNewCommandTimeout", params, "{}").status == 400
+    assert handle(mut state, "setNewCommandTimeout", params, r#"{"command":-1}"#).status == 400
+    assert command_timeout_ms(state) == 0
+}
+
+test "timeoutport server applies partial updates and rejects mixed payloads atomically" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = hemium.Server.new(hemium.Options {})
+        let body = r#"{"capabilities":{"alwaysMatch":{"platformName":"Fake","appium:automationName":"Fake"}}}"#
+        let created = server.dispatch("POST", "/session", body, 0, 0)
+        assert created.status == 200
+        let base = "/session/${hemium.text(created.body, "sessionId")}"
+        let path = "$base/timeouts"
+        let expected = r#"{"script":100,"pageLoad":null,"implicit":300,"command":400}"#
+        assert server.dispatch("POST", path, expected, 0, 0).status == 200
+        assert server.dispatch("POST", path, "{}", 0, 0).status == 200
+        assert server.dispatch("GET", path, "{}", 0, 0).body == expected
+        let invalid = r#"{"script":null,"pageLoad":0,"implicit":42,"command":-1}"#
+        let rejected = server.dispatch("POST", path, invalid, 0, 0)
+        assert rejected.status == 400 && hemium.text(rejected.body, "error") == "invalid argument"
+        assert server.dispatch("GET", path, "{}", 0, 0).body == expected
+        let legacy = r#"{"type":"page load","ms":"19ms"}"#
+        assert server.dispatch("POST", path, legacy, 0, 0).status == 200
+        assert hemium.field(server.dispatch("GET", path, "{}", 0, 0).body, "pageLoad") == "19"
+        let settings = "$base/appium/settings"
+        let good = r#"{"settings":{"constructor":"x","prototype":"y","old":true}}"#
+        assert server.dispatch("POST", settings, good, 0, 0).status == 200
+        let mixed = r#"{"settings":{"old":false,"__proto__":{"polluted":true}}}"#
+        assert server.dispatch("POST", settings, mixed, 0, 0).status == 400
+        assert server.dispatch("GET", settings, "{}", 0, 0).body == hemium.field(good, "settings")
+        let id = hemium.text(created.body, "sessionId")
+        let .Some(session) = server.sessions.get_view(id) else { assert false; return }
+        let last = session.last
+        server.expire(last + 399)
+        assert server.sessions.contains(id)
+        server.expire(last + 400)
+        assert !server.sessions.contains(id)
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "timeoutport restart predicate observes command effects once after nested completion" {
+    provide { std.sys.Clock.Test } {
+        let session = active_session()
+        let calls: u64 = 0
+        let value = run_with_command_hooks(mut session, { _ => () }, { finished =>
+            calls += 1
+            !finished.state.contains("stopping")
+        }, { outer =>
+            run_with_command_hooks(mut outer, { _ => () }, { _ => false }, { inner =>
+                inner.state.insert("stopping", "true")
+            })
+            "ok"
+        })
+        assert value == "ok" && calls == 1
+        assert !has_running_commands(session.state)
+        assert command_deadline_ms(session.state).is_none()
+    }
+}
+
+test "timeoutport millisecond conversion preserves exact bounds and rejects overflow" {
+    for ms in [0u64, 1u64, 10u64, 100u64, 1001u64, 10001u64, std.u64.MAX] {
+        let seconds = milliseconds_to_seconds_text(ms)
+        let .Some(roundtrip) = seconds_to_ms(seconds) else { assert false; return }
+        assert roundtrip == ms
+    }
+    assert (seconds_to_ms(".5") ?? 0) == 500
+    for invalid in ["", ".", ".1.2", "1.0049", "-3", "18446744073709551.616", "null"] {
+        assert seconds_to_ms(invalid).is_none()
+    }
+    assert deadline_after(std.u64.MAX - 3, 1000) == std.u64.MAX
+    let state = Map.new<str,str>()
+    assert init(mut state, r#"{"newCommandTimeout":2592000}"#).status == 200
+    assert (command_timeout_warning(state) ?? "").contains("about 24.86 days")
+}

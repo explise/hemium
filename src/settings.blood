@@ -1,0 +1,77 @@
+// Port of packages/base-driver/lib/basedriver/device-settings.ts.
+namespace hemium.settings
+
+pub const MAX_SETTINGS_SIZE: u64 = 20 * 1024 * 1024
+
+pub struct DeviceSettings {
+    priv values: Map<str,str>
+    priv limit_bytes: u64
+}
+
+pub fn DeviceSettings.new(defaults: str = "{}", limit_bytes: u64 = MAX_SETTINGS_SIZE) -> DeviceSettings {
+    let values = if hemium.kind(defaults) == "object" { hemium.obj(defaults) } else { Map.new<str,str>() }
+    DeviceSettings { values, limit_bytes }
+}
+
+pub fn DeviceSettings.get_settings(device: DeviceSettings) -> str {
+    hemium.pack(device.values)
+}
+
+// JSON decoding creates new object and array references. Only primitives
+// can be strictly equal to an existing value across two settings requests.
+priv fn unchanged(previous: Option<str>, next: str) -> bool {
+    let .Some(old) = previous else { return false }
+    let kind = hemium.kind(next)
+    if hemium.kind(old) != kind { return false }
+    match kind {
+        "string" => hemium.string(old) == hemium.string(next),
+        "number" => (std.num.parse_f64(old) ?? 0.0) == (std.num.parse_f64(next) ?? 0.0),
+        "boolean" | "null" => old == next,
+        _ => false,
+    }
+}
+
+pub fn DeviceSettings.count_changed(device: DeviceSettings, updates: str) -> u64 {
+    if hemium.kind(updates) != "object" { return 0 }
+    let incoming = hemium.obj(updates)
+    let count: u64 = 0
+    for key in incoming.keys_view() {
+        if !unchanged(device.values.lookup(key), hemium.read(incoming, key)) { count += 1 }
+    }
+    count
+}
+
+/// The listener sees (name, new JSON value, previous JSON value). A missing
+/// property is .None, distinct from the explicit JSON value "null".
+pub fn DeviceSettings.update_with(mut device: DeviceSettings, raw: str,
+        listener: (str, str, Option<str>) -> () fails E) -> hemium.Reply fails E {
+    if hemium.kind(raw) != "object" {
+        let shown = if raw.is_empty() { "undefined" } else { raw }
+        return hemium.err("invalid argument", "Settings update should be called with valid JSON. Got $shown instead")
+    }
+    let updates = hemium.obj(raw)
+    if updates.contains("__proto__") {
+        return hemium.err("invalid argument", "Settings updates must not use the '__proto__' key, because assigning it would rewrite the prototype of the settings object")
+    }
+    let merged = device.values.clone()
+    for key in updates.keys_view() { merged.insert(key.clone(), hemium.read(updates, key)) }
+    let packed = hemium.pack(merged)
+    if hemium.system.get_object_size(packed) >= device.limit_bytes {
+        let limit = hemium.support.to_readable_size_string_from_u64(device.limit_bytes)
+        return hemium.err("invalid argument", "New settings cannot be applied, because the overall object size exceeds the allowed limit of $limit")
+    }
+    // Validate the full request first. A listener failure leaves that property
+    // untouched, and earlier successfully handled properties stay committed.
+    for key in updates.keys_view() {
+        let previous = device.values.lookup(key)
+        let next = hemium.read(updates, key)
+        if unchanged(previous, next) { continue }
+        listener(key, next, previous)?
+        device.values.insert(key.clone(), next)
+    }
+    hemium.ok(device.get_settings())
+}
+
+pub fn DeviceSettings.update(mut device: DeviceSettings, raw: str) -> hemium.Reply {
+    device.update_with(raw, { _, _, _ => () })
+}

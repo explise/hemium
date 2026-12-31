@@ -1,0 +1,82 @@
+// From packages/base-driver/test/unit/basedriver/device-settings.spec.ts.
+namespace hemium.settings
+
+test "timeoutport device settings default to empty and own an independent copy" {
+    let defaults = "{\"foo\":\"bar\",\"nested\":{\"n\":1}}"
+    let first = DeviceSettings.new(defaults)
+    let second = DeviceSettings.new(defaults)
+    assert DeviceSettings.new().get_settings() == "{}"
+    assert first.get_settings() == defaults
+    assert first.update("{\"foo\":\"baz\"}").status == 200
+    assert first.get_settings() != defaults
+    assert second.get_settings() == defaults
+    assert hemium.field(first.get_settings(), "nested") == "{\"n\":1}"
+}
+
+test "timeoutport device settings rejects nonobjects and mixed prototype updates before callbacks" {
+    let device = DeviceSettings.new("{\"key\":1}")
+    let calls: u64 = 0
+    for raw in ["", "null", "true", "42", "[]", "\"string\"", "{", "{\"foo\":1,\"__proto__\":{\"polluted\":true}}"] {
+        let result = device.update_with(raw, { _, _, _ => calls += 1 })
+        assert result.status == 400
+        assert hemium.text(result.body, "error") == "invalid argument"
+        if raw.contains("__proto__") { assert hemium.text(result.body, "message").contains("__proto__") }
+        else { assert hemium.text(result.body, "message").contains("valid JSON") }
+        assert calls == 0 && device.get_settings() == "{\"key\":1}"
+    }
+}
+
+test "timeoutport device listener sees prior values and skips equivalent primitives" {
+    let device = DeviceSettings.new("{\"foo\":\"bar\",\"limit\":1,\"old\":null,\"flag\":false}")
+    let records: Vec<str> = []
+    let updates = "{\"foo\":\"b\\u0061r\",\"limit\":1.0,\"old\":42,\"flag\":false,\"new\":null}"
+    assert device.count_changed(updates) == 2
+    let result = device.update_with(updates, { key, incoming, old =>
+        let before = old ?? "undefined"
+        records.push("$key $incoming $before")
+    })
+    assert result.status == 200
+    assert records == ["old 42 null", "new null undefined"]
+    assert device.count_changed("{\"old\":42,\"new\":null}") == 0
+    assert device.update("{\"arr\":[1],\"obj\":{}}").status == 200
+    assert device.count_changed("{\"arr\":[1],\"obj\":{}}") == 2
+}
+
+test "timeoutport device settings accepts constructor and prototype as ordinary keys" {
+    let device = DeviceSettings.new()
+    let names: Vec<str> = []
+    let input = "{\"constructor\":\"x\",\"prototype\":\"y\"}"
+    let result = device.update_with(input, { key, _, old =>
+        assert old.is_none()
+        names.push(key.clone())
+    })
+    assert result.status == 200 && device.get_settings() == input
+    assert names == ["constructor", "prototype"]
+}
+
+test "timeoutport settings size uses combined UTF16 names and values with an exclusive limit" {
+    let initial = "{\"x\":1}"
+    let device = DeviceSettings.new(initial, 16)
+    let calls: u64 = 0
+    let rejected = device.update_with("{\"y\":\"😀\"}", { _, _, _ => calls += 1 })
+    assert rejected.status == 400
+    assert hemium.text(rejected.body, "message").contains("object size exceeds")
+    assert calls == 0 && device.get_settings() == initial
+    assert device.update("{\"y\":\"a\"}").status == 200
+    assert device.update("{\"x\":null,\"y\":\"😀\"}").status == 200
+    assert MAX_SETTINGS_SIZE == 20971520
+}
+
+test "timeoutport rejected listener stops at its own key after earlier commits" {
+    let device = DeviceSettings.new("{\"two\":false}")
+    let calls: Vec<str> = []
+    let result = try device.update_with("{\"one\":1,\"two\":true,\"three\":3}", { name, _, _ =>
+        calls.push(name.clone())
+        if name == "two" { fail std.NotFound {} }
+    })
+    assert result.is_err()
+    assert calls == ["one", "two"]
+    assert hemium.field(device.get_settings(), "one") == "1"
+    assert hemium.field(device.get_settings(), "two") == "false"
+    assert hemium.field(device.get_settings(), "three").is_empty()
+}
