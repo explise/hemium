@@ -10,7 +10,7 @@ Hemium • local WebDriver automation
   -pa, --base-path PATH          Mount the API under a prefix such as /wd/hub
   -c, --config FILE              Read JSON configuration, optionally under server
   --default-capabilities JSON    Set fallback capabilities
-  --fixture FILE                 Load local Fake driver XML at startup
+  --fixture FILE                 Load local Fake driver XML or a ZIP fixture
   --screenshot FILE              Use a PNG for the Fake driver screenshot
   --driver-port N                Forward non-Fake sessions to a local WebDriver
   --use-plugins LIST             Comma-separated fake, images, storage, relaxed-caps, universal-xml
@@ -125,13 +125,21 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
     if !defaults.is_empty() { options.defaults = move defaults }
     let fixture = text(raw, "fixture")
     if !fixture.is_empty() {
-        options.source = std.sys.Fs.read_text(fixture) ?? ""
-        if options.source.is_empty() { return diagnostic("Cannot load XML fixture") }
+        let .Ok(data) = try std.sys.Fs.read_regular_bounded(fixture, hemium.archive.MAX_BYTES) else {
+            return diagnostic("Cannot read fixture or it exceeds the input limit")
+        }
+        options.source = hemium.archive.fixture_xml(data.view_of(), lower(fixture).ends_with(".zip"))
+        if options.source.is_empty() || hemium.elements.parse_xml(options.source).is_empty() {
+            return diagnostic("Cannot load XML fixture")
+        }
     }
     let screenshot = text(raw, "screenshot")
     if !screenshot.is_empty() {
-        let data = std.sys.Fs.read(screenshot) ?? []
-        if data.len() > 12582912 || hemium.images.image_from_bytes(data).width == 0 {
+        let .Ok(file) = try std.sys.Fs.read_regular_bounded(screenshot, 12582912) else {
+            return diagnostic("Cannot read screenshot or it exceeds the input limit")
+        }
+        let data = std.bytes.Bytes.into_vec(move file)
+        if hemium.images.image_from_bytes(data).width == 0 {
             return diagnostic("Cannot load PNG screenshot")
         }
         options.screenshot = std.enc.base64_str(data, .Standard)

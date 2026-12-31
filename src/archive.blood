@@ -1,0 +1,118 @@
+// Appium's package selection and ZIP path handling. All input is bounded
+// and entries are read in memory. No archive entry becomes a host path.
+namespace hemium.archive
+
+pub const MAX_BYTES: u64 = 16777216
+pub const MAX_XML: u64 = 8388608
+
+pub fn options() -> zip.Options {
+    zip.Options { max_entries: 2048, max_archive_bytes: MAX_BYTES, max_entry_bytes: MAX_XML,
+                  max_inflated_bytes: 33554432, max_inflate_bytes: MAX_XML }
+}
+
+pub fn normalize_concurrency(value: Option<f64>) -> u64 {
+    let .Some(n) = value else { return 4 }
+    if !std.f64.is_finite(n) { return if n > 0.0 { 64 } else { 4 } }
+    if n <= 1.0 { return 1 }
+    if n >= 64.0 { return 64 }
+    n.to_u64()
+}
+
+pub struct Input {
+    pub data: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub invalid: bool = false
+}
+
+pub fn Input.feed(mut input: Input, bytes: [u8]) -> bool {
+    if input.invalid || bytes.len() > MAX_BYTES - input.data.len() {
+        input.invalid = true
+        input.data = std.bytes.Bytes.new()
+        return false
+    }
+    input.data.push_bytes(bytes)
+    true
+}
+
+pub fn Input.finish(move input: Input) -> Option<zip.Archive> {
+    if input.invalid { return .None }
+    let .Ok(archive) = try zip.Archive.from_bytes_with(input.data.view_of(), options()) else { return .None }
+    .Some(move archive)
+}
+
+pub fn safe_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") ||
+       path.contains(":") || path.contains("//") || path.len() > 4096 { return false }
+    for segment in path.split("/") {
+        if segment == "." || segment == ".." { return false }
+    }
+    true
+}
+
+/// Reject ambiguous file/directory conflicts regardless of central directory order.
+pub fn paths(archive: zip.Archive) -> Option<Vec<str>> {
+    let files = Map.new<str,bool>()
+    let dirs = Map.new<str,bool>()
+    let result = Vec.new<str>()
+    for entry in archive.entries() {
+        let name = entry.path.clone()
+        if !safe_path(name) { return .None }
+        if name.starts_with("__MACOSX/") || name.ends_with("/.DS_Store") || name == ".DS_Store" { continue }
+        let mode = (entry.external_attrs >> 16) & 61440
+        if mode != 0 && mode != 16384 && mode != 32768 { return .None }
+        let parts = name.split("/")
+        if parts.len() > 128 { return .None }
+        let prefix = ""
+        for i in 0..parts.len() {
+            if parts[i].is_empty() { continue }
+            if !prefix.is_empty() { prefix.push("/") }
+            prefix.push(parts[i])
+            if files.contains(prefix) { return .None }
+            if i + 1 < parts.len() || mode == 16384 { dirs.insert(prefix.clone(), true) }
+        }
+        if name.ends_with("/") || mode == 16384 { continue }
+        if dirs.contains(name) { return .None }
+        files.insert(name.clone(), true)
+        result.push(move name)
+    }
+    .Some(move result)
+}
+
+/// Prefer the shallowest matching package. An .app is a directory bundle.
+pub fn select_app(entries: Vec<str>, extensions: Vec<str>) -> str {
+    let best = ""
+    let depth = std.u64.MAX
+    for name in entries {
+        if !safe_path(name) || name.starts_with("__MACOSX/") { continue }
+        let parts = name.split("/")
+        let path = ""
+        for i in 0..parts.len() {
+            if i >= depth || parts[i].is_empty() { break }
+            if i > 0 { path.push("/") }
+            path.push(parts[i])
+            let current = hemium.lower(parts[i])
+            for extension in extensions {
+                let suffix = hemium.lower(extension)
+                if !suffix.starts_with(".") { suffix = ".$suffix" }
+                if current.ends_with(suffix) && (i + 1 == parts.len() || suffix == ".app") {
+                    best = path.clone()
+                    depth = i
+                    break
+                }
+            }
+        }
+    }
+    best
+}
+
+pub fn fixture_xml(data: [u8], archived: bool) -> str {
+    if !archived {
+        if data.len() > MAX_XML { return "" }
+        return std.text.from_utf8_slice(data) ?? ""
+    }
+    let .Ok(archive) = try zip.Archive.from_bytes_with(data, options()) else { return "" }
+    let .Some(names) = paths(archive) else { return "" }
+    let file = if names.contains("app.xml") { "app.xml" } else { select_app(names, [".xml"]) }
+    if file.is_empty() { return "" }
+    let .Ok(xml) = try archive.bytes(file, options()) else { return "" }
+    std.text.from_utf8_slice(xml) ?? ""
+}

@@ -1,0 +1,78 @@
+// From base-driver/basedriver/configure-app and support/internal/zip-* suites.
+namespace hemium.archive
+
+test "archive concurrency bounds and rounds down as the Appium ZIP sink does" {
+    assert normalize_concurrency(.None) == 4
+    assert normalize_concurrency(.Some(std.f64.NAN)) == 4
+    assert normalize_concurrency(.Some(std.f64.NEG_INFINITY)) == 4
+    assert normalize_concurrency(.Some(std.f64.INFINITY)) == 64
+    assert normalize_concurrency(.Some(1000.0)) == 64
+    assert normalize_concurrency(.Some(0.0)) == 1
+    assert normalize_concurrency(.Some(-3.0)) == 1
+    assert normalize_concurrency(.Some(2.9)) == 2
+    assert normalize_concurrency(.Some(8.0)) == 8
+}
+
+test "archive selects a matching local package or bundle and skips macOS metadata" {
+    let names: Vec<str> = ["__MACOSX/foo.apk", "nested/first.apk", "demo.apk", "Payload/Sample.app/Info.plist"]
+    assert select_app(names, ["apk"]) == "demo.apk"
+    assert select_app(names, [".app"]) == "Payload/Sample.app"
+    assert select_app(names, [".App", ".apk"]) == "demo.apk"
+    assert select_app(names, [".ipa"]).is_empty()
+    assert select_app(["thing.app.txt"], [".app"]).is_empty()
+}
+
+test "archive loads stored and deflated XML with an explicit parent directory" {
+    for method in [zip.Method.Stored, zip.Method.Deflated] {
+        let archive = zip.Archive.new()
+        archive.put("__MACOSX/spurious.xml", b"skip", .Stored)?
+        archive.put("files/", b"", .Stored)?
+        archive.put("files/test.xml", b"<app id='demo'/>", method)?
+        let wire = archive.to_bytes()
+        assert fixture_xml(wire, true) == "<app id='demo'/>"
+        assert fixture_xml(b"<app/>", false) == "<app/>"
+        archive.put("app.xml", b"<app/>", .Deflated)?
+        assert fixture_xml(archive.to_bytes(), true) == "<app/>"
+    }
+}
+
+test "archive validates only the bytes in a stream view and detects truncation" {
+    let archive = zip.Archive.new()
+    archive.put("app.xml", b"<app/>", .Stored)?
+    let bytes = archive.to_bytes()
+    let input = Input {}
+    let i: u64 = 0
+    while i < bytes.len() {
+        let end = if i + 3 < bytes.len() { i + 3 } else { bytes.len() }
+        assert input.feed(bytes[i..end])
+        i = end
+    }
+    let .Some(decoded) = Input.finish(move input) else { assert false; return }
+    assert decoded.find("app.xml").is_some()
+    assert fixture_xml(bytes[0..bytes.len()-1], true).is_empty()
+    bytes[0] = 0
+    assert fixture_xml(bytes, true).is_empty()
+}
+
+test "archive verifies checksums before returning fixture bytes" {
+    let archive = zip.Archive.new()
+    archive.put("app.xml", b"<app/>", .Stored)?
+    let bytes = archive.to_bytes()
+    let at = 30 + "app.xml".len()
+    bytes[at] = 0
+    assert fixture_xml(bytes, true).is_empty()
+}
+
+test "archive rejects escaping names and file folder collisions in either order" {
+    for name in ["../test.xml", "folder/../test.xml", "/tmp/test.xml", "C:\\test.xml", "a//b.xml"] {
+        assert !safe_path(name)
+        let archive = zip.Archive.new()
+        archive.put(name, b"invalid", .Stored)?
+        assert paths(archive).is_none()
+    }
+    for order in [["folder", "folder/data.xml"], ["folder/data.xml", "folder"], ["folder", "folder/"]] {
+        let archive = zip.Archive.new()
+        for name in order { archive.put(name, b"", .Stored)? }
+        assert paths(archive).is_none()
+    }
+}
