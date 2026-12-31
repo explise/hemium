@@ -1,6 +1,6 @@
 # Upstream unit-test inventory
 
-Appium 4.2.0 has 170 TypeScript unit-test files under `packages/*/test/unit`. 88 have related Hemium tests. The remaining 82 are marked **Open**.
+Appium 4.2.0 has 170 TypeScript unit-test files under `packages/*/test/unit`. 95 have related Hemium tests. The remaining 75 are marked **Open**.
 
 A link identifies the closest Blood tests for a behavior in the upstream suite. It makes no claim about complete case coverage or passing the original TypeScript suite. One Blood test can exercise several cases, and several upstream files can share the same Blood test.
 
@@ -17,7 +17,7 @@ The [compatibility notes](compatibility.md) distinguish server features, library
 | [`bidi/events`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bidi/events.spec.ts) | [websocket](../tests/websocket_tests.blood), [bidi](../tests/bidi_tests.blood), [subscriptions](../tests/subscriptions_tests.blood) |
 | [`bidi/flow-control`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bidi/flow-control.spec.ts) | [subscriptions](../tests/subscriptions_tests.blood) |
 | [`bidi/forwarded-subscriptions`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bidi/forwarded-subscriptions.spec.ts) | [subscriptions](../tests/subscriptions_tests.blood) |
-| [`bidi/upstream`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bidi/upstream.spec.ts) | Open |
+| [`bidi/upstream`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bidi/upstream.spec.ts) | [upstream](../tests/upstream_tests.blood) |
 | [`bootstrap/appium-initializer`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bootstrap/appium-initializer.spec.ts) | Open |
 | [`bootstrap/config-file-fixtures`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bootstrap/config-file-fixtures.spec.ts) | Open |
 | [`bootstrap/config-file`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bootstrap/config-file.spec.ts) | [config](../tests/config_tests.blood) |
@@ -56,7 +56,7 @@ The [compatibility notes](compatibility.md) distinguish server features, library
 | [`utils/manifest-lock`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/utils/manifest-lock.spec.ts) | Open |
 | [`utils/npm-registry`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/utils/npm-registry.spec.ts) | Open |
 | [`utils/npm`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/utils/npm.spec.ts) | Open |
-| [`utils/object`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/utils/object.spec.ts) | Open |
+| [`utils/object`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/utils/object.spec.ts) | [objects](../tests/objects_tests.blood) |
 | [`utils/package-json`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/utils/package-json.spec.ts) | Open |
 | [`utils/read-package`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/utils/read-package.spec.ts) | Open |
 
@@ -97,7 +97,7 @@ The [compatibility notes](compatibility.md) distinguish server features, library
 | [`basedriver/driver`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/driver.spec.ts) | [sessions](../tests/sessions_tests.blood), [engine](../tests/engine_tests.blood) |
 | [`basedriver/env-proxy`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/env-proxy.spec.ts) | [policy](../tests/policy_tests.blood) |
 | [`basedriver/extension-core`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/extension-core.spec.ts) | [events](../tests/events_tests.blood), [plugins](../tests/plugins_tests.blood) |
-| [`basedriver/helpers`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/helpers.spec.ts) | Open |
+| [`basedriver/helpers`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/helpers.spec.ts) | [helpers](../tests/helpers_tests.blood) |
 | [`basedriver/ipc`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/ipc.spec.ts) | [events](../tests/events_tests.blood), [plugins](../tests/plugins_tests.blood) |
 | [`basedriver/queue-cancellation`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/queue-cancellation.spec.ts) | [events](../tests/events_tests.blood) |
 | [`basedriver/timeout`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/timeout.spec.ts) | [timeouts](../tests/timeouts_tests.blood) |
@@ -111,7 +111,7 @@ The [compatibility notes](compatibility.md) distinguish server features, library
 | [`protocol/routes`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/protocol/routes.spec.ts) | [routes](../tests/routes_tests.blood) |
 | [`protocol/session`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/protocol/session.spec.ts) | [sessions](../tests/sessions_tests.blood), [engine](../tests/engine_tests.blood) |
 | [`protocol/validators`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/protocol/validators.spec.ts) | [payload](../tests/payload_tests.blood) |
-| [`utils`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/utils.spec.ts) | Open |
+| [`utils`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/utils.spec.ts) | [objects](../tests/objects_tests.blood) |
 | [`wd-proxy/proxy`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/wd-proxy/proxy.spec.ts) | [proxy](../tests/proxy_tests.blood), [backend](../tests/backend_tests.blood) |
 | [`wd-proxy/url`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/wd-proxy/url.spec.ts) | [proxy](../tests/proxy_tests.blood), [backend](../tests/backend_tests.blood) |
 
@@ -140,7 +140,7 @@ The [compatibility notes](compatibility.md) distinguish server features, library
 
 | Appium suite | Related Blood tests |
 | --- | --- |
-| [`index`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/driver-test-support/test/unit/index.spec.ts) | Open |
+| [`index`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/driver-test-support/test/unit/index.spec.ts) | [network](../tests/network_tests.blood) |
 
 ## execute-driver-plugin
 
@@ -175,7 +175,7 @@ The [compatibility notes](compatibility.md) distinguish server features, library
 | [`express/server`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/http-server/test/unit/express/server.spec.ts) | Open |
 | [`express/websocket-upgrade`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/http-server/test/unit/express/websocket-upgrade.spec.ts) | [websocket](../tests/websocket_tests.blood) |
 | [`host-upgrade`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/http-server/test/unit/host-upgrade.spec.ts) | [middleware](../tests/middleware_tests.blood) |
-| [`network`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/http-server/test/unit/network.spec.ts) | Open |
+| [`network`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/http-server/test/unit/network.spec.ts) | [network](../tests/network_tests.blood) |
 
 ## images-plugin
 
@@ -247,7 +247,7 @@ The [compatibility notes](compatibility.md) distinguish server features, library
 | [`logger/logger-force`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/support/test/unit/logger/logger-force.spec.ts) | Open |
 | [`logger/logger-normal`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/support/test/unit/logger/logger-normal.spec.ts) | Open |
 | [`logger/logger-test`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/support/test/unit/logger/logger-test.spec.ts) | Open |
-| [`net`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/support/test/unit/net.spec.ts) | Open |
+| [`net`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/support/test/unit/net.spec.ts) | [network](../tests/network_tests.blood) |
 | [`node`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/support/test/unit/node.spec.ts) | Open |
 | [`plist`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/support/test/unit/plist.spec.ts) | [support](../tests/support_tests.blood) |
 | [`system`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/support/test/unit/system.spec.ts) | Open |

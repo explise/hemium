@@ -58,6 +58,13 @@ map('support', 'internal/plist-values plist timing util', 'support');
 map('universal-xml-plugin', 'attr-map node-map source xpath', 'xml');
 map('universal-xml-plugin', 'plugin', 'xml sessions');
 
+map('appium', 'utils/object', 'objects');
+map('appium', 'bidi/upstream', 'upstream');
+map('base-driver', 'utils', 'objects');
+map('base-driver', 'basedriver/helpers', 'helpers');
+map('driver-test-support', 'index', 'network');
+map('http-server', 'network', 'network');
+map('support', 'net', 'network');
 const groups = new Map();
 const keys = new Set();
 for (const file of (await readdir(root, {recursive: true})).sort()) {

@@ -54,7 +54,7 @@ finally:
 
 You can supply a startup XML fixture with `--fixture FILE` and a PNG with `--screenshot FILE`. The bundled [example application](src/fixture.blood) works without either flag.
 
-To use a separate driver already listening at `http://127.0.0.1:4724`, start Hemium with `./hemium --driver-port 4724`. Non-Fake sessions go to that endpoint. The operator manages the downstream driver, device, and automation runtime. Hemium does not install UiAutomator2, XCUITest, or npm extensions.
+To use a separate driver already listening at `http://127.0.0.1:4724`, start Hemium with `./hemium --driver-port 4724`. Non-Fake sessions go to that endpoint. A driver that returns a loopback WebSocket URL on the same port also supports BiDi through Hemium. The operator manages the downstream driver, device, and automation runtime. Hemium does not install UiAutomator2, XCUITest, or npm extensions.
 
 ## Verify a checkout
 
