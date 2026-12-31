@@ -54,6 +54,11 @@ priv fn SocketState.command_result(mut ws: SocketState, mut server: Server, raw:
         return hemium.bidi.dispatch(mut ws.local, raw)
     }
     let wall = std.time.wall_ns().to_u64() / 1000000
+    if method == "session.new" || method == "session.end" {
+        if server.sessions.get_view(ws.session) is .Some(existing) {
+            if hemium.fake.strict(existing.state) { return hemium.bidi.missing_command(id, method) }
+        }
+    }
     if method == "session.new" {
         if !ws.session.is_empty() {
             return hemium.bidi.error_response(id, "session not created", "This socket already owns a session")
@@ -61,6 +66,9 @@ priv fn SocketState.command_result(mut ws: SocketState, mut server: Server, raw:
         let chosen = server.options.negotiate(params)
         if chosen.status != 200 { return hemium.bidi.error_response(id, text(chosen.body, "error"), text(chosen.body, "message")) }
         let remote = lower(text(chosen.body, "automationName")) != "fake"
+        // FakeDriver has no bidiSessionNew implementation. Reject the command
+        // before dispatch can override or allocate any live sessions.
+        if !remote && hemium.fake.strict_caps(chosen.body) { return hemium.bidi.missing_command(id, method) }
         let payload = params.clone()
         if remote {
             let options = obj(chosen.body)
@@ -148,6 +156,8 @@ pub fn SocketState.bidi_command(mut ws: SocketState, mut server: Server, raw: st
     if method == "appium:fake.getPluginThing" {
         ws.publish(mut server, "appium:fake.pluginThingRetrieved", "{}")
     }
+    // A URL-only FakeDriver navigation does not generate a browsing-context lifecycle.
+    if method == "browsingContext.navigate" && field(field(result, "result"), "navigation").is_empty() { return }
     if method == "browsingContext.create" || method == "browsingContext.close" ||
        method == "browsingContext.navigate" || method == "browsingContext.reload" {
         let context = if method == "browsingContext.create" { text(field(result, "result"), "context") }

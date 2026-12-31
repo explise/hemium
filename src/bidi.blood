@@ -187,6 +187,18 @@ priv fn dispatch_command(mut state: Map<str,str>, id: str, method: str, params: 
     if call.command == "bidiSubscribe" { return bidi_subscribe(mut state, id, call.params, subscription_id) }
     return bidi_unsubscribe(mut state, id, call.params)
   }
+  if hemium.fake.strict(state) && (method.starts_with("browser.") || method.starts_with("browsingContext.")) {
+    if method != "browsingContext.navigate" { return missing_command(id, method) }
+    let command = hemium.field(hemium.field(hemium.inspector.BIDI, "browsingContext"), "navigate")
+    let checked = hemium.payload.check_params(hemium.field(command, "params"), hemium.pack(params), false)
+    if checked.status != 200 { return error_response(id, "invalid argument", hemium.text(checked.body, "message")) }
+    let result = hemium.fake.handle(mut state, "bidiNavigate", Map.new(), checked.body)
+    if result.status != 200 {
+      return error_response(id, hemium.text(result.body, "error"), hemium.text(result.body, "message"))
+    }
+    // An undefined driver return is a successful empty BiDi result.
+    return success_response(id, "{}")
+  }
   if method == "browser.createUserContext" {
     return handle_create_user_context(mut state, id, params)
   }

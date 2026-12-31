@@ -149,6 +149,16 @@ async function exercise(base, capabilities) {
   return results;
 }
 
-const {expected, actual} = await compare(process.argv.slice(2), exercise);
+const args = process.argv.slice(2);
+const strict = args.includes('--strict-fake');
+// Keep inputs symmetric. Appium passes this extension capability through
+// while Hemium selects its compatibility profile for just this session.
+const {expected, actual} = await compare(args.filter(arg => arg !== '--strict-fake'),
+  (base, caps) => exercise(base, strict ? {...caps, 'appium:strictFake': true} : caps));
 const entries = routes.map(({method, pattern, scope}) => ({key: method + ' ' + pattern, scope}));
-await report('HTTP', entries, expected, actual);
+if (strict) {
+  for (const {key} of entries) assert.deepEqual(actual.get(key), expected.get(key), key);
+  console.log('HTTP strict Fake', entries.length, 'matching responses');
+} else {
+  await report('HTTP', entries, expected, actual);
+}

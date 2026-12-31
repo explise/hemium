@@ -1,0 +1,115 @@
+// Session-scoped compatibility with Appium 4.2's Fake driver.
+namespace hemium
+
+priv const STRICT_FAKE_CAPS: str = r#"{"capabilities":{"alwaysMatch":{"platformName":"Fake","appium:automationName":"Fake","appium:strictFake":true,"webSocketUrl":true}}}"#
+
+priv fn strict_fake_packet(mut ws: SocketState, mut server: Server, method: str, params: str = "{}") -> str
+    needs { std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } {
+    let raw = "{\"id\":17,\"method\":${quote(method)},\"params\":$params,\"channel\":\"test\"}"
+    ws.bidi_command(mut server, raw, 6)
+    let decoded = http.ws_decode_frame(ws.tx.view_of(), 1048576)
+    let .Frame { frame, consumed } = decoded else { assert false; return "" }
+    ws.tx.consume(consumed)
+    let result = std.text.from_utf8_slice(frame.payload) ?? ""
+    assert field(result, "id") == "17"
+    assert text(result, "channel") == "test"
+    result
+}
+
+test "strictfake validates the selected boolean before replacing a live session" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options { override_sessions: true })
+        let request = r#"{"capabilities":{"alwaysMatch":{"platformName":"Fake","appium:automationName":"Fake"},"firstMatch":[{"appium:options":{"strictFake":true}}]}}"#
+        let created = server.dispatch("POST", "/session", request, 1, 1)
+        assert created.status == 200
+        let id = text(created.body, "sessionId")
+        assert field(field(created.body, "capabilities"), "strictFake") == "true"
+        let invalid = r#"{"capabilities":{"alwaysMatch":{"platformName":"Fake","appium:automationName":"Fake","appium:strictFake":"true"}}}"#
+        let rejected = server.dispatch("POST", "/session", invalid, 2, 2)
+        assert rejected.status == 400 && text(rejected.body, "error") == "invalid argument"
+        assert server.sessions.contains(id) && server.sessions.len() == 1
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "strictfake rejects unsupported HTTP methods and exposes the URL last set by BiDi" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options {})
+        let created = server.dispatch("POST", "/session", STRICT_FAKE_CAPS, 1, 1)
+        assert created.status == 200
+        let id = text(created.body, "sessionId")
+        let path = "/session/$id"
+        let ws = SocketState { session: id.clone() }
+        let subscribe = strict_fake_packet(mut ws, mut server, "session.subscribe", r#"{"events":["browsingContext"]}"#)
+        assert !text(field(subscribe, "result"), "subscription").is_empty()
+        for context in ["first", "unrelated"] {
+            let params = "{\"url\":\"https://example.test/$context\",\"context\":\"$context\",\"wait\":\"complete\"}"
+            let reply = strict_fake_packet(mut ws, mut server, "browsingContext.navigate", params)
+            assert text(reply, "type") == "success" && field(reply, "result") == "{}"
+            assert ws.tx.len() == 0 && server.broadcasts.is_empty()
+            let url = server.dispatch("GET", "$path/url", "{}", 7, 7)
+            assert string(url.body) == "https://example.test/$context"
+        }
+        let malformed = strict_fake_packet(mut ws, mut server, "browsingContext.navigate", r#"{"context":"other"}"#)
+        assert text(malformed, "error") == "invalid argument"
+        let write = server.dispatch("POST", "$path/url", r#"{"url":"about:blank"}"#, 8, 8)
+        let parent = server.dispatch("POST", "$path/frame/parent", "{}", 9, 9)
+        let active = server.dispatch("GET", "$path/element/active", "{}", 10, 10)
+        for result in [write, parent, active] {
+            assert result.status == 405 && text(result.body, "error") == "unknown method"
+        }
+        let state = server.sessions.get_view(id)
+        let .Some(session) = state else { assert false; return }
+        assert read(session.state, "url") == "https://example.test/unrelated"
+        assert !session.state.contains("bidiTabs") && !session.state.contains("navSeq")
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "strictfake keeps unsupported BiDi lifecycle and browsing commands free of side effects" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options {})
+        let root = SocketState { session: "" }
+        let refused = strict_fake_packet(mut root, mut server, "session.new", STRICT_FAKE_CAPS)
+        assert text(refused, "error") == "unknown method" && server.sessions.is_empty()
+        assert root.session.is_empty() && !root.closing
+        let created = server.dispatch("POST", "/session", STRICT_FAKE_CAPS, 1, 1)
+        let id = text(created.body, "sessionId")
+        let ws = SocketState { session: id.clone() }
+        let subscribe = strict_fake_packet(mut ws, mut server, "session.subscribe", r#"{"events":["log"]}"#)
+        assert text(subscribe, "type") == "success"
+        for command in ["browser.createUserContext", "browser.getUserContexts", "browser.removeUserContext",
+                        "browsingContext.activate", "browsingContext.close", "browsingContext.create",
+                        "browsingContext.getTree", "browsingContext.reload", "browsingContext.setViewport",
+                        "browsingContext.traverseHistory", "session.new", "session.end"] {
+            let response = strict_fake_packet(mut ws, mut server, command)
+            assert text(response, "error") == "unknown method"
+        }
+        assert !ws.closing && server.sessions.contains(id)
+        assert !hemium.bidi.event_subscriptions(ws.local).is_empty() && server.broadcasts.is_empty()
+        let unknown = strict_fake_packet(mut ws, mut server, "browsingContext.doesNotExist")
+        assert text(unknown, "error") == "unknown command"
+        assert server.dispatch("DELETE", "/session/$id", "{}", 8, 8).status == 200
+        assert server.sessions.is_empty() && http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "strictfake explicit false retains native WebDriver and BiDi extensions" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options {})
+        let ws = SocketState { session: "" }
+        let caps = r#"{"capabilities":{"alwaysMatch":{"platformName":"Fake","appium:automationName":"Fake","appium:strictFake":false}}}"#
+        let created = strict_fake_packet(mut ws, mut server, "session.new", caps)
+        assert text(created, "type") == "success"
+        let path = "/session/${ws.session}"
+        let write = server.dispatch("POST", "$path/url", r#"{"url":"https://example.test"}"#, 7, 7)
+        assert write.status == 200
+        let tree = strict_fake_packet(mut ws, mut server, "browsingContext.getTree")
+        assert text(tree, "type") == "success"
+        let params = r#"{"context":"main","url":"https://example.test/next"}"#
+        let reply = strict_fake_packet(mut ws, mut server, "browsingContext.navigate", params)
+        assert !text(field(reply, "result"), "navigation").is_empty()
+        let ended = strict_fake_packet(mut ws, mut server, "session.end")
+        assert text(ended, "type") == "success" && ws.closing && server.sessions.is_empty()
+    }
+}
