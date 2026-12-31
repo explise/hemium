@@ -3,6 +3,7 @@
 namespace hemium.routes
 
 pub const COUNT: u64 = 136
+pub const W3C_COUNT: u64 = 62
 pub const TABLE: str = """
 POST /session createSession {"optional":["capabilities"]} false core
 DELETE /session/:sessionId deleteSession {} false core
