@@ -1,14 +1,14 @@
 import {createHash} from 'node:crypto';
-import {EventEmitter} from 'node:events';
-import {dirname, basename} from 'node:path';
+import {createRequire} from 'node:module';
+import {dirname, basename, resolve} from 'node:path';
 import {PassThrough, Readable, Writable} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
 import {mock} from 'node:test';
 import {deflateRawSync} from 'node:zlib';
 import {loadSuite} from '../suites.mjs';
 
-// Test fixtures only. All paths are keys in this map, all streams are Node
-// memory streams. The native snapshot is authoritative inside a storage root.
+// All filesystem fixtures stay in memory, including uploads from genuine
+// loopback WebSockets. The native snapshot is authoritative inside a root.
 function fixtures() {
   const files = new Map();
   const directories = new Set();
@@ -84,7 +84,12 @@ function storageClass(call, {fs, snapshot, apply}) {
     async reset() { this.step({kind: 'reset'}); }
     async add(opts, source) {
       const socket = typeof source.pipe !== 'function';
-      const permit = this.step({kind: 'begin', opts, socket});
+      let permit;
+      try { permit = this.step({kind: 'begin', opts, socket}); }
+      catch (error) {
+        if (error.closeCode) source.close(error.closeCode);
+        throw error;
+      }
       if (permit.waiting) await new Promise(resolve => this.waiting.set(permit.id, resolve));
       try {
         await this._addFromStream(opts, source, permit, socket);
@@ -138,7 +143,7 @@ const sinon = {
   },
 };
 
-function storagePlugin(invoke, {snapshot, apply}, env) {
+function storagePlugin(invoke, {snapshot, apply}, env, WebSocketServer) {
   const instances = new WeakMap();
   function attach(server) {
     const history = [];
@@ -146,13 +151,21 @@ function storagePlugin(invoke, {snapshot, apply}, env) {
     const handlers = new Map();
     let sequence = 0;
     let timer;
+    let mounted = false;
     function step(operation) {
       const now = Math.floor(performance.now());
       history.push({...operation, now});
       const result = invoke('plugin', server.basePath, history);
       apply(result.root, result.files);
       clearTimeout(timer);
-      for (const [id, message] of result.messages) peers.get(id)?.send(message);
+      for (const [id, message, code] of result.messages) {
+        const peer = peers.get(id);
+        if (!peer) continue;
+        if (code) peers.delete(id);
+        if (peer.readyState !== peer.OPEN) continue;
+        if (code) peer.close?.(code);
+        else peer.send(message);
+      }
       for (const path of result.removed) void server.removeWebSocketHandler(path);
       if (result.deadline !== undefined) {
         timer = setTimeout(() => step({kind: 'tick'}), result.deadline - now);
@@ -161,29 +174,33 @@ function storagePlugin(invoke, {snapshot, apply}, env) {
       return result;
     }
     function channel(path) {
-      const handler = new EventEmitter();
+      // Match the plugin's short disposal grace for detached socket pairs.
+      const handler = new WebSocketServer({noServer: true, closeTimeout: 100});
       handlers.set(path, handler);
       handler.on('connection', peer => {
         const id = ++sequence;
         peers.set(id, peer);
-        peer.on('message', bytes => step({kind: 'message', id, chunk: Buffer.from(bytes).toString('base64')}));
-        peer.on('error', () => step({kind: 'error', id}));
+        peer.on('message', bytes => {
+          if (peers.has(id)) step({kind: 'message', id, chunk: deflateRawSync(bytes).toString('base64')});
+        });
+        peer.on('error', () => { if (peers.has(id)) step({kind: 'error', id}); });
         peer.once('close', () => {
-          step({kind: 'close', id});
-          peers.delete(id);
+          if (peers.delete(id)) step({kind: 'close', id});
         });
         step({kind: 'connection', path, id});
       });
-      handler.close = () => {
-        handler.removeAllListeners();
+      const close = handler.close.bind(handler);
+      handler.close = (...args) => {
         handlers.delete(path);
         if (!handlers.size) clearTimeout(timer);
+        return close(...args);
       };
       return handler;
     }
     return async (method, path, req, res) => {
-      const host = {...snapshot(env.APPIUM_STORAGE_ROOT), keepAll: env.APPIUM_STORAGE_KEEP_ALL};
+      const host = mounted ? undefined : {...snapshot(env.APPIUM_STORAGE_ROOT), keepAll: env.APPIUM_STORAGE_KEEP_ALL};
       const result = step({kind: 'http', path, method, body: req.body, host});
+      if (result.status < 500) mounted = true;
       const stream = result.body.value?.ws?.stream;
       if (stream) {
         const active = await server.getWebSocketHandlers(stream);
@@ -204,7 +221,8 @@ function storagePlugin(invoke, {snapshot, apply}, env) {
   };
 }
 
-export default async function register({pinned, invoke, errors}) {
+export default async function register({pinned, invoke, errors, packages}) {
+  const {WebSocket, WebSocketServer} = createRequire(resolve(process.env.APPIUM_PREFIX ?? packages, 'package.json'))('ws');
   const storage = await pinned('storage-plugin/test/unit/storage.spec.ts',
     '0c01ec8a15d7beae47ea70eecbaa4ca20c1b3b61b697072c0775cc2dc79bcc17');
   const concurrent = await pinned('storage-plugin/test/unit/concurrent-upload.spec.ts',
@@ -214,29 +232,28 @@ export default async function register({pinned, invoke, errors}) {
   const first = await pinned('storage-plugin/test/unit/first-upload.spec.ts',
     '6d8cd0e285b275713afd932a78fa48d6dda733c5c6d261618ea0d1185b7e5d95');
 
-  // Exclude the two cases that open real loopback listeners. The first-upload
-  // helper receives a fresh in-memory plugin instead of importing the TS module.
+  // The first-upload helper receives a fresh in-memory plugin on each import.
   const run = await loadSuite('hemium:unit-storage', `
 import assert from 'node:assert/strict';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {createHash} from 'node:crypto';
-import {EventEmitter} from 'node:events';
+import {EventEmitter, once} from 'node:events';
+import {createServer} from 'node:http';
 import path from 'node:path';
 import {PassThrough, Readable} from 'node:stream';
 import {after, afterEach, before, beforeEach, describe, it, mock} from 'node:test';
 import {setImmediate as immediate} from 'node:timers/promises';
 export default function register({Storage, StorageArgumentError, validateStorageItemName, errors,
-                                  fs, tempDir, createPlugin, sinon}) {
+                                  fs, tempDir, createPlugin, sinon, WebSocket, WebSocketServer}) {
   const logger = {getLogger: () => console};
   const getResponseForW3CError = error => [error.w3cStatus, {value: error}];
   ${storage(13, 263)}
-  ${concurrent(13, 42)}
-  ${concurrent(96, 112)}
+  ${concurrent(13, 112)}
   {
     const setImmediate = immediate;
-    const StoragePlugin = createPlugin({});
-    ${plugin(17, 175)}
-    ${plugin(285, 437)}
+    const process = {env: Object.create(null)};
+    const StoragePlugin = createPlugin(process.env);
+    ${plugin(17, 437)}
   }
   {
     const process = {env: Object.create(null)};
@@ -259,6 +276,6 @@ export default function register({Storage, StorageArgumentError, validateStorage
   run({
     Storage: storageClass(call, host), StorageArgumentError, errors, fs: host.fs, tempDir: host.tempDir, sinon,
     validateStorageItemName: call.bind(null, 'validateStorageItemName'),
-    createPlugin: env => storagePlugin(invoke, host, env),
+    WebSocket, WebSocketServer, createPlugin: env => storagePlugin(invoke, host, env, WebSocketServer),
   });
 }

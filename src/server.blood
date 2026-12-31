@@ -126,6 +126,7 @@ pub fn Server.record_response(mut server: Server, info: RequestInfo, reply: Repl
     let wall = info.wall
     let path = info.path
     let method = info.method
+    if path.starts_with("/storage/") { server.log_storage_warning(info) }
     let file = server.options.log_file.clone()
     if !file.is_empty() || hemium.logging.sink_accepts(server.logger, "http") {
         hemium.logging.update_context(mut server.logger, info.context, true)

@@ -130,6 +130,7 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
         requested_plugins: string_list(raw, "usePlugins"),
         plugins: move plugins, drivers: move drivers, override_sessions: field(raw, "sessionOverride") == "true",
         appium_home: std.sys.Env.var_non_empty("APPIUM_HOME") ?? "",
+        storage_keep_all: std.sys.Env.var_non_empty("APPIUM_STORAGE_KEEP_ALL") ?? "",
         fake_driver_args: hemium.objects.get_path(raw, "driver.fake", "{}"),
         fake_plugin_args: hemium.objects.get_path(raw, "plugin.fake", "{}"),
         app_rules: field(raw, "appUrlRules"),

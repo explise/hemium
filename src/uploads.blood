@@ -14,10 +14,15 @@ pub struct Upload {
     pub writer: u64 = 0
     pub data: hemium.base64_stream.Encoder = hemium.base64_stream.Encoder {}
     pub digest: std.crypto.Sha1 = std.crypto.Sha1.new()
+    priv completion: str = ""
     pub notice: str = ""
     pub revision: u64 = 0
     pub failures: Vec<str> = Vec.new<str>()
 }
+
+// A re-registration can overtake an observer's next reactor turn. Keep the
+// original result under a generation-specific key that is never advertised.
+priv fn retired_upload(path: str, generation: u64) -> str { "$path#finished-$generation" }
 
 // Completed records survive briefly for already connected observers. They
 // do not count against the plugin's cache of prepared stream/event pairs.
@@ -58,13 +63,14 @@ priv fn Server.make_upload_room(mut server: Server) -> bool {
 
 pub fn Server.prepare_upload(mut server: Server, prefix: str, body: str, now: u64) -> Reply {
     if kind(body) != "object" { return err("invalid argument", "The request body must be a valid JSON object") }
+    let options = obj(body)
     for required in ["name", "sha1"] {
-        if field(body, required).is_empty() {
+        if !options.contains(required) {
             return err("invalid argument", "The required argument '$required' is missing (expected [\"name\",\"sha1\"])")
         }
     }
-    let name = text(body, "name")
-    let expected = text(body, "sha1")
+    let name = string(read(options, "name"))
+    let expected = string(read(options, "sha1"))
     let issue = hemium.storage.validate_add_options(name, expected)
     if !issue.is_empty() { return err("invalid argument", issue) }
     if !hemium.storage.initialize(mut server.storage) {
@@ -77,12 +83,21 @@ pub fn Server.prepare_upload(mut server: Server, prefix: str, body: str, now: u6
         if item.notice.is_empty() {
             item.updated = now
             server.uploads.insert(key.clone(), move item)
+        } else {
+            let archived = retired_upload(key, item.generation)
+            server.uploads.insert(move archived, move item)
         }
     }
     if !server.uploads.contains(key) {
+        // As in StoragePlugin, the first preparation owns the completion
+        // payload. A repeated POST only refreshes the existing socket pair.
+        if !options.contains("success") { options.insert("success", "true") }
+        let completion = "{\"value\":${pack(options)}}"
+        if completion.len() > WS_MAX { return err("invalid argument", "Upload options exceed the WebSocket message limit") }
         if !server.make_upload_room() { return err("unknown error", "Too many pending uploads") }
         server.generation += 1
-        let upload = Upload { name: name.clone(), expected: expected.clone(), updated: now, generation: server.generation }
+        let upload = Upload { name: move name, expected: move expected, updated: now,
+                              generation: server.generation, completion: move completion }
         server.uploads.insert(key.clone(), move upload)
     }
     let root = "${server.options.base}$key"
@@ -143,7 +158,7 @@ pub fn SocketState.claim_upload(mut ws: SocketState, mut server: Server, now: u6
         let reason = hemium.storage.busy_message(item.name)
         item.report_failure("invalid argument", reason)
         server.uploads.insert(ws.upload.clone(), move item)
-        ws.finish_socket(1013)
+        ws.finish_socket(hemium.storage.TRY_AGAIN_LATER)
         return false
     }
     item.writer = ws.ticket
@@ -153,9 +168,9 @@ pub fn SocketState.claim_upload(mut ws: SocketState, mut server: Server, now: u6
 
 pub fn SocketState.abort_upload(mut ws: SocketState, mut server: Server, now: u64) {
     if !ws.writer || ws.ticket == 0 { return }
+    server.expire_uploads(now)
     let .Some(item) = server.uploads.remove(ws.upload) else { return }
     if item.generation == ws.generation && item.writer == ws.ticket {
-        item.updated = now
         item.report_failure("unknown error", "Upload stream closed unexpectedly")
         item.release_writer(mut server.storage)
         ws.finish_socket(1011)
@@ -166,14 +181,17 @@ pub fn SocketState.abort_upload(mut ws: SocketState, mut server: Server, now: u6
 pub fn SocketState.upload_chunk(mut ws: SocketState, mut server: Server, payload: [u8], now: u64, end: bool) {
     if !ws.claim_upload(mut server, now) { return }
     let .Some(item) = server.uploads.remove(ws.upload) else { ws.finish_socket(1008); return }
-    item.updated = now
+    // A close or transport error is not activity on the upload path.
+    if !end || !payload.is_empty() { item.updated = now }
     let pending = item.data.size
     for key in server.uploads.keys_view() {
         if server.uploads.get_view(key) is .Some(other) { pending += other.data.size }
     }
     let failure = ""
+    let write_failed = false
     let limit = hemium.storage.MAX_ITEM_BYTES
     if item.data.size + payload.len() > limit || pending + payload.len() > 2 * limit {
+        write_failed = true
         failure = "In-memory upload limit exceeded"
     } else {
         item.data.push(payload)
@@ -184,17 +202,21 @@ pub fn SocketState.upload_chunk(mut ws: SocketState, mut server: Server, payload
         if actual == lower(item.expected) {
             let stream = std.mem.replace(mut item.data, hemium.base64_stream.Encoder {})
             if !hemium.storage.save_upload(mut server.storage, item.name, actual, move stream) {
+                write_failed = true
                 failure = "In-memory storage limit exceeded"
             } else {
-                item.notice = "{\"value\":{\"success\":true,\"name\":${quote(item.name)},\"sha1\":${quote(item.expected)}}}"
+                item.updated = now
+                item.notice = std.mem.replace(mut item.completion, "")
             }
         } else if end {
             failure = hemium.storage.mismatch_message(item.name, item.expected, actual)
         }
     }
     if !failure.is_empty() {
-        item.report_failure("invalid argument", failure)
-        ws.finish_socket(1000)
+        // A destination error aborts the stream with INTERNAL_ERROR. A
+        // digest mismatch is an invalid argument after a clean EOF.
+        item.report_failure(if write_failed { "unknown error" } else { "invalid argument" }, failure)
+        ws.finish_socket(if write_failed { 1011 } else { 1000 })
     }
     if !failure.is_empty() || !item.notice.is_empty() { item.release_writer(mut server.storage) }
     server.uploads.insert(ws.upload.clone(), move item)
@@ -202,8 +224,18 @@ pub fn SocketState.upload_chunk(mut ws: SocketState, mut server: Server, payload
 
 pub fn SocketState.upload_notice(mut ws: SocketState, server: Server) {
     if ws.closing { return }
-    let .Some(item) = server.uploads.get_view(ws.upload) else { ws.finish_socket(1001); return }
-    if item.generation != ws.generation { ws.finish_socket(1001); return }
+    if server.uploads.get_view(ws.upload) is .Some(active) {
+        if active.generation == ws.generation {
+            ws.send_upload_status(active)
+            return
+        }
+    }
+    let archived = retired_upload(ws.upload, ws.generation)
+    let .Some(item) = server.uploads.get_view(archived) else { ws.finish_socket(1001); return }
+    ws.send_upload_status(item)
+}
+
+priv fn SocketState.send_upload_status(mut ws: SocketState, item: Upload) {
     if !ws.writer {
         let first = item.revision - item.failures.len()
         if ws.upload_revision < first { ws.upload_revision = first }
@@ -233,6 +265,36 @@ pub fn Server.storage_routes(server: Server) -> Vec<(str,str)> {
     routes
 }
 
+// record_response supplies the normalized path, so a configured base path
+// never appears in the diagnostic. One warning per registered alias.
+pub fn Server.storage_warning(mut server: Server, method: str, path: str) -> str {
+    if !server.options.plugins.contains("storage") { return "" }
+    if method == "GET" {
+        if path != "/storage/list" { return "" }
+    } else if method == "POST" {
+        if path != "/storage/add" && path != "/storage/delete" && path != "/storage/reset" { return "" }
+    } else { return "" }
+    let marker = "storage.deprecated.$path"
+    if server.storage.contains(marker) { return "" }
+    server.storage.insert(move marker, "true")
+    "The '$path' endpoint has been deprecated and will be removed in a future version of the storage plugin. Please use '/appium$path' instead"
+}
+
+pub fn Server.log_storage_warning(mut server: Server, info: RequestInfo) needs { std.sys.Stdio, std.sys.Fs } {
+    let message = server.storage_warning(info.method, info.path)
+    if message.is_empty() { return }
+    hemium.logging.update_context(mut server.logger, info.context, true)
+    if !server.options.log_file.is_empty() {
+        let record = hemium.logging.file_record(server.logger, server.options.file_level, "warn", "Storage", message, info.wall)
+        if !record.is_empty() && !hemium.logging.append_file(server.options.log_file, record) {
+            server.options.log_file = ""
+            std.sys.Stdio.eprintln("hemium: file logging stopped after a write error or the 16 MiB limit")
+        }
+    }
+    let line = hemium.logging.log_sink_emit(mut server.logger, "warn", "Storage", message, info.wall)
+    hemium.logging.write_sink_line(server.logger, "warn", line)
+}
+
 pub fn Server.storage_request(mut server: Server, method: str, endpoint: str, body: str, now: u64) -> Reply {
     let path = hemium.routes.normalize(endpoint, server.options.base)
     if !server.options.plugins.contains("storage") || path.is_empty() { return err("unknown command", endpoint) }
@@ -248,7 +310,8 @@ pub fn Server.mount_storage(mut server: Server, root: str, existing: Map<str,str
         if !keep_all.is_empty() { server.storage.insert("storage.keepAll", keep_all.clone()) }
         return true
     }
-    if !hemium.storage.mount(mut server.storage, root, existing, present, present, keep_all) { return false }
+    let retention = if keep_all.is_empty() { server.options.storage_keep_all.clone() } else { keep_all.clone() }
+    if !hemium.storage.mount(mut server.storage, root, existing, present, present, retention) { return false }
     let _ = hemium.storage.handle(mut server.storage, "reset", Map.new(), "{}")
     true
 }

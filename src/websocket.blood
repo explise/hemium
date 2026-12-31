@@ -78,6 +78,7 @@ pub fn Server.upgrade(mut server: Server, req: http.Request, ticket: u64) -> htt
     let revision: u64 = 0
     if server.options.plugins.contains("storage") && (path.ends_with("/stream") || path.ends_with("/events")) {
         upload = path[0..path.len()-7].clone()
+        server.expire_uploads(std.sys.Clock.now() / 1000000)
         let .Some(item) = server.uploads.get_view(upload) else {
             return .Reply(response(err("unknown command", "Upload path not found"), false))
         }

@@ -19,6 +19,14 @@ priv fn storage_id(op: str) -> u64 {
     hemium.support.parse_u64_strict(hemium.field(op, "id")) ?? 0
 }
 
+// Raw DEFLATE keeps large, repetitive buffers in the small argument
+// transport. Both ordinary streams and WebSockets still receive every byte.
+priv fn storage_chunk(op: str) -> Option<Vec<u8>> {
+    let .Ok(compressed) = try std.enc.base64_decode_vec(hemium.text(op, "chunk"), .Standard) else { return .None }
+    let .Ok(bytes) = try std.compress.deflate.inflate_raw(compressed, hemium.storage.MAX_ITEM_BYTES) else { return .None }
+    .Some(move bytes)
+}
+
 priv fn storage_direct(mut store: hemium.storage.Storage, op: str) -> hemium.Reply {
     let kind = hemium.text(op, "kind")
     let id = storage_id(op)
@@ -28,17 +36,22 @@ priv fn storage_direct(mut store: hemium.storage.Storage, op: str) -> hemium.Rep
         "delete" => store.delete(hemium.text(op, "name")),
         "begin" => {
             let opts = hemium.field(op, "opts")
-            let result = store.begin(hemium.text(opts, "name"), hemium.text(opts, "sha1"), hemium.field(op, "socket") == "true")
+            let result = store.acquire(hemium.text(opts, "name"), hemium.text(opts, "sha1"), hemium.field(op, "socket") == "true")
             match result {
-                .Err(issue) => hemium.err("invalid argument", issue),
+                .Err(issue) => {
+                    let problem = hemium.err("invalid argument", issue.message)
+                    if issue.close_code != 0 {
+                        let fields = hemium.obj(problem.body)
+                        fields.insert("closeCode", "${issue.close_code}")
+                        problem.body = hemium.pack(fields)
+                    }
+                    problem
+                },
                 .Ok(permit) => hemium.ok("{\"id\":${permit.id},\"waiting\":${permit.waiting},\"path\":${hemium.quote(permit.temporary_path)}}"),
             }
         },
         "write" => {
-            // Raw DEFLATE keeps large, repetitive test buffers in the small
-            // argument transport. The storage layer still sees every byte.
-            let compressed = std.enc.base64_decode_vec(hemium.text(op, "chunk"), .Standard) ?? []
-            let .Ok(chunk) = try std.compress.deflate.inflate_raw(compressed, hemium.storage.MAX_ITEM_BYTES) else {
+            let .Some(chunk) = storage_chunk(op) else {
                 return hemium.err("unknown error", "Invalid compressed storage fixture")
             }
             match store.write(id, chunk, hemium.field(op, "end") == "true") {
@@ -101,9 +114,13 @@ priv fn storage_dispatch(mut server: hemium.Server, mut sockets: Map<u64,hemium.
                 if kind != "message" { socket.finish_socket(1000) }
             } else if kind == "error" {
                 socket.abort_upload(mut server, now)
+            } else if kind == "close" {
+                socket.upload_chunk(mut server, b"", now, true)
             } else {
-                let chunk = std.enc.base64_decode_vec(hemium.text(op, "chunk"), .Standard) ?? []
-                socket.upload_chunk(mut server, chunk, now, kind == "close")
+                let .Some(chunk) = storage_chunk(op) else {
+                    return hemium.err("unknown error", "Invalid compressed storage fixture")
+                }
+                socket.upload_chunk(mut server, chunk, now, false)
             }
             sockets.insert(id, move socket)
             hemium.ok("null")
@@ -124,6 +141,9 @@ priv fn storage_poll(server: hemium.Server, mut sockets: Map<u64,hemium.SocketSt
             if frame.opcode == 1 {
                 let text = std.text.from_utf8_slice(frame.payload) ?? ""
                 output.push("[$id,${hemium.quote(text)}]")
+            } else if frame.opcode == 8 && frame.payload.len() >= 2 {
+                let code = frame.payload[0].to_u16() * 256 + frame.payload[1].to_u16()
+                output.push("[$id,null,$code]")
             }
         }
         if !socket.closing { sockets.insert(id, move socket) }

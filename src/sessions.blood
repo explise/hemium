@@ -23,6 +23,7 @@ pub struct Options {
     pub log_filters: str = ""
     pub relaxed: bool = false
     pub appium_home: str = ""
+    pub storage_keep_all: str = ""
     pub fake_driver_args: str = "{}"
     pub fake_plugin_args: str = "{}"
     pub app_rules: str = ""
@@ -85,7 +86,12 @@ pub fn Server.new(move options: Options) -> Server {
         plugin.base.cli_args.insert("usePlugins", std.json.encode(names))
         let _ = hemium.plugins.fake_update_server(mut plugin)
     }
-    Server { options: move options, routes: hemium.routes.compile(), logger: move logger, fake_plugin: move plugin }
+    let storage = Map.new<str,str>()
+    if options.plugins.contains("storage") && !options.storage_keep_all.is_empty() {
+        storage.insert("storage.keepAll", options.storage_keep_all.clone())
+    }
+    Server { options: move options, routes: hemium.routes.compile(), logger: move logger, fake_plugin: move plugin,
+             storage: move storage }
 }
 
 pub fn Options.negotiate(options: Options, body: str) -> Reply {

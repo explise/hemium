@@ -766,6 +766,15 @@ pub struct WritePermit {
   pub waiting: bool
 }
 
+pub const TRY_AGAIN_LATER: u16 = 1013
+
+/// Only contention on an already valid WebSocket request asks the peer to
+/// retry. Ordinary streams can wait without dropping their input.
+pub struct WriteRefusal {
+  pub message: str
+  pub close_code: u16 = 0
+}
+
 /// A caller owns its source until granted a turn. This permits a queued
 /// stream to resume in its own async context without losing the first byte.
 pub struct Storage {
@@ -799,24 +808,31 @@ pub fn Storage.cleanup(mut store: Storage) {
   }
 }
 
-pub fn Storage.begin(mut store: Storage, name: str, sha1: str, socket: bool = false) -> Result<WritePermit,str> {
+pub fn Storage.acquire(mut store: Storage, name: str, sha1: str, socket: bool = false) -> Result<WritePermit,WriteRefusal> {
   let issue = validate_add_options(name, sha1)
-  if !issue.is_empty() { return .Err(move issue) }
+  if !issue.is_empty() { return .Err(WriteRefusal { message: move issue }) }
   let waiting = false
   for writer in store.writers {
     if hemium.lower(writer.name) == hemium.lower(name) {
-      if socket { return .Err(busy_message(name)) }
+      if socket { return .Err(WriteRefusal { message: busy_message(name), close_code: TRY_AGAIN_LATER }) }
       waiting = true
       break
     }
   }
   if store.writers.len() >= MAX_QUEUED_WRITES || store.serial == std.u64.MAX {
-    return .Err("In-memory storage limit exceeded")
+    return .Err(WriteRefusal { message: "In-memory storage limit exceeded" })
   }
   if !waiting { let _ = remove_item(mut store.state, "default", "$name.filepart") }
   store.serial += 1
   store.writers.push(Writer { id: store.serial, name: name.clone(), expected: sha1.clone(), socket })
   .Ok(WritePermit { id: store.serial, temporary_path: rooted(store.state, "$name.filepart"), waiting })
+}
+
+pub fn Storage.begin(mut store: Storage, name: str, sha1: str, socket: bool = false) -> Result<WritePermit,str> {
+  match store.acquire(name, sha1, socket) {
+    .Ok(permit) => .Ok(permit.clone()),
+    .Err(issue) => .Err(issue.message.clone()),
+  }
 }
 
 priv fn Storage.turn(store: Storage, id: u64) -> Option<u64> {

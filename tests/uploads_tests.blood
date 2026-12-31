@@ -422,6 +422,137 @@ test "storageunit configured roots reject file ancestors before retrying a first
     assert read(hemium.storage.files(server.storage), "/docs/example.apk") == "YWJj"
 }
 
+test "storageunit retrying a completed upload before observer dispatch keeps each generation independent" {
+    let server = Server.new(Options { plugins: ["storage"] })
+    let prepared = server.prepare_upload("/appium/storage", UPLOAD_ARGS, 1)
+    let reader = storeport_peer(server, prepared, false, 1)
+    let broken = storeport_peer(server, prepared, true, 2)
+    broken.upload_chunk(mut server, b"wrong", 2, true)
+    let first = storeport_peer(server, prepared, true, 3)
+    first.upload_chunk(mut server, b"abc", 3, false)
+    let again = server.prepare_upload("/appium/storage", UPLOAD_ARGS, 4)
+    assert again.body == prepared.body && server.upload_paths().len() == 2
+    let fresh = storeport_peer(server, again, false, 4)
+    assert fresh.generation != reader.generation
+    fresh.upload_notice(server)
+    assert fresh.tx.len() == 0 && !fresh.closing
+    reader.upload_notice(server)
+    assert text(storeport_status(mut reader), "error") == "invalid argument"
+    assert field(storeport_status(mut reader), "success") == "true" && reader.closing
+    first.upload_notice(server)
+    assert first.closing
+    server.expire_uploads(5003)
+    assert server.uploads.len() == 1 && server.upload_paths().len() == 2
+    let retry = storeport_peer(server, again, true, 5)
+    retry.upload_chunk(mut server, b"abc", 5004, false)
+    fresh.upload_notice(server)
+    assert field(storeport_status(mut fresh), "success") == "true" && fresh.closing
+    assert read(server.storage, "storage.seq") == "2"
+}
+
+test "storageunit unsuccessful disconnects do not extend an idle upload's deadline" {
+    for aborted in [false, true] {
+        let server = Server.new(Options { plugins: ["storage"] })
+        let ready = server.prepare_upload("/storage", UPLOAD_ARGS, 0)
+        let writer = storeport_peer(server, ready, true, 1)
+        writer.upload_chunk(mut server, b"a", 10, false)
+        if aborted { writer.abort_upload(mut server, UPLOAD_TTL) }
+        else { writer.upload_chunk(mut server, b"", UPLOAD_TTL, true) }
+        assert writer.closing && read(server.storage, "storage.pending") == "[]"
+        assert (server.upload_deadline() ?? 0) == 10 + UPLOAD_TTL
+        server.expire_uploads(10 + UPLOAD_TTL)
+        assert server.uploads.is_empty()
+    }
+}
+
+test "storageunit duplicate preparations retain the original completion options without changing stored metadata" {
+    let server = Server.new(Options { plugins: ["storage"] })
+    let options = obj(UPLOAD_ARGS)
+    options.insert("build", r#"{"number":12,"tags":["android"]}"#)
+    let ready = server.prepare_upload("/appium/storage", pack(options), 1)
+    options.insert("build", "null")
+    let again = server.prepare_upload("/appium/storage", pack(options), 2)
+    assert ready.body == again.body
+    let reader = storeport_peer(server, again, false, 1)
+    let writer = storeport_peer(server, again, true, 2)
+    writer.upload_chunk(mut server, b"abc", 3, false)
+    reader.upload_notice(server)
+    let value = storeport_status(mut reader)
+    assert field(value, "success") == "true" && field(field(value, "build"), "number") == "12"
+    let list = array(server.storage_request("GET", "/appium/storage/list", "{}", 4).body)
+    assert list.len() == 1 && field(list[0], "build").is_empty()
+}
+
+test "storageunit only valid busy WebSocket writers receive a retry close code" {
+    let store = hemium.storage.Storage.new()
+    let name = text(UPLOAD_ARGS, "name")
+    let digest = text(UPLOAD_ARGS, "sha1")
+    let .Ok(first) = store.acquire(name, digest) else { assert false; return }
+    let .Err(invalid) = store.acquire(name, "invalid", true) else { assert false; return }
+    assert invalid.close_code == 0
+    let .Err(busy) = store.acquire("EXAMPLE.apk", digest, true) else { assert false; return }
+    assert busy.close_code == 1013 && busy.message.contains("already in progress")
+    let .Ok(queued) = store.acquire(name, digest) else { assert false; return }
+    assert queued.waiting && (store.release(first.id) ?? 0) == queued.id
+    assert store.release(queued.id).is_none()
+    let .Ok(later) = store.acquire(name, digest, true) else { assert false; return }
+    assert !later.waiting
+}
+
+test "storageunit destination failures close with 1011 and notify the existing observer of a successful retry" {
+    let server = Server.new(Options { plugins: ["storage"] })
+    let ready = server.prepare_upload("/storage", UPLOAD_ARGS, 1)
+    let reader = storeport_peer(server, ready, false, 1)
+    let writer = storeport_peer(server, ready, true, 2)
+    // Exhaust the commit counter to exercise a failed destination without
+    // allocating the full in-memory store.
+    server.storage.insert("storage.seq", "${std.u64.MAX}")
+    writer.upload_chunk(mut server, b"abc", 2, false)
+    assert writer.closing && writer.tx.len() == 4
+    assert writer.tx.view_of()[2] == 3 && writer.tx.view_of()[3] == 243
+    reader.upload_notice(server)
+    assert text(storeport_status(mut reader), "error") == "unknown error" && !reader.closing
+    assert read(server.storage, "storage.pending") == "[]" && !server.storage.contains("storage.items")
+    server.storage.insert("storage.seq", "0")
+    let next = storeport_peer(server, ready, true, 3)
+    next.upload_chunk(mut server, b"abc", 3, false)
+    reader.upload_notice(server)
+    assert field(storeport_status(mut reader), "success") == "true" && reader.closing
+}
+
+test "storageunit deprecated storage paths warn once per registered method without the base path" {
+    let server = Server.new(Options { base: "/wd/hub" })
+    assert server.storage_warning("GET", "/storage/list").is_empty()
+    server.options.plugins.push("storage")
+    assert server.storage_warning("GET", "/appium/storage/list").is_empty()
+    assert server.storage_warning("POST", "/storage/list").is_empty()
+    assert server.storage_warning("GET", "/storage/missing").is_empty()
+    let warning = server.storage_warning("GET", "/storage/list")
+    assert warning.contains("'/storage/list'") && warning.contains("'/appium/storage/list'")
+    assert !warning.contains("/wd/hub") && server.storage_warning("GET", "/storage/list").is_empty()
+    for action in ["add", "delete", "reset"] {
+        let path = "/storage/$action"
+        assert server.storage_warning("POST", path).contains("'/appium$path'")
+        assert server.storage_warning("POST", path).is_empty()
+    }
+}
+
+test "storageunit APPIUM_STORAGE_KEEP_ALL preserves completed items across reset until explicit deletion" {
+    for flag in ["true", "1", "YeS", "", "false", "0", "other"] {
+        let server = Server.new(Options { plugins: ["storage"], storage_keep_all: flag.clone() })
+        let ready = server.storage_request("POST", "/appium/storage/add", UPLOAD_ARGS, 1)
+        let writer = storeport_peer(server, ready, true, 1)
+        writer.upload_chunk(mut server, b"abc", 2, false)
+        assert array(server.storage_request("GET", "/appium/storage/list", "{}", 3).body).len() == 1
+        assert server.storage_request("POST", "/appium/storage/reset", "{}", 4).status == 200
+        let retained = flag == "true" || flag == "1" || flag == "YeS"
+        let items = array(server.storage_request("GET", "/appium/storage/list", "{}", 5).body)
+        assert (items.len() == 1) == retained
+        assert server.storage_request("POST", "/appium/storage/delete", UPLOAD_ARGS, 6).body == std.json.encode(retained)
+        assert server.storage_request("GET", "/appium/storage/list", "{}", 7).body == "[]"
+    }
+}
+
 // The original Java-client sequence opens a loopback server. Exercise the
 // same 65535-byte frames directly with two event observers and no transport.
 test "storageunit Java client chunks and retries store identical binary content under independent names" {
