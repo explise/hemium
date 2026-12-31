@@ -13,7 +13,7 @@ Hemium • local WebDriver automation
   --fixture FILE                 Load local Fake driver XML at startup
   --screenshot FILE              Use a PNG for the Fake driver screenshot
   --driver-port N                Forward non-Fake sessions to a local WebDriver
-  --use-plugins LIST             Comma-separated fake, images, storage, relaxed-caps
+  --use-plugins LIST             Comma-separated fake, images, storage, relaxed-caps, universal-xml
   --allow-insecure LIST          Enable *:session_discovery explicitly
   --deny-insecure LIST           Deny specific features even if enabled
   --allow-cors                   Allow browser-origin requests
@@ -74,7 +74,7 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
     if base.ends_with("/") { base = base[0..base.len()-1].clone() }
     let plugins = string_list(raw, "usePlugins")
     for name in plugins {
-        if name != "fake" && name != "storage" && name != "images" && name != "relaxed-caps" {
+        if name != "fake" && name != "storage" && name != "images" && name != "relaxed-caps" && name != "universal-xml" {
             return diagnostic("Unknown plugin $name")
         }
     }
@@ -109,7 +109,7 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
 priv fn show_extensions(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     let drivers = "{\"fake\":{\"installType\":\"builtin\",\"automationName\":\"Fake\",\"platformNames\":[\"Fake\"],\"version\":${quote(VERSION)},\"pkgName\":\"hemium-fake\",\"mainClass\":\"FakeDriver\"}}"
     let plugins = Map.new<str,str>()
-    for name in ["fake", "storage", "images", "relaxed-caps"] {
+    for name in ["fake", "storage", "images", "relaxed-caps", "universal-xml"] {
         plugins.insert(name.clone(), "{\"installType\":\"builtin\",\"pkgName\":\"hemium-$name\",\"mainClass\":${quote(name)},\"version\":${quote(VERSION)}}")
     }
     let manifest = "{\"schemaRev\":4,\"drivers\":$drivers,\"plugins\":${pack(plugins)}}"

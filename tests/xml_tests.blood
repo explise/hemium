@@ -148,3 +148,19 @@ test "full platform maps include less common nodes" {
   assert b.contains("<Icon></Icon>")
   assert b.contains("<Text></Text>")
 }
+
+test "universal XML execute methods set a boolean on the current session only" {
+  let android = Map.new<str,str>()
+  let ios = Map.new<str,str>()
+  let get = "universalXml: isEnabled"
+  let set = "universalXml: setEnabled"
+  assert toggle(mut android, get, "[]").body == "true"
+  assert toggle(mut android, set, "[{\"enabled\":false}]").status == 200
+  assert toggle(mut android, get, "[]").body == "false"
+  assert toggle(mut ios, get, "[]").body == "true"
+  assert toggle(mut android, set, "[{\"enabled\":\"true\"}]").status == 400
+  assert toggle(mut android, set, "[]").status == 400
+  assert toggle(mut android, get, "[]").body == "false"
+  assert toggle(mut android, set, "[{\"enabled\":true}]").status == 200
+  assert toggle(mut android, get, "[]").body == "true"
+}

@@ -39,3 +39,19 @@ test "a proxied session maps the local ID and deletes the remote on idle expiry"
         assert http.ClientStubCtrl.request_count() == 3
     }
 }
+
+test "universal XML bypasses source translation outside the native app" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        http.ClientStubCtrl.on_get("/session/remote/appium/context", 200, "{\"value\":\"WEBVIEW_1\"}")
+        http.ClientStubCtrl.on_get("/session/remote/source", 200, "{\"value\":\"<html/>\"}")
+        let opts = Options { backend: 8100, plugins: ["universal-xml"] }
+        let s = Session { id: "local", created: 0, last: 0, remote: "remote" }
+        s.state.insert("caps", "{\"platformName\":\"iOS\"}")
+        let r = s.remote_command(opts, "GET", "/session/local/source", "getPageSource", "{}")
+        assert string(r.body) == "<html/>"
+        assert http.ClientStubCtrl.request_count() == 2
+        s.state.insert("xmlEnabled", "false")
+        let _ = s.remote_command(opts, "GET", "/session/local/source", "getPageSource", "{}")
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}

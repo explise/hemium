@@ -851,3 +851,17 @@ pub fn xpath(selector: str, platform: str) -> str {
   if last < n { out.push(selector[last..n]) }
   out
 }
+
+/// Appium creates a fresh plugin instance per session and enables translation by default.
+pub fn toggle(mut state: Map<str,str>, script: str, args: str) -> hemium.Reply {
+  if script == "universalXml: isEnabled" {
+    if hemium.read(state, "xmlEnabled") == "false" { return hemium.ok("false") }
+    return hemium.ok("true")
+  }
+  let values = hemium.array(args)
+  if values.len() != 1 || hemium.kind(hemium.field(values[0], "enabled")) != "boolean" {
+    return hemium.err("invalid argument", "enabled must be a boolean")
+  }
+  state.insert("xmlEnabled", hemium.field(values[0], "enabled"))
+  hemium.ok("null")
+}

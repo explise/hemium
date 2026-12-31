@@ -94,3 +94,26 @@ pub fn Session.forward(s: Session, port: u16, method: str, path: str, body: str)
     let target = hemium.backend.session_path(s.remote, path[prefix.len()..path.len()])
     hemium.backend.request(port, method, target, body)
 }
+
+/// Native Android and iOS XML use different names. Web views keep their original DOM.
+pub fn Session.remote_command(mut s: Session, options: Options, method: str, path: str, cmd: str, body: str)
+    -> Reply needs { http.Client } {
+    let platform = lower(text(read(s.state, "caps"), "platformName"))
+    let translate = options.plugins.contains("universal-xml") && read(s.state, "xmlEnabled") != "false" &&
+        (platform == "android" || platform == "ios")
+    let xpath = (cmd == "findElement" || cmd == "findElements") && lower(text(body, "using")) == "xpath"
+    if translate && (xpath || cmd == "getPageSource") {
+        let ctx = s.forward(options.backend, "GET", "/session/${s.id}/appium/context", "{}")
+        if ctx.status == 200 && string(ctx.body) == "NATIVE_APP" {
+            if xpath {
+                let payload = obj(body)
+                payload.insert("value", quote(hemium.xml.xpath(text(body, "value"), platform)))
+                return s.forward(options.backend, method, path, pack(payload))
+            }
+            let result = s.forward(options.backend, method, path, body)
+            if result.status != 200 || kind(result.body) != "string" { return result }
+            return ok(quote(hemium.xml.transform(string(result.body), platform)))
+        }
+    }
+    s.forward(options.backend, method, path, body)
+}

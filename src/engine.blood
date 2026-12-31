@@ -4,20 +4,10 @@ namespace hemium
 
 priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
     needs { std.sys.Random, http.Client } {
-    let chosen = hemium.caps.negotiate(body, server.options.defaults, server.options.relaxed)
+    let chosen = hemium.caps.negotiate_for(body, server.options.defaults, server.options.relaxed, true, server.options.backend != 0)
     if chosen.status != 200 { return chosen }
     let caps = chosen.body.clone()
     let driver = lower(text(caps, "automationName"))
-    let platform = lower(text(caps, "platformName"))
-    if driver.is_empty() || platform.is_empty() {
-        return err("invalid argument", "platformName and appium:automationName must be nonempty strings")
-    }
-    if driver != "fake" && server.options.backend == 0 {
-        return err("session not created", "No driver configured for $driver on $platform")
-    }
-    if driver == "fake" && platform != "fake" {
-        return err("session not created", "The Fake driver requires platformName Fake")
-    }
     if server.sessions.len() >= 128 { return err("session not created", "Session capacity reached") }
     let .Ok(uuid) = try std.Uuid.v4() else { return err("session not created", "Session ID unavailable") }
     let id = uuid.text()
@@ -51,7 +41,7 @@ priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
         session.state.insert("screenshot", server.options.screenshot.clone())
         session.state.insert("orientation", "PORTRAIT")
     } else {
-        let attached = session.attach_backend(server.options.backend, body)
+        let attached = session.attach_backend(server.options.backend, hemium.caps.downstream_request(caps))
         if attached.status != 200 { return attached }
     }
     let effective = read(session.state, "caps")
@@ -94,7 +84,15 @@ priv fn session_command(mut s: Session, server: Server, hit: hemium.routes.Hit, 
                         path: str, body: str) -> Reply needs { http.Client } {
     let cmd = hit.command.clone()
     if cmd == "getAppiumSessionCapabilities" { return ok(read(s.state, "caps")) }
-    if !s.remote.is_empty() { return s.forward(server.options.backend, method, path, body) }
+    if server.options.plugins.contains("universal-xml") && cmd == "execute" {
+        let script = text(body, "script")
+        if script == "universalXml: setEnabled" || script == "universalXml: isEnabled" {
+            return hemium.xml.toggle(mut s.state, script, field(body, "args"))
+        }
+    }
+    if !s.remote.is_empty() {
+        return s.remote_command(server.options, method, path, cmd, body)
+    }
     if cmd == "deleteSession" { return ok("null") }
     if cmd == "listCommands" { return ok(hemium.inspector.commands(server.routes, true)) }
     if cmd == "listExtensions" { return ok(hemium.inspector.extensions(true)) }

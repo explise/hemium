@@ -4,12 +4,14 @@ import base64
 import contextlib
 import hashlib
 import http.client
+import http.server
 import json
 import os
 from pathlib import Path
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 ELEMENT = "element-6066-11e4-a52e-4f735466cecf"
@@ -137,6 +139,76 @@ def check_bidi(port, first, caps):
     print("WebDriver BiDi smoke passed")
 
 
+def check_backend(binary):
+    """Act as a separate WebDriver and inspect the actual downstream wire protocol."""
+    seen = []
+    source = "<hierarchy><android.widget.Button text='OK' resource-id='demo:id/ok'/></hierarchy>"
+
+    class Driver(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def respond(self):
+            size = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(size)) if size else None
+            seen.append((self.command, self.path, payload))
+            responses = {
+                ("POST", "/session"): {"sessionId": "remote-1", "capabilities": {"platformName": "Android"}},
+                ("GET", "/session/remote-1/title"): "Driver title",
+                ("GET", "/session/remote-1/source"): source,
+                ("GET", "/session/remote-1/appium/context"): "NATIVE_APP",
+                ("POST", "/session/remote-1/element"): {ELEMENT: "button-1"},
+                ("POST", "/session/remote-1/custom/echo"): payload,
+                ("DELETE", "/session/remote-1"): None,
+            }
+            key = (self.command, self.path)
+            value = responses.get(key, {"error": "no such element", "message": "gone", "stacktrace": ""})
+            raw = json.dumps({"value": value}).encode()
+            self.send_response(200 if key in responses else 404)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        do_GET = do_POST = do_DELETE = respond
+
+    with http.server.HTTPServer(("127.0.0.1", 0), Driver) as upstream:
+        thread = threading.Thread(target=upstream.serve_forever, kwargs={"poll_interval": 0.05})
+        thread.start()
+        try:
+            with running(binary, "--driver-port", str(upstream.server_port),
+                         "--default-capabilities", '{"noReset":true}', "--allow-insecure", "*:session_discovery",
+                         "--use-plugins", "universal-xml,relaxed-caps") as port:
+                caps = {"platformName": "Android", "automationName": "UiAutomator2", "demo:flag": 5}
+                session = call(port, "POST", "/session", {"capabilities": {"alwaysMatch": caps}})
+                sid = session["sessionId"]
+                assert sid != "remote-1" and sid
+                sent = seen[0][2]["capabilities"]["alwaysMatch"]
+                assert sent == {"platformName": "Android", "appium:automationName": "UiAutomator2",
+                                "demo:flag": 5, "appium:noReset": True}, sent
+                base = "/session/" + sid
+                assert call(port, "GET", "/appium/sessions")[0]["id"] == sid
+                assert call(port, "GET", base + "/title") == "Driver title"
+                assert "<Button" in call(port, "GET", base + "/source")
+                query = {"using": "xpath", "value": "//Button"}
+                assert call(port, "POST", base + "/element", query)[ELEMENT] == "button-1"
+                assert "android.widget.Button" in seen[-1][2]["value"]
+                change = {"script": "universalXml: setEnabled", "args": [{"enabled": False}]}
+                call(port, "POST", base + "/execute/sync", change)
+                assert call(port, "GET", base + "/source") == source
+                assert call(port, "POST", base + "/custom/echo", {"a": 2}) == {"a": 2}
+                error = call(port, "GET", base + "/element/lost/text", status=404)
+                assert error["error"] == "no such element" and error["message"] == "gone"
+                call(port, "DELETE", base)
+                assert seen[-1][:2] == ("DELETE", "/session/remote-1")
+                assert not call(port, "GET", "/appium/sessions")
+        finally:
+            upstream.shutdown()
+            thread.join(timeout=3)
+            assert not thread.is_alive()
+    print("Downstream WebDriver smoke passed")
+
+
 def smoke(binary):
     with running(binary, "--base-path", "/wd/hub", "--use-plugins", "fake,storage,images") as port:
         def request(method, path, *args, **kwargs):
@@ -185,6 +257,7 @@ def smoke(binary):
         request("GET", base + "/source", status=404)
         request("DELETE", peer)
         print("WebDriver smoke passed")
+    check_backend(binary)
 
 
 if __name__ == "__main__":
