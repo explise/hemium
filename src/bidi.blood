@@ -132,6 +132,20 @@ priv fn dispatch_command(mut state: Map<str,str>, id: str, method: str, params: 
   if method.starts_with("appium:fake.") {
     return fake_command(mut state, id, method[12..method.len()], params)
   }
+  missing_command(id, method)
+}
+
+// BaseDriver checks the method registry before looking for an implementation.
+// An absent implementation is distinct from a misspelled module or command.
+pub fn missing_command(id: str, method: str) -> str {
+  let names = method.split(".")
+  if names.len() == 2 {
+    let group = hemium.field(hemium.inspector.BIDI, names[0])
+    let entry = hemium.field(group, names[1])
+    if !hemium.text(entry, "command").is_empty() {
+      return error_response(id, "unknown method", "Method has not yet been implemented")
+    }
+  }
   error_response(id, "unknown command", method)
 }
 

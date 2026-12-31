@@ -159,3 +159,16 @@ test "bidi fake commands share element data with the HTTP driver" {
   assert hemium.text(published, "pluginName").contains("FakePlugin")
   assert hemium.field(published, "result") == hemium.field(product, "result")
 }
+
+test "bidi distinguishes an unimplemented registered method from an unknown command before parameter checking" {
+  let state = Map.new<str,str>()
+  for method in ["browser.close", "browsingContext.captureScreenshot", "input.performActions", "emulation.setLocaleOverride"] {
+    let response = call(mut state, method, "{}")
+    assert hemium.text(response, "error") == "unknown method"
+    assert hemium.text(response, "message") == "Method has not yet been implemented"
+  }
+  for method in ["browser.missing", "absent.getTree", "browsingContext.captureScreenshot.extra", "missing"] {
+    assert hemium.text(call(mut state, method, "{}"), "error") == "unknown command"
+  }
+  assert hemium.text(call(mut state, "browsingContext.navigate", "{}"), "error") == "invalid argument"
+}

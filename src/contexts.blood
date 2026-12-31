@@ -337,7 +337,7 @@ pub fn dispatch(mut state: Map<str,str>, id: str, method: str, params: Map<str,s
   if method != "browsingContext.close" && method != "browsingContext.activate" &&
      method != "browsingContext.navigate" && method != "browsingContext.reload" &&
      method != "browsingContext.traverseHistory" {
-    return hemium.bidi.error_response(id, "unknown command", method)
+    return hemium.bidi.missing_command(id, method)
   }
   let context = hemium.string(hemium.read(params, "context"))
   if context.is_empty() { return invalid(id, "context must be a non-empty string") }
