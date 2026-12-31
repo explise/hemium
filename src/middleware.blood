@@ -1,3 +1,5 @@
+// Adapted from packages/http-server/lib/middleware and
+// packages/base-driver/lib/protocol/idempotency.ts.
 namespace hemium.middleware
 
 fn max_cache_entries() -> u64 {
@@ -16,10 +18,6 @@ fn is_ascii_digit(b: u8) -> bool {
   return b >= 48 && b <= 57
 }
 
-fn is_hex_digit(b: u8) -> bool {
-  return (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
-}
-
 fn all_digits(s: str) -> bool {
   if s.is_empty() {
     return false
@@ -34,22 +32,8 @@ fn all_digits(s: str) -> bool {
   return true
 }
 
-fn parse_u64_plain(s: str) -> u64 {
-  if s.is_empty() {
-    return 0
-  }
-
-  let value: u64 = 0
-  for i in 0..s.len() {
-    let b: u8 = s.byte(i)
-    if !is_ascii_digit(b) {
-      return 0
-    }
-    let digit: u64 = (b - 48).to_u64()
-    value = value * 10 + digit
-  }
-
-  return value
+priv fn parse_u64_plain(s: str) -> u64 {
+  std.num.parse_u64(s) ?? 0
 }
 
 fn strip_trailing_dot(s: str) -> str {
@@ -64,110 +48,12 @@ fn strip_trailing_dot(s: str) -> str {
   return s.clone()
 }
 
-fn valid_octet(s: str) -> bool {
-  if s.is_empty() || s.len() > 3 {
-    return false
-  }
-
-  if !all_digits(s) {
-    return false
-  }
-
-  return parse_u64_plain(s) <= 255
+priv fn is_ipv6(s: str) -> bool {
+  !s.contains("%") && (try std.sys.Ipv6Addr.parse(s)).is_ok()
 }
 
-fn is_ipv4(s: str) -> bool {
-  let parts = s.split(".")
-  if parts.len() != 4 {
-    return false
-  }
-
-  for i in 0..parts.len() {
-    let part = parts.get_cloned(i) ?? ""
-    if !valid_octet(part) {
-      return false
-    }
-  }
-
-  return true
-}
-
-fn valid_hextet(s: str) -> bool {
-  if s.is_empty() || s.len() > 4 {
-    return false
-  }
-
-  for i in 0..s.len() {
-    if !is_hex_digit(s.byte(i)) {
-      return false
-    }
-  }
-
-  return true
-}
-
-fn valid_colon_groups(s: str) -> bool {
-  if s.is_empty() {
-    return true
-  }
-
-  let parts = s.split(":")
-  for i in 0..parts.len() {
-    let part = parts.get_cloned(i) ?? ""
-    if !valid_hextet(part) {
-      return false
-    }
-  }
-
-  return true
-}
-
-fn is_ipv6(s: str) -> bool {
-  if s.is_empty() || s.contains("%") || s.contains(" ") {
-    return false
-  }
-
-  let parts = s.split("::")
-  if parts.len() == 1 {
-    let groups = s.split(":")
-    if groups.len() != 8 {
-      return false
-    }
-    for i in 0..groups.len() {
-      let group = groups.get_cloned(i) ?? ""
-      if !valid_hextet(group) {
-        return false
-      }
-    }
-    return true
-  }
-
-  if parts.len() != 2 {
-    return false
-  }
-
-  let left = parts.get_cloned(0) ?? ""
-  let right = parts.get_cloned(1) ?? ""
-  if !valid_colon_groups(left) || !valid_colon_groups(right) {
-    return false
-  }
-
-  let left_count: u64 = if left.is_empty() {
-    0
-  } else {
-    left.split(":").len()
-  }
-  let right_count: u64 = if right.is_empty() {
-    0
-  } else {
-    right.split(":").len()
-  }
-
-  return left_count + right_count < 8
-}
-
-fn is_ip_literal(name: str) -> bool {
-  return is_ipv4(name) || is_ipv6(name)
+priv fn is_ip_literal(name: str) -> bool {
+  (try std.sys.IpAddr.parse(name)).is_ok()
 }
 
 fn is_loopback_name(name: str) -> bool {
@@ -211,7 +97,7 @@ fn host_name_from_header(host: str) -> Option<str> {
     }
 
     let inner = host[1..close].clone()
-    if inner.contains("%") || !is_ipv6(inner) {
+    if !is_ipv6(inner) {
       return .None
     }
 
@@ -267,32 +153,13 @@ fn normalize_allowed_address(address: str) -> str {
 }
 
 pub fn host_allowed(host: str, address: str) -> bool {
-  let maybe_name = host_name_from_header(host)
-  if maybe_name is .Some(name) {
-    if is_ip_literal(name) {
-      return true
-    }
-
-    if is_loopback_name(name) {
-      return true
-    }
-
-    let allowed_name = normalize_allowed_address(address)
-    if allowed_name.is_empty() {
-      return false
-    }
-
-    let items = allowed_name.split(",")
-    for i in 0..items.len() {
-      let item = items.get_cloned(i) ?? ""
-      let normalized = normalize_allowed_address(item)
-      if !normalized.is_empty() && name == normalized {
-        return true
-      }
-    }
+  let .Some(name) = host_name_from_header(host) else { return false }
+  if is_ip_literal(name) || is_loopback_name(name) { return true }
+  for item in address.split(",") {
+    let normalized = normalize_allowed_address(item)
+    if !normalized.is_empty() && name == normalized { return true }
   }
-
-  return false
+  false
 }
 
 pub fn origin_allowed(origin: str, cors: bool) -> bool {
@@ -300,6 +167,21 @@ pub fn origin_allowed(origin: str, cors: bool) -> bool {
     return true
   }
   return cors
+}
+
+// HTTP/1.0 can omit Host. Empty and missing headers remain distinct.
+pub fn host_header_allowed(host: Option<str>, address: str) -> bool {
+  let .Some(value) = host else { return true }
+  host_allowed(value, address)
+}
+
+// WebSocket handshakes have stricter Origin rules than ordinary GET requests.
+pub fn http_rejection(host: str, origin: Option<str>, method: str, address: str, cors: bool) -> Option<hemium.Reply> {
+  if !host_allowed(host, address) { return .Some(forbidden("Invalid Host header")) }
+  if !cors && !safe_method(method) && origin.is_some() {
+    return .Some(forbidden("Browser-origin requests are not allowed"))
+  }
+  .None
 }
 
 pub fn allowed(host: str, origin: str, address: str, cors: bool) -> bool {
@@ -361,38 +243,17 @@ pub fn upgrade_rejection(host: str, origin: str, address: str, cors: bool, upgra
   return .None
 }
 
-pub fn cors_headers(origin: str, cors: bool) -> Map<str,str> {
+pub const CORS_METHODS: str = "GET, POST, PUT, OPTIONS, DELETE"
+pub const CORS_HEADERS: str = "Cache-Control, Pragma, Origin, X-Requested-With, Content-Type, Accept, User-Agent"
+
+pub fn cors_headers(_origin: str, cors: bool) -> Map<str,str> {
   let headers = Map.new<str,str>()
-  if !cors {
-    return headers
+  if cors {
+    headers.insert("Access-Control-Allow-Origin", "*")
+    headers.insert("Access-Control-Allow-Methods", CORS_METHODS.clone())
+    headers.insert("Access-Control-Allow-Headers", CORS_HEADERS.clone())
   }
-
-  let allow_origin: str = "*"
-  if !origin.is_empty() {
-    allow_origin = origin.clone()
-  }
-
-  let k1 = "Access-Control-Allow-Origin"
-  let v1 = allow_origin
-  headers.insert(move k1, move v1)
-
-  let k2 = "Access-Control-Allow-Credentials"
-  let v2 = "true"
-  headers.insert(move k2, move v2)
-
-  let k3 = "Access-Control-Allow-Methods"
-  let v3 = "GET,HEAD,PUT,PATCH,POST,DELETE,OPTIONS"
-  headers.insert(move k3, move v3)
-
-  let k4 = "Access-Control-Allow-Headers"
-  let v4 = "Content-Type,Origin,Accept,X-Requested-With,X-Idempotency-Key"
-  headers.insert(move k4, move v4)
-
-  let k5 = "Vary"
-  let v5 = "Origin"
-  headers.insert(move k5, move v5)
-
-  return headers
+  headers
 }
 
 pub fn preflight_response(method: str, origin: str, cors: bool) -> Option<hemium.Reply> {
@@ -407,7 +268,7 @@ pub fn preflight_response(method: str, origin: str, cors: bool) -> Option<hemium
 
 pub fn default_content_type(current: str) -> str {
   if current.trim().is_empty() {
-    return "application/json"
+    return "application/json; charset=utf-8"
   }
   return current.clone()
 }
@@ -430,23 +291,16 @@ pub fn catch_all_error(body: str) -> hemium.Reply {
   return hemium.err("unknown error", "Unhandled error")
 }
 
-fn header_value(headers: Map<str,str>, name: str) -> str {
-  let wanted = hemium.lower(name)
-  let keys = headers.keys_view().to_vec()
-  for i in 0..keys.len() {
-    let k = keys.get_cloned(i) ?? ""
-    if hemium.lower(k) == wanted {
-      let got = headers.lookup(k)
-      if got is .Some(v) {
-        if v.is_empty() {
-          return ""
-        }
-        let comma: u64 = v.find(",") ?? v.len()
-        return v[0..comma].trim().clone()
-      }
-    }
+priv fn first_header_value(value: str) -> str {
+  let end = value.find(",") ?? value.len()
+  value[0..end].trim()
+}
+
+priv fn header_value(headers: Map<str,str>, name: str) -> str {
+  for key in headers.keys_view() {
+    if std.text.eq_ignore_ascii_case(key, name) { return first_header_value(hemium.read(headers, key)) }
   }
-  return ""
+  ""
 }
 
 pub fn request_id(headers: Map<str,str>, fallback: str) -> str {
@@ -460,46 +314,19 @@ pub fn request_id(headers: Map<str,str>, fallback: str) -> str {
   return fallback.clone()
 }
 
+// Match against the raw pathname. A query value can itself contain a URL or
+// "/session/..." but must never contribute a session id or upgrade route.
 pub fn upgrade_path(raw_url: str) -> str {
-  if raw_url.is_empty() {
-    return "/"
+  let end = std.num.min(raw_url.find("?") ?? raw_url.len(), raw_url.find("#") ?? raw_url.len())
+  if end == 0 { return "/" }
+  let path = raw_url[0..end].clone()
+  if path.starts_with("/") { return path }
+  if (try path.find("://")) is .Ok(scheme) {
+    let from_host = scheme + 3
+    let .Ok(slash) = try path.find_from("/", from_host) else { return "/" }
+    return path[slash..path.len()].clone()
   }
-
-  let target: str = raw_url.clone()
-  if raw_url.contains("://") {
-    let scheme_end: u64 = raw_url.find("://") ?? 0
-    if scheme_end + 3 >= raw_url.len() {
-      return "/"
-    }
-    let after = raw_url[scheme_end + 3..raw_url.len()].clone()
-    let slash: u64 = after.find("/") ?? (after.len() + 1)
-    if slash <= after.len() {
-      target = after[slash..after.len()].clone()
-    } else {
-      target = "/"
-    }
-  }
-
-  let q: u64 = target.find("?") ?? target.len()
-  let h: u64 = target.find("#") ?? target.len()
-  let end: u64 = if q < h {
-    q
-  } else {
-    h
-  }
-
-  if end == 0 {
-    return "/"
-  }
-
-  let path = target[0..end].clone()
-  if path.is_empty() {
-    return "/"
-  }
-  if path.starts_with("/") {
-    return path
-  }
-  return "/${path}"
+  "/$path"
 }
 
 pub fn route_match(pattern: str, path: str) -> bool {
@@ -546,6 +373,17 @@ pub fn match_upgrade_route(routes: Vec<str>, raw_url: str) -> Option<str> {
   return .None
 }
 
+// After admission, a matched upgrade belongs to its handler. Failure closes
+// that connection instead of falling through to a second HTTP handler.
+pub enum UpgradeAction { Pass, Handled, Close }
+pub struct UpgradeError { pub message: str }
+
+pub fn dispatch_upgrade(routes: Vec<str>, raw_url: str, handle: str -> Result<(),UpgradeError>) -> UpgradeAction {
+  let .Some(route) = match_upgrade_route(routes, raw_url) else { return .Pass }
+  if handle(route).is_err() { return .Close }
+  .Handled
+}
+
 pub fn session_id_from_path(path: str) -> str {
   let clean = upgrade_path(path)
   let parts = clean.split("/")
@@ -561,13 +399,40 @@ pub fn session_id_from_path(path: str) -> str {
   return ""
 }
 
+priv fn prefix_units(s: str, limit: u64) -> str {
+  let result = ""
+  let units: u64 = 0
+  for ch in s.chars() {
+    let cp: u32 = ch
+    units += if cp > 65535 { 2 } else { 1 }
+    if units > limit { break }
+    std.text.push_char(mut result, ch)
+  }
+  result
+}
+
+pub fn log_context(path: str, request_id: str, sensitive: str) -> str needs { std.sys.Random } {
+  let fields = Map.new<str,str>()
+  let provided = first_header_value(request_id)
+  if !provided.is_empty() {
+    fields.insert("requestId", hemium.quote(provided))
+  } else if (try std.Uuid.v4()) is .Ok(uuid) {
+    fields.insert("requestId", hemium.quote(uuid.text()))
+  }
+  let session_id = session_id_from_path(path)
+  if !session_id.is_empty() {
+    fields.insert("sessionId", hemium.quote(session_id))
+    fields.insert("sessionSignature", hemium.quote(prefix_units(session_id, 8)))
+  }
+  let flag = hemium.lower(first_header_value(sensitive))
+  let marked = flag == "true" || flag == "1" || flag == "yes"
+  fields.insert("isSensitive", if marked { "true" } else { "false" })
+  hemium.pack(fields)
+}
+
 fn global_get(state: Map<str,str>, name: str) -> str {
   let k = "idem:${name}"
-  let got = state.lookup(k)
-  if got is .Some(v) {
-    return v.clone()
-  }
-  return ""
+  return hemium.read(state, k)
 }
 
 fn global_set(mut state: Map<str,str>, name: str, value: str) {
@@ -585,11 +450,7 @@ fn next_sequence(mut state: Map<str,str>) -> u64 {
 
 fn get_entry_field(state: Map<str,str>, slot: u64, field: str) -> str {
   let k = "idem:slot:${std.text.show(slot)}:${field}"
-  let got = state.lookup(k)
-  if got is .Some(v) {
-    return v.clone()
-  }
-  return ""
+  return hemium.read(state, k)
 }
 
 fn set_entry_field(mut state: Map<str,str>, slot: u64, field: str, value: str) {
@@ -606,6 +467,7 @@ fn remove_field(mut state: Map<str,str>, slot: u64, field: str) {
 fn clear_slot(mut state: Map<str,str>, slot: u64) {
   remove_field(mut state, slot, "used")
   remove_field(mut state, slot, "key")
+  remove_field(mut state, slot, "route")
   remove_field(mut state, slot, "status")
   remove_field(mut state, slot, "body")
   remove_field(mut state, slot, "ts")
@@ -621,11 +483,7 @@ fn is_expired(stored: u64, now: u64) -> bool {
 
 fn find_slot(state: Map<str,str>, key: str) -> Option<u64> {
   for i in 0..max_cache_entries() {
-    if get_entry_field(state, i, "used") == "1" {
-      if get_entry_field(state, i, "key") == key {
-        return .Some(i)
-      }
-    }
+    if state.get_view("idem:slot:$i:key") is .Some(stored) && stored == key { return .Some(i) }
   }
   return .None
 }
@@ -664,34 +522,36 @@ pub fn cache_len(state: Map<str,str>) -> u64 {
   return total
 }
 
-pub fn lookup(mut state: Map<str,str>, key: str, now: u64) -> Option<hemium.Reply> {
-  if key.is_empty() {
+priv fn read_reply(mut state: Map<str,str>, slot: u64, now: u64) -> hemium.Reply {
+  let seq = next_sequence(mut state)
+  set_entry_field(mut state, slot, "ts", std.text.show(now))
+  set_entry_field(mut state, slot, "seq", std.text.show(seq))
+  hemium.Reply {
+    status: parse_u64_plain(get_entry_field(state, slot, "status"))
+    body: get_entry_field(state, slot, "body")
+  }
+}
+
+priv fn active_slot(mut state: Map<str,str>, key: str, now: u64) -> Option<u64> {
+  if key.is_empty() { return .None }
+  let .Some(slot) = find_slot(state, key) else { return .None }
+  if is_expired(parse_u64_plain(get_entry_field(state, slot, "ts")), now) {
+    clear_slot(mut state, slot)
     return .None
   }
+  .Some(slot)
+}
 
-  let maybe_slot = find_slot(state, key)
-  if maybe_slot is .Some(slot) {
-    let stored = parse_u64_plain(get_entry_field(state, slot, "ts"))
-    if is_expired(stored, now) {
-      clear_slot(mut state, slot)
-      return .None
-    }
-
-    let seq = next_sequence(mut state)
-    set_entry_field(mut state, slot, "ts", std.text.show(now))
-    set_entry_field(mut state, slot, "seq", std.text.show(seq))
-
-    let status = parse_u64_plain(get_entry_field(state, slot, "status"))
-    let body = get_entry_field(state, slot, "body")
-    let reply = hemium.ok(body)
-    reply.status = status
-    return .Some(reply)
-  }
-
-  return .None
+pub fn lookup(mut state: Map<str,str>, key: str, now: u64) -> Option<hemium.Reply> {
+  let .Some(slot) = active_slot(mut state, key, now) else { return .None }
+  .Some(read_reply(mut state, slot, now))
 }
 
 pub fn remember(mut state: Map<str,str>, key: str, now: u64, reply: hemium.Reply) {
+  save_reply(mut state, key, "", now, reply)
+}
+
+priv fn save_reply(mut state: Map<str,str>, key: str, route: str, now: u64, reply: hemium.Reply) {
   if key.is_empty() {
     return
   }
@@ -713,9 +573,197 @@ pub fn remember(mut state: Map<str,str>, key: str, now: u64, reply: hemium.Reply
   }
 
   set_entry_field(mut state, slot, "used", "1")
-  set_entry_field(mut state, slot, "key", key.clone())
+  set_entry_field(mut state, slot, "key", key)
+  set_entry_field(mut state, slot, "route", route)
   set_entry_field(mut state, slot, "status", std.text.show(reply.status))
-  set_entry_field(mut state, slot, "body", reply.body.clone())
+  set_entry_field(mut state, slot, "body", reply.body)
   set_entry_field(mut state, slot, "ts", std.text.show(now))
   set_entry_field(mut state, slot, "seq", std.text.show(seq))
+}
+
+pub struct ResponseState {
+  pub has_socket: bool = true
+  pub writable: bool = true
+  pub destroyed: bool = false
+}
+
+pub fn ResponseState.active(client: ResponseState) -> bool {
+  client.has_socket && client.writable && !client.destroyed
+}
+
+// Hemium serializes dispatch on its reactor. A plan carries the lookup result
+// across the dispatch, including whether the response may be committed.
+pub struct ReplayPlan {
+  pub ignored: bool = false
+  pub replay: Option<hemium.Reply> = .None
+  pub cache_key: str = ""
+  pub route: str = ""
+}
+
+pub fn begin_request(mut state: Map<str,str>, method: str, path: str, key: str, now: u64, query: str = "",
+    client: ResponseState = ResponseState {}) -> ReplayPlan {
+  if key.is_empty() || key.len() > 512 || (method != "POST" && method != "PATCH") {
+    return ReplayPlan {}
+  }
+  // Keep different forwarded queries independent. The header length makes
+  // this unambiguous even when either component contains punctuation.
+  let cache_key = "${key.len()}:$key$query"
+  let route = "$method $path"
+  if active_slot(mut state, cache_key, now) is .Some(slot) {
+    // A conflicting request must neither replay nor replace the first result.
+    if get_entry_field(state, slot, "route") != route { return ReplayPlan {} }
+    if !client.active() { return ReplayPlan { ignored: true } }
+    return ReplayPlan { replay: .Some(read_reply(mut state, slot, now)) }
+  }
+  if !client.has_socket { return ReplayPlan {} }
+  ReplayPlan { cache_key: cache_key, route: route }
+}
+
+pub fn finish_request(mut state: Map<str,str>, plan: ReplayPlan, now: u64, reply: hemium.Reply) {
+  // The serialized W3C envelope adds ten bytes to the raw JSON value.
+  if plan.cache_key.is_empty() || reply.body.len() + 10 > cache_payload_limit() { return }
+  save_reply(mut state, plan.cache_key, plan.route, now, reply)
+}
+
+// For transports that dispatch asynchronously, hold one group per pending
+// key. Connection ids let the transport check writability at delivery time.
+pub struct ReplayGroup {
+  pub plan: ReplayPlan
+  pub owner: u64
+  pub waiters: Vec<u64> = []
+  pub preserved: bool = false
+  pub owner_closed: bool = false
+  pub finished: bool = false
+}
+
+pub fn ReplayGroup.join(mut group: ReplayGroup, plan: ReplayPlan, id: u64) -> bool {
+  if group.finished || group.plan.cache_key.is_empty() || id == group.owner { return false }
+  if plan.cache_key != group.plan.cache_key || plan.route != group.plan.route { return false }
+  if !group.waiters.contains(id) { group.waiters.push(id) }
+  true
+}
+
+pub fn ReplayGroup.preserve_session(mut group: ReplayGroup) -> bool {
+  if group.plan.cache_key.is_empty() || group.plan.route != "POST /session" { return false }
+  if group.finished || group.preserved { return false }
+  group.preserved = true
+  true
+}
+
+// The first live retry takes over ordinary work. Preserved session creation
+// keeps running after disconnect until the caller explicitly abandons it.
+pub fn ReplayGroup.disconnect(mut group: ReplayGroup, id: u64, active: u64 -> bool) -> Option<u64> {
+  if group.finished { return .None }
+  if id != group.owner {
+    group.waiters.retain { candidate => candidate != id }
+    return .None
+  }
+  if group.preserved {
+    group.owner_closed = true
+    return .None
+  }
+  group.waiters.retain { candidate => active(candidate) }
+  if group.waiters.try_remove(0) is .Some(next) {
+    group.owner = next
+    return .Some(next)
+  }
+  group.finished = true
+  .None
+}
+
+pub fn ReplayGroup.abandon_if_disconnected(mut group: ReplayGroup, active: u64 -> bool) -> bool {
+  if !group.preserved || group.finished || (!group.owner_closed && active(group.owner)) { return false }
+  for candidate in group.waiters {
+    if active(candidate) { return false }
+  }
+  group.waiters.clear()
+  group.finished = true
+  true
+}
+
+pub fn ReplayGroup.complete(mut group: ReplayGroup, owner: u64, mut state: Map<str,str>, now: u64,
+    reply: hemium.Reply, active: u64 -> bool) -> Vec<u64> {
+  if group.finished || group.owner != owner { return [] }
+  group.finished = true
+  finish_request(mut state, group.plan, now, reply)
+  group.waiters.retain { candidate => active(candidate) }
+  std.mem.replace(mut group.waiters, Vec.new())
+}
+
+// Share one warning window across the HTTP and WebSocket handlers of a server.
+pub struct HostWarnings {
+  pub window_start: Option<u64> = .None
+  pub suppressed: u64 = 0
+}
+
+pub fn escape_host_for_log(host: str) -> str {
+  let quoted = hemium.quote(prefix_units(host, 255))
+  let out = ""
+  for ch in quoted.chars() {
+    let cp: u32 = ch
+    if cp >= 128 && cp <= 159 {
+      out.push("\\u")
+      std.text.push_hex_u64(mut out, cp.to_u64(), 4)
+    } else {
+      std.text.push_char(mut out, ch)
+    }
+  }
+  out
+}
+
+pub fn HostWarnings.rejected(mut warnings: HostWarnings, host: str, now: u64, subject: str = "request") -> str {
+  if warnings.window_start is .Some(start) && now >= start && now - start < 10000 {
+    warnings.suppressed += 1
+    return ""
+  }
+  let count = warnings.suppressed
+  warnings.suppressed = 0
+  warnings.window_start = .Some(now)
+  let suffix = if count == 0 { "" } else { " ($count similar warning(s) suppressed)" }
+  "Rejected a $subject whose Host header ${escape_host_for_log(host)} is neither an IP address, a loopback name, nor an allowed hostname (possible DNS rebinding)$suffix"
+}
+
+pub fn catch_handler(message: str, error_type: str = "", headers_sent: bool = false) -> Option<hemium.Reply> {
+  if headers_sent { return .None }
+  let code = if error_type == "entity.parse.failed" { "invalid argument" } else { "unknown error" }
+  .Some(hemium.err(code, message))
+}
+
+// A parse error is deferred until after path, method, and session lookup.
+// Other failures are handed directly to the HTTP error handler.
+pub struct ParsedBody {
+  pub body: str = "{}"
+  pub invalid_argument: Option<hemium.Reply> = .None
+  pub error_type: str = ""
+  pub message: str = ""
+}
+
+priv fn parse_body_bytes(data: [u8]) -> ParsedBody {
+  if data.is_empty() { return ParsedBody {} }
+  let text = std.text.from_utf8_slice(data) ?? ""
+  let kind = hemium.kind(text)
+  if kind == "object" || kind == "array" { return ParsedBody { body: move text } }
+  ParsedBody { invalid_argument: catch_handler("Malformed JSON body", "entity.parse.failed") }
+}
+
+pub fn parse_request_body(data: [u8], encoding: str = "") -> ParsedBody {
+  // Match the size cap of Hemium's HTTP listener, including after expansion.
+  let limit: u64 = 16777216
+  if data.len() > limit { return ParsedBody { error_type: "entity.too.large", message: "Request body too large" } }
+  let codec = hemium.lower(encoding.trim())
+  if codec.is_empty() || codec == "identity" { return parse_body_bytes(data) }
+  if codec == "gzip" {
+    let .Ok(bytes) = try std.compress.gzip.decompress(data, limit) else {
+      return ParsedBody { error_type: "encoding.invalid", message: "Invalid gzip request body" }
+    }
+    return parse_body_bytes(bytes)
+  }
+  if codec == "deflate" {
+    let opts = std.compress.deflate.Options { max_out: limit }
+    let .Ok(bytes) = try std.compress.deflate.inflate_zlib(data, opts) else {
+      return ParsedBody { error_type: "encoding.invalid", message: "Invalid deflate request body" }
+    }
+    return parse_body_bytes(bytes)
+  }
+  ParsedBody { error_type: "encoding.unsupported", message: "Unsupported content encoding" }
 }

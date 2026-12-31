@@ -16,8 +16,8 @@ pub fn response(reply: Reply, cors: bool) -> http.Response {
         .with_header("Cache-Control", "no-cache")
     if cors {
         return res.with_header("Access-Control-Allow-Origin", "*")
-            .with_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-            .with_header("Access-Control-Allow-Headers", "Content-Type, X-Idempotency-Key")
+            .with_header("Access-Control-Allow-Methods", "${hemium.middleware.CORS_METHODS}, PATCH")
+            .with_header("Access-Control-Allow-Headers", "${hemium.middleware.CORS_HEADERS}, X-Idempotency-Key, X-Request-Id, X-Appium-Is-Sensitive")
     }
     res
 }
@@ -26,11 +26,10 @@ pub fn Server.serve_request(mut server: Server, req: http.Request) -> http.Respo
     needs { std.sys.Clock, std.sys.Random, http.Client, std.sys.Stdio, std.sys.Fs } {
     let cors = server.options.cors
     let host = req.header("Host") ?? ""
-    let origin = req.header("Origin") ?? ""
-    if !hemium.middleware.allowed(host, origin, "127.0.0.1", cors) {
-        return response(hemium.middleware.forbidden("Host or Origin rejected"), false)
-    }
     let method = method_name(req.method())
+    if hemium.middleware.http_rejection(host, req.header("Origin"), method, "127.0.0.1", cors) is .Some(reason) {
+        return response(reason, false)
+    }
     if cors && method == "OPTIONS" { return response(ok("null"), true) }
     let path = hemium.routes.normalize(std.text.from_utf8_slice(req.path()) ?? "", server.options.base)
     if path.is_empty() { return response(err("unknown command", ""), cors) }
@@ -61,24 +60,28 @@ pub fn Server.serve_request(mut server: Server, req: http.Request) -> http.Respo
         if !verbs.is_empty() { head = head.with_header("Allow", std.text.join(verbs, ", ")) }
         return head
     }
-    let body = if req.body_bytes().len() == 0 { "{}" } else { std.text.from_utf8_slice(req.body_bytes()) ?? "" }
-    if kind(body) == "" {
+    let parsed = hemium.middleware.parse_request_body(req.body_bytes(), req.header("Content-Encoding") ?? "")
+    if !parsed.error_type.is_empty() {
+        let problem = err("invalid argument", parsed.message)
+        if parsed.error_type == "entity.too.large" { problem.status = 413 }
+        if parsed.error_type == "encoding.unsupported" { problem.status = 415 }
+        return response(problem, cors)
+    }
+    if parsed.invalid_argument.is_some() {
         return server.method_response(server.malformed_request(method, path), path, method)
     }
     let now = std.sys.Clock.now() / 1000000
     let wall = std.time.wall_ns().to_u64() / 1000000
     let key = req.header("X-Idempotency-Key") ?? ""
-    let cacheable = !key.is_empty() && key.len() <= 512 && (method == "POST" || method == "PATCH")
     let query = std.text.from_utf8_slice(req.query()) ?? ""
-    let cache_key = "$method $path?$query $key"
-    if cacheable {
-        if hemium.middleware.lookup(mut server.cache, cache_key, now) is .Some(hit) {
-            return response(hit, cors)
-        }
-    }
-    let reply = server.dispatch(method, path, body, now, wall, query)
+    let plan = hemium.middleware.begin_request(mut server.cache, method, path, key, now, query)
+    if plan.replay is .Some(hit) { return server.method_response(hit, path, method) }
+    let reply = server.dispatch(method, path, parsed.body, now, wall, query)
     let file = server.options.log_file.clone()
     if !file.is_empty() || hemium.logging.sink_accepts(server.logger, "http") {
+        let context = hemium.middleware.log_context(path, req.header("X-Request-Id") ?? "",
+            req.header("X-Appium-Is-Sensitive") ?? "")
+        hemium.logging.update_context(mut server.logger, context, true)
         let command = hemium.routes.lookup(server.routes, method, path).command
         let operation = if command.is_empty() { "extension" } else { command.clone() }
         let end = std.sys.Clock.now() / 1000000
@@ -94,7 +97,7 @@ pub fn Server.serve_request(mut server: Server, req: http.Request) -> http.Respo
         let line = hemium.logging.log_sink_emit(mut server.logger, "http", "Hemium", message, wall)
         hemium.logging.write_sink_line(server.logger, "http", line)
     }
-    if cacheable { hemium.middleware.remember(mut server.cache, cache_key, now, reply) }
+    hemium.middleware.finish_request(mut server.cache, plan, now, reply)
     server.method_response(reply, path, method)
 }
 

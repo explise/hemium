@@ -2,7 +2,7 @@
 // websocket-upgrade}.spec.ts and base-driver/test/unit/protocol/idempotency.spec.ts.
 namespace hemium.middleware
 
-test "host and origin admission on HTTP and WebSocket requests" {
+test "httpport host and origin admission on HTTP and WebSocket requests" {
     for host in ["localhost", "LOCALHOST:4723", "127.0.0.1", "[::1]:4723"] {
         assert allowed(host, "", "127.0.0.1", false)
         assert !allowed(host, "https://example.com", "127.0.0.1", false)
@@ -15,7 +15,7 @@ test "host and origin admission on HTTP and WebSocket requests" {
     assert allowed("driver.test:1234", "", "driver.test", false)
 }
 
-test "idempotent replay preserves status, refreshes expiry, and evicts oldest" {
+test "httpport idempotent replay preserves status, refreshes expiry, and evicts oldest" {
     let cache = Map.new<str,str>()
     let err = hemium.err("invalid argument", "missing")
     remember(mut cache, "a", 1, err)
@@ -28,4 +28,331 @@ test "idempotent replay preserves status, refreshes expiry, and evicts oldest" {
     assert cache_len(cache) == 64
     assert lookup(mut cache, "k0", 65).is_none()
     assert lookup(mut cache, "k64", 65).is_some()
+}
+
+test "httpport host validation distinguishes absent, empty, numeric and explicit DNS names" {
+    assert host_header_allowed(.None, "")
+    assert !host_header_allowed(.Some(""), "")
+    for host in ["127.0.0.1:4723", "192.168.1.10:4723", "[::1]:4723", "localhost:4723",
+                 "foo.localhost:4723", "localhost.:4723", "[2001:db8::1]"] {
+        assert host_allowed(host, "")
+    }
+    for name in ["MyHost.local:4723", "myhost.local.:4723", "MYHOST.LOCAL."] {
+        assert host_allowed(name, "myhost.local")
+        assert host_allowed(name, "elsewhere.local, myhost.local.")
+    }
+}
+
+test "httpport invalid hosts return a fixed W3C rejection without reflecting the header" {
+    for host in ["", "not-allowed.example:4723", "myhost.local.example:4723", "a@x.localhost:4723",
+                 "a/.localhost:4723", "a b.localhost:4723", "::1", "::1:4723", "2001:db8::1",
+                 "2001:db8::1:4723", "::ffff:127.0.0.1", "[::1%zone]:80", "[::1:4723", "[localhost]:4723",
+                 "[::1]bad.example", "[::1]:junk", "[myhost.local]:4723"] {
+        let reply = host_rejection(host, "myhost.local") ?? hemium.ok("null")
+        assert reply.status == 403
+        assert hemium.text(reply.body, "error") == "unknown error"
+        assert hemium.text(reply.body, "message") == "Invalid Host header"
+        assert hemium.field(reply.body, "stacktrace") == "\"\""
+        assert http_rejection(host, .None, "GET", "myhost.local", true).is_some()
+    }
+}
+
+test "httpport safe methods, browser origins, preflight and upgrade policies" {
+    let origin = "https://browser.example"
+    for method in ["GET", "HEAD", "OPTIONS"] {
+        assert http_rejection("localhost", .Some(origin.clone()), method, "", false).is_none()
+        assert reject_browser_origin(method, origin).is_none()
+    }
+    for method in ["POST", "PUT", "PATCH", "DELETE"] {
+        let blocked = http_rejection("localhost", .Some(origin.clone()), method, "", false) ?? hemium.ok("null")
+        assert blocked.status == 403
+        assert hemium.text(blocked.body, "message") == "Browser-origin requests are not allowed"
+        assert reject_browser_origin(method, origin).is_some()
+        assert http_rejection("localhost", .Some(""), method, "", false).is_some()
+        assert http_rejection("localhost", .None, method, "", false).is_none()
+        assert http_rejection("localhost", .Some(origin.clone()), method, "", true).is_none()
+    }
+    let headers = cors_headers(origin, true)
+    assert hemium.read(headers, "Access-Control-Allow-Origin") == "*"
+    assert hemium.read(headers, "Access-Control-Allow-Methods") == "GET, POST, PUT, OPTIONS, DELETE"
+    assert hemium.read(headers, "Access-Control-Allow-Headers").contains("Content-Type")
+    assert !headers.contains("Access-Control-Allow-Credentials")
+    assert cors_headers(origin, false).is_empty()
+    assert (preflight_response("OPTIONS", origin, true) ?? forbidden("no preflight")).status == 200
+    assert preflight_response("POST", origin, true).is_none()
+    assert default_content_type("") == "application/json; charset=utf-8"
+    assert default_content_type("text/plain") == "text/plain"
+    assert upgrade_allowed("localhost", "", "", false, "WebSocket")
+    assert !upgrade_allowed("localhost", origin, "", false, "websocket")
+    assert upgrade_allowed("localhost", origin, "", true, "websocket")
+    assert !upgrade_allowed("foreign.example", origin, "", true, "websocket")
+    assert !upgrade_allowed("localhost", "", "", true, "other")
+    for bad_origin in [origin.clone(), "http://localhost:4723", "not-a-url"] {
+        let refusal = upgrade_rejection("localhost", bad_origin, "", false, "websocket") ?? hemium.ok("null")
+        assert refusal.status == 403
+    }
+}
+
+test "httpport upgrade routing leaves path parameters encoded and ignores queries" {
+    let routes = ["/bidi/:sessionId", "/ws/session/:sessionId/appium/device/syslog"].to_vec()
+    for raw in ["/bidi/%FF", "/bidi/%", "/bidi/a%2Fb?query=1", "/bidi/abc?url=https://host/path"] {
+        assert (match_upgrade_route(routes, raw) ?? "") == "/bidi/:sessionId"
+    }
+    let raw = "ws://127.0.0.1:8000/ws/session/1234/appium/device/syslog"
+    assert route_match("/ws/session/1234/appium/device/syslog", upgrade_path(raw))
+    assert (match_upgrade_route(routes, raw) ?? "") == routes[1]
+    assert match_upgrade_route(routes, "/bidi/").is_none()
+    assert match_upgrade_route(routes, "/unknown").is_none()
+}
+
+test "httpport log context records the first request id and derives session metadata only from the path" {
+    provide { std.sys.Random.Fixed } {
+        let headers = Map.new<str,str>()
+        headers.insert("X-Request-Id", "123-test-id,ignored-id")
+        assert request_id(headers, "fallback") == "123-test-id"
+        let actual = log_context("/wd/hub/session/1234567890/url", "123-test-id,ignored-id", "YES")
+        assert hemium.text(actual, "requestId") == "123-test-id"
+        assert hemium.text(actual, "sessionId") == "1234567890"
+        assert hemium.text(actual, "sessionSignature") == "12345678"
+        assert hemium.field(actual, "isSensitive") == "true"
+        for path in ["/status?_=/session/aaaaaaaa/receive_async_response", "/status?url=https://host/session/abc", "/session"] {
+            let ctx = log_context(path, "", "off")
+            let id = std.Uuid.parse(hemium.text(ctx, "requestId")) ?? std.Uuid.nil()
+            assert id.version() == 4
+            assert hemium.field(ctx, "sessionId").is_empty()
+            assert hemium.field(ctx, "sessionSignature").is_empty()
+            assert hemium.field(ctx, "isSensitive") == "false"
+        }
+    }
+}
+
+test "httpport replay skips missing keys and nonmutating or unmonitored verbs" {
+    let state = Map.new<str,str>()
+    for method in ["GET", "HEAD", "OPTIONS", "DELETE", "PUT"] {
+        let plan = begin_request(mut state, method, "/session", "key", 0)
+        assert plan.replay.is_none()
+        assert plan.cache_key.is_empty()
+        finish_request(mut state, plan, 0, hemium.ok("42"))
+    }
+    for key in ["", std.text.repeat("x", 513)] {
+        let plan = begin_request(mut state, "POST", "/session", key, 0)
+        assert plan.cache_key.is_empty()
+    }
+    assert cache_len(state) == 0
+}
+
+test "httpport replay preserves status and body, bypasses key conflicts and separates forwarded queries" {
+    let state = Map.new<str,str>()
+    let plan = begin_request(mut state, "PATCH", "/session/1/settings", "token", 30)
+    assert plan.replay.is_none()
+    let original = hemium.Reply { status: 201, body: "{\"saved\":true}" }
+    finish_request(mut state, plan, 30, original)
+    for route in ["/session/2/settings", "/session/1/settings"] {
+        let method = if route == "/session/1/settings" { "POST" } else { "PATCH" }
+        let other = begin_request(mut state, method, route, "token", 40)
+        assert other.replay.is_none()
+        assert other.cache_key.is_empty()
+        finish_request(mut state, other, 41, hemium.ok("null"))
+    }
+    let query = begin_request(mut state, "PATCH", "/session/1/settings", "token", 42, "source=two")
+    assert query.replay.is_none()
+    finish_request(mut state, query, 43, hemium.ok("2"))
+    let again = begin_request(mut state, "PATCH", "/session/1/settings", "token", 45)
+    let saved = again.replay ?? hemium.ok("null")
+    assert saved.status == 201 && saved.body == original.body
+    let replay = begin_request(mut state, "PATCH", "/session/1/settings", "token", 46, "source=two")
+    assert (replay.replay ?? hemium.ok("null")).body == "2"
+    assert cache_len(state) == 2
+}
+
+test "httpport host warnings quote control characters and rate limit per validator" {
+    let controls = "host${std.text.from_scalar(133)}\n\".example"
+    let escaped = escape_host_for_log(controls)
+    assert escaped == "\"host\\u0085\\n\\\".example\""
+    assert escape_host_for_log(std.text.repeat("a", 300)).len() == 257
+    let warnings = HostWarnings {}
+    let first = warnings.rejected(controls, 1000000)
+    assert first.contains(escaped)
+    assert !first.contains(std.text.from_scalar(133))
+    assert !first.contains("\n")
+    for i in 1..20 {
+        assert warnings.rejected("foreign-$i.example", 1000000 + i).is_empty()
+    }
+    let second = warnings.rejected("again.example", 1010000, "WebSocket upgrade")
+    assert second.contains("WebSocket upgrade")
+    assert second.ends_with("(19 similar warning(s) suppressed)")
+    assert warnings.suppressed == 0
+    let other = HostWarnings {}
+    assert !other.rejected("other.example", 1000000).is_empty()
+}
+
+test "httpport catch handler emits W3C errors unless headers are already committed" {
+    let failure = catch_handler("boom") ?? hemium.ok("null")
+    assert failure.status == 500
+    assert hemium.text(failure.body, "error") == "unknown error"
+    assert hemium.text(failure.body, "message") == "boom"
+    let parse = catch_handler("Unexpected token", "entity.parse.failed") ?? hemium.ok("null")
+    assert parse.status == 400
+    assert hemium.text(parse.body, "error") == "invalid argument"
+    assert hemium.text(parse.body, "message") == "Unexpected token"
+    assert catch_handler("late", "", true).is_none()
+}
+
+test "httpport JSON body errors are deferred separately from content-encoding failures" {
+    let raw = "{\"capabilities\":{}}"
+    let valid = parse_request_body(raw)
+    assert valid.body == raw && valid.error_type.is_empty() && valid.invalid_argument.is_none()
+    assert parse_request_body("").body == "{}"
+    assert parse_request_body("[]", "identity").body == "[]"
+    for malformed in ["{\"capabilities\":", "true", "plain"] {
+        let parsed = parse_request_body(malformed)
+        assert parsed.error_type.is_empty()
+        let error = parsed.invalid_argument ?? hemium.ok("null")
+        assert error.status == 400 && hemium.text(error.body, "error") == "invalid argument"
+    }
+    let unsupported = parse_request_body("{}", "unsupported")
+    assert unsupported.error_type == "encoding.unsupported"
+    assert unsupported.invalid_argument.is_none()
+    assert parse_request_body(raw, "gzip").error_type == "encoding.invalid"
+    let gzip = std.compress.gzip.compress(raw)
+    let deflate = std.compress.deflate.deflate_zlib(raw)
+    assert parse_request_body(gzip, "GZIP").body == raw
+    assert parse_request_body(deflate, "deflate").body == raw
+}
+
+test "httpport bypasses missing sockets and ignores closed duplicate clients" {
+    let state = Map.new<str,str>()
+    let missing = ResponseState { has_socket: false }
+    let initial = begin_request(mut state, "POST", "/session", "socket", 0, "", missing)
+    assert !initial.ignored && initial.cache_key.is_empty()
+    finish_request(mut state, initial, 1, hemium.ok("false"))
+    let follow = begin_request(mut state, "POST", "/session", "socket", 2)
+    assert follow.replay.is_none() && !follow.cache_key.is_empty()
+    finish_request(mut state, follow, 3, hemium.ok("true"))
+    for client in [ResponseState { writable: false }, ResponseState { destroyed: true }, missing] {
+        let dup = begin_request(mut state, "POST", "/session", "socket", 4, "", client)
+        assert dup.ignored && dup.replay.is_none() && dup.cache_key.is_empty()
+    }
+    let active = begin_request(mut state, "POST", "/session", "socket", 5)
+    assert (active.replay ?? hemium.ok("false")).body == "true"
+}
+
+test "httpport pending retries share one result and skip closed or unwritable waiters" {
+    let state = Map.new<str,str>()
+    let first = begin_request(mut state, "PATCH", "/settings", "shared", 1)
+    let group = ReplayGroup { plan: move first, owner: 1 }
+    let pending = begin_request(mut state, "PATCH", "/settings", "shared", 2)
+    for id in 2..6 { assert group.join(pending, id) }
+    assert group.join(pending, 2)
+    assert group.waiters.len() == 4
+    let other = begin_request(mut state, "PATCH", "/other", "shared", 3)
+    assert !group.join(other, 6)
+    assert group.disconnect(3, { _ => true }).is_none()
+    assert group.waiters.len() == 3
+    let active = ResponseState {}
+    let destroyed = ResponseState { destroyed: true }
+    let stopped = ResponseState { writable: false }
+    let recipients = group.complete(1, mut state, 4, hemium.ok("42")) { id =>
+        if id == 4 { destroyed.active() } else if id == 5 { stopped.active() } else { active.active() }
+    }
+    assert recipients == [2]
+    assert group.waiters.is_empty()
+    assert group.complete(1, mut state, 5, hemium.ok("false"), { _ => true }).is_empty()
+    let dup = begin_request(mut state, "PATCH", "/settings", "shared", 6)
+    assert (dup.replay ?? hemium.ok("null")).body == "42"
+}
+
+test "httpport an ordinary disconnect promotes the next active retry without replaying a stale result" {
+    let state = Map.new<str,str>()
+    let first = begin_request(mut state, "POST", "/session", "takeover", 1)
+    let group = ReplayGroup { plan: move first, owner: 1 }
+    let pending = begin_request(mut state, "POST", "/session", "takeover", 2)
+    for id in 2..5 { assert group.join(pending, id) }
+    let next = group.disconnect(1) { id => id != 2 }
+    assert (next ?? 0) == 3
+    assert group.owner == 3 && group.waiters == [4]
+    assert group.complete(1, mut state, 3, hemium.ok("false"), { _ => true }).is_empty()
+    assert cache_len(state) == 0
+    assert group.complete(3, mut state, 4, hemium.ok("true"), { _ => true }) == [4]
+    assert cache_len(state) == 1
+}
+
+test "httpport preserve session completion after initial disconnect while a retry is active" {
+    let state = Map.new<str,str>()
+    let first = begin_request(mut state, "POST", "/session", "preserve", 0)
+    let group = ReplayGroup { plan: move first, owner: 10 }
+    assert group.preserve_session()
+    assert !group.preserve_session()
+    let retry = begin_request(mut state, "POST", "/session", "preserve", 1)
+    assert group.join(retry, 11)
+    assert group.disconnect(10, { _ => true }).is_none()
+    assert !group.abandon_if_disconnected({ id => id == 11 })
+    let created = hemium.Reply { status: 201, body: "{\"sessionId\":\"sid-preserved\"}" }
+    assert group.complete(10, mut state, 2, created, { id => id == 11 }) == [11]
+    let replay = begin_request(mut state, "POST", "/session", "preserve", 3)
+    let result = replay.replay ?? hemium.ok("null")
+    assert result.status == 201 && result.body == created.body
+}
+
+test "httpport preserve sessions only while at least one client remains" {
+    let state = Map.new<str,str>()
+    let first = begin_request(mut state, "POST", "/session", "abandon", 0)
+    let group = ReplayGroup { plan: move first, owner: 10 }
+    assert group.preserve_session()
+    assert !group.abandon_if_disconnected({ _ => true })
+    assert group.abandon_if_disconnected({ _ => false })
+    assert !group.abandon_if_disconnected({ _ => false })
+    assert group.complete(10, mut state, 1, hemium.ok("false"), { _ => true }).is_empty()
+    let retry = begin_request(mut state, "POST", "/session", "abandon", 2)
+    assert retry.replay.is_none() && !retry.cache_key.is_empty()
+    let plain = begin_request(mut state, "POST", "/session", "", 3)
+    let skipped = ReplayGroup { plan: move plain, owner: 42 }
+    assert !skipped.preserve_session()
+}
+
+test "httpport keep a one MiB W3C payload but never cache a larger response" {
+    let state = Map.new<str,str>()
+    let plan = begin_request(mut state, "POST", "/session", "large", 1)
+    let value = hemium.quote(std.text.repeat("a", 1048564))
+    assert value.len() + 10 == 1048576
+    finish_request(mut state, plan, 2, hemium.ok(value))
+    let cached = begin_request(mut state, "POST", "/session", "large", 3)
+    assert cached.replay.is_some()
+    let other = begin_request(mut state, "PATCH", "/data", "other", 4)
+    finish_request(mut state, other, 5, hemium.ok("$value "))
+    let miss = begin_request(mut state, "PATCH", "/data", "other", 6)
+    assert miss.replay.is_none() && !miss.cache_key.is_empty()
+    assert cache_len(state) == 1
+}
+
+test "httpport an upgrade handler failure consumes the request and closes the connection" {
+    let routes = ["/bidi/:sessionId"].to_vec()
+    let handled = dispatch_upgrade(routes, "/bidi/session") { route =>
+        assert route == "/bidi/:sessionId"
+        .Ok(())
+    }
+    assert handled is .Handled
+    let failed = dispatch_upgrade(routes, "/bidi/session") { _ =>
+        .Err(UpgradeError { message: "upgrade failed" })
+    }
+    assert failed is .Close
+    let unknown = dispatch_upgrade(routes, "/other") { _ => .Ok(()) }
+    assert unknown is .Pass
+}
+
+test "httpport an expired key can be claimed by a new route and the latest hit stays resident" {
+    let state = Map.new<str,str>()
+    let initial = begin_request(mut state, "POST", "/a", "expiring", 1)
+    finish_request(mut state, initial, 1, hemium.ok("1"))
+    let replacement = begin_request(mut state, "PATCH", "/b", "expiring", 1800002)
+    assert !replacement.cache_key.is_empty() && replacement.replay.is_none()
+    finish_request(mut state, replacement, 1800003, hemium.ok("2"))
+    for i in 0..63 { remember(mut state, "item-$i", 1800004 + i, hemium.ok("3")) }
+    let recent = begin_request(mut state, "PATCH", "/b", "expiring", 1800100)
+    assert (recent.replay ?? hemium.ok("null")).body == "2"
+    remember(mut state, "new", 1800110, hemium.ok("4"))
+    assert lookup(mut state, "item-0", 1800111).is_none()
+    let survivor = begin_request(mut state, "PATCH", "/b", "expiring", 1800112)
+    assert survivor.replay.is_some()
+    assert cache_len(state) == 64
 }

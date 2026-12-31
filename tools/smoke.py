@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+import gzip
 import hashlib
 import http.client
 import http.server
@@ -15,6 +16,7 @@ import tempfile
 import threading
 import time
 import zipfile
+import zlib
 
 ELEMENT = "element-6066-11e4-a52e-4f735466cecf"
 
@@ -51,7 +53,8 @@ def running(binary, *flags, output=None):
 def call(port, method, path, body=None, *, status=200, headers=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
-        conn.request(method, path, json.dumps(body) if body is not None else None,
+        payload = json.dumps(body) if body is not None and not isinstance(body, bytes) else body
+        conn.request(method, path, payload,
                      {"Content-Type": "application/json", **(headers or {})})
         res = conn.getresponse()
         raw = res.read()
@@ -390,6 +393,12 @@ def smoke(binary):
         call(port, "GET", "/status", status=404)
         request("POST", "/session", {}, status=400)
         caps = {"capabilities": {"alwaysMatch": {"platformName": "Fake", "appium:automationName": "Fake", "webSocketUrl": True}}}
+        for encoding, compress in (("gzip", gzip.compress), ("deflate", zlib.compress)):
+            encoded = compress(json.dumps(caps).encode())
+            compressed = request("POST", "/session", encoded, headers={"Content-Encoding": encoding})
+            request("DELETE", "/session/" + compressed["sessionId"])
+        request("POST", "/session", b"invalid", headers={"Content-Encoding": "gzip"}, status=400)
+        request("POST", "/session", b"invalid", headers={"Content-Encoding": "other"}, status=415)
         headers = {"X-Idempotency-Key": "create-1"}
         first = request("POST", "/session", caps, headers=headers)
         assert first == request("POST", "/session", caps, headers=headers)
