@@ -28,6 +28,19 @@ test "utilport safeJsonParse preserves arrays, scalars and invalid input" {
     assert safe_json_parse(" [ 1, 2 ] ") == "[1,2]"
 }
 
+test "utilport JSON fields distinguish pass-through values from explicit nulls and strings" {
+    for raw in ["null", "[1]", "42", "{}", "\"ordinary text\""] {
+        assert parse_json_field(raw).is_none()
+    }
+    for text in ["null", "true", "42", "\"42\"", r#"{"a":[1]}"#] {
+        assert (parse_json_field(hemium.quote(text)) ?? "") == text
+    }
+    assert wrapped_element_id(r#"{"unknown":1}"#).is_none()
+    for id in ["null", "123", "\"123\"", "\"\""] {
+        assert (wrapped_element_id(wrap_element_value(id)) ?? "") == id
+    }
+}
+
 test "utilport jsonStringify indents by two and converts native bytes to readable text" {
     let obj = r#"{"k1":"v1","k2":"v2","k3":"v3"}"#
     assert json_stringify(obj) == "{\n  \"k1\": \"v1\",\n  \"k2\": \"v2\",\n  \"k3\": \"v3\"\n}"

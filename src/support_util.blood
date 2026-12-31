@@ -12,7 +12,7 @@ pub fn has_json_content(raw: str) -> bool {
     !hemium.string(raw).is_empty()
 }
 
-priv fn display_value(raw: str, nullish_empty: bool) -> str {
+pub fn display_value(raw: str, nullish_empty: bool) -> str {
     let kind = hemium.kind(raw)
     if kind == "string" { return hemium.string(raw) }
     if kind == "object" { return "[object Object]" }

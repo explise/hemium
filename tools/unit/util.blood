@@ -1,0 +1,119 @@
+// Test adapter for packages/support/test/unit/util.spec.ts.
+namespace hemium.unit_api
+
+priv fn util_text(value: str) -> hemium.Reply { hemium.ok(hemium.quote(value)) }
+
+priv fn util_bool(value: Result<bool,str>) -> hemium.Reply {
+    match value {
+        .Ok(flag) => hemium.ok(std.json.encode(flag)),
+        .Err(message) => hemium.err("invalid argument", message),
+    }
+}
+
+// An empty option preserves the caller's reference, including nested arrays.
+priv fn util_replacement(value: Option<str>) -> hemium.Reply {
+    if value is .Some(raw) { return hemium.ok("[$raw]") }
+    hemium.ok("[]")
+}
+
+// Each invocation is stateless. Replay earlier callback returns and send
+// the first unanswered call to the original JS predicate or replacer.
+priv struct UtilCalls {
+    answers: Vec<str>
+    index: u64 = 0
+    next: str = ""
+}
+
+priv fn UtilCalls.ask(mut calls: UtilCalls, args: str) -> str {
+    if calls.index == calls.answers.len() {
+        if calls.next.is_empty() { calls.next = args.clone() }
+        return ""
+    }
+    let answer = calls.answers[calls.index].clone()
+    calls.index += 1
+    answer
+}
+
+priv fn UtilCalls.reply(calls: UtilCalls, output: str) -> hemium.Reply {
+    if !calls.next.is_empty() { return hemium.ok("{\"call\":${calls.next}}") }
+    hemium.ok("{\"result\":$output}")
+}
+
+// Node transfers a Buffer as its standard {type, data} JSON representation.
+priv fn util_buffer(raw: str) -> str {
+    if hemium.text(raw, "type") == "Buffer" {
+        if (try std.json.decode<Vec<u8>>(hemium.field(raw, "data"))) is .Ok(bytes) {
+            return hemium.support.json_buffer(bytes)
+        }
+    }
+    raw.clone()
+}
+
+priv fn util_stringify(raw: str, history: str) -> hemium.Reply {
+    let calls = UtilCalls { answers: std.json.decode<Vec<str>>(history) ?? [] }
+    let text = hemium.support.json_stringify_with(raw, 2) { key, value =>
+        let item = util_buffer(value)
+        if history.is_empty() { item.clone() }
+        else { calls.ask("[${hemium.quote(key)},$item]") }
+    }
+    if history.is_empty() { return util_text(text) }
+    calls.reply(hemium.quote(text))
+}
+
+priv fn util_filter(raw: str, predicate: str) -> hemium.Reply {
+    let .Ok(items) = try std.json.decode<Map<str,str>>(raw) else {
+        return hemium.err("invalid argument", "Expected an object of value fragments")
+    }
+    if predicate.is_empty() { return hemium.ok(hemium.pack(hemium.support.filter_object_drop_empty(items))) }
+    if hemium.kind(predicate) == "string" {
+        return hemium.ok(hemium.pack(hemium.support.filter_object_by_value(items, hemium.string(predicate))))
+    }
+    let calls = UtilCalls { answers: std.json.decode<Vec<str>>(predicate) ?? [] }
+    let output = hemium.support.filter_object_where(items) { value, _source =>
+        calls.ask("[$value]") == "true"
+    }
+    calls.reply(hemium.pack(output))
+}
+
+pub fn test_util(name: str, args: Vec<str>) -> hemium.Reply {
+    let a = args.get(0) ?? "null"
+    let b = args.get(1) ?? ""
+    let c = args.get(2) ?? ""
+    match name {
+        "W3C_WEB_ELEMENT_IDENTIFIER" => util_text(hemium.support.w3c_element_id()),
+        "hasValue" => hemium.ok(std.json.encode(hemium.support.has_json_value(hemium.string(a)))),
+        "hasContent" => hemium.ok(std.json.encode(hemium.support.has_json_content(hemium.string(a)))),
+        "escapeSpace" => util_text(hemium.support.escape_space(hemium.string(a))),
+        "safeJsonParse" => util_replacement(hemium.support.parse_json_field(a)),
+        "jsonStringify" => util_stringify(a, b),
+        "unwrapElement" => util_replacement(hemium.support.wrapped_element_id(a)),
+        "wrapElement" => hemium.ok(hemium.support.wrap_element_value(a)),
+        "toReadableSizeString" => {
+            let text = hemium.support.display_value(a, false)
+            match hemium.support.to_readable_size_string_checked(text) {
+                .Ok(formatted) => util_text(formatted),
+                .Err(message) => hemium.err("invalid argument", message),
+            }
+        },
+        "filterObject" => util_filter(a, b),
+        "isSubPath" => util_bool(hemium.support.is_sub_path_checked(hemium.string(b), hemium.string(a))),
+        "compareVersions" => util_bool(hemium.support.compare_versions_checked(
+            hemium.support.display_value(a, false), hemium.string(b), hemium.support.display_value(c, false))),
+        "quote" => util_text(hemium.support.quote_values(std.json.decode<Vec<str>>(a) ?? [])),
+        "pluralize" => {
+            let inclusive = c == "true" || hemium.field(c, "inclusive") == "true"
+            util_text(hemium.support.pluralize(hemium.string(a), std.num.parse_i64(b) ?? 0, inclusive))
+        },
+        "isPlainObject" => hemium.ok(std.json.encode(hemium.support.is_plain_object(a))),
+        "isEmpty" => hemium.ok(std.json.encode(hemium.support.is_empty_value(hemium.string(a)))),
+        "isEqual" => hemium.ok(std.json.encode(hemium.support.is_equal(a, b))),
+        "escapeRegExp" => util_text(hemium.support.escape_regexp(hemium.string(a))),
+        "uniq" => hemium.ok(hemium.list(hemium.support.uniq(hemium.array(a)))),
+        "truncateString" => {
+            let length = if hemium.kind(b) == "number" { b.clone() } else { hemium.field(b, "length") }
+            let omission = std.json.decode<str>(hemium.field(b, "omission")) ?? "…"
+            util_text(hemium.support.truncate_value(hemium.string(a), std.num.parse_u64(length) ?? 30, omission))
+        },
+        _ => hemium.err("unknown command", name),
+    }
+}

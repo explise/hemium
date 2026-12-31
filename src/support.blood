@@ -553,18 +553,21 @@ pub fn base64_encode(data: Vec<u8>) -> str {
   std.enc.base64_str(data, .Standard)
 }
 
-pub fn unwrap_element(raw: str) -> str {
-  let kind = hemium.kind(raw)
-  if kind == "object" {
-    for key in [w3c_element_id(), "ELEMENT"] {
-      let id = hemium.field(raw, key)
-      if id.is_empty() { continue }
-      if hemium.kind(id) == "string" { return hemium.string(id) }
-      return id
-    }
+/// Return the original JSON identifier, preserving its type. None means
+/// that the caller should keep the unwrapped input.
+pub fn wrapped_element_id(raw: str) -> Option<str> {
+  if !is_plain_object(raw) { return .None }
+  for key in [w3c_element_id(), "ELEMENT"] {
+    let id = hemium.field(raw, key)
+    if !id.is_empty() { return .Some(move id) }
   }
-  if kind == "string" { return hemium.string(raw) }
-  raw.clone()
+  .None
+}
+
+pub fn unwrap_element(raw: str) -> str {
+  let id = wrapped_element_id(raw) ?? raw.clone()
+  if hemium.kind(id) == "string" { return hemium.string(id) }
+  id
 }
 
 pub fn wrap_element_value(raw_id: str) -> str {
@@ -579,10 +582,21 @@ pub fn wrap_element(element_id: str) -> str {
   wrap_element_value(hemium.quote(element_id))
 }
 
+priv fn parse_json_text(text: str) -> Option<str> {
+  let .Ok(doc) = try std.json.Doc.parse(text) else { return .None }
+  .Some(doc.encode())
+}
+
+/// Parse one JSON-encoded string field. A non-string or an invalid document
+/// has no replacement, which is distinct from a successfully parsed null.
+pub fn parse_json_field(raw: str) -> Option<str> {
+  let .Ok(text) = try std.json.decode<str>(raw) else { return .None }
+  parse_json_text(text)
+}
+
 /// Pass non-JSON text through, otherwise return one compact JSON value.
 pub fn safe_json_parse(raw: str) -> str {
-  let .Ok(doc) = try std.json.Doc.parse(raw) else { return raw.clone() }
-  doc.encode()
+  parse_json_text(raw) ?? raw.clone()
 }
 
 pub fn json_stringify(raw: str) -> str {
