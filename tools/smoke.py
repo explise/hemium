@@ -263,6 +263,10 @@ def check_backend(binary):
     """Act as a separate WebDriver and inspect the actual downstream wire protocol."""
     seen = []
     png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    white = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC"
+    frame_ready = threading.Event()
+    frame_ready.set()
+    awaiting_frame = threading.Event()
     source = "<hierarchy index='0'><android.widget.Button text='OK' resource-id='demo:id/ok'/></hierarchy>"
 
     class Driver(http.server.BaseHTTPRequestHandler):
@@ -281,7 +285,8 @@ def check_backend(binary):
                     "webSocketUrl": f"ws://127.0.0.1:{self.server.server_port}/socket/remote-1?v=1"}},
                 ("GET", "/session/remote-1/title"): "Driver title",
                 ("GET", "/session/remote-1/source"): source,
-                ("GET", "/session/remote-1/screenshot"): png,
+                ("GET", "/session/remote-1/screenshot"): png if frame_ready.is_set() else white,
+                ("POST", "/session/remote-1/timeouts"): None,
                 ("GET", "/session/remote-1/window/rect"): {"width": 1, "height": 1},
                 ("GET", "/session/remote-1/element/button-1/rect"): {"x": 0, "y": 0, "width": 1, "height": 1},
                 ("GET", "/session/remote-1/appium/settings"): {},
@@ -300,6 +305,8 @@ def check_backend(binary):
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
+            if key == ("GET", "/session/remote-1/screenshot") and value == white:
+                awaiting_frame.set()
 
         do_GET = do_POST = do_DELETE = respond
 
@@ -350,6 +357,29 @@ def check_backend(binary):
                 assert call(port, "POST", base + "/appium/compare_images", compare)["score"] == 1
                 assert not any("appium-image-element-" in str(row) for row in seen)
                 print("Downstream image search and actions smoke passed")
+                # Neither request can complete until a different connection
+                # answers /status. Duplicate keys must return the same handle.
+                call(port, "POST", base + "/timeouts", {"implicit": 1500})
+                frame_ready.clear()
+                headers = {"Content-Type": "application/json", "X-Idempotency-Key": "waiting"}
+                with contextlib.ExitStack() as stack:
+                    clients = [stack.enter_context(contextlib.closing(
+                        http.client.HTTPConnection("127.0.0.1", port, timeout=4))) for _ in range(2)]
+                    for client in clients:
+                        client.request("POST", base + "/element", json.dumps(template), headers)
+                    assert awaiting_frame.wait(2), "driver never received the first image search"
+                    assert call(port, "GET", "/status")["ready"]
+                    frame_ready.set()
+                    handles = []
+                    for client in clients:
+                        result = client.getresponse()
+                        data = json.loads(result.read())["value"]
+                        assert result.status == 200, data
+                        handles.append(data[ELEMENT])
+                assert handles[0] == handles[1] and handles[0] != found[ELEMENT]
+                again = call(port, "POST", base + "/element", template, headers=headers)
+                assert again[ELEMENT] == handles[0]
+                print("Nonblocking image wait and idempotent retry smoke passed")
                 change = {"script": "universalXml: setEnabled", "args": [{"enabled": False}]}
                 call(port, "POST", base + "/execute/sync", change)
                 assert call(port, "GET", base + "/source") == source

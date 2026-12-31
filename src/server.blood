@@ -26,17 +26,18 @@ priv fn cors_headers(move res: http.Response, cors: bool) -> http.Response {
     res
 }
 
-pub fn Server.serve_request(mut server: Server, req: http.Request) -> http.Response
+priv fn Server.accept_request(mut server: Server, req: http.Request, mut lane: ImageLane,
+                              client: Option<http.ConnId>) -> Option<http.Response>
     needs { std.sys.Clock, std.sys.Random, http.Client, std.sys.Stdio, std.sys.Fs } {
     let cors = server.options.cors
     let host = req.header("Host") ?? ""
     let method = method_name(req.method())
     if hemium.middleware.http_rejection(host, req.header("Origin"), method, "127.0.0.1", cors) is .Some(reason) {
-        return response(reason, false)
+        return .Some(response(reason, false))
     }
-    if cors && method == "OPTIONS" { return response(ok("null"), true) }
+    if cors && method == "OPTIONS" { return .Some(response(ok("null"), true)) }
     let path = hemium.routes.normalize(std.text.from_utf8_slice(req.path()) ?? "", server.options.base)
-    if path.is_empty() { return response(err("unknown command", ""), cors) }
+    if path.is_empty() { return .Some(response(err("unknown command", ""), cors)) }
     if (path == "/fakedriver" || path == "/fakedriverCliArgs") &&
        (server.options.drivers.is_empty() || server.options.drivers.contains("fake")) {
         let body = "{\"fakedriver\":\"fakeResponse\"}"
@@ -48,14 +49,14 @@ pub fn Server.serve_request(mut server: Server, req: http.Request) -> http.Respo
         let res = http.Response.text(200, move body)
             .with_content_type("application/json; charset=utf-8")
             .with_header("Cache-Control", "no-cache")
-        return cors_headers(move res, cors)
+        return .Some(cors_headers(move res, cors))
     }
     if server.options.plugins.contains("fake") && (path == "/fake" || path == "/unexpected" || path == "/cliArgs") {
         let static_reply = hemium.plugins.fake_serve_static(mut server.fake_plugin, path)
         let res = http.Response.text(static_reply.status.to_u16(), static_reply.body.clone())
             .with_content_type("application/json; charset=utf-8")
             .with_header("Cache-Control", "no-cache")
-        return cors_headers(move res, cors)
+        return .Some(cors_headers(move res, cors))
     }
     if method == "HEAD" {
         let verbs = server.allowed_methods(path)
@@ -64,30 +65,61 @@ pub fn Server.serve_request(mut server: Server, req: http.Request) -> http.Respo
             .with_content_type("application/json; charset=utf-8")
             .with_header("Cache-Control", "no-cache")
         if !verbs.is_empty() { head = head.with_header("Allow", std.text.join(verbs, ", ")) }
-        return cors_headers(move head, cors)
+        return .Some(cors_headers(move head, cors))
     }
     let parsed = hemium.middleware.parse_request_body(req.body_bytes(), req.header("Content-Encoding") ?? "")
     if !parsed.error_type.is_empty() {
         let problem = err("invalid argument", parsed.message)
         if parsed.error_type == "entity.too.large" { problem.status = 413 }
         if parsed.error_type == "encoding.unsupported" { problem.status = 415 }
-        return response(problem, cors)
+        return .Some(response(problem, cors))
     }
     if parsed.invalid_argument.is_some() {
-        return server.method_response(server.malformed_request(method, path), path, method)
+        return .Some(server.method_response(server.malformed_request(method, path), path, method))
     }
     let now = std.sys.Clock.now() / 1000000
     let wall = std.time.wall_ns().to_u64() / 1000000
     let key = req.header("X-Idempotency-Key") ?? ""
     let query = std.text.from_utf8_slice(req.query()) ?? ""
     let plan = hemium.middleware.begin_request(mut server.cache, method, path, key, now, query)
-    if plan.replay is .Some(hit) { return server.method_response(hit, path, method) }
-    let reply = server.dispatch(method, path, parsed.body, now, wall, query)
+    if plan.replay is .Some(hit) { return .Some(server.method_response(hit, path, method)) }
+    if client is .Some(conn) {
+        if lane.join(plan, conn) { return .None }
+        if !lane.fits(parsed.body.len()) {
+            return .Some(response(err("unknown error", "Image wait capacity reached"), cors))
+        }
+    }
+    let context = if !server.options.log_file.is_empty() || hemium.logging.sink_accepts(server.logger, "http") {
+        hemium.middleware.log_context(path, req.header("X-Request-Id") ?? "", req.header("X-Appium-Is-Sensitive") ?? "")
+    } else { "" }
+    let info = RequestInfo { method: method.clone(), path: path.clone(), start: now, wall, context: move context, plan: move plan }
+    let wait = ImageWait { enabled: client.is_some() }
+    let reply = server.start_command(method, path, parsed.body, now, wall, query, mut wait)
+    if client is .Some(conn) {
+        if !wait.id.is_empty() {
+            lane.enqueue(conn, move info, move wait)
+            return .None
+        }
+    }
+    server.record_response(info, reply)
+    .Some(server.method_response(reply, path, method))
+}
+
+pub fn Server.serve_request(mut server: Server, req: http.Request) -> http.Response
+    needs { std.sys.Clock, std.sys.Random, http.Client, std.sys.Stdio, std.sys.Fs } {
+    let lane = ImageLane {}
+    server.accept_request(req, mut lane, .None) ?? http.Response.empty(500)
+}
+
+pub fn Server.record_response(mut server: Server, info: RequestInfo, reply: Reply)
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    let now = info.start
+    let wall = info.wall
+    let path = info.path
+    let method = info.method
     let file = server.options.log_file.clone()
     if !file.is_empty() || hemium.logging.sink_accepts(server.logger, "http") {
-        let context = hemium.middleware.log_context(path, req.header("X-Request-Id") ?? "",
-            req.header("X-Appium-Is-Sensitive") ?? "")
-        hemium.logging.update_context(mut server.logger, context, true)
+        hemium.logging.update_context(mut server.logger, info.context, true)
         let command = hemium.routes.lookup(server.routes, method, path).command
         let operation = if command.is_empty() { "extension" } else { command.clone() }
         let end = std.sys.Clock.now() / 1000000
@@ -103,8 +135,7 @@ pub fn Server.serve_request(mut server: Server, req: http.Request) -> http.Respo
         let line = hemium.logging.log_sink_emit(mut server.logger, "http", "Hemium", message, wall)
         hemium.logging.write_sink_line(server.logger, "http", line)
     }
-    hemium.middleware.finish_request(mut server.cache, plan, now, reply)
-    server.method_response(reply, path, method)
+    hemium.middleware.finish_request(mut server.cache, info.plan, std.sys.Clock.now() / 1000000, reply)
 }
 
 priv fn Server.method_response(server: Server, reply: Reply, path: str, method: str) -> http.Response {
@@ -130,15 +161,79 @@ priv fn shutdown_sessions(move store: Mutex<Server>) needs { http.Client } {
     server.release_sessions(ids)
 }
 
-pub layer WebDriver(move options: Options): http.Exchange, http.Ticker
+pub layer WebDriver(move options: Options): http.Exchange, http.Ticker, http.WorkerLane
     needs { std.sys.Clock, std.sys.Random, http.Client, std.sys.Net, std.sys.Stdio, std.sys.Fs } {
     let server: Mutex<Server> = make_server(move options)
     defer shutdown_sessions(move server)
     let peers: Mutex<Vec<Peer>> = Mutex.new(Vec.new<Peer>())
     defer shutdown_peers(move peers)
 
-    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {
-        // Dynamic driver/plugin routes are resolved by the WebDriver method map.
+    let images: Mutex<ImageLane> = Mutex.new(ImageLane {})
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        if !(server.with { mut state => state.options.plugins.contains("images") }) { return }
+        let base = server.with { mut state => state.options.base.clone() }
+        if base == "/" { base = "" }
+        let root = "$base/session/{sessionId}"
+        let plan = http.BodyPlan.Worker { max_bytes: .Some(16777216) }
+        b.add_with_plan(.Post, "$root/element", 1, plan)?
+        b.add_with_plan(.Post, "$root/elements", 2, plan)?
+        b.add_with_plan(.Post, "$root/element/{elementId}/element", 3, plan)?
+        b.add_with_plan(.Post, "$root/element/{elementId}/elements", 4, plan)?
+    }
+
+    fn is_active() -> bool { server.with { mut state => state.options.plugins.contains("images") } }
+    fn is_closed() -> bool { false }
+    fn max_response_bytes() -> u64 { 33554432 }
+    fn in_flight() -> u64 { images.with { mut lane => lane.count() } }
+
+    fn claim_reactor(id: u64, move wake: http.OffloadWake) -> bool {
+        wake.release()
+        images.with { mut lane =>
+            if lane.owner.is_none() { lane.owner = .Some(id) }
+            lane.owner == .Some(id)
+        }
+    }
+
+    fn release_reactor(id: u64) {
+        images.with { mut lane =>
+            if lane.owner == .Some(id) {
+                server.with { mut state => lane.cancel(mut state, .None, std.sys.Clock.now() / 1000000) }
+                lane.owner = .None
+            }
+        }
+    }
+
+    fn try_submit(id: u64, conn: http.ConnId, _meta: http.RequestMeta, move req: http.Request,
+            move _body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        let room = images.with { mut lane => lane.owner == .Some(id) && lane.count() < 32 }
+        if !room {
+            let n = images.with { mut lane => lane.count() }
+            return .Err((http.Overloaded { in_flight: n, max_in_flight: 32, retry_after_secs: .Some(1) }, move req))
+        }
+        images.with { mut lane =>
+            server.with { mut state =>
+                if state.accept_request(req, mut lane, .Some(conn)) is .Some(res) {
+                    lane.respond(conn, move res, state.options.plugins.contains("fake"))
+                }
+            }
+        }
+        .Ok(())
+    }
+
+    fn drain_into(id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        images.with { mut lane =>
+            if lane.owner != .Some(id) || lane.count() == 0 { return 0 }
+            server.with { mut state => lane.drain(mut state, std.sys.Clock.now() / 1000000, mut out) }
+        }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if meta.body_plan is .Worker { .. } {
+            images.with { mut lane =>
+                server.with { mut state => lane.cancel(mut state, .Some(meta.conn_id), std.sys.Clock.now() / 1000000) }
+            }
+        }
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -180,7 +275,7 @@ pub fn serve(move options: Options) needs { std.sys.Host } fails { std.sys.IoErr
     let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     defer { signals.close() ?? () }
     let client = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-    provide { http.WorkerLane.None, http.PipeLane.None, http.SseHub.None,
+    provide { http.PipeLane.None, http.SseHub.None,
               http.LiteralLookup, tls.Disabled, http.ClientFetch(client), WebDriver(move options) } {
         let (server, handle) = http.BoundServer.bind(move settings)?
         defer handle.release()

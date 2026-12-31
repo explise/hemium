@@ -1,0 +1,95 @@
+// Port of the implicitWaitForCondition behavior of images-plugin/lib/finder.ts.
+namespace hemium
+
+// One white pixel. The bundled screenshot is a black pixel.
+priv const WHITE_SEARCH: str = r#"{"using":"-image","value":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC"}"#
+
+priv fn waiting_session(mut server: Server) -> str needs { std.sys.Random, std.sys.Clock, http.Client } {
+    let caps = r#"{"capabilities":{"alwaysMatch":{"platformName":"Fake","appium:automationName":"Fake","timeouts":{"implicit":750}}}}"#
+    let created = server.dispatch("POST", "/session", caps, 1, 8001)
+    text(created.body, "sessionId")
+}
+
+test "image_wait keeps a single command active through the last poll, then returns an empty array" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options { plugins: ["images"] })
+        let id = waiting_session(mut server)
+        let path = "/session/$id/elements"
+        let wait = ImageWait { enabled: true }
+        let first = server.start_command("POST", path, WHITE_SEARCH, 10, 8010, "", mut wait)
+        assert first.image_miss && wait.id == id && wait.due == 510
+        let .Some(active) = server.sessions.get_view(id) else { assert false; return }
+        assert active.in_flight == 1 && hemium.timeouts.active_command_count(active.state) == 1
+        assert !active.expired(100000)
+        assert server.resume_image(mut wait, path, 10, 8010, 509).is_none() && wait.due == 510
+        assert server.resume_image(mut wait, path, 10, 8010, 510).is_none() && wait.due == 760
+        let .Some(final) = server.resume_image(mut wait, path, 10, 8010, 760) else { assert false; return }
+        assert final.status == 200 && final.body == "[]" && wait.id.is_empty()
+        let .Some(done) = server.sessions.get_view(id) else { assert false; return }
+        assert done.in_flight == 0 && done.last == 760
+        assert hemium.timeouts.active_command_count(done.state) == 0
+        let history = hemium.events.get_log_events(done.state, [])
+        assert history.split("findElements").len() == 2 && history.contains("8760")
+    }
+}
+
+test "image_wait only retries an actual template miss" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options { plugins: ["images"] })
+        let id = waiting_session(mut server)
+        let path = "/session/$id/element"
+        let wait = ImageWait { enabled: true }
+        let invalid = r#"{"using":"-image","value":"broken"}"#
+        assert server.start_command("POST", path, invalid, 2, 8002, "", mut wait).status == 400
+        let missing = r#"{"using":"id","value":"missing"}"#
+        assert server.start_command("POST", path, missing, 2, 8002, "", mut wait).status == 404
+        let parent = "$path/appium-image-element-unknown/element"
+        assert server.start_command("POST", parent, WHITE_SEARCH, 2, 8002, "", mut wait).status == 404
+        assert wait.id.is_empty()
+        let timeouts = "/session/$id/timeouts"
+        assert server.dispatch("POST", timeouts, r#"{"implicit":0}"#, 3, 8003).status == 200
+        assert server.start_command("POST", path, WHITE_SEARCH, 4, 8004, "", mut wait).status == 404
+        assert wait.id.is_empty()
+    }
+}
+
+test "image_wait ends pending work when a session disappears" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options { plugins: ["images"] })
+        let id = waiting_session(mut server)
+        let path = "/session/$id/element"
+        let wait = ImageWait { enabled: true }
+        let _ = server.start_command("POST", path, WHITE_SEARCH, 10, 8010, "", mut wait)
+        assert wait.id == id
+        assert server.dispatch("DELETE", "/session/$id", "{}", 20, 8020).status == 200
+        let .Some(final) = server.resume_image(mut wait, path, 10, 8010, 30) else { assert false; return }
+        assert final.status == 404 && text(final.body, "error") == "invalid session id"
+        assert server.sessions.is_empty()
+    }
+}
+
+test "image_wait cancellation releases its byte budget and the idle timer only after the last client" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options { plugins: ["images"] })
+        let id = waiting_session(mut server)
+        let path = "/session/$id/element"
+        let wait = ImageWait { enabled: true }
+        let _ = server.start_command("POST", path, WHITE_SEARCH, 10, 8010, "", mut wait)
+        let first = http.ConnId { slot: 1, gen: 1 }
+        let retry = http.ConnId { slot: 2, gen: 1 }
+        let lane = ImageLane {}
+        let plan = hemium.middleware.begin_request(mut server.cache, "POST", path, "key", 10)
+        let info = RequestInfo { path: path.clone(), method: "POST", context: "", start: 10, wall: 8010, plan: plan.clone() }
+        lane.enqueue(first, move info, move wait)
+        assert lane.count() == 1 && !lane.fits(33554432)
+        assert lane.join(plan, retry) && lane.count() == 2
+        lane.cancel(mut server, .Some(first), 20)
+        assert lane.count() == 1 && !lane.fits(33554432)
+        lane.cancel(mut server, .Some(retry), 30)
+        assert lane.count() == 0 && lane.fits(33554432)
+        let .Some(done) = server.sessions.get_view(id) else { assert false; return }
+        assert done.in_flight == 0 && done.last == 30
+        assert hemium.timeouts.active_command_count(done.state) == 0
+        assert hemium.middleware.begin_request(mut server.cache, "POST", path, "key", 31).replay.is_none()
+    }
+}

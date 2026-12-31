@@ -185,5 +185,15 @@ pub fn Session.remote_command(mut s: Session, options: Options, method: str, pat
             return s.forward(port, method, path, rewritten.body)
         }
     }
-    s.forward(port, method, path, body)
+    let result = s.forward(port, method, path, body)
+    // The images plugin runs locally, even for a downstream session. Reflect
+    // successful timeout changes without overriding other local timers.
+    if result.status == 200 && (cmd == "timeouts" || cmd == "getTimeouts") {
+        let values = if cmd == "timeouts" { body } else { result.body }
+        let changes = Map.new<str,str>()
+        if hemium.timeouts.handle_timeouts(mut changes, values).status == 200 {
+            if changes.remove("implicit") is .Some(ms) { s.state.insert("implicit", move ms) }
+        }
+    }
+    result
 }

@@ -181,9 +181,9 @@ The [compatibility notes](compatibility.md) distinguish server features, library
 
 | Appium suite | Related Blood tests |
 | --- | --- |
-| [`finder`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/images-plugin/test/unit/finder.spec.ts) | [images](../tests/images_tests.blood), [image_finder](../tests/image_finder_tests.blood), [driver_images](../tests/driver_images_tests.blood) |
+| [`finder`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/images-plugin/test/unit/finder.spec.ts) | [images](../tests/images_tests.blood), [image_finder](../tests/image_finder_tests.blood), [driver_images](../tests/driver_images_tests.blood), [image_wait](../tests/image_wait_tests.blood) |
 | [`image-element`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/images-plugin/test/unit/image-element.spec.ts) | [images](../tests/images_tests.blood), [image_finder](../tests/image_finder_tests.blood), [driver_images](../tests/driver_images_tests.blood) |
-| [`plugin`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/images-plugin/test/unit/plugin.spec.ts) | [images](../tests/images_tests.blood), [image_finder](../tests/image_finder_tests.blood), [driver_images](../tests/driver_images_tests.blood) |
+| [`plugin`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/images-plugin/test/unit/plugin.spec.ts) | [images](../tests/images_tests.blood), [image_finder](../tests/image_finder_tests.blood), [driver_images](../tests/driver_images_tests.blood), [image_wait](../tests/image_wait_tests.blood) |
 
 ## logger
 

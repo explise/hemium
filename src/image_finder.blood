@@ -388,8 +388,9 @@ priv fn register_matches(mut state: Map<str,str>, lookup: Lookup, multiple: bool
   if lookup.error.status != 200 { return lookup.error.clone() }
   let count = lookup.matches.len()
   if count == 0 {
-    if multiple { return hemium.ok("[]") }
-    return hemium.err("no such element", "")
+    let miss = if multiple { hemium.ok("[]") } else { hemium.err("no such element", "") }
+    miss.image_miss = true
+    return miss
   }
   let settings = hemium.read(state, "settings")
   let visualize = body_option_bool(settings, "getMatchedImageResult", false)

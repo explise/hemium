@@ -1,0 +1,131 @@
+// A lookup owns its deadline and locator, while the driver and its cache stay
+// in the session. The reactor re-enters the images plugin once per due poll.
+namespace hemium
+
+pub struct ImageWait {
+    pub enabled: bool = false
+    pub id: str = ""
+    pub hit: hemium.routes.Hit = hemium.routes.Hit {}
+    pub body: str = ""
+    pub due: u64 = 0
+    priv timer: Option<hemium.timeouts.ImplicitWait> = .None
+}
+
+pub fn ImageWait.retry(mut wait: ImageWait, mut s: Session, now: u64) -> bool {
+    let .Some(timer) = std.mem.replace(mut wait.timer, .None) else { return false }
+    let result = timer.poll(mut s.state, now, { => false })
+    if result is .RetryIn { ms } {
+        wait.due = hemium.timeouts.deadline_after(now, ms)
+        wait.timer = .Some(move timer)
+        return true
+    }
+    false
+}
+
+pub fn ImageWait.start(mut wait: ImageWait, mut s: Session, hit: hemium.routes.Hit,
+        body: str, start: u64, now: u64) -> bool {
+    if !wait.enabled || !wait.id.is_empty() || (hemium.timeouts.implicit_timeout_ms(s.state) ?? 0) == 0 { return false }
+    wait.timer = .Some(hemium.timeouts.ImplicitWait.new(s.state, start))
+    if !wait.retry(mut s, now) { return false }
+    wait.id = s.id.clone()
+    wait.hit = hit.clone()
+    wait.body = body.clone()
+    s.in_flight += 1
+    true
+}
+
+pub struct RequestInfo {
+    pub path: str
+    pub method: str
+    pub context: str
+    pub start: u64
+    pub wall: u64
+    pub plan: hemium.middleware.ReplayPlan
+}
+
+priv struct ImageJob {
+    priv clients: Vec<http.ConnId>
+    priv info: RequestInfo
+    priv wait: ImageWait
+}
+
+// The transport's offload API pauses exactly the requesting connection. No
+// background threads are needed. The main reactor already wakes every 20 ms.
+pub struct ImageLane {
+    pub owner: Option<u64> = .None
+    priv jobs: Vec<ImageJob> = []
+    priv ready: Vec<http.OffloadResult<http.Outcome>> = []
+    priv bytes: u64 = 0
+}
+
+pub fn ImageLane.count(lane: ImageLane) -> u64 {
+    let count = lane.ready.len()
+    for job in lane.jobs { count += job.clients.len() }
+    count
+}
+
+pub fn ImageLane.join(mut lane: ImageLane, plan: hemium.middleware.ReplayPlan, conn: http.ConnId) -> bool {
+    if plan.cache_key.is_empty() { return false }
+    for job in mut lane.jobs {
+        if job.info.plan.cache_key == plan.cache_key && job.info.plan.route == plan.route {
+            if !job.clients.contains(conn) { job.clients.push(conn) }
+            return true
+        }
+    }
+    false
+}
+
+pub fn ImageLane.fits(lane: ImageLane, size: u64) -> bool {
+    size <= 33554432 - lane.bytes
+}
+
+pub fn ImageLane.enqueue(mut lane: ImageLane, conn: http.ConnId, move info: RequestInfo, move wait: ImageWait) {
+    lane.bytes += wait.body.len()
+    lane.jobs.push(ImageJob { clients: [conn], info: move info, wait: move wait })
+}
+
+pub fn ImageLane.respond(mut lane: ImageLane, conn: http.ConnId, move res: http.Response, plugin: bool) {
+    if plugin { res = res.with_header("x-fake-plugin-pre-server", "true") }
+    lane.ready.push(http.OffloadResult<http.Outcome> { conn, value: .Reply(move res) })
+}
+
+pub fn ImageLane.cancel(mut lane: ImageLane, mut server: Server, client: Option<http.ConnId>, now: u64)
+        needs { std.sys.Clock, http.Client } {
+    let i = lane.jobs.len()
+    while i > 0 {
+        i -= 1
+        if client is .Some(conn) {
+            lane.jobs[i].clients.retain { current => current != conn }
+            if !lane.jobs[i].clients.is_empty() { continue }
+        }
+        let .Some(job) = lane.jobs.try_remove(i) else { continue }
+        lane.bytes -= job.wait.body.len()
+        let _ = server.resume_image(mut job.wait, job.info.path, job.info.start, job.info.wall, now, true)
+    }
+    if client.is_none() { lane.ready.clear() }
+}
+
+pub fn ImageLane.drain(mut lane: ImageLane, mut server: Server, now: u64,
+        mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64
+        needs { std.sys.Clock, http.Client, std.sys.Stdio, std.sys.Fs } {
+    let i = lane.jobs.len()
+    while i > 0 {
+        i -= 1
+        if now < lane.jobs[i].wait.due && server.sessions.contains(lane.jobs[i].wait.id) { continue }
+        let .Some(job) = lane.jobs.try_remove(i) else { continue }
+        let .Some(reply) = server.resume_image(mut job.wait, job.info.path, job.info.start, job.info.wall, now) else {
+            lane.jobs.push(move job)
+            continue
+        }
+        lane.bytes -= job.wait.body.len()
+        server.record_response(job.info, reply)
+        for conn in job.clients {
+            let res = response(reply, server.options.cors)
+            lane.respond(conn, move res, server.options.plugins.contains("fake"))
+        }
+    }
+    let ready = std.mem.replace(mut lane.ready, Vec.new())
+    let count = ready.len()
+    for result in move ready { out.push(move result) }
+    count
+}
