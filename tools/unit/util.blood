@@ -75,10 +75,49 @@ priv fn util_filter(raw: str, predicate: str) -> hemium.Reply {
     calls.reply(hemium.pack(output))
 }
 
+priv fn util_memo(action: str, raw: str, request: str) -> hemium.Reply {
+    let cache = if action == "memo.new" { hemium.support.CallbackMemo.new() } else {
+        let .Ok(memo) = try std.json.decode<hemium.support.CallbackMemo>(raw) else {
+            return hemium.err("invalid argument", "Invalid memo state")
+        }
+        memo
+    }
+    let args = std.json.decode<Vec<str>>(hemium.field(request, "args")) ?? []
+    let resolver: Option<str> = try std.json.decode<str>(hemium.field(request, "key"))
+    let key = hemium.support.callback_key(args, resolver)
+    let handle = std.num.parse_u64(hemium.field(request, "handle")) ?? 0
+    let prior = cache.lookup(key)
+    let observe = false
+    match action {
+        "memo.new" | "memo.lookup" => {},
+        "memo.store" => {
+            cache.store(key, handle)
+            observe = hemium.field(request, "promise") == "true"
+        },
+        "memo.delete" => { let _ = cache.invalidate(key) },
+        "memo.clear" => cache.clear(),
+        "memo.reject" => { let _ = cache.reject(key, handle) },
+        _ => return hemium.err("unknown command", action),
+    }
+    let hit = cache.lookup(key)
+    let state = std.json.encode(cache)
+    hemium.ok("{\"state\":$state,\"size\":${cache.size()},\"key\":${hemium.quote(key)},\"prior\":${std.json.encode(prior)},\"value\":${std.json.encode(hit)},\"observe\":${std.json.encode(observe)}}")
+}
+
+priv fn util_equal(raw: str, a: str, b: str) -> hemium.Reply {
+    let .Ok(nodes) = try std.json.decode<Vec<hemium.support.ValueNode>>(raw) else {
+        return hemium.err("invalid argument", "Invalid value graph")
+    }
+    let left = std.num.parse_u64(a) ?? std.u64.MAX
+    let right = std.num.parse_u64(b) ?? std.u64.MAX
+    hemium.ok(std.json.encode(hemium.support.equal_values(nodes, left, right)))
+}
+
 pub fn test_util(name: str, args: Vec<str>) -> hemium.Reply {
     let a = args.get(0) ?? "null"
     let b = args.get(1) ?? ""
     let c = args.get(2) ?? ""
+    if name.starts_with("memo.") { return util_memo(name, a, b) }
     match name {
         "W3C_WEB_ELEMENT_IDENTIFIER" => util_text(hemium.support.w3c_element_id()),
         "hasValue" => hemium.ok(std.json.encode(hemium.support.has_json_value(hemium.string(a)))),
@@ -104,9 +143,18 @@ pub fn test_util(name: str, args: Vec<str>) -> hemium.Reply {
             let inclusive = c == "true" || hemium.field(c, "inclusive") == "true"
             util_text(hemium.support.pluralize(hemium.string(a), std.num.parse_i64(b) ?? 0, inclusive))
         },
-        "isPlainObject" => hemium.ok(std.json.encode(hemium.support.is_plain_object(a))),
+        "isPlainObject" => {
+            let node = hemium.support.ValueNode { tag: hemium.string(a), prototype: hemium.string(b) }
+            hemium.ok(std.json.encode(node.is_plain()))
+        },
+        "isSameDestination" => {
+            let paths = std.json.decode<Vec<str>>(a) ?? []
+            let metadata = hemium.obj(b)
+            let same = hemium.support.same_file_with(paths, { path => fs_snapshot(hemium.read(metadata, path)) })
+            hemium.ok(std.json.encode(same))
+        },
         "isEmpty" => hemium.ok(std.json.encode(hemium.support.is_empty_value(hemium.string(a)))),
-        "isEqual" => hemium.ok(std.json.encode(hemium.support.is_equal(a, b))),
+        "isEqual" => util_equal(a, b, c),
         "escapeRegExp" => util_text(hemium.support.escape_regexp(hemium.string(a))),
         "uniq" => hemium.ok(hemium.list(hemium.support.uniq(hemium.array(a)))),
         "truncateString" => {

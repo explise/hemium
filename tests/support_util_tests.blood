@@ -217,3 +217,58 @@ test "utilport a failed load retries each time and never leaves an empty success
     }
     assert calls == 2
 }
+
+test "utilport callback handles survive stale rejections and support explicit invalidation" {
+    let memo = CallbackMemo.new()
+    let key = callback_key(["first", "second"], .None)
+    assert key == "first" && callback_key([], .None) == "undefined"
+    assert callback_key(["first"], .Some("resolved")) == "resolved"
+    memo.store(key, 1)
+    assert memo.lookup(key) == .Some(1)
+    assert memo.invalidate(key) && !memo.invalidate(key)
+    memo.store(key, 2)
+    assert !memo.reject(key, 1) && memo.lookup(key) == .Some(2)
+    assert memo.reject(key, 2) && memo.size() == 0
+    memo.store("a", 3)
+    memo.store("b", 4)
+    memo.clear()
+    assert memo.lookup("a").is_none() && memo.size() == 0
+}
+
+test "utilport runtime values preserve prototypes, identity, typed payloads and unordered sets" {
+    let nodes: Vec<ValueNode> = [
+        ValueNode { tag: "number", value: "1" },
+        ValueNode { tag: "number", value: "2" },
+        ValueNode { tag: "set", items: [0,1] },
+        ValueNode { tag: "set", items: [1,0] },
+        ValueNode { tag: "array", items: [0,1] },
+        ValueNode { tag: "array", items: [1,0] },
+        ValueNode { tag: "function" },
+        ValueNode { tag: "function" },
+        ValueNode { tag: "date", value: "123" },
+        ValueNode { tag: "number", value: "123" },
+        ValueNode { tag: "object", prototype: "Object" },
+        ValueNode { tag: "object", prototype: "custom" },
+    ]
+    assert equal_values(nodes, 2, 3) && !equal_values(nodes, 4, 5)
+    assert equal_values(nodes, 6, 6) && !equal_values(nodes, 6, 7)
+    assert !equal_values(nodes, 8, 9) && !equal_values(nodes, 10, 11)
+    assert nodes[10].is_plain() && !nodes[11].is_plain()
+    assert !equal_values(nodes, 22, 22)
+}
+
+test "utilport map entries compare keys in order inside an unordered collection" {
+    let nodes: Vec<ValueNode> = [
+        ValueNode { tag: "string", value: "key" },
+        ValueNode { tag: "string", value: "value" },
+        ValueNode { tag: "array", items: [0,1] },
+        ValueNode { tag: "array", items: [1,0] },
+        ValueNode { tag: "map", items: [2] },
+        ValueNode { tag: "map", items: [3] },
+        ValueNode { tag: "array", items: [6] },
+        ValueNode { tag: "array", items: [7] },
+        ValueNode { tag: "array", items: [4] },
+    ]
+    assert !equal_values(nodes, 4, 5)
+    assert equal_values(nodes, 6, 7) && !equal_values(nodes, 6, 8)
+}

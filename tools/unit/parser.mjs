@@ -1,3 +1,4 @@
+import {valueGraph} from './util.mjs';
 import path from 'node:path';
 import {mock} from 'node:test';
 import {isDeepStrictEqual} from 'node:util';
@@ -81,14 +82,14 @@ ${parser(2, 4)}
 ${fixtures(2, 2)}
 ${installTypes(9, 37)}
 
-export default function run({invoke, invokeFor, createSandbox, loaderSandbox, APPIUM_ROOT, snapshots, fakeDriverSchema, extSchema}) {
+export default function run({invoke, invokeFor, valueGraph, createSandbox, loaderSandbox, APPIUM_ROOT, snapshots, fakeDriverSchema, extSchema}) {
   const DRIVER_TYPE = 'driver';
   const PLUGIN_TYPE = 'plugin';
   const SETUP_SUBCOMMAND = 'setup';
   const console = new Console(new Writable({write(chunk, encoding, done) { done(); }}));
   const log = console;
   const stripColorCodes = value => invoke('stripColorCodes', value);
-  const util = {isEqual: (...args) => invokeFor('util', 'isEqual', ...args)};
+  const util = {isEqual: (...args) => invokeFor('util', 'isEqual', ...valueGraph(...args))};
   const setPath = (target, ...args) => Object.assign(target, invokeFor('objects', 'setPath', target, ...args));
   ${helpers(50, 52)}
 
@@ -213,7 +214,7 @@ export default function run({invoke, invokeFor, createSandbox, loaderSandbox, AP
 }
 `);
   run({
-    invoke, invokeFor, createSandbox, loaderSandbox, APPIUM_ROOT, snapshots,
+    invoke, invokeFor, valueGraph, createSandbox, loaderSandbox, APPIUM_ROOT, snapshots,
     fakeDriverSchema: await loadSuite('hemium:unit-parser-driver', fake(1, 43)),
     extSchema: await loadSuite('hemium:unit-parser-ext', ext(1, 15)),
   });

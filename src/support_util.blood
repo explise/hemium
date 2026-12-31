@@ -85,17 +85,24 @@ priv fn same_identity(first: std.sys.Stat, other: std.sys.Stat) -> bool {
     id == next
 }
 
-/// Appium's filesystem-backed isSameDestination. Missing targets never
-/// match, and distinct paths require a known device and file identity.
-pub fn same_file(paths: Vec<str>) -> bool needs { std.sys.Fs } {
+/// Compare provider metadata, including the device number. An unknown file
+/// identity is sufficient only when all spellings are the same existing path.
+pub fn same_file_with(paths: Vec<str>, stat: str -> Option<std.sys.Stat>) -> bool {
     if paths.len() < 2 || paths[0].is_empty() { return false }
-    let .Ok(first) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(paths[0])) else { return false }
+    let .Some(first) = stat(paths[0]) else { return false }
     for i in 1..paths.len() {
         if paths[i] == paths[0] { continue }
-        let .Ok(other) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(paths[i])) else { return false }
+        let .Some(other) = stat(paths[i]) else { return false }
         if !same_identity(first, other) { return false }
     }
     true
+}
+
+pub fn same_file(paths: Vec<str>) -> bool needs { std.sys.Fs } {
+    same_file_with(paths) { path =>
+        let info: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+        info
+    }
 }
 
 priv struct MemoEntry {
@@ -172,4 +179,42 @@ pub fn Memo.by_first(memo: Memo, args: Vec<str>, work: Vec<str> -> Result<str,st
     fails { std.tasks.Cancelled } {
     let key = if args.is_empty() { "" } else { hemium.quote(args[0]) }
     memo.get_or_load(key) { work(args) }?
+}
+
+/// Asynchronous callers own the actual values and promises. Cache opaque
+/// handles, including pending promises, so concurrent callers see the same
+/// object and a late rejection cannot invalidate a replacement.
+@derive(std.Json)
+pub struct CallbackMemo {
+    priv entries: Map<str,u64> = Map.new()
+}
+
+pub fn CallbackMemo.new() -> CallbackMemo { CallbackMemo {} }
+
+pub fn CallbackMemo.size(cache: CallbackMemo) -> u64 { cache.entries.len() }
+
+pub fn CallbackMemo.lookup(cache: CallbackMemo, key: str) -> Option<u64> {
+    cache.entries.lookup(key)
+}
+
+pub fn CallbackMemo.store(mut cache: CallbackMemo, key: str, handle: u64) {
+    cache.entries.insert(key.clone(), handle)
+}
+
+pub fn CallbackMemo.invalidate(mut cache: CallbackMemo, key: str) -> bool {
+    cache.entries.remove(key).is_some()
+}
+
+pub fn CallbackMemo.reject(mut cache: CallbackMemo, key: str, handle: u64) -> bool {
+    if cache.lookup(key) is .Some(current) {
+        if current == handle { return cache.invalidate(key) }
+    }
+    false
+}
+
+pub fn CallbackMemo.clear(mut cache: CallbackMemo) { cache.entries.clear() }
+
+pub fn callback_key(args: Vec<str>, resolver: Option<str>) -> str {
+    if resolver is .Some(key) { return key.clone() }
+    args.get(0) ?? "undefined"
 }

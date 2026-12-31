@@ -1,0 +1,79 @@
+// Values received from a runtime whose type system is richer than JSON.
+// Indices preserve identity, cycles and non-string keys without evaluating
+// constructors, converting functions to text or invoking custom thenables.
+namespace hemium.support
+
+@derive(std.Json)
+pub struct ValueNode {
+    pub tag: str
+    pub value: str = ""
+    pub prototype: str = ""
+    pub fields: Map<str,u64> = Map.new()
+    pub items: Vec<u64> = []
+}
+
+pub fn ValueNode.is_plain(node: ValueNode) -> bool {
+    node.tag == "object" && (node.prototype == "Object" || node.prototype == "null")
+}
+
+priv struct Comparison {
+    active: Map<u64,u64> = Map.new()
+    reverse: Map<u64,u64> = Map.new()
+    remaining: u64 = 1_000_000
+}
+
+priv fn Comparison.items(mut check: Comparison, nodes: Vec<ValueNode>, left: Vec<u64>, right: Vec<u64>,
+                         unordered: bool) -> bool {
+    if left.len() != right.len() { return false }
+    if !unordered {
+        for i in 0..left.len() {
+            if !check.same(nodes, left[i], right[i]) { return false }
+        }
+        return true
+    }
+    let used = Set.new<u64>()
+    for item in left {
+        let found = false
+        for i in 0..right.len() {
+            if used.contains(i) { continue }
+            if check.same(nodes, item, right[i]) {
+                used.insert(i)
+                found = true
+                break
+            }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn Comparison.same(mut check: Comparison, nodes: Vec<ValueNode>, a: u64, b: u64) -> bool {
+    if a >= nodes.len() || b >= nodes.len() || check.remaining == 0 { return false }
+    check.remaining -= 1
+    if check.active.lookup(a) is .Some(expected) { return b == expected }
+    if check.reverse.contains(b) { return false }
+    if a == b { return true }
+    if check.active.len() >= std.json.MAX_DEPTH { return false }
+    let left = nodes[a]
+    let right = nodes[b]
+    if left.tag != right.tag || left.prototype != right.prototype || left.value != right.value { return false }
+    if left.tag == "function" || left.tag == "symbol" || left.tag == "promise" { return false }
+    if left.fields.len() != right.fields.len() { return false }
+    check.active.insert(a, b)
+    check.reverse.insert(b, a)
+    defer {
+        let _ = check.active.remove(a)
+        let _ = check.reverse.remove(b)
+    }
+    for key in left.fields.keys_view() {
+        let .Some(x) = left.fields.lookup(key) else { return false }
+        let .Some(y) = right.fields.lookup(key) else { return false }
+        if !check.same(nodes, x, y) { return false }
+    }
+    check.items(nodes, left.items, right.items, left.tag == "set" || left.tag == "map")
+}
+
+pub fn equal_values(nodes: Vec<ValueNode>, left: u64, right: u64) -> bool {
+    let check = Comparison {}
+    check.same(nodes, left, right)
+}

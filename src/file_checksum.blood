@@ -1,0 +1,115 @@
+// Appium's legacy MD5 file checksum. The standard library exposes a
+// one-shot digest. This incremental form retains at most one partial block.
+namespace hemium.filesystem
+
+priv const CHECKSUM_K: [u32; 64] = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+]
+priv const CHECKSUM_ROTATION: [u32; 16] = [7,12,17,22, 5,9,14,20, 4,11,16,23, 6,10,15,21]
+
+@derive(std.Json)
+pub struct FileChecksum {
+    priv a: u32 = 0x67452301
+    priv b: u32 = 0xefcdab89
+    priv c: u32 = 0x98badcfe
+    priv d: u32 = 0x10325476
+    priv total: u64 = 0
+    priv tail: Vec<u8> = []
+}
+
+pub fn FileChecksum.new() -> FileChecksum { FileChecksum {} }
+
+pub fn FileChecksum.len(sum: FileChecksum) -> u64 { sum.total }
+
+priv fn FileChecksum.block(mut sum: FileChecksum, data: [u8], offset: u64) {
+    let a = sum.a
+    let b = sum.b
+    let c = sum.c
+    let d = sum.d
+    for i in 0..64 {
+        let mask: u32 = 0xffffffff
+        let f = if i < 16 { d ^ (b & (c ^ d)) }
+            else if i < 32 { c ^ (d & (b ^ c)) }
+            else if i < 48 { b ^ c ^ d }
+            else { c ^ (b | (d ^ mask)) }
+        let index = if i < 16 { i }
+            else if i < 32 { (5 * i + 1) % 16 }
+            else if i < 48 { (3 * i + 5) % 16 }
+            else { (7 * i) % 16 }
+        let word = std.bytes.load_u32_le(data, offset + 4 * index)
+        let rotation = CHECKSUM_ROTATION[(i / 16) * 4 + i % 4]
+        let term = a.wrapping_add(f).wrapping_add(CHECKSUM_K[i]).wrapping_add(word)
+        a = d
+        d = c
+        c = b
+        b = b.wrapping_add(term.rotate_left(rotation))
+    }
+    sum.a = sum.a.wrapping_add(a)
+    sum.b = sum.b.wrapping_add(b)
+    sum.c = sum.c.wrapping_add(c)
+    sum.d = sum.d.wrapping_add(d)
+}
+
+pub fn FileChecksum.update(mut sum: FileChecksum, data: [u8]) {
+    sum.total = sum.total.wrapping_add(data.len())
+    let at: u64 = 0
+    if !sum.tail.is_empty() {
+        while at < data.len() && sum.tail.len() < 64 {
+            sum.tail.push(data[at])
+            at += 1
+        }
+        if sum.tail.len() < 64 { return }
+        let complete = sum.tail.clone()
+        sum.tail.clear()
+        sum.block(complete, 0)
+    }
+    while data.len() - at >= 64 {
+        sum.block(data, at)
+        at += 64
+    }
+    while at < data.len() {
+        sum.tail.push(data[at])
+        at += 1
+    }
+}
+
+pub fn FileChecksum.hex(sum: FileChecksum) -> str {
+    let state = sum.clone()
+    let last = std.bytes.Bytes.with_capacity(128)
+    last.push_bytes(state.tail)
+    last.push_byte(128)
+    last.resize(if last.len() <= 56 { 56 } else { 120 }, 0)
+    last.push_u64_le(state.total.wrapping_mul(8))
+    state.block(last.view_of(), 0)
+    if last.len() == 128 { state.block(last.view_of(), 64) }
+    let digest = std.bytes.Bytes.with_capacity(16)
+    digest.push_u32_le(state.a)
+    digest.push_u32_le(state.b)
+    digest.push_u32_le(state.c)
+    digest.push_u32_le(state.d)
+    std.enc.hex_str(digest.view_of())
+}
+
+priv fn stream_md5(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    if !(info.kind is .File) || info.len > max_bytes { fail std.sys.io(.Invalid, path) }
+    let chunk = std.bytes.Bytes.with_capacity(65_536)
+    let checksum = FileChecksum.new()
+    loop {
+        chunk.clear()
+        let count = std.sys.Fs.read_some_max(fd, mut chunk, 65_536)?
+        if count == 0 { break }
+        if count > max_bytes - checksum.len() { fail std.sys.io(.Invalid, path) }
+        checksum.update(chunk.view_of())
+    }
+    checksum.hex()
+}

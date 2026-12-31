@@ -421,3 +421,53 @@ test "supportfs forwarded recursive removal options preserve caller retry policy
     assert hemium.field(options, "maxRetries") == "3"
     assert hemium.field(options, "retryDelay") == "50"
 }
+
+test "supportfs streamed MD5 matches one-shot digests at block and framing boundaries" {
+    let bytes = std.bytes.Bytes.new()
+    let stream = FileChecksum.new()
+    for size in [0u64,1,17,55,56,57,63,64,65,118,119,120,121,127,128,129,4095,4096,65537] {
+        let previous = bytes.len()
+        for i in previous..size { bytes.push_byte((i % 251).to_u8()) }
+        stream.update(bytes.view_range(previous, size))
+        assert stream.len() == size
+        // A callback source may pause at either a partial or complete block.
+        stream = std.json.decode<FileChecksum>(std.json.encode(stream))?
+        assert stream.hex() == std.enc.hex_str(std.crypto.md5(bytes.view_of()))
+    }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", bytes.view_of().to_vec())?
+        assert md5("/data")? == stream.hex()
+        assert (try hash("/data", "md5", 65536)).is_err()
+        assert (try hash("/", "md5")).is_err()
+    }
+}
+
+test "supportfs executable lookup uses the first executable in PATH order" {
+    assert !executable_mode(true, 0o644)
+    assert executable_mode(true, 0o755)
+    assert !executable_mode(false, 0o755)
+    assert executable_mode(true, 0o644, .Windows)
+    let path = "/one:/two:/three"
+    let found = which_in("program", path, { file =>
+        let mode: u32 = if file == "/one/program" { 0o644 } else { 0o755 }
+        executable_mode(true, mode)
+    })
+    assert (found ?? "") == "/two/program"
+    assert (which_in("/file", path, { _ => true }) ?? "") == "/file"
+    assert which_in("missing", path, { _ => false }).is_none()
+}
+
+test "supportfs case-preserving provider resolves old spellings and directory junctions" {
+    provide { std.sys.MemFs } {
+        mkdir("/work")?
+        mkdir("/work/App")?
+        std.sys.Fs.write("/work/App/payload", b"payload")?
+        assert existing_spelling("/work/app") == "/work/App"
+        assert existing_spelling("/work/missing") == "/work/missing"
+        junction("/work/App", "/work/link")?
+        mv("/work/App", "/work/link")?
+        assert std.sys.Fs.read_text("/work/App/payload")? == "payload"
+        assert std.sys.Fs.read_link("/work/link")? == "/work/App"
+        assert (try junction("/work/App/payload", "/work/invalid")).is_err()
+    }
+}

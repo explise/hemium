@@ -1,7 +1,9 @@
 import {posix as path} from 'node:path';
+import {stat} from 'node:fs/promises';
+import {execFile} from 'node:child_process';
 import {Readable} from 'node:stream';
 import assert from 'node:assert/strict';
-import {isDeepStrictEqual} from 'node:util';
+import {isDeepStrictEqual, promisify} from 'node:util';
 import {createSandbox as sandboxFactory} from './timeouts.mjs';
 import {loadSuite} from '../suites.mjs';
 
@@ -25,6 +27,7 @@ function createSandbox() {
     return probe;
   };
   sandbox.assert = {
+    notCalled(probe) { assert.equal(probe.callCount, 0); },
     calledOnceWithExactly(probe, ...args) { assert.deepEqual(probe.args, [args]); },
   };
   return sandbox;
@@ -120,11 +123,24 @@ function walkerClass(call, nodeFs) {
   };
 }
 
-export function bindings(invoke, fixtures = []) {
+// Only inode type and permission metadata cross the boundary for the
+// executable probes. Test writes, links and moves stay in the MemFs tree.
+async function executableMetadata(file) {
+  try {
+    const result = await stat(file);
+    return {regular: result.isFile(), mode: result.mode};
+  } catch (error) {
+    if (['ENOENT', 'ENOTDIR', 'EACCES'].includes(error.code)) return null;
+    throw error;
+  }
+}
+
+export function bindings(invoke, fixtures = [], {platform = process.platform, mounted = new Map(), directories = ''} = {}) {
   const env = {};
-  let state = {files: fixtures, shared: '', accessed: {}, versions: {}, clock: 0};
+  const isWindows = () => platform === 'win32';
+  let state = {files: fixtures, shared: '', accessed: {}, versions: {}, streams: {}, clock: 0};
   function call(name, request) {
-    const reply = invoke(name, request, state);
+    const reply = invoke(name, {...request, windows: isWindows()}, state);
     state = reply.state;
     if (reply.error) throw Object.assign(new Error(reply.error.message), reply.error);
     return reply.result;
@@ -138,12 +154,39 @@ export function bindings(invoke, fixtures = []) {
   };
   const query = name => async file => call(name, {path: file});
   const fs = {
-    ...Object.fromEntries(['exists', 'hasAccess', 'isExecutable', 'readlink', 'readdir', 'md5', 'which', 'mkdirp']
+    ...Object.fromEntries(['exists', 'hasAccess', 'readlink', 'readdir', 'mkdirp', 'unlink']
       .map(name => [name, query(name)])),
+    isExecutable: async file => call('isExecutable', {path: file, metadata: mounted.get(file)}),
+    async which(file) {
+      const query = {path: file, directories};
+      const files = Object.create(null);
+      for (const candidate of invoke('candidates', query)) files[candidate] = await executableMetadata(candidate);
+      return call('which', {...query, files});
+    },
+    async open(path, flags) {
+      return {path, handle: call('open', {path, flags}), runs: []};
+    },
+    async write(file, data) {
+      // Coalesce adjacent, byte-identical writes for transport, avoiding an
+      // allocation equal to the file size or one subprocess per chunk.
+      const bytes = Buffer.from(data);
+      if (!bytes.length) return;
+      const encoded = bytes.toString('base64');
+      const tail = file.runs.at(-1);
+      if (tail?.data === encoded) tail.count++;
+      else file.runs.push({data: encoded, count: 1});
+    },
+    async close(file) { call('close', file); },
+    async md5(path) {
+      let result = call('md5', {path});
+      while (typeof result !== 'string') result = call('md5', {path, cursor: result});
+      return result;
+    },
     lstat: async (file, opts) => stats(call('lstat', {path: file}), opts),
     stat: async (file, opts) => stats(call('stat', {path: file}), opts),
     mkdir: async (file, opts) => call(opts?.recursive ? 'mkdirp' : 'mkdir', {path: file}),
-    symlink: async (target, file) => call('symlink', {target, path: file}),
+    link: async (file, dest) => call('link', {path: file, dest}),
+    symlink: async (target, file, type) => call('symlink', {target, path: file, type}),
     writeFile: async (file, data) => call('writeFile', {path: file, data: Buffer.from(data).toString('base64')}),
     appendFile: async (file, data) => call('appendFile', {path: file, data: Buffer.from(data).toString('base64')}),
     async readFile(file, encoding) {
@@ -206,7 +249,6 @@ export function bindings(invoke, fixtures = []) {
   class MoveOperation {
     constructor(from, to, options, filesystem) { this.move = () => filesystem.mv(from, to, options); }
   }
-  const isWindows = () => process.platform === 'win32';
   return {
     fs, fsPromises, nodeFs, call, tempDir, openDir: tempDir.openDir, process: {env},
     mkdir: fs.mkdir, writeFile: fs.writeFile, symlink: fs.symlink, rm: fs.rimraf,
@@ -231,7 +273,10 @@ export default async function register({pinned, invoke}) {
   const readFile = basics(60, 62);
   const fsSource = (file, text) => ({kind: 'file', path: path.join(directory, file), data: Buffer.from(text).toString('base64')});
   const moveFirst = move(79, 151);
-  const mvFirst = mv(12, 79);
+  const mvSetup = mv(12, 26);
+  const mvFirst = mv(27, 79);
+  const mvEnd = mv(210, 210);
+  const fsEnd = mv(239, 239);
   const fixtures = [
     ...['/tmp', directory, directory + '/logger', '/support/build/test/e2e'].map(path => ({kind: 'dir', path, data: ''})),
     fsSource('fs.spec.js', readFile),
@@ -239,27 +284,30 @@ export default async function register({pinned, invoke}) {
     fsSource('fs-move.spec.js', moveFirst),
     fsSource('logger/helpers.js', logger(1, 58)),
   ];
-  // Keep the small-file MD5 fixture. The other MD5 case writes a 164 MB
-  // file, larger than the snapshot transport limit. Host executable probes
-  // and the Windows-only move cases are excluded on this simulated filesystem.
   const run = await loadSuite('hemium:unit-fs', `
     ${basics(1, 1)}
     ${basics(4, 5)}
     Object.assign(import.meta, {filename: '${directory}/fs.spec.js', dirname: '${directory}'});
     export default function register({
       fs, fsPromises, nodeFs, tempDir, openDir, process, mkdir, writeFile, symlink, rm, mkdtemp,
-      os, isWindows, system, Walker, walk, WriteQueue, MoveOperation, createSandbox,
-    }) {
+      os, isWindows, system, Walker, walk, WriteQueue, MoveOperation, createSandbox, exec,
+    }, windows) {
       ${basics(13, 59)}
       ${readFile}
-      ${basics(64, 169)}
-      ${basics(181, 181)}
-      ${basics(185, 187)}
-      ${basics(192, 206)}
-      ${basics(212, 295)}
+      ${basics(64, 295)}
+      ${mvSetup}
       ${mvFirst}
-      ${mv(123, 225)}
-      ${mv(231, 239)}
+      ${mv(123, 209)}
+      ${mvEnd}
+      ${mv(211, 238)}
+      ${fsEnd}
+      {
+        const {fs, openDir, isWindows} = windows;
+        ${mvSetup}
+        ${mv(80, 122)}
+        ${mvEnd}
+        ${fsEnd}
+      }
       ${move(10, 78)}
       ${moveFirst}
       ${move(152, 213)}
@@ -269,5 +317,8 @@ export default async function register({pinned, invoke}) {
       ${temps(6, 80)}
     }
   `);
-  run(bindings(invoke, fixtures));
+  const mounted = new Map([['/bin/bash', await executableMetadata('/bin/bash')]]);
+  const posix = bindings(invoke, fixtures, {directories: process.env.PATH, mounted});
+  const windows = bindings(invoke, fixtures, {platform: 'win32'});
+  run({...posix, exec: promisify(execFile)}, windows);
 }
