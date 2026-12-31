@@ -87,9 +87,11 @@ pub fn Server.upgrade(mut server: Server, req: http.Request, ticket: u64) -> htt
     }
     let key = req.header("Sec-WebSocket-Key") ?? ""
     let head = http.ResponseHead.new(101)
-    let _ = try head.headers.set("Connection", "Upgrade")
-    let _ = try head.headers.set("Upgrade", "websocket")
-    let _ = try head.headers.set("Sec-WebSocket-Accept", http.websocket_accept_key(key))
+    if (try head.headers.set("Connection", "Upgrade")).is_err() ||
+       (try head.headers.set("Upgrade", "websocket")).is_err() ||
+       (try head.headers.set("Sec-WebSocket-Accept", http.websocket_accept_key(key))).is_err() {
+        return .Reply(response(err("unknown error", "Cannot negotiate WebSocket upgrade"), false))
+    }
     server.waiting.insert(ticket, Handshake {
         session: move id, started: std.sys.Clock.now() / 1000000, upload: move upload,
         generation: generation, ticket: ticket + 1, writer: writer,

@@ -2,7 +2,7 @@ namespace hemium.events
 
 priv fn parse_u64_or_zero(s: str) -> u64 {
   if s == "" { return 0 }
-  return std.num.parse_u64(s) catch { _ => 0 }
+  return std.num.parse_u64(s) ?? 0
 }
 
 priv fn read_or(state: Map<str,str>, key: str, fallback: str) -> str {

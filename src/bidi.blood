@@ -47,7 +47,7 @@ pub fn matching_subscriptions(state: Map<str,str>, event_name: str, context: str
     let matched: bool = false
     for j in 0..keys.len() {
       let subscribed: str = keys[j].clone()
-      if !matched && event_name_matches(subscribed.clone(), event_name.clone()) {
+      if !matched && event_name_matches(subscribed, event_name) {
         let scopeRaw: str = evMap.lookup(subscribed.clone()) ?? "[]"
         let scopes: Vec<str> = hemium.array(scopeRaw)
         for k in 0..scopes.len() {
@@ -238,7 +238,7 @@ priv fn handle_unsubscribe(mut state: Map<str,str>, id: str, params: Map<str,str
       }
     }
     for i in 0..ids.len() {
-      let gone: Option<str> = subs.remove(ids[i].clone())
+      let _ = subs.remove(ids[i].clone())
     }
     state.insert("subs", hemium.pack(subs))
     return success_response(id, "{}")
@@ -275,7 +275,7 @@ priv fn handle_unsubscribe(mut state: Map<str,str>, id: str, params: Map<str,str
           }
         }
         if kept.len() == 0 {
-          let removedEvent: Option<str> = evMap.remove(ev.clone())
+          let _ = evMap.remove(ev.clone())
         } else {
           evMap.insert(ev.clone(), quote_list(kept))
         }
@@ -467,12 +467,12 @@ priv fn count_entries(subs: Map<str,str>) -> u64 {
   let ids: [str] = subs.keys_view()
   for i in 0..ids.len() {
     let id: str = ids[i].clone()
-    let subRaw: str = subs.lookup(id.clone()) ?? ""
+    let subRaw: str = subs.lookup(id) ?? ""
     let evMap: Map<str,str> = hemium.obj(subRaw)
     let eventKeys: [str] = evMap.keys_view()
     for j in 0..eventKeys.len() {
       let ev: str = eventKeys[j].clone()
-      let scopeRaw: str = evMap.lookup(ev.clone()) ?? "[]"
+      let scopeRaw: str = evMap.lookup(ev) ?? "[]"
       let scopes: Vec<str> = hemium.array(scopeRaw)
       if scopes.len() == 0 {
         total += 1
@@ -500,7 +500,7 @@ priv fn release_oldest_empty(mut subs: Map<str,str>) -> bool {
   if target.len() == 0 {
     return false
   }
-  let gone: Option<str> = subs.remove(target.clone())
+  let _ = subs.remove(target.clone())
   true
 }
 

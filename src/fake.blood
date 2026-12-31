@@ -13,7 +13,7 @@ priv fn read_u64(state: Map<str,str>, key: str, fallback: u64) -> u64 {
     if raw.is_empty() {
         return fallback
     }
-    std.num.parse_u64(raw) catch { _ => fallback }
+    std.num.parse_u64(raw) ?? fallback
 }
 
 priv fn pick(body: str, params: Map<str,str>, key: str) -> str {
@@ -83,7 +83,7 @@ priv fn execute_method(mut state: Map<str,str>, script: str, args_raw: str) -> h
         if args.len() > 1 {
             return hemium.err("invalid argument", "correct format of arg")
         }
-        let arg = args.get(0) catch { _ => "" }
+        let arg = args.get(0) ?? ""
         if hemium.kind(arg) != "object" {
             return hemium.err("invalid argument", "correct format of arg")
         }
@@ -102,7 +102,7 @@ priv fn execute_method(mut state: Map<str,str>, script: str, args_raw: str) -> h
         if args.len() > 1 {
             return hemium.err("invalid argument", "correct format of arg")
         }
-        let arg = args.get(0) catch { _ => "" }
+        let arg = args.get(0) ?? ""
         if hemium.kind(arg) != "object" {
             return hemium.err("invalid argument", "not receive an appropriate execute")
         }
@@ -198,7 +198,7 @@ pub fn handle(mut state: Map<str,str>, cmd: str, params: Map<str,str>, body: str
             let vals = hemium.array(raw)
             let parts = Vec.new<str>()
             for i in 0..vals.len() {
-                let item = vals.get(i) catch { _ => "" }
+                let item = vals.get(i) ?? ""
                 parts.push(hemium.string(item))
             }
             typed = std.text.join(parts, "")
@@ -369,7 +369,7 @@ pub fn handle(mut state: Map<str,str>, cmd: str, params: Map<str,str>, body: str
         if !valid {
             if ctx.starts_with("WEBVIEW_") {
                 let suffix = ctx.replace("WEBVIEW_", "")
-                let num = std.num.parse_u64(suffix) catch { _ => 0 }
+                let num = std.num.parse_u64(suffix) ?? 0
                 let count = read_u64(state, "webviewCount", 1)
                 if num >= 1 && num <= count {
                     valid = true

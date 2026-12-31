@@ -320,7 +320,7 @@ pub fn serialize_doc(nodes: Vec<XmlNode>) -> str {
       let ctag = stack[top].clone()
       stack = stack.slice(0, top)
       out.push("</")
-      out.push(ctag.clone())
+      out.push(ctag)
       out.push(">")
     }
     out.push("<")
@@ -331,7 +331,7 @@ pub fn serialize_doc(nodes: Vec<XmlNode>) -> str {
       let an = nodes[i].attrs[j].name.clone()
       let av = nodes[i].attrs[j].value.clone()
       out.push(" ")
-      out.push(an.clone())
+      out.push(an)
       out.push("=\"")
       out.push(escape_attr(av))
       out.push("\"")
@@ -348,7 +348,7 @@ pub fn serialize_doc(nodes: Vec<XmlNode>) -> str {
     let ctag = stack[top].clone()
     stack = stack.slice(0, top)
     out.push("</")
-    out.push(ctag.clone())
+    out.push(ctag)
     out.push(">")
   }
   return out

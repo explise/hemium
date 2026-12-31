@@ -255,7 +255,7 @@ priv fn has_own_capability(caps: Map<str,str>, cap_key: str) -> bool {
     let ks = caps.keys_view()
     for i in 0..ks.len() {
         let key = ks[i].clone()
-        if remove_appium_prefix(key.clone()) == target { return true }
+        if remove_appium_prefix(key) == target { return true }
     }
     return false
 }
@@ -314,7 +314,7 @@ pub fn inject_defaults(caps_raw: str, defaults_raw: str) -> hemium.Reply {
         let updated: Vec<str> = []
         for j in 0..first_vec.len() {
             let entry = first_vec[j].clone()
-            updated.push(inject_one_default(entry, dkey.clone(), dval.clone()))
+            updated.push(inject_one_default(entry, dkey, dval))
         }
         first_vec = updated
     }
@@ -535,13 +535,13 @@ pub fn validate_caps(caps_raw: str, constraints_raw: str, skip_presence: bool) -
             if rule == "deprecated" { continue }
             if rule == "presence" {
                 if !skip_presence {
-                    let msg = check_presence(has_cap, value.clone(), opt.clone())
+                    let msg = check_presence(has_cap, value, opt)
                     if msg != "" { errors.push("'${ckey}' ${msg}") }
                 }
                 continue
             }
             if !has_cap { continue }
-            let msg = check_rule(rule.clone(), value.clone(), opt.clone())
+            let msg = check_rule(rule, value, opt)
             if msg != "" { errors.push("'${ckey}' ${msg}") }
         }
     }
@@ -649,13 +649,13 @@ priv fn select_candidate(w3c_raw: str, constraints_raw: str, require_driver: boo
     let required_checked = reqv.body.clone()
     let candidates_checked: Vec<str> = []
     for i in 0..candidates_stripped.len() {
-        let cv = validate_caps(candidates_stripped[i].clone(), first_constraints_raw.clone(), true)
+        let cv = validate_caps(candidates_stripped[i], first_constraints_raw, true)
         if cv.status != 200 { return cv }
         candidates_checked.push(cv.body.clone())
     }
     let merged: Vec<str> = []
     for i in 0..candidates_checked.len() {
-        let mr = merge_caps(required_checked.clone(), candidates_checked[i].clone())
+        let mr = merge_caps(required_checked, candidates_checked[i])
         if mr.status != 200 { return mr }
         merged.push(mr.body.clone())
     }
@@ -665,7 +665,7 @@ priv fn select_candidate(w3c_raw: str, constraints_raw: str, require_driver: boo
     let found: bool = false
     let unmatched = ""
     for i in 0..merged.len() {
-        let vr = validate_caps(merged[i].clone(), full_constraints.clone(), false)
+        let vr = validate_caps(merged[i], full_constraints, false)
         if vr.status == 200 {
             if require_driver {
                 let driver = hemium.lower(hemium.text(vr.body, "automationName"))

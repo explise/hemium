@@ -651,7 +651,6 @@ priv fn name_request_key(channel: str, events: Vec<str>, contexts: Vec<str>) -> 
 }
 
 priv fn restore_name_retries(mut state: State, channel: str, events: Vec<str>, contexts: Vec<str>) {
-  let rctx = removal_contexts(contexts)
   for i in 0..state.removed_by_name.len() {
     if state.removed_by_name[i].key == "" { continue }
     if state.removed_by_name[i].channel != channel { continue }
@@ -769,7 +768,7 @@ priv fn restore_survivors(mut state: State, mut out: Vec<Action>, channel: str, 
       let seq = p.seq
       state.next_seq += 1
       let p2 = p
-      p2.entry_id = entry_id.clone()
+      p2.entry_id = entry_id
       p2.events = clone_strings(missing)
       p2.contexts = clone_strings(rctx)
       p2.key = owner_key.clone()
@@ -828,7 +827,7 @@ priv fn apply_local_event_removal(mut state: State, mut out: Vec<Action>, channe
       for j in 0..scope.contexts.len() {
         let c = scope.contexts[j].clone()
         if vec_has(rctx, c) {
-          dec_ref(mut state, channel, scope.name.clone(), c)
+          dec_ref(mut state, channel, scope.name, c)
           changed = true
         } else { push_str(mut left, c) }
       }
@@ -1440,7 +1439,7 @@ priv fn complete_into(mut state: State, mut out: Vec<Action>, seq: u64, ok: bool
     let cursor = state.pending[pi].cursor
     let failure = state.pending[pi].failure.clone()
     let processed = if cursor > 0 && cursor <= ids.len() { ids[cursor - 1].clone() } else { "" }
-    let new_failure = failure.clone()
+    let new_failure = failure
     if ok || error_code(body) == "invalid argument" {
       remove_partner_event_list(mut state, entry_id.clone(), vec_single(processed), contexts)
     } else { new_failure = error_message(body) }
@@ -1564,7 +1563,7 @@ priv fn remove_partner_event_list(mut state: State, entry_id: str, events: Vec<s
     let ev = state.owned[oi].partner_events[i].clone()
     if vec_has(events, ev) {
       let cs = owned_contexts(state, oi, ev)
-      for j in 0..cs.len() { dec_ref(mut state, state.owned[oi].channel.clone(), ev.clone(), cs[j]) }
+      for j in 0..cs.len() { dec_ref(mut state, state.owned[oi].channel.clone(), ev, cs[j]) }
     } else { push_str(mut left, ev) }
   }
   state.owned[oi].partner_events = left
