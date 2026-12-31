@@ -1,0 +1,64 @@
+// From packages/base-driver/test/unit/basedriver/helpers.spec.ts
+namespace hemium.helpers
+
+test "helpers package names need two nonempty components" {
+    for app in ["io.appium.testapp", "a.b.c", "org.example-android_2"] {
+        assert is_package_or_bundle(app)
+    }
+    for app in ["foo", "/path/to/an.app", "/path/to/an.apk", "a..b", "a.", ".b", ""] {
+        assert !is_package_or_bundle(app)
+    }
+    let long = ""
+    for i in 0..50 { long.push("aaaa.") }
+    long.push("!")
+    assert !is_package_or_bundle(long)
+}
+
+test "helpers mirror keys recursively in both directions" {
+    let source = "[{\"foo\":\"bar\"},{\"hello\":{\"world\":{\"FOO\":\"BAR\"}},\"foo\":\"bahr\"},\"foo\",null,0]"
+    let result = hemium.array(duplicate_keys(source, "foo", "FOO"))
+    assert hemium.text(result[0], "foo") == "bar"
+    assert hemium.text(result[0], "FOO") == "bar"
+    assert hemium.objects.get_path(result[1], "hello.world.foo", "") == "\"BAR\""
+    assert hemium.text(result[1], "FOO") == "bahr"
+    assert result[2] == "\"foo\""
+    assert result[3] == "null" && result[4] == "0"
+    for literal in ["0", "1", "-1", "true", "false", "null", "\"\"", "\"Hello World\""] {
+        assert duplicate_keys(literal, "foo", "bar") == literal
+    }
+}
+
+test "helpers mirror elements inside an object that has its own reference" {
+    let out = hemium.payload.convert_element_keys("{\"ELEMENT\":\"one\",\"nested\":{\"ELEMENT\":\"two\"}}")
+    let key = hemium.payload.element_key()
+    assert hemium.text(out, key) == "one"
+    assert hemium.text(hemium.field(out, "nested"), key) == "two"
+    let both = duplicate_keys("{\"a\":1,\"b\":2}", "a", "b")
+    assert hemium.field(both, "a") == "2" && hemium.field(both, "b") == "2"
+}
+
+test "helpers reject exponential alias expansion without changing the source" {
+    let source = "1"
+    for i in 0..32 { source = "{\"a\":$source}" }
+    assert duplicate_keys(source, "a", "b") == source
+}
+
+test "helpers normalize path and array capabilities" {
+    let files = "[\"/tmp/my/app.zip\",\"/tmp/my/app2.zip\"]"
+    assert parse_caps_array("\"/tmp/my/app.zip\"").body == "[\"/tmp/my/app.zip\"]"
+    assert parse_caps_array(files).body == files
+    assert parse_caps_array(hemium.quote(files)).body == files
+    assert parse_caps_array("\"  ['*']\"").status == 400
+    assert parse_caps_array("42").status == 400
+}
+
+test "helpers extract filenames without consuming later parameters" {
+    assert (hemium.policy.filename_from_content_disposition("attachment; filename=\"quoted-app.apk\"") ?? "") == "quoted-app.apk"
+    assert (hemium.policy.filename_from_content_disposition("attachment; filename=unquoted-app.apk") ?? "") == "unquoted-app.apk"
+    assert (hemium.policy.filename_from_content_disposition("attachment; filename=app.apk; size=42") ?? "") == "app.apk"
+    assert (hemium.policy.filename_from_content_disposition("attachment; filename=\"a;b.apk\"") ?? "") == "a;b.apk"
+    assert (hemium.policy.filename_from_content_disposition("attachment; filename=\"wrong.apk\"; filename*=UTF-8''My%20App.apk") ?? "") == "My App.apk"
+    for header in ["attachment; x-filename=sneaky.apk", "attachment; filename=\"\"", "attachment; filename*=UTF-8''%E0%A4%A", "attachment"] {
+        assert hemium.policy.filename_from_content_disposition(header).is_none()
+    }
+}

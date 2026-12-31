@@ -533,40 +533,7 @@ pub fn element_keys(raw: str) -> str {
 // Recursively converts element references inside arbitrary JSON values so they
 // carry both element keys; other fields are preserved.
 pub fn convert_element_keys(raw: str) -> str {
-    let k = hemium.kind(raw)
-    if k == "array" {
-        let items = hemium.array(raw)
-        let out: Vec<str> = Vec.new<str>()
-        let i: u64 = 0
-        while i < items.len() {
-            let item = items.get_cloned(i) ?? "null"
-            out.push(convert_element_keys(item))
-            i += 1
-        }
-        return hemium.list(out)
-    }
-    if k != "object" {
-        return raw.clone()
-    }
-    let id = element_id(raw)
-    if !(id.is_empty()) {
-        let fields = hemium.obj(raw)
-        fields.insert(element_key(), hemium.quote(id))
-        fields.insert("ELEMENT", hemium.quote(id))
-        return hemium.pack(fields)
-    }
-    let fields = hemium.obj(raw)
-    let names = fields.keys_view().to_vec()
-    let out: Map<str,str> = Map.new<str,str>()
-    let i: u64 = 0
-    while i < names.len() {
-        let name = names.get_cloned(i) ?? ""
-        let value = hemium.field(raw, name)
-        let converted = convert_element_keys(value)
-        out.insert(name.clone(), converted.clone())
-        i += 1
-    }
-    hemium.pack(out)
+    hemium.helpers.duplicate_keys(raw, element_key(), "ELEMENT")
 }
 
 // ---------------------------------------------------------------------------

@@ -1,0 +1,80 @@
+// Adapted from @appium/base-driver's basedriver/helpers.
+namespace hemium.helpers
+
+pub fn is_package_or_bundle(name: str) -> bool {
+    let has_dot = false
+    let segment = false
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == 46 {
+            if !segment { return false }
+            has_dot = true
+            segment = false
+        } else {
+            if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+                 (c >= 48 && c <= 57) || c == 95 || c == 45) { return false }
+            segment = true
+        }
+    }
+    has_dot && segment
+}
+
+/// Accept W3C JSON values, including a string that itself contains JSON.
+pub fn parse_caps_array(raw: str) -> hemium.Reply {
+    let kind = hemium.kind(raw)
+    if kind == "array" { return hemium.ok(raw) }
+    if kind != "string" { return hemium.err("invalid argument", "Expected a string or a JSON array") }
+    let value = hemium.string(raw)
+    if value.trim().starts_with("[") {
+        if hemium.kind(value) != "array" { return hemium.err("invalid argument", "Failed to parse capability as JSON array") }
+        return hemium.ok(value)
+    }
+    hemium.ok("[$raw]")
+}
+
+// A tree of nested aliases could otherwise double in size at every level.
+// An empty string is never a valid JSON value and signals a budget overrun.
+priv fn mirror(raw: str, first: str, second: str, depth: u64, remaining: u64) -> str {
+    if depth > 64 || raw.len() > remaining { return "" }
+    let kind = hemium.kind(raw)
+    let left = remaining
+    if kind == "array" {
+        let next = Vec.new<str>()
+        for child in hemium.array(raw) {
+            let result = mirror(child, first, second, depth + 1, left)
+            if result.is_empty() { return "" }
+            left -= result.len()
+            next.push(move result)
+        }
+        let result = hemium.list(next)
+        if result.len() > remaining { return "" }
+        return result
+    }
+    if kind != "object" { return raw.clone() }
+    let fields = hemium.obj(raw)
+    let output = Map.new<str,str>()
+    for name in fields.keys_view() {
+        let child = hemium.read(fields, name)
+        let twins = name == first || name == second
+        let limit = if twins { left / 2 } else { left }
+        let result = mirror(child, first, second, depth + 1, limit)
+        if result.is_empty() { return "" }
+        if twins {
+            left -= result.len()
+            let alias = if name == first { second.clone() } else { first.clone() }
+            output.insert(move alias, result.clone())
+        }
+        left -= result.len()
+        output.insert(name.clone(), move result)
+    }
+    let result = hemium.pack(output)
+    if result.len() > remaining { return "" }
+    result
+}
+
+pub fn duplicate_keys(raw: str, first: str, second: str) -> str {
+    if first == second || first.is_empty() || second.is_empty() { return raw.clone() }
+    let result = mirror(raw, first, second, 0, 8388608)
+    if result.is_empty() { return raw.clone() }
+    result
+}

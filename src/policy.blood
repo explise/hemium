@@ -1350,11 +1350,30 @@ pub fn sanitize_filename(name: str) -> str {
   return res
 }
 
+// Semicolons inside quoted parameter values belong to the filename.
+fn disposition_parts(header: str) -> Vec<str> {
+  let parts = Vec.new<str>()
+  let start: u64 = 0
+  let quoted = false
+  let escaped = false
+  for i in 0..header.len() {
+    let c = header.byte(i)
+    if escaped { escaped = false }
+    else if quoted && c == 92 { escaped = true }
+    else if c == 34 { quoted = !quoted }
+    else if !quoted && c == 59 {
+      parts.push(header[start..i].clone())
+      start = i + 1
+    }
+  }
+  if !quoted { parts.push(header[start..header.len()].clone()) }
+  parts
+}
+
 pub fn filename_from_content_disposition(header: str) -> Option<str> {
   if header.is_empty() { return .None }
-  let trimmed = header.trim()
-  if !hemium.lower(trimmed).starts_with("attachment") { return .None }
-  let parts = trimmed.split(";")
+  let parts = disposition_parts(header)
+  if parts.is_empty() || hemium.lower(parts[0].trim()) != "attachment" { return .None }
   let n = parts.len()
   let fallback = ""
   let extended = ""
