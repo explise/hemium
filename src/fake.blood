@@ -61,7 +61,7 @@ priv fn execute_method(mut state: Map<str,str>, script: str, args_raw: str) -> h
         return hemium.ok(if calls.is_empty() { "[]" } else { calls })
     }
     if script == "fake: getLastPluginMath" {
-        let result = hemium.read(state, "pluginMath")
+        let result = hemium.read(state, "lastPluginMath")
         return hemium.ok(if result.is_empty() { "null" } else { result })
     }
     if script == "fake: startClock" || script == "fake: stopClock" {

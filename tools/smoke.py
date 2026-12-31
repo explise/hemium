@@ -238,6 +238,11 @@ def smoke(binary):
             return call(port, method, "/wd/hub" + path, *args, **kwargs)
 
         assert request("GET", "/status")["ready"]
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=4)) as client:
+            client.request("GET", "/wd/hub/fake")
+            reply = client.getresponse()
+            assert reply.getheader("x-fake-plugin-pre-server") == "true"
+            assert json.loads(reply.read()) == {"fake": "fakeResponse"}
         call(port, "GET", "/status", status=404)
         request("POST", "/session", {}, status=400)
         caps = {"capabilities": {"alwaysMatch": {"platformName": "Fake", "appium:automationName": "Fake", "webSocketUrl": True}}}
@@ -261,7 +266,13 @@ def smoke(binary):
         assert request("POST", base + "/appium/compare_images", compare)["score"] == 1
         request("POST", base + "/element", {"using": "-image", "value": "bad"}, status=400)
         query = {"using": "id", "value": "input"}
-        el = request("POST", base + "/element", query)[ELEMENT]
+        found = request("POST", base + "/element", query)
+        assert found["fake"] is True
+        assert request("GET", base + "/window") == "<<1>>"
+        assert request("GET", base + "/source").startswith("<Fake>")
+        script = {"script": "fake: plugMeIn", "args": [{"socket": "USB"}]}
+        assert request("POST", base + "/execute/sync", script) == "Plugged in to USB"
+        el = found[ELEMENT]
         target = base + "/element/" + el
         request("POST", target + "/click", {})
         request("POST", target + "/value", {"text": "Hello β & <world>"})
@@ -275,7 +286,11 @@ def smoke(binary):
         assert request("GET", base + "/appium/settings") == {"demo": True}
         request("POST", base + "/fake_data", {"data": [1, 2]})
         assert request("GET", base + "/fake_data") == [1, 2]
-        assert request("GET", base + "/appium/commands")["rest"]["base"]["/status"]["GET"]["command"] == "getStatus"
+        commands = request("GET", base + "/appium/commands")
+        assert commands["rest"]["base"]["/status"]["GET"]["command"] == "getStatus"
+        assert "ImageElementPlugin" in commands["rest"]["plugins"]
+        assert "getPluginThing" in commands["bidi"]["plugins"]["FakePlugin"]["appium:fake"]
+        assert "fake: plugMeIn" in request("GET", base + "/appium/extensions")["rest"]["plugins"]["FakePlugin"]
         assert request("POST", base + "/appium/events", {})["commands"]
         request("DELETE", base)
         request("GET", base + "/source", status=404)

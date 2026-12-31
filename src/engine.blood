@@ -58,17 +58,15 @@ priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
 
 priv fn fake_command(mut state: Map<str,str>, hit: hemium.routes.Hit, body: str, options: Options) -> Reply {
     let cmd = hit.command.clone()
-    if options.plugins.contains("fake") && (cmd == "getFakeSessionData" || cmd == "setFakeSessionData" ||
-        cmd == "getFakePluginArgs" || cmd == "getFakeThing") {
-        return hemium.plugins.handle(mut state, cmd, hit.params, body)
-    }
     if options.plugins.contains("images") &&
         (cmd == "compareImages" || text(body, "using") == "-image" ||
         read(hit.params, "elementId").starts_with("appium-image-element-")) {
         return hemium.images.handle(mut state, cmd, hit.params, body)
     }
     if cmd == "callDeprecatedCommand" {
-        state.insert("deprecated", "[\"callDeprecatedCommand\"]")
+        let calls = array(read(state, "deprecated"))
+        calls.push(quote(cmd))
+        state.insert("deprecated", list(calls))
         return ok("null")
     }
     if cmd == "getFakeDriverArgs" { return ok("{}") }
@@ -90,21 +88,56 @@ priv fn session_command(mut s: Session, server: Server, hit: hemium.routes.Hit, 
                         path: str, body: str) -> Reply needs { http.Client } {
     let cmd = hit.command.clone()
     if cmd == "getAppiumSessionCapabilities" { return ok(read(s.state, "caps")) }
+    let plugin = server.options.plugins.contains("fake")
+    if cmd == "listCommands" || cmd == "listExtensions" {
+        return ok(hemium.inspector.inspect(server, cmd == "listExtensions", s.remote.is_empty()))
+    }
+    if plugin {
+        if cmd == "getFakeSessionData" || cmd == "setFakeSessionData" || cmd == "getFakePluginArgs" {
+            return hemium.plugins.handle(mut s.state, cmd, hit.params, body)
+        }
+        if cmd == "getFakeThing" { return ok(quote(server.fake_plugin.fake_thing)) }
+        if cmd == "getPageSource" {
+            return ok(quote("<Fake>[${quote(s.id)}]</Fake>"))
+        }
+        if cmd == "execute" {
+            let script = text(body, "script")
+            if hemium.plugins.base_lookup_execute(server.fake_plugin.base, script) is .Some(spec) {
+                let args = array(field(body, "args"))
+                if args.len() > 1 || (args.len() == 1 && kind(args[0]) != "object") {
+                    return err("invalid argument", "Expected a single object of named parameters")
+                }
+                let params = if args.is_empty() { Map.new<str,str>() } else { obj(args[0]) }
+                if spec.command == "getFakeThing" { return ok(quote(server.fake_plugin.fake_thing)) }
+                if spec.command == "getFakeDriverClockStatus" {
+                    return ok(if read(s.state, "clockRunning") == "true" { "true" } else { "false" })
+                }
+                return hemium.plugins.handle(mut s.state, spec.command, params, "{}")
+            }
+        }
+    }
     if server.options.plugins.contains("universal-xml") && cmd == "execute" {
         let script = text(body, "script")
         if script == "universalXml: setEnabled" || script == "universalXml: isEnabled" {
             return hemium.xml.toggle(mut s.state, script, field(body, "args"))
         }
     }
-    if !s.remote.is_empty() {
-        return s.remote_command(server.options, method, path, cmd, body)
+    let reply = if !s.remote.is_empty() {
+        s.remote_command(server.options, method, path, cmd, body)
+    } else {
+        if cmd == "deleteSession" { return ok("null") }
+        let checked = hemium.payload.validate(cmd, body, hit.payload)
+        if checked.status != 200 { return checked }
+        fake_command(mut s.state, hit, checked.body, server.options)
     }
-    if cmd == "deleteSession" { return ok("null") }
-    if cmd == "listCommands" { return ok(hemium.inspector.commands(server.routes, true)) }
-    if cmd == "listExtensions" { return ok(hemium.inspector.extensions(true)) }
-    let checked = hemium.payload.validate(cmd, body, hit.payload)
-    if checked.status != 200 { return checked }
-    fake_command(mut s.state, hit, checked.body, server.options)
+    if !plugin || reply.status != 200 { return reply }
+    if cmd == "findElement" && kind(reply.body) == "object" {
+        let element = obj(reply.body)
+        element.insert("fake", "true")
+        return ok(pack(element))
+    }
+    if cmd == "getWindowHandle" { return ok(quote("<<${string(reply.body)}>>")) }
+    reply
 }
 
 priv fn storage_route(mut server: Server, method: str, path: str, body: str, now: u64) -> Reply {
@@ -130,15 +163,11 @@ priv fn resolve(server: Server, method: str, path: str) -> hemium.routes.Hit {
     if pieces.len() < 4 || pieces[1] != "session" || pieces[2].is_empty() { return hit }
     let id = pieces[2].clone()
     hit.params.insert("sessionId", id.clone())
-    if server.options.plugins.contains("fake") && pieces.len() == 4 {
-        if pieces[3] == "fake_data" {
-            if method == "GET" { hit.command = "getFakeSessionData" }
-            if method == "POST" {
-                hit.command = "setFakeSessionData"
-                hit.payload = "{\"required\":[\"data\"]}"
-            }
-        } else if pieces[3] == "fakepluginargs" && method == "GET" {
-            hit.command = "getFakePluginArgs"
+    if server.options.plugins.contains("fake") {
+        if hemium.plugins.base_match_route(server.fake_plugin.base, method, path) is .Some(route) {
+            hit.command = route.command.clone()
+            let required = hemium.plugins.json_name_list(hemium.plugins.split_csv(route.required_csv))
+            hit.payload = "{\"required\":$required}"
         }
     }
     if server.options.plugins.contains("images") && path == "/session/$id/appium/compare_images" && method == "POST" {

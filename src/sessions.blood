@@ -32,6 +32,7 @@ pub struct Session {
 pub struct Server {
     pub options: Options
     pub logger: hemium.logging.LogSink
+    pub fake_plugin: hemium.plugins.FakePlugin
     pub routes: Vec<hemium.routes.Route>
     pub sessions: Map<str,Session> = Map.new()
     pub waiting: Map<u64,Handshake> = Map.new()
@@ -47,7 +48,9 @@ pub fn Server.new(move options: Options) -> Server {
     args.insert("logFilters", options.log_filters.clone())
     args.insert("maxRecordSize", "0")
     let logger = hemium.logging.init(args)
-    Server { options: move options, routes: hemium.routes.compile(), logger: move logger }
+    let plugin = hemium.plugins.new_fake_plugin("fake", Map.new())
+    if options.plugins.contains("fake") { let _ = hemium.plugins.fake_update_server(mut plugin) }
+    Server { options: move options, routes: hemium.routes.compile(), logger: move logger, fake_plugin: move plugin }
 }
 
 pub fn Server.discover(server: Server) -> Reply {

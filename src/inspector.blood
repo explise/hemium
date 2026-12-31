@@ -65,3 +65,75 @@ pub fn extensions(fake: bool) -> str {
     let driver = if fake { methods(EXECUTE) } else { "{}" }
     "{\"rest\":{\"driver\":$driver,\"plugins\":{}}}"
 }
+
+priv fn params_csv(required: str, optional: str) -> str {
+    let req = hemium.plugins.json_name_list(hemium.plugins.split_csv(required))
+    let opt = hemium.plugins.json_name_list(hemium.plugins.split_csv(optional))
+    "{\"required\":$req,\"optional\":$opt}"
+}
+
+pub fn plugin_class(name: str) -> str {
+    match name {
+        "fake" => "FakePlugin",
+        "images" => "ImageElementPlugin",
+        "storage" => "StoragePlugin",
+        "universal-xml" => "UniversalXMLPlugin",
+        "relaxed-caps" => "RelaxedCapsPlugin",
+        _ => "",
+    }
+}
+
+priv fn plugin_info(name: str, category: str, plugin: hemium.plugins.BasePlugin) -> str {
+    let result = Map.new<str,str>()
+    if name == "fake" && category == "rest" {
+        for entry in plugin.new_methods {
+            let verbs = hemium.obj(hemium.read(result, entry.path))
+            verbs.insert(entry.method.clone(), describe(entry.command, params_csv(entry.required_csv, ""), false, ""))
+            result.insert(entry.path.clone(), hemium.pack(verbs))
+        }
+    }
+    if name == "images" && category == "rest" {
+        let spec = describe("compareImages", params_csv("mode,firstImage,secondImage", "options"), false, "")
+        result.insert("/session/:sessionId/appium/compare_images", "{\"POST\":$spec}")
+    }
+    if name == "fake" && category == "bidi" {
+        let registry = plugin.core.bidi_commands
+        for key in registry.commands.keys_view() {
+            let parts = key.split(".")
+            if parts.len() != 2 { continue }
+            let entries = hemium.obj(hemium.read(result, parts[0]))
+            let payload = params_csv(hemium.read(registry.required, key), hemium.read(registry.optional, key))
+            entries.insert(parts[1].clone(), describe(hemium.read(registry.commands, key), payload, false, ""))
+            result.insert(parts[0].clone(), hemium.pack(entries))
+        }
+    }
+    if name == "fake" && category == "execute" {
+        for entry in plugin.execute_methods {
+            let payload = params_csv(entry.required_csv, entry.optional_csv)
+            result.insert(entry.script.clone(), describe(entry.command, payload, false, ""))
+        }
+    }
+    if name == "universal-xml" && category == "execute" {
+        result.insert("universalXml: setEnabled", describe("setTranslationEnabled", params_csv("enabled", ""), false, ""))
+        result.insert("universalXml: isEnabled", describe("isTranslationEnabled", "{}", false, ""))
+    }
+    hemium.pack(result)
+}
+
+pub fn inspect(server: hemium.Server, scripts: bool, fake: bool) -> str {
+    let raw = if scripts { extensions(fake) } else { commands(server.routes, fake) }
+    if server.options.plugins.is_empty() { return raw }
+    let result = hemium.obj(raw)
+    for category in ["rest", "bidi"] {
+        if scripts && category == "bidi" { continue }
+        let part = hemium.obj(hemium.read(result, category))
+        let plugins = Map.new<str,str>()
+        for name in server.options.plugins {
+            let key = if scripts { "execute" } else { category.clone() }
+            plugins.insert(plugin_class(name), plugin_info(name, key, server.fake_plugin.base))
+        }
+        part.insert("plugins", hemium.pack(plugins))
+        result.insert(category.clone(), hemium.pack(part))
+    }
+    hemium.pack(result)
+}

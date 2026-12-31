@@ -37,3 +37,35 @@ test "BiDi subscription alternatives are presented as optional names" {
     assert hemium.text(params[1], "name") == "events"
     for p in params { assert hemium.field(p, "required") == "false" }
 }
+
+test "inspector keys REST and BiDi commands by active plugin class name" {
+    let server = hemium.Server.new(hemium.Options { plugins: ["fake", "images", "storage"] })
+    let reply = inspect(server, false, true)
+    let rest_map = hemium.field(hemium.field(reply, "rest"), "plugins")
+    assert hemium.field(rest_map, "StoragePlugin") == "{}"
+    let routes = hemium.field(rest_map, "FakePlugin")
+    let data = hemium.field(routes, "/session/:sessionId/fake_data")
+    assert hemium.text(hemium.field(data, "GET"), "command") == "getFakeSessionData"
+    let params = hemium.array(hemium.field(hemium.field(data, "POST"), "params"))
+    assert params.len() == 1 && hemium.text(params[0], "name") == "data"
+    assert hemium.field(params[0], "required") == "true"
+    let bidi = hemium.field(hemium.field(reply, "bidi"), "plugins")
+    let module = hemium.field(hemium.field(bidi, "FakePlugin"), "appium:fake")
+    let set = hemium.field(module, "setPluginThing")
+    assert hemium.text(set, "command") == "setPluginThing"
+    assert hemium.text(hemium.array(hemium.field(set, "params"))[0], "name") == "thing"
+    assert hemium.field(bidi, "ImageElementPlugin") == "{}"
+    assert hemium.field(rest_map, "UniversalXMLPlugin") == ""
+}
+
+test "inspector lists plugin scripts without requiring a driver script map" {
+    let server = hemium.Server.new(hemium.Options { plugins: ["fake", "universal-xml"] })
+    let reply = inspect(server, true, false)
+    let rest_map = hemium.field(reply, "rest")
+    assert hemium.field(rest_map, "driver") == "{}"
+    let active = hemium.field(rest_map, "plugins")
+    let fake = hemium.field(active, "FakePlugin")
+    let xml = hemium.field(active, "UniversalXMLPlugin")
+    assert hemium.text(hemium.field(fake, "fake: plugMeIn"), "command") == "plugMeIn"
+    assert hemium.text(hemium.field(xml, "universalXml: isEnabled"), "command") == "isTranslationEnabled"
+}

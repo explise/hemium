@@ -34,6 +34,11 @@ pub fn Server.serve_request(mut server: Server, req: http.Request) -> http.Respo
     if cors && method == "OPTIONS" { return response(ok("null"), true) }
     let path = hemium.routes.normalize(std.text.from_utf8_slice(req.path()) ?? "", server.options.base)
     if path.is_empty() { return response(err("unknown command", ""), cors) }
+    if server.options.plugins.contains("fake") && (path == "/fake" || path == "/unexpected" || path == "/cliArgs") {
+        let static_reply = hemium.plugins.fake_serve_static(mut server.fake_plugin, path)
+        return http.Response.text(static_reply.status.to_u16(), static_reply.body.clone())
+            .with_content_type("application/json; charset=utf-8")
+    }
     let body = if req.body_bytes().len() == 0 { "{}" } else { std.text.from_utf8_slice(req.body_bytes()) ?? "" }
     if kind(body) == "" { return response(err("invalid argument", "Malformed JSON body"), cors) }
     let now = std.sys.Clock.now() / 1000000
@@ -79,7 +84,12 @@ pub layer WebDriver(move options: Options): http.Exchange, http.Ticker
         if req.header("Upgrade").is_some() {
             return server.with { mut state => state.upgrade(req, meta.request_id) }
         }
-        let res = server.with { mut state => state.serve_request(req) }
+        let res = server.with { mut state =>
+            let reply = state.serve_request(req)
+            if state.options.plugins.contains("fake") {
+                reply.with_header("x-fake-plugin-pre-server", "true")
+            } else { reply }
+        }
         return .Reply(move res)
     }
 

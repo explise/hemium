@@ -78,7 +78,7 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
     if base.ends_with("/") { base = base[0..base.len()-1].clone() }
     let plugins = string_list(raw, "usePlugins")
     for name in plugins {
-        if name != "fake" && name != "storage" && name != "images" && name != "relaxed-caps" && name != "universal-xml" {
+        if hemium.inspector.plugin_class(name).is_empty() {
             return diagnostic("Unknown plugin $name")
         }
     }
@@ -126,7 +126,7 @@ priv fn show_extensions(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
     let drivers = "{\"fake\":{\"installType\":\"builtin\",\"automationName\":\"Fake\",\"platformNames\":[\"Fake\"],\"version\":${quote(VERSION)},\"pkgName\":\"hemium-fake\",\"mainClass\":\"FakeDriver\"}}"
     let plugins = Map.new<str,str>()
     for name in ["fake", "storage", "images", "relaxed-caps", "universal-xml"] {
-        plugins.insert(name.clone(), "{\"installType\":\"builtin\",\"pkgName\":\"hemium-$name\",\"mainClass\":${quote(name)},\"version\":${quote(VERSION)}}")
+        plugins.insert(name.clone(), "{\"installType\":\"builtin\",\"pkgName\":\"hemium-$name\",\"mainClass\":${quote(hemium.inspector.plugin_class(name))},\"version\":${quote(VERSION)}}")
     }
     let manifest = "{\"schemaRev\":4,\"drivers\":$drivers,\"plugins\":${pack(plugins)}}"
     if args.len() > 1 && (args[1] == "install" || args[1] == "uninstall" || args[1] == "update") {
