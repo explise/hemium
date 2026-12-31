@@ -360,6 +360,9 @@ def check_configuration(binary):
 def smoke(binary):
     info = json.loads(subprocess.check_output([str(binary), "--show-build-info"], timeout=5))
     assert info["appium"]["version"] == "4.2.0"
+    plan = json.loads(subprocess.check_output(
+        [str(binary), "setup", "desktop", "--platform=linux", "--dry-run"], timeout=5))
+    assert plan["dryRun"] and plan["actions"][0] == {"action": "install", "kind": "driver", "name": "linux"}
     check_configuration(binary)
     with running(binary, "--base-path", "/wd/hub", "--use-plugins", "fake,storage,images",
                  "--bidi-heartbeat-interval", "1", "--driver-fake-silly-web-server-port=1234",

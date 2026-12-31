@@ -16,7 +16,7 @@ function map(pkg, paths, modules) {
     related.set(key, modules.split(' '));
   }
 }
-map('appium', 'appiumdriver', 'engine sessions');
+map('appium', 'appiumdriver', 'engine sessions backend');
 map('appium', 'bidi/commands', 'bidi plugins');
 map('appium', 'bidi/event-delivery bidi/event-routing bidi/events', 'websocket bidi subscriptions');
 map('appium', 'bidi/flow-control', 'subscriptions websocket');
@@ -74,7 +74,8 @@ map('appium', 'cli/schema-args schema/arg-spec schema/cli-args schema/format-err
 map('http-server', 'express/server', 'server');
 map('appium', 'utils/hash', 'logging');
 map('appium', 'utils/env utils/env-resolution bootstrap/node-helpers', 'environment');
-map('appium', 'utils/package-json utils/read-package utils/manifest-lock extension/import-paths extension/package-changed cli/setup-command', 'packages');
+map('appium', 'utils/package-json utils/read-package utils/manifest-lock extension/import-paths extension/package-changed', 'packages');
+map('appium', 'cli/setup-command', 'packages extension_cli');
 map('appium', 'utils/npm utils/npm-registry', 'registry');
 map('support', 'internal/base64-encode-stream', 'base64_stream');
 map('support', 'index internal/layering', 'support_api');

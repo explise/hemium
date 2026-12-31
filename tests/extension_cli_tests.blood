@@ -1,0 +1,55 @@
+// Integration of cli/setup-command and extension manifest functions with the CLI.
+namespace hemium
+
+test "extension_cli lists compiled extensions and plans compatible presets" {
+    provide { std.sys.MemFs } {
+        let list = extension_cli(["driver", "list"])
+        assert list.status == 200 && text(array(list.body)[0], "automationName") == "Fake"
+        let plugins = extension_cli(["plugin", "list"])
+        assert plugins.status == 200 && array(plugins.body).len() == 5
+        let planned = extension_cli(["setup", "mobile", "--platform=darwin", "--dry-run"])
+        assert planned.status == 200 && field(planned.body, "dryRun") == "true"
+        assert text(planned.body, "platform") == "macOS"
+        let actions = array(field(planned.body, "actions"))
+        assert actions.len() == 4 && text(actions[1], "name") == "xcuitest"
+        assert text(actions[3], "name") == "inspector"
+        assert extension_cli(["setup", "reset", "--dry-run"]).status == 400
+        assert extension_cli(["setup", "browser"]).status == 400
+        assert extension_cli(["setup", "--dry-run", "--platform=wrong"]).status == 400
+    }
+}
+
+test "extension_cli previews against a YAML manifest without mutating the input" {
+    provide { std.sys.MemFs } {
+        let yaml = "schemaRev: 4\ndrivers:\n  espresso:\n    version: '3.0.0'\nplugins: {}\n"
+        std.sys.write_text("/manifest.yaml", yaml)?
+        let result = extension_cli(["setup", "--dry-run", "--platform=linux", "--manifest=/manifest.yaml"])
+        assert result.status == 200
+        let actions = array(field(result.body, "actions"))
+        assert actions.len() == 3 && text(actions[0], "name") == "uiautomator2"
+        let reset = extension_cli(["setup", "reset", "--dry-run", "--manifest", "/manifest.yaml"])
+        assert reset.status == 200
+        assert text(array(field(reset.body, "actions"))[0], "action") == "uninstall"
+        assert std.sys.Fs.read_text("/manifest.yaml")? == yaml
+    }
+}
+
+test "extension_cli install, update and uninstall previews return new manifest data only" {
+    provide { std.sys.MemFs } {
+        let current = r#"{"schemaRev":4,"drivers":{},"plugins":{}}"#
+        std.sys.write_text("/extensions.json", current)?
+        assert extension_cli(["driver", "install", "uia2@2.0.0", "--manifest=/extensions.json"]).status == 400
+        assert extension_cli(["driver", "install", "uia2@2.0.0", "--dry-run"]).status == 400
+        let args: Vec<str> = ["driver", "install", "uia2@2.0.0", "--automationName=UIA2", "--manifest=/extensions.json", "--dry-run"]
+        let installed = extension_cli(args)
+        assert installed.status == 200 && field(installed.body, "dryRun") == "true"
+        assert std.sys.Fs.read_text("/extensions.json")? == current
+        std.sys.write_text("/next.json", field(installed.body, "manifest"))?
+        let changed = extension_cli(["driver", "update", "uia2@2.1.0", "--manifest=/next.json", "--dry-run"])
+        assert changed.status == 200 && changed.body.contains("2.1.0")
+        let removed = extension_cli(["driver", "uninstall", "uia2", "--manifest=/next.json", "--dry-run"])
+        assert removed.status == 200 && field(field(removed.body, "manifest"), "drivers") == "{}"
+        assert std.sys.Fs.read_text("/next.json")? == field(installed.body, "manifest")
+        assert extension_cli(["driver", "list", "--manifest=/missing"]).status == 400
+    }
+}

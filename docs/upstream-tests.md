@@ -10,7 +10,7 @@ The [compatibility notes](compatibility.md) distinguish server features, library
 
 | Appium suite | Related Blood tests |
 | --- | --- |
-| [`appiumdriver`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/appiumdriver.spec.ts) | [engine](../tests/engine_tests.blood), [sessions](../tests/sessions_tests.blood) |
+| [`appiumdriver`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/appiumdriver.spec.ts) | [engine](../tests/engine_tests.blood), [sessions](../tests/sessions_tests.blood), [backend](../tests/backend_tests.blood) |
 | [`bidi/commands`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bidi/commands.spec.ts) | [bidi](../tests/bidi_tests.blood), [plugins](../tests/plugins_tests.blood) |
 | [`bidi/event-delivery`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bidi/event-delivery.spec.ts) | [websocket](../tests/websocket_tests.blood), [bidi](../tests/bidi_tests.blood), [subscriptions](../tests/subscriptions_tests.blood) |
 | [`bidi/event-routing`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bidi/event-routing.spec.ts) | [websocket](../tests/websocket_tests.blood), [bidi](../tests/bidi_tests.blood), [subscriptions](../tests/subscriptions_tests.blood) |
@@ -27,7 +27,7 @@ The [compatibility notes](compatibility.md) distinguish server features, library
 | [`cli/cli`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/cli/cli.spec.ts) | [extensions](../tests/extensions_tests.blood) |
 | [`cli/extension`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/cli/extension.spec.ts) | [extensions](../tests/extensions_tests.blood) |
 | [`cli/schema-args`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/cli/schema-args.spec.ts) | [schema](../tests/schema_tests.blood) |
-| [`cli/setup-command`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/cli/setup-command.spec.ts) | [packages](../tests/packages_tests.blood) |
+| [`cli/setup-command`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/cli/setup-command.spec.ts) | [packages](../tests/packages_tests.blood), [extension_cli](../tests/extension_cli_tests.blood) |
 | [`doctor`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/doctor.spec.ts) | [extensions](../tests/extensions_tests.blood) |
 | [`extension/driver-config`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/extension/driver-config.spec.ts) | [extensions](../tests/extensions_tests.blood) |
 | [`extension/extension-command`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/extension/extension-command.spec.ts) | [extensions](../tests/extensions_tests.blood) |

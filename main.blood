@@ -4,7 +4,8 @@ priv const HELP: str = """
 Hemium • local WebDriver automation
 
   hemium [server] [options]
-  hemium driver list | plugin list | driver doctor
+  hemium driver list | plugin list | driver doctor [--manifest FILE]
+  hemium setup [mobile|browser|desktop|reset] --dry-run [--manifest FILE]
 
   JSON and LIST values may also be paths to UTF-8 files (maximum 2 MiB).\n\n  -p, --port N                   Listen on 127.0.0.1 (default 4723)
   -pa, --base-path PATH          Mount the API under a prefix such as /wd/hub
@@ -79,8 +80,10 @@ priv fn load_config(args: Vec<str>) -> str needs { std.sys.Fs } {
 priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
     if args.contains("-h") || args.contains("--help") { return print_result(HELP) }
     if args.contains("-v") || args.contains("--version") { return print_result(VERSION) }
-    if !args.is_empty() && (args[0] == "driver" || args[0] == "plugin") {
-        return show_extensions(args)
+    if !args.is_empty() && (args[0] == "driver" || args[0] == "plugin" || args[0] == "setup") {
+        let result = extension_cli(args)
+        if result.status != 200 { return diagnostic(text(result.body, "message")) }
+        return print_result(result.body)
     }
     let config = load_config(args)
     if config.is_empty() { return diagnostic("Cannot read configuration file") }
@@ -168,21 +171,6 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
     let served: Option<()> = try serve(move options)
     if served.is_none() { return diagnostic("HTTP server failed. Check the port and listener permissions.") }
     0
-}
-
-priv fn show_extensions(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
-    let drivers = "{\"fake\":{\"installType\":\"builtin\",\"automationName\":\"Fake\",\"platformNames\":[\"Fake\"],\"version\":${quote(VERSION)},\"pkgName\":\"hemium-fake\",\"mainClass\":\"FakeDriver\"}}"
-    let plugins = Map.new<str,str>()
-    for name in ["fake", "storage", "images", "relaxed-caps", "universal-xml"] {
-        plugins.insert(name.clone(), "{\"installType\":\"builtin\",\"pkgName\":\"hemium-$name\",\"mainClass\":${quote(hemium.inspector.plugin_class(name))},\"version\":${quote(VERSION)}}")
-    }
-    let manifest = "{\"schemaRev\":4,\"drivers\":$drivers,\"plugins\":${pack(plugins)}}"
-    if args.len() > 1 && (args[1] == "install" || args[1] == "uninstall" || args[1] == "update") {
-        return diagnostic("This build uses compiled extensions. Use --driver-port for an external driver.")
-    }
-    let result = hemium.extensions.run(manifest, args)
-    if result.status != 200 { return diagnostic(text(result.body, "message")) }
-    print_result(result.body)
 }
 
 pub fn main() -> u8 {
