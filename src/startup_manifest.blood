@@ -1,0 +1,110 @@
+// Appium lib/cli/extension.ts and lib/utils/env.ts. A pending transaction
+// retains the same owner token while an asynchronous host callback runs.
+namespace hemium.startup
+
+pub struct ManifestTask {
+    pub home: str
+    pub lock: str
+    pub owner: str
+    pub operation: str
+    pub args: str = "{}"
+}
+
+@derive(std.Json)
+pub struct ManifestEvent {
+    pub action: str = "done"
+    pub wait_ms: u64 = 0
+    pub message: str = ""
+    pub json: bool = false
+    pub write: str = ""
+    pub path: str = ""
+    pub installed: str = ""
+    pub problems: Vec<str> = []
+}
+
+priv fn manifest_failure(message: str) -> ManifestEvent {
+    ManifestEvent { action: "throw", message: message.clone() }
+}
+
+/// Atomic exclusive creation is the arbiter. A timeout never attempts to
+/// recover an existing extension lock on another owner's behalf.
+priv fn ManifestTask.acquire(task: ManifestTask, mut locks: Map<str,str>, elapsed_ms: u64) -> ManifestEvent
+    needs { std.sys.Fs } {
+    let .Ok(parent) = try std.path.parent(task.lock) else { return manifest_failure("Invalid manifest lock path") }
+    if (try std.sys.Fs.make_dir_all(parent)).is_err() { return manifest_failure("Cannot create lock directory") }
+    let result = try std.sys.Fs.open(task.lock, .CreateNew)
+    match result {
+        .Err(error) => {
+            if !(error.kind is .Exists) { return manifest_failure("Cannot acquire manifest lock") }
+            if elapsed_ms >= 120000 {
+                return manifest_failure(hemium.packages.lock_error(task.home, task.lock, "EEXIST", "Timed out acquiring lock", false))
+            }
+            return ManifestEvent { action: "wait", wait_ms: std.num.min(100, 120000 - elapsed_ms) }
+        },
+        .Ok(fd) => {
+            let written = (try std.sys.Fs.write_all(fd, task.owner)).is_ok()
+            std.sys.Fs.close_quiet(move fd)
+            if !written {
+                let _ = try std.sys.Fs.remove(task.lock)
+                return manifest_failure("Cannot write manifest lock owner")
+            }
+        },
+    }
+    locks.insert(task.lock.clone(), task.owner.clone())
+    ManifestEvent { action: "acquired" }
+}
+
+priv fn ManifestTask.release(task: ManifestTask, mut locks: Map<str,str>) -> bool needs { std.sys.Fs } {
+    if hemium.read(locks, task.lock) != task.owner { return false }
+    let .Ok(current) = try std.sys.Fs.read_regular_bounded(task.lock, 256) else { return false }
+    if (std.text.from_utf8_slice(current.view_of()) ?? "") != task.owner { return false }
+    if (try std.sys.Fs.remove(task.lock)).is_err() { return false }
+    let _ = locks.remove(task.lock)
+    true
+}
+
+pub fn ManifestTask.refresh(task: ManifestTask, files: Map<str,str>) -> ManifestEvent {
+    let path = hemium.environment.resolve_manifest_path(task.home)
+    let plan = match hemium.manifest.prepare_cache(files.lookup(path), task.home, files) {
+        .Err(message) => { return manifest_failure(message) },
+        .Ok(cache) => cache,
+    }
+    let kind = if hemium.text(task.args, "subcommand") == "plugin" { "plugin" } else { "driver" }
+    let validation = hemium.extensions.validate_config(plan.data, kind)
+    let event = ManifestEvent { path: move path, installed: hemium.pack(validation.accepted) }
+    if plan.should_write { event.write = plan.data.clone() }
+    for name in validation.problems.keys_view() {
+        let issues = validation.problems.get(name) ?? []
+        for issue in issues { event.problems.push("$name: $issue") }
+    }
+    event
+}
+
+pub fn ManifestTask.advance(task: ManifestTask, mut locks: Map<str,str>, files: Map<str,str>,
+                            elapsed_ms: u64, completed: bool, failure: str) -> ManifestEvent needs { std.sys.Fs } {
+    if task.owner.is_empty() || task.owner.len() > 256 || task.home.is_empty() { return manifest_failure("Expected owner and application home") }
+    if task.operation == "read" { return task.refresh(files) }
+    let command = task.operation == "command"
+    let suppress = hemium.field(task.args, "suppressOutput") == "true"
+    let json = suppress || hemium.field(task.args, "json") == "true"
+    let kind = hemium.text(task.args, "subcommand")
+    let script = command && hemium.text(task.args, "${kind}Command") == "run"
+    if completed {
+        if !script && !task.release(mut locks) { return manifest_failure("Manifest lock owner changed") }
+        if failure.is_empty() { return ManifestEvent {} }
+        if !command || suppress { return manifest_failure(failure) }
+        return ManifestEvent { action: "quit", message: failure.clone(), json: json }
+    }
+    let lock = task.acquire(mut locks, elapsed_ms)
+    if lock.action != "acquired" { return lock }
+    if task.operation == "guard" { return ManifestEvent { action: "callback" } }
+    let event = task.refresh(files)
+    if script || !command || event.action == "throw" {
+        if !task.release(mut locks) { return manifest_failure("Manifest lock owner changed") }
+    }
+    if command && event.action != "throw" {
+        event.action = "execute"
+        event.json = json
+    }
+    event
+}

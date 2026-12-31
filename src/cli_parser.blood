@@ -547,3 +547,22 @@ pub fn ConfigFile.to_json(file: ConfigFile, schema: hemium.schema.Schema) -> str
     }
     hemium.pack(fields)
 }
+
+/// Add CLI-only flags to the isolated startup's argument definitions without
+/// exposing these flags in its configuration-file validation schema.
+pub fn parse_initializer_args(schema: hemium.schema.Schema, argv: Vec<str>) -> Result<ParsedArgs,str>
+    needs { std.sys.Fs } {
+    if !schema.ready { return .Err("Schema not yet finalized") }
+    let cli = schema.clone()
+    let extras = registry(true)
+    for name in extras.args.keys_view() {
+        let .Some(spec) = extras.args.get_view(name) else { continue }
+        if !spec.group.is_empty() || cli.args.contains(name) { continue }
+        for flag in spec.flags() {
+            if cli.flags.contains(flag) { return .Err("Conflicting startup flag $flag") }
+            cli.flags.insert(flag.clone(), name.clone())
+        }
+        cli.args.insert(name.clone(), spec.to_owned())
+    }
+    parse_registered_cli_args(cli, argv)
+}

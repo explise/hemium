@@ -1,0 +1,96 @@
+// Data-only portion of Appium's bootstrap/appium-initializer.ts. Package
+// manifests are caller-supplied snapshots. No extension code is imported.
+namespace hemium.startup
+
+pub struct Initialized {
+    pub manifest: str
+    pub args: str
+    pub defaults: str
+    pub warnings: Vec<str> = []
+    pub filters: str = ""
+    pub output: Vec<hemium.config.ConfigOutput> = []
+}
+
+/// Driver arguments do not include fields equal to their schema defaults.
+/// Plugins receive the complete merged object, even when no keys are present.
+pub fn extension_args(args: str, defaults: str, kind: str, name: str) -> Option<str> {
+    let supplied = hemium.obj(hemium.field(hemium.field(args, kind), name))
+    if kind == "plugin" { return .Some(hemium.pack(supplied)) }
+    let base = hemium.obj(hemium.field(hemium.field(defaults, kind), name))
+    let explicit = Map.new<str,str>()
+    for key in supplied.keys_view() {
+        let value = hemium.read(supplied, key)
+        if !base.contains(key) || !hemium.support.is_equal(value, hemium.read(base, key)) {
+            explicit.insert(key.clone(), move value)
+        }
+    }
+    if explicit.is_empty() { return .None }
+    .Some(hemium.pack(explicit))
+}
+
+/// Apply temporary log filters without replacing rules on the active sink.
+/// Invalid filters never cause their own text or unredacted tokens to be logged.
+pub fn deferred_warnings(messages: Vec<hemium.config.ParseWarning>, filters: str) -> Vec<str> {
+    let texts = Vec.new<str>()
+    for warning in messages { texts.push(warning.text.clone()) }
+    if texts.is_empty() || filters.is_empty() { return texts }
+    let masked = hemium.logging.mask_secure_values(filters, texts)
+    if masked.issues.is_empty() { return masked.texts.clone() }
+    let safe: Vec<str> = ["The log filtering rules could not be loaded"]
+    for warning in messages { safe.push(warning.fallback.clone()) }
+    safe
+}
+
+priv fn prepare(mut scopes: hemium.schema.SchemaScopes, home: str, files: Map<str,str>,
+                options: str, argv: Vec<str>) -> Result<Initialized,str> needs { std.sys.Fs } {
+    if files.len() > 4096 { return .Err("Too many extension files") }
+    let manifest = hemium.manifest.sync_installed(hemium.manifest.initial_data(), home, files).data
+    for kind in ["driver", "plugin"] {
+        let installed = hemium.extensions.manifest_section(manifest, kind)
+        for name in installed.keys_view() {
+            let record = hemium.read(installed, name)
+            if hemium.field(record, "schema").is_empty() { continue }
+            if hemium.extensions.register_extension_schema(mut scopes.current, kind, name, record, files) is .Err(message) {
+                return .Err(move message)
+            }
+        }
+    }
+    if scopes.finalize() is .Err(message) { return .Err(move message) }
+    let parsed = match hemium.config.parse_initializer_args(scopes.current, argv) {
+        .Err(message) => { return .Err(move message) },
+        .Ok(data) => data,
+    }
+    let overrides = hemium.objects.merge_plain_objects(parsed.args, [options.clone()])
+    let path = hemium.text(overrides, "configFile")
+    let file = hemium.config.ConfigFile {}
+    if !path.is_empty() {
+        file = match hemium.config.read_config_file(scopes.current, path) {
+            .Err(message) => { return .Err(move message) },
+            .Ok(value) => value,
+        }
+        if !file.errors.is_empty() { return .Err("Errors in config file $path:\n${file.reason}") }
+    }
+    let defaults = scopes.current.defaults()
+    let merged = hemium.objects.merge_plain_objects(defaults, [hemium.field(file.config, "server"), overrides.clone()])
+    let show_config = hemium.field(merged, "showConfig") == "true"
+    let debug = hemium.field(merged, "showDebugInfo") == "true"
+    let filters = hemium.field(merged, "logFilters")
+    let result = Initialized { manifest: move manifest, args: move merged, defaults: move defaults }
+    if show_config { result.output = hemium.config.show_config(overrides, file, result.defaults, result.args) }
+    if !show_config && !debug && !filters.is_empty() {
+        if !hemium.logging.load_rules(filters).issues.is_empty() { return .Err("The log filtering rules could not be loaded") }
+        result.filters = filters.clone()
+    }
+    result.warnings = deferred_warnings(parsed.warnings, filters)
+    .Ok(result)
+}
+
+/// Restore the calling schema even after a config error. SchemaScopes retains
+/// the first finalized schema for use by standalone diagnostics.
+pub fn initialize(mut scopes: hemium.schema.SchemaScopes, home: str, files: Map<str,str>,
+                  options: str, argv: Vec<str>) -> Result<Initialized,str> needs { std.sys.Fs } {
+    if scopes.enter() is .Err(message) { return .Err(move message) }
+    let result = prepare(mut scopes, home, files, options, argv)
+    if scopes.leave() is .Err(message) { return .Err(move message) }
+    move result
+}

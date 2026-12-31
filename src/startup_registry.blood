@@ -1,0 +1,118 @@
+// Resolve an extension update using metadata returned by a host registry.
+// The built-in CLI continues to preview changes offline and installs nothing.
+namespace hemium.startup
+
+pub struct RegistryStep {
+    pub key: str = ""
+    pub operation: str = ""
+    pub args: str = "[]"
+    pub available: hemium.registry.Updates = hemium.registry.Updates { current: "" }
+}
+
+priv fn fetch_requirement(pkg: str, home: str, version: str) -> RegistryStep {
+    let spec = hemium.quote("$pkg@$version")
+    RegistryStep {
+        key: "info:$version", operation: "getPackageInfo",
+        args: "[$spec,[\"peerDependencies\",\"dependencies\"],${hemium.quote(home)}]",
+    }
+}
+
+priv fn newer_majors(raw: str, current: u64) -> Vec<u64> {
+    let versions = hemium.array(raw)
+    if hemium.kind(raw) == "string" { versions.push(raw.clone()) }
+    let majors = Vec.new<u64>()
+    let seen = Map.new<u64,bool>()
+    for version in versions {
+        let stable = hemium.registry.exact_version(hemium.string(version))
+        if stable.is_empty() || stable.contains("-") { continue }
+        let .Some(parsed) = hemium.support.coerce_version(stable) else { continue }
+        if parsed.major <= current || seen.contains(parsed.major) { continue }
+        seen.insert(parsed.major, true)
+        majors.push(parsed.major)
+    }
+    majors.sort()
+    majors.reverse()
+    majors
+}
+
+/// Use the extension's home for every lookup so registry settings are
+/// consistent, including during fallback to older eligible major versions.
+pub fn check_update(home: str, record: str, replies: Map<str,str>, server: str) -> Result<RegistryStep,str> {
+    let pkg = hemium.text(record, "pkgName")
+    let current = hemium.text(record, "version")
+    if !hemium.registry.valid_package_name(pkg) { return .Err("Invalid package name") }
+    let .Some(installed) = hemium.support.coerce_version(current) else { return .Err("Invalid installed version") }
+    if !replies.contains("latest") {
+        let args: Vec<str> = [home.clone(), pkg.clone()]
+        return .Ok(RegistryStep { key: "latest", operation: "getLatestVersion", args: std.json.encode(args) })
+    }
+    if !replies.contains("safe") {
+        let args: Vec<str> = [home.clone(), pkg.clone(), current.clone()]
+        return .Ok(RegistryStep { key: "safe", operation: "getLatestSafeUpgradeVersion", args: std.json.encode(args) })
+    }
+    let latest = hemium.string(hemium.read(replies, "latest"))
+    let releases = hemium.registry.Releases { latest: latest.clone(), by_major: Map.new(), manifests: Map.new() }
+    releases.by_major.insert(installed.major, hemium.string(hemium.read(replies, "safe")))
+    let step = RegistryStep {}
+    let .Ok(initial) = hemium.registry.check_updates(releases, current, server) else { return .Err("Cannot compare extension versions") }
+    if initial.unsafe_update.is_empty() { return .Ok(RegistryStep { available: move initial }) }
+    let .Some(manifest) = replies.lookup("info:$latest") else { return .Ok(fetch_requirement(pkg, home, latest)) }
+    releases.manifests.insert(latest.clone(), move manifest)
+    let .Ok(tagged) = hemium.registry.check_updates(releases, current, server) else { return .Err("Invalid registry response") }
+    step.available = move tagged
+    if step.available.incompatible_version.is_empty() { return .Ok(step) }
+    let .Some(versions) = replies.lookup("versions") else {
+        return .Ok(RegistryStep {
+            key: "versions", operation: "getPackageInfo", args: "[${hemium.quote(pkg)},[\"versions\"],${hemium.quote(home)}]",
+        })
+    }
+    for major in newer_majors(versions, installed.major) {
+        let key = "resolve:$major"
+        let .Some(resolved) = replies.lookup(key) else {
+            let args: Vec<str> = [home.clone(), "$pkg@^$major"]
+            return .Ok(RegistryStep { key: move key, operation: "resolveVersion", args: std.json.encode(args) })
+        }
+        let candidate = hemium.registry.exact_version(hemium.string(resolved))
+        if candidate.is_empty() || candidate == latest { continue }
+        let .Some(v) = hemium.support.coerce_version(candidate) else { continue }
+        if v.major != major { continue }
+        let .Some(info) = replies.lookup("info:$candidate") else { return .Ok(fetch_requirement(pkg, home, candidate)) }
+        releases.manifests.insert(candidate.clone(), move info)
+        releases.by_major.insert(major, move candidate)
+        let .Ok(available) = hemium.registry.check_updates(releases, current, server) else { continue }
+        step.available = move available
+        if !step.available.unsafe_update.is_empty() { break }
+    }
+    .Ok(step)
+}
+
+@derive(std.Json)
+pub struct Upgrade {
+    pub target: str = ""
+    pub error: str = ""
+    pub warning: str = ""
+}
+
+pub fn choose_update(kind: str, name: str, updates: hemium.registry.Updates, server: str, allow_major: bool) -> Upgrade {
+    let action = Upgrade {}
+    let label = "$kind '$name'"
+    if !updates.incompatible_version.is_empty() {
+        let version = updates.incompatible_version.clone()
+        let range = updates.server_range.clone()
+        let minimum = hemium.environment.minimum_dependency_version(range)
+        let advice = "Use a server version matching $range."
+        if !minimum.is_empty() && hemium.support.compare_versions(server, "<", minimum) {
+            advice = "Upgrade the server to at least $minimum."
+        }
+        action.warning = "A newer version $version of the $label is available, but it requires the Appium server $range, while $server is installed. $advice"
+    }
+    if allow_major && !updates.unsafe_update.is_empty() { action.target = updates.unsafe_update.clone() }
+    else if !updates.safe_update.is_empty() { action.target = updates.safe_update.clone() }
+    else if !updates.unsafe_update.is_empty() {
+        action.error = "The $label has a major revision update (${updates.current} => ${updates.unsafe_update}), which could include breaking changes. If you want to apply this update, re-run with --unsafe"
+    } else if !action.warning.is_empty() {
+        action.error = "The $label is already at the latest version compatible with the installed server (${updates.current}). ${action.warning}"
+        action.warning = ""
+    }
+    action
+}

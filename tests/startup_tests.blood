@@ -62,3 +62,87 @@ test "startup_features applies scoped CORS and discovery permissions independent
     let driver_only = server_features(["xcuitest:cors"], [], false, false)
     assert !driver_only.cors
 }
+
+test "startupbridge build metadata requires permission before requesting fallback tag data" {
+    let replies = Map.new<str,str>()
+    assert lookup_build(replies, false, true).operation == "revision"
+    replies.insert("revision", "null")
+    assert lookup_build(replies, false, true).operation.is_empty()
+    assert lookup_build(replies, true, true).operation == "ref"
+    replies.insert("ref", r#"{"data":{"object":{"sha":"abc"}}}"#)
+    assert lookup_build(replies, true, false).sha == "abc"
+    assert lookup_build(replies, true, true).operation == "commit"
+    replies.insert("commit", "null")
+    assert lookup_build(replies, true, true).operation == "tag"
+    replies.insert("tag", r#"{"data":{"tagger":{"date":"2022-06-04"}}}"#)
+    assert lookup_build(replies, true, true).timestamp == "2022-06-04"
+    replies.insert("revision", r#"{"stdout":"  local\n"}"#)
+    replies.insert("commit", r#"{"stdout":"today\n"}"#)
+    let build = lookup_build(replies, true, true)
+    assert text(build.info(), "git-sha") == "local" && text(build.info(), "built") == "today"
+    assert hemium.console.strip_colors(inspect_startup(r#"{"items":["a",true,{}]}"#)) == "{ items: [ 'a', true, {} ] }"
+}
+
+test "startupbridge automatic diagnosis continues after a failed fix and verifies successes" {
+    let checks: Vec<hemium.doctor.Check> = [hemium.doctor.Check { optional: true, autofix: true }, hemium.doctor.Check { optional: false, autofix: true }]
+    let replies = Map.new<str,str>()
+    for i in 0..checks.len() {
+        let pending = hemium.doctor.run(checks, replies)
+        assert pending.operation == "diagnose" && pending.index == i
+        replies.insert("diagnose:$i", r#"{"value":{"ok":false,"message":"broken"}}"#)
+    }
+    replies.insert("fix:0", r#"{"error":"failed\n"}"#)
+    assert hemium.doctor.run(checks, replies).index == 1
+    replies.insert("fix:1", r#"{"value":null}"#)
+    assert hemium.doctor.run(checks, replies).operation == "recheck"
+    replies.insert("recheck:1", r#"{"value":{"ok":true,"message":"recovered"}}"#)
+    let done = hemium.doctor.run(checks, replies)
+    assert done.operation.is_empty() && done.code == hemium.doctor.HAS_MAJOR_ISSUES
+    assert std.json.encode(done.logs).contains("recovered")
+}
+
+test "startupbridge registry fallback ignores prereleases and retains the newer server warning" {
+    let replies = obj(r#"{"latest":"4.0.0","safe":"1.1.0","info:4.0.0":{"dependencies":{"appium":"^999.0.0"}},"versions":["5.0.0-rc.1","3.0.0","3.1.0","1.0.0"]}"#)
+    let record = r#"{"pkgName":"example","version":"1.0.0"}"#
+    let .Ok(step) = hemium.startup.check_update("/home", record, replies, UPSTREAM_VERSION) else { assert false; return }
+    assert step.key == "resolve:3" && step.args == "[\"/home\",\"example@^3\"]"
+    replies.insert("resolve:3", quote("3.0.0"))
+    replies.insert("info:3.0.0", "{}")
+    let .Ok(done) = hemium.startup.check_update("/home", record, replies, UPSTREAM_VERSION) else { assert false; return }
+    let updates = done.available.clone()
+    let safe = hemium.startup.choose_update("driver", "demo", updates, UPSTREAM_VERSION, false)
+    assert safe.target == "1.1.0" && safe.warning.contains("4.0.0")
+    assert hemium.startup.choose_update("driver", "demo", updates, UPSTREAM_VERSION, true).target == "3.0.0"
+}
+
+test "startupbridge independent initializer keeps diagnostics after invalid config" {
+    provide { std.sys.MemFs } {
+        let scopes = hemium.schema.SchemaScopes.new()
+        let files = Map.new<str,str>()
+        files.insert("/a/node_modules/demo/package.json", r#"{"name":"demo","version":"1.0.0","appium":{"driverName":"demo","schema":{"type":"object","properties":{"level":{"type":"integer","default":3}}}}}"#)
+        std.sys.write_text("/bad.json", r#"{"server":{"port":"text"}}"#)?
+        let bad = hemium.startup.initialize(mut scopes, "/a", files, r#"{"configFile":"/bad.json"}"#, [])
+        assert bad.error()?.contains("Errors in config file /bad.json:")
+        assert scopes.current.get_schema("driver-demo.json").is_ok()
+        let .Ok(clean) = hemium.startup.initialize(mut scopes, "/b", files, "{}", []) else { assert false; return }
+        assert field(clean.args, "driver").is_empty()
+        assert scopes.current.get_schema("driver-demo.json").is_ok()
+        assert hemium.startup.extension_args(clean.args, clean.defaults, "driver", "demo").is_none()
+    }
+}
+
+test "startupbridge asynchronous manifest ownership survives contention and callback errors" {
+    provide { std.sys.MemFs } {
+        let locks = Map.new<str,str>()
+        let files = Map.new<str,str>()
+        let guard = hemium.startup.ManifestTask { home: "/app", lock: "/cache/home.lock", owner: "a", operation: "guard" }
+        let waiting = hemium.startup.ManifestTask { home: "/app", lock: "/cache/home.lock", owner: "b", operation: "guard" }
+        assert guard.advance(mut locks, files, 0, false, "").action == "callback"
+        assert waiting.advance(mut locks, files, 1, false, "").wait_ms == 100
+        assert waiting.advance(mut locks, files, 120000, false, "").message.contains("Another process")
+        assert waiting.advance(mut locks, files, 120001, true, "").action == "throw"
+        assert locks.contains(guard.lock) && std.sys.Fs.exists(guard.lock)?
+        assert guard.advance(mut locks, files, 0, true, "failed").message == "failed"
+        assert locks.is_empty() && !std.sys.Fs.exists(guard.lock)?
+    }
+}

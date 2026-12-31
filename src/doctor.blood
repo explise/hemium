@@ -1,0 +1,157 @@
+// Appium lib/doctor/doctor.ts. A host performs the requested callback and
+// supplies its result. No process, filesystem or network access is needed.
+namespace hemium.doctor
+
+pub const SUCCESS: u64 = 0
+pub const HAS_MAJOR_ISSUES: u64 = 127
+
+@derive(std.Json)
+pub struct Check {
+    pub optional: bool
+    pub autofix: bool
+}
+
+pub fn missing_loggers(assigned: Vec<bool>) -> Vec<u64> {
+    let indices = Vec.new<u64>()
+    for i in 0..assigned.len() {
+        if !assigned[i] { indices.push(i) }
+    }
+    indices
+}
+
+@derive(std.Json)
+pub struct Step {
+    pub operation: str = ""
+    pub index: u64 = 0
+    pub code: u64 = SUCCESS
+    pub logs: Vec<Vec<str>> = []
+}
+
+priv fn Step.info(mut step: Step, message: str) {
+    step.logs.push(["info", message.clone()])
+}
+
+priv fn Step.warn(mut step: Step, message: str) {
+    step.logs.push(["warn", message.clone()])
+}
+
+priv fn Step.request(mut step: Step, operation: str, index: u64) {
+    step.operation = operation.clone()
+    step.index = index
+}
+
+priv fn count_label(kind: str, count: u64) -> str {
+    if count == 1 { return "1 $kind fix" }
+    "$count $kind fixes"
+}
+
+priv fn Step.manual(mut step: Step, indices: Vec<u64>, optional: bool, replies: Map<str,str>) -> bool {
+    if indices.is_empty() { return true }
+    if optional {
+        step.info("### Optional Manual Fixes ###")
+        step.info("To fix these optional issues, please do the following manually:")
+    } else {
+        step.info("### Manual Fixes Needed ###")
+        step.info("The configuration cannot be automatically fixed, please do the following first:")
+    }
+    let instructions = Vec.new<str>()
+    for i in indices {
+        let .Some(reply) = replies.lookup("fix:$i") else {
+            step.request("fix", i)
+            return false
+        }
+        let message = if hemium.obj(reply).contains("error") { hemium.text(reply, "error") } else { hemium.text(reply, "value") }
+        if !message.is_empty() && !instructions.contains(message) { instructions.push(move message) }
+    }
+    for message in instructions { step.warn(" ➜ $message") }
+    step.info("")
+    true
+}
+
+/// Each invocation starts with an independent diagnostic transcript. Replies
+/// distinguish the initial diagnosis, the fix and its verification.
+pub fn run(checks: Vec<Check>, replies: Map<str,str>) -> Step {
+    let step = Step {}
+    let required = Vec.new<u64>()
+    let optional = Vec.new<u64>()
+    let automatic = Vec.new<u64>()
+    let required_count: u64 = 0
+    let optional_count: u64 = 0
+    step.info("### Starting doctor diagnostics  ###")
+    for i in 0..checks.len() {
+        let .Some(reply) = replies.lookup("diagnose:$i") else {
+            step.request("diagnose", i)
+            return step
+        }
+        let result = hemium.field(reply, "value")
+        let message = hemium.text(result, "message")
+        if hemium.field(result, "ok") == "true" {
+            step.info(" ✔ $message")
+            continue
+        }
+        step.warn(" ✖ $message")
+        if checks[i].optional { optional_count += 1 } else { required_count += 1 }
+        if checks[i].autofix { automatic.push(i) }
+        else if checks[i].optional { optional.push(i) }
+        else { required.push(i) }
+    }
+    let major = count_label("required", required_count)
+    let minor = count_label("optional", optional_count)
+    step.info("### Diagnostic completed, $major needed, $minor possible. ###")
+    step.info("")
+    if required_count + optional_count == 0 {
+        step.info("Everything looks good, bye!")
+        step.info("")
+        return step
+    }
+    if !step.manual(required, false, replies) { return step }
+    if !step.manual(optional, true, replies) { return step }
+    if !required.is_empty() {
+        step.info("###")
+        step.info("")
+        step.info("Bye! Run doctor again when all manual fixes have been applied!")
+        step.info("")
+        step.code = HAS_MAJOR_ISSUES
+        return step
+    }
+    for i in automatic {
+        let diagnosis = hemium.field(hemium.read(replies, "diagnose:$i"), "value")
+        let message = hemium.text(diagnosis, "message")
+        step.info("### Fixing:  ✖ $message ###")
+        let .Some(fix) = replies.lookup("fix:$i") else {
+            step.request("fix", i)
+            return step
+        }
+        if hemium.obj(fix).contains("error") {
+            step.code = HAS_MAJOR_ISSUES
+            if hemium.field(fix, "skipped") == "true" {
+                step.info("### Skipped fix ###")
+            } else {
+                let error = hemium.text(fix, "error")
+                if error.ends_with("\n") { step.warn(error[0..error.len()-1].clone()) } else { step.warn(error) }
+                step.info("### Fix did not succeed ###")
+            }
+        } else {
+            step.info("Checking if this was fixed:")
+            let .Some(reply) = replies.lookup("recheck:$i") else {
+                step.request("recheck", i)
+                return step
+            }
+            let result = hemium.field(reply, "value")
+            let summary = hemium.text(result, "message")
+            if hemium.field(result, "ok") == "true" {
+                step.info(" ✔ $summary")
+                step.info("### Fix was successfully applied ###")
+            } else {
+                step.code = HAS_MAJOR_ISSUES
+                step.info(" ✖ $summary")
+                step.info("### Fix was applied but issue remains ###")
+            }
+        }
+        step.info("")
+    }
+    if step.code == SUCCESS { step.info("Bye! All issues have been fixed!") }
+    else { step.info("Bye! A few issues remain, fix manually and/or rerun doctor!") }
+    step.info("")
+    step
+}

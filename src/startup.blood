@@ -56,3 +56,99 @@ pub fn server_features(allow: Vec<str>, deny: Vec<str>, relaxed: bool, allow_cor
         cors: hemium.policy.permitted("cors", "appium", allow, deny, relaxed || allow_cors),
     }
 }
+
+// Machine-readable build data for the Appium compatibility API. The native
+// server's /status payload remains independent of git and of the network.
+pub const UPSTREAM_TIMESTAMP: str = "2026-12-31 14:31:32 +0100"
+
+@derive(std.Json)
+pub struct BuildLookup {
+    pub operation: str = ""
+    pub args: Vec<str> = []
+    pub sha: str = ""
+    pub timestamp: str = ""
+}
+
+pub fn BuildLookup.info(lookup: BuildLookup) -> str {
+    let values = Map.new<str,str>()
+    values.insert("version", quote(UPSTREAM_VERSION))
+    if !lookup.sha.is_empty() { values.insert("git-sha", quote(lookup.sha)) }
+    if !lookup.timestamp.is_empty() { values.insert("built", quote(lookup.timestamp)) }
+    pack(values)
+}
+
+/// A host may supply local git results and, if requested, GitHub tag
+/// responses. This function never executes a command or contacts a service.
+pub fn lookup_build(replies: Map<str,str>, use_fallback: bool, include_date: bool) -> BuildLookup {
+    let lookup = BuildLookup {}
+    let git_api = "https://api.github.com/repos/appium/appium/git"
+    if !replies.contains("revision") {
+        return BuildLookup { operation: "revision", args: ["rev-parse", "HEAD"] }
+    }
+    let revision = read(replies, "revision")
+    if kind(revision) == "object" {
+        lookup.sha = text(revision, "stdout").trim()
+    } else if use_fallback {
+        if !replies.contains("ref") {
+            return BuildLookup { operation: "ref", args: ["$git_api/refs/tags/appium@$UPSTREAM_VERSION"] }
+        }
+        lookup.sha = text(field(field(read(replies, "ref"), "data"), "object"), "sha")
+    }
+    if lookup.sha.is_empty() || !include_date { return lookup }
+    if !replies.contains("commit") {
+        lookup.operation = "commit"
+        lookup.args = ["show", "-s", "--format=%ci", lookup.sha.clone()]
+        return lookup
+    }
+    let commit = read(replies, "commit")
+    if kind(commit) == "object" {
+        lookup.timestamp = text(commit, "stdout").trim()
+    } else if use_fallback {
+        if !replies.contains("tag") {
+            lookup.operation = "tag"
+            lookup.args = ["$git_api/tags/${lookup.sha}"]
+            return lookup
+        }
+        lookup.timestamp = text(field(field(read(replies, "tag"), "data"), "tagger"), "date")
+    }
+    lookup
+}
+
+priv fn inspection_key(key: str) -> str {
+    if key.is_empty() { return "''" }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if !hemium.logging.is_word_byte(b) || (i == 0 && hemium.logging.is_digit_byte(b)) {
+            return quote(key)
+        }
+    }
+    key.clone()
+}
+
+/// Compact console representation of JSON startup arguments.
+pub fn inspect_startup(raw: str, depth: u64 = 0) -> str {
+    if depth > 32 { return "..." }
+    let items = Vec.new<str>()
+    match kind(raw) {
+        "object" => {
+            let fields = obj(raw)
+            if fields.is_empty() { return "{}" }
+            for key in fields.keys_view() {
+                let value = inspect_startup(read(fields, key), depth + 1)
+                items.push("${inspection_key(key)}: $value")
+            }
+            "{ ${std.text.join(items, ", ")} }"
+        },
+        "array" => {
+            for item in array(raw) { items.push(inspect_startup(item, depth + 1)) }
+            if items.is_empty() { return "[]" }
+            "[ ${std.text.join(items, ", ")} ]"
+        },
+        "string" => {
+            let value = quote(string(raw))
+            let inner = value[1..value.len()-1].clone().replace("\\\"", "\"").replace("'", "\\'")
+            hemium.console.style_text("green", "'$inner'")
+        },
+        _ => raw.clone(),
+    }
+}
