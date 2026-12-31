@@ -49,23 +49,25 @@ priv struct ImageJob {
     priv wait: ImageWait
 }
 
-// The transport's offload API pauses exactly the requesting connection. No
-// background threads are needed. The main reactor already wakes every 20 ms.
-pub struct ImageLane {
+// The transport's offload API pauses exactly the requesting connection. The
+// reactor wakes every 20 ms to collect driver responses and retry image searches.
+pub struct RequestLane {
+    pub drivers: DriverLane = DriverLane {}
     pub owner: Option<u64> = .None
     priv jobs: Vec<ImageJob> = []
     priv ready: Vec<http.OffloadResult<http.Outcome>> = []
     priv bytes: u64 = 0
 }
 
-pub fn ImageLane.count(lane: ImageLane) -> u64 {
-    let count = lane.ready.len()
+pub fn RequestLane.count(lane: RequestLane) -> u64 {
+    let count = lane.ready.len() + lane.drivers.count()
     for job in lane.jobs { count += job.clients.len() }
     count
 }
 
-pub fn ImageLane.join(mut lane: ImageLane, plan: hemium.middleware.ReplayPlan, conn: http.ConnId) -> bool {
+pub fn RequestLane.join(mut lane: RequestLane, plan: hemium.middleware.ReplayPlan, conn: http.ConnId) -> bool {
     if plan.cache_key.is_empty() { return false }
+    if lane.drivers.join(plan, conn) { return true }
     for job in mut lane.jobs {
         if job.info.plan.cache_key == plan.cache_key && job.info.plan.route == plan.route {
             if !job.clients.contains(conn) { job.clients.push(conn) }
@@ -75,22 +77,28 @@ pub fn ImageLane.join(mut lane: ImageLane, plan: hemium.middleware.ReplayPlan, c
     false
 }
 
-pub fn ImageLane.fits(lane: ImageLane, size: u64) -> bool {
-    size <= 33554432 - lane.bytes
+pub fn RequestLane.fits(lane: RequestLane, size: u64) -> bool {
+    size <= 33554432 - lane.bytes - lane.drivers.bytes
 }
 
-pub fn ImageLane.enqueue(mut lane: ImageLane, conn: http.ConnId, move info: RequestInfo, move wait: ImageWait) {
+pub fn RequestLane.enqueue(mut lane: RequestLane, conn: http.ConnId, move info: RequestInfo, move wait: ImageWait) {
+    lane.wait_for_image([conn], move info, move wait)
+}
+
+pub fn RequestLane.wait_for_image(mut lane: RequestLane, move clients: Vec<http.ConnId>,
+        move info: RequestInfo, move wait: ImageWait) {
     lane.bytes += wait.body.len()
-    lane.jobs.push(ImageJob { clients: [conn], info: move info, wait: move wait })
+    lane.jobs.push(ImageJob { clients: move clients, info: move info, wait: move wait })
 }
 
-pub fn ImageLane.respond(mut lane: ImageLane, conn: http.ConnId, move res: http.Response, plugin: bool) {
+pub fn RequestLane.respond(mut lane: RequestLane, conn: http.ConnId, move res: http.Response, plugin: bool) {
     if plugin { res = res.with_header("x-fake-plugin-pre-server", "true") }
     lane.ready.push(http.OffloadResult<http.Outcome> { conn, value: .Reply(move res) })
 }
 
-pub fn ImageLane.cancel(mut lane: ImageLane, mut server: Server, client: Option<http.ConnId>, now: u64)
+pub fn RequestLane.cancel(mut lane: RequestLane, mut server: Server, client: Option<http.ConnId>, now: u64)
         needs { std.sys.Clock, http.Client } {
+    lane.drivers.disconnect(mut server, client)
     let i = lane.jobs.len()
     while i > 0 {
         i -= 1
@@ -105,7 +113,7 @@ pub fn ImageLane.cancel(mut lane: ImageLane, mut server: Server, client: Option<
     if client.is_none() { lane.ready.clear() }
 }
 
-pub fn ImageLane.drain(mut lane: ImageLane, mut server: Server, now: u64,
+pub fn RequestLane.drain(mut lane: RequestLane, mut server: Server, now: u64,
         mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64
         needs { std.sys.Clock, http.Client, std.sys.Stdio, std.sys.Fs } {
     let i = lane.jobs.len()

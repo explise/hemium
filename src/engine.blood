@@ -99,7 +99,7 @@ priv fn fake_command(mut state: Map<str,str>, hit: hemium.routes.Hit, body: str,
 }
 
 priv fn session_command(mut s: Session, server: Server, hit: hemium.routes.Hit, method: str,
-                        path: str, body: str) -> Reply needs { http.Client } {
+                        path: str, body: str, mut plan: DriverPlan) -> Reply needs { http.Client } {
     let cmd = hit.command.clone()
     if cmd == "getAppiumSessionCapabilities" {
         let caps = read(s.state, "caps")
@@ -141,7 +141,9 @@ priv fn session_command(mut s: Session, server: Server, hit: hemium.routes.Hit, 
         if server.options.plugins.contains("images") && image_request(hit, body) {
             s.image_command(server.options, hit, body)
         } else {
-            s.remote_command(server.options, method, path, cmd, body)
+            // The Fake plugin also postprocesses the downstream response.
+            if plugin { plan.enabled = false }
+            s.route_driver_command(server.options, method, path, cmd, body, mut plan)
         }
     } else {
         if cmd == "deleteSession" { return ok("null") }
@@ -216,6 +218,13 @@ pub fn Server.dispatch(mut server: Server, method: str, path: str, body: str, no
 pub fn Server.start_command(mut server: Server, method: str, path: str, body: str, now: u64,
                             wall: u64, query: str, mut wait: ImageWait)
     -> Reply needs { std.sys.Random, std.sys.Clock, http.Client } {
+    let plan = DriverPlan {}
+    server.plan_command(method, path, body, now, wall, query, mut wait, mut plan)
+}
+
+pub fn Server.plan_command(mut server: Server, method: str, path: str, body: str, now: u64,
+                            wall: u64, query: str, mut wait: ImageWait, mut plan: DriverPlan)
+    -> Reply needs { std.sys.Random, std.sys.Clock, http.Client } {
     if method == "GET" && path == "/status" {
         return ok("{\"ready\":true,\"message\":\"Hemium is ready\",\"build\":${build_info()}}")
     }
@@ -257,7 +266,13 @@ pub fn Server.start_command(mut server: Server, method: str, path: str, body: st
     hemium.events.command_started(mut s.state, operation, wall)
     hemium.timeouts.begin_command(mut s.state)
     let target = if s.remote.is_empty() || query.is_empty() { path.clone() } else { "$path?$query" }
-    let reply = session_command(mut s, server, hit, method, target, body)
+    let reply = session_command(mut s, server, hit, method, target, body, mut plan)
+    if plan.request.is_some() {
+        plan.operation = move operation
+        plan.keep = hit.command != "deleteSession"
+        server.sessions.insert(id.clone(), move s)
+        return reply
+    }
     let finish = std.num.max(now, std.sys.Clock.now() / 1000000)
     if reply.image_miss && wait.start(mut s, hit, body, now, finish) {
         server.sessions.insert(id.clone(), move s)
@@ -269,7 +284,7 @@ pub fn Server.start_command(mut server: Server, method: str, path: str, body: st
     reply
 }
 
-priv fn Session.complete_command(mut s: Session, operation: str, start: u64, wall: u64,
+pub fn Session.complete_command(mut s: Session, operation: str, start: u64, wall: u64,
         finish: u64, keep: bool, success: bool) {
     s.last = std.num.max(start, finish)
     hemium.timeouts.finish_command(mut s.state, s.last, keep)
@@ -286,8 +301,9 @@ pub fn Server.resume_image(mut server: Server, mut wait: ImageWait, path: str, s
     }
     if !cancel && now < wait.due { return .None }
     let .Some(s) = server.sessions.remove(wait.id) else { return .Some(err("invalid session id", "")) }
+    let plan = DriverPlan {}
     let reply = if cancel { err("unknown error", "Image request closed") }
-        else { session_command(mut s, server, wait.hit, "POST", path, wait.body) }
+        else { session_command(mut s, server, wait.hit, "POST", path, wait.body, mut plan) }
     let finish = std.num.max(now, std.sys.Clock.now() / 1000000)
     if reply.image_miss && wait.retry(mut s, finish) {
         server.sessions.insert(wait.id.clone(), move s)

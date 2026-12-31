@@ -26,7 +26,7 @@ priv fn cors_headers(move res: http.Response, cors: bool) -> http.Response {
     res
 }
 
-priv fn Server.accept_request(mut server: Server, req: http.Request, mut lane: ImageLane,
+priv fn Server.accept_request(mut server: Server, req: http.Request, mut lane: RequestLane,
                               client: Option<http.ConnId>) -> Option<http.Response>
     needs { std.sys.Clock, std.sys.Random, http.Client, std.sys.Stdio, std.sys.Fs } {
     let cors = server.options.cors
@@ -86,7 +86,7 @@ priv fn Server.accept_request(mut server: Server, req: http.Request, mut lane: I
     if client is .Some(conn) {
         if lane.join(plan, conn) { return .None }
         if !lane.fits(parsed.body.len()) {
-            return .Some(response(err("unknown error", "Image wait capacity reached"), cors))
+            return .Some(response(err("unknown error", "Pending request capacity reached"), cors))
         }
     }
     let context = if !server.options.log_file.is_empty() || hemium.logging.sink_accepts(server.logger, "http") {
@@ -97,6 +97,12 @@ priv fn Server.accept_request(mut server: Server, req: http.Request, mut lane: I
     // The parser normalizes empty inputs to {} for bodyless methods. A
     // zero-length POST must still be distinguishable from a literal "{}".
     if method == "POST" && (req.header("Content-Length") ?? "") == "0" { parsed.body = "" }
+    if client is .Some(conn) {
+        if lane.drivers.reserve(mut server, path) is .Some(id) {
+            lane.drivers.enqueue(move id, conn, move info, move query, move parsed.body)
+            return .None
+        }
+    }
     let reply = server.start_command(method, path, parsed.body, now, wall, query, mut wait)
     if client is .Some(conn) {
         if !wait.id.is_empty() {
@@ -110,7 +116,7 @@ priv fn Server.accept_request(mut server: Server, req: http.Request, mut lane: I
 
 pub fn Server.serve_request(mut server: Server, req: http.Request) -> http.Response
     needs { std.sys.Clock, std.sys.Random, http.Client, std.sys.Stdio, std.sys.Fs } {
-    let lane = ImageLane {}
+    let lane = RequestLane {}
     server.accept_request(req, mut lane, .None) ?? http.Response.empty(500)
 }
 
@@ -141,7 +147,7 @@ pub fn Server.record_response(mut server: Server, info: RequestInfo, reply: Repl
     hemium.middleware.finish_request(mut server.cache, info.plan, std.sys.Clock.now() / 1000000, reply)
 }
 
-priv fn Server.method_response(server: Server, reply: Reply, path: str, method: str) -> http.Response {
+pub fn Server.method_response(server: Server, reply: Reply, path: str, method: str) -> http.Response {
     if reply.status == 405 || (reply.status == 404 && text(reply.body, "error") == "unknown command") {
         let verbs = server.allowed_methods(path)
         if !verbs.is_empty() && !verbs.contains(method) {
@@ -165,27 +171,38 @@ priv fn shutdown_sessions(move store: Mutex<Server>) needs { http.Client } {
 }
 
 pub layer WebDriver(move options: Options): http.Exchange, http.Ticker, http.WorkerLane
-    needs { std.sys.Clock, std.sys.Random, http.Client, std.sys.Net, std.sys.Stdio, std.sys.Fs, Ingress } {
+    needs { std.sys.Clock, std.sys.Random, http.Client, std.sys.Net, std.sys.Stdio, std.sys.Fs, Ingress, DriverWorkers } {
     let server: Mutex<Server> = make_server(move options)
     defer shutdown_sessions(move server)
     let peers: Mutex<Vec<Peer>> = Mutex.new(Vec.new<Peer>())
     defer shutdown_peers(move peers)
 
-    let images: Mutex<ImageLane> = Mutex.new(ImageLane {})
+    let images: Mutex<RequestLane> = Mutex.new(RequestLane {})
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        if !(server.with { mut state => state.options.plugins.contains("images") }) { return }
+        let proxy = DriverWorkers.capacity() > 0
+        if !proxy && !(server.with { mut state => state.options.plugins.contains("images") }) { return }
         let base = server.with { mut state => state.options.base.clone() }
         if base == "/" { base = "" }
         let root = "$base/session/{sessionId}"
         let plan = http.BodyPlan.Worker { max_bytes: .Some(16777216) }
+        if proxy {
+            b.add_with_plan(.Get, "$root/*tail", 5, plan)?
+            b.add_with_plan(.Post, "$root/*tail", 6, plan)?
+            b.add_with_plan(.Delete, "$root/*tail", 7, plan)?
+            b.add_with_plan(.Patch, "$root/*tail", 8, plan)?
+            b.add_with_plan(.Put, "$root/*tail", 9, plan)?
+            b.add_with_plan(.Delete, root, 10, plan)?
+            b.add_with_plan(.Get, root, 11, plan)?
+            return
+        }
         b.add_with_plan(.Post, "$root/element", 1, plan)?
         b.add_with_plan(.Post, "$root/elements", 2, plan)?
         b.add_with_plan(.Post, "$root/element/{elementId}/element", 3, plan)?
         b.add_with_plan(.Post, "$root/element/{elementId}/elements", 4, plan)?
     }
 
-    fn is_active() -> bool { server.with { mut state => state.options.plugins.contains("images") } }
+    fn is_active() -> bool { DriverWorkers.capacity() > 0 || server.with { mut state => state.options.plugins.contains("images") } }
     fn is_closed() -> bool { false }
     fn max_response_bytes() -> u64 { 33554432 }
     fn in_flight() -> u64 { images.with { mut lane => lane.count() } }
@@ -193,7 +210,10 @@ pub layer WebDriver(move options: Options): http.Exchange, http.Ticker, http.Wor
     fn claim_reactor(id: u64, move wake: http.OffloadWake) -> bool {
         wake.release()
         images.with { mut lane =>
-            if lane.owner.is_none() { lane.owner = .Some(id) }
+            if lane.owner.is_none() {
+                lane.owner = .Some(id)
+                lane.drivers.limit = DriverWorkers.capacity()
+            }
             lane.owner == .Some(id)
         }
     }
@@ -219,6 +239,7 @@ pub layer WebDriver(move options: Options): http.Exchange, http.Ticker, http.Wor
                 if state.accept_request(req, mut lane, .Some(conn)) is .Some(res) {
                     lane.respond(conn, move res, state.options.plugins.contains("fake"))
                 }
+                lane.advance_drivers(mut state)
             }
         }
         .Ok(())
@@ -227,7 +248,10 @@ pub layer WebDriver(move options: Options): http.Exchange, http.Ticker, http.Wor
     fn drain_into(id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
         images.with { mut lane =>
             if lane.owner != .Some(id) || lane.count() == 0 { return 0 }
-            server.with { mut state => lane.drain(mut state, std.sys.Clock.now() / 1000000, mut out) }
+            server.with { mut state =>
+                lane.advance_drivers(mut state)
+                lane.drain(mut state, std.sys.Clock.now() / 1000000, mut out)
+            }
         }
     }
 
@@ -272,23 +296,22 @@ pub layer WebDriver(move options: Options): http.Exchange, http.Ticker, http.Wor
     }
 }
 
-pub fn serve(move options: Options) needs { std.sys.Host } fails { std.sys.IoError, http.RouteConflict, BadIdentity } {
+pub fn serve(move options: Options) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict, BadIdentity } {
     let port = options.port
     let config = http.Config { max_body: 16777216, idle_ms: options.idle_ms, read_progress_ms: options.request_ms }
     let settings = http.ServerConfig { port, config, tick_ms: .Some(20), max_conns: 256, drain_ms: options.shutdown_ms }
     let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     defer { signals.close() ?? () }
     let client = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-    if !options.ssl_certificate.is_empty() {
-        provide { http.PipeLane.None, http.SseHub.None, http.LiteralLookup, tls.Unaudited, http.ClientFetch(client) } {
-            serve_secure(move options, move settings, signals)?
+    provide { http.PipeLane.None, http.SseHub.None, http.LiteralLookup } {
+        if !options.ssl_certificate.is_empty() {
+            provide { tls.Unaudited, http.ClientFetch(client) } {
+                run_with_workers(move options, move settings, signals)?
+            }
+        } else {
+            provide { tls.Disabled, http.ClientFetch(client) } {
+                run_with_workers(move options, move settings, signals)?
+            }
         }
-        return
-    }
-    provide { http.PipeLane.None, http.SseHub.None,
-              http.LiteralLookup, tls.Disabled, http.ClientFetch(client), Ingress.None, WebDriver(move options) } {
-        let (server, handle) = http.BoundServer.bind(move settings)?
-        defer handle.release()
-        server.run_on_signals(signals)?
     }
 }

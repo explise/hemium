@@ -1,0 +1,121 @@
+// No threads or network required. Feed the same channel endpoints as the
+// production workers to exercise the handoff one completion at a time.
+namespace hemium
+
+priv fn driver_fixture() -> Server {
+    let server = Server.new(Options { log_level: "silent", backend: 4822 })
+    for id in ["left", "right"] {
+        server.sessions.insert(id.clone(), Session { id: id.clone(), remote: "remote-$id", created: 0, last: 1 })
+    }
+    server
+}
+
+priv fn driver_enqueue(mut lane: RequestLane, mut server: Server, slot: u32, path: str, key: str) {
+    let plan = hemium.middleware.begin_request(mut server.cache, "POST", path, key, 10)
+    let info = RequestInfo { method: "POST", path: path.clone(), context: "", start: 10, wall: 5010, plan: move plan }
+    let .Some(id) = lane.drivers.reserve(mut server, path) else { assert false; return }
+    let conn = http.ConnId { slot, gen: 1 }
+    lane.drivers.enqueue(move id, conn, move info, "color=blue", "{}")
+}
+
+test "driver_lane serializes per session, drains other requests and holds the idle timer" {
+    let requests = std.sync.Channel.new<DriverRequest>(2)
+    let results = std.sync.Channel.new<DriverResult>(2)
+    defer requests.release()
+    defer results.release()
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.MemFs,
+              http.Client.Stub(http.ClientStubConfig {}), DriverWorkers.Live(requests, results, 2) } {
+        let server = driver_fixture()
+        let lane = RequestLane {}
+        lane.drivers.limit = DriverWorkers.capacity()
+        driver_enqueue(mut lane, mut server, 1, "/session/left/one", "one")
+        driver_enqueue(mut lane, mut server, 2, "/session/left/two", "two")
+        driver_enqueue(mut lane, mut server, 3, "/session/right/three", "three")
+        lane.advance_drivers(mut server)
+        assert requests.len() == 2 && lane.drivers.bytes == 6
+        let .Ok(first) = requests.try_recv() else { assert false; return }
+        let .Ok(other) = requests.try_recv() else { assert false; return }
+        assert first.path == "/session/remote-left/one?color=blue" && first.port == 4822
+        assert other.path == "/session/remote-right/three?color=blue"
+        server.expire(100000)
+        assert server.sessions.len() == 2
+        assert results.try_send(DriverResult { id: "right", reply: ok("true") }).is_ok()
+        lane.advance_drivers(mut server)
+        assert requests.len() == 0 && lane.drivers.bytes == 4
+        assert results.try_send(DriverResult { id: "left", reply: err("no such element", "missing") }).is_ok()
+        lane.advance_drivers(mut server)
+        let .Ok(next) = requests.try_recv() else { assert false; return }
+        assert next.path == "/session/remote-left/two?color=blue"
+        assert results.try_send(DriverResult { id: "left", reply: ok("false") }).is_ok()
+        lane.advance_drivers(mut server)
+        assert lane.drivers.count() == 0 && lane.drivers.bytes == 0
+        let .Some(done) = server.sessions.get_view("left") else { assert false; return }
+        assert done.in_flight == 0 && hemium.timeouts.active_command_count(done.state) == 0
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "driver_lane drops unsent disconnected requests and coalesces a retry of a sent request" {
+    let requests = std.sync.Channel.new<DriverRequest>(1)
+    let results = std.sync.Channel.new<DriverResult>(1)
+    defer requests.release()
+    defer results.release()
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.MemFs,
+              http.Client.Stub(http.ClientStubConfig {}), DriverWorkers.Live(requests, results, 1) } {
+        let server = driver_fixture()
+        let lane = RequestLane {}
+        lane.drivers.limit = DriverWorkers.capacity()
+        let path = "/session/left/one"
+        driver_enqueue(mut lane, mut server, 1, path, "one")
+        driver_enqueue(mut lane, mut server, 2, "/session/left/two", "two")
+        lane.advance_drivers(mut server)
+        assert requests.len() == 1
+        for slot in 1..3 { lane.cancel(mut server, .Some(http.ConnId { slot: slot.to_u32(), gen: 1 }), 12) }
+        assert lane.drivers.count() == 1 && lane.drivers.bytes == 2
+        let retry = hemium.middleware.begin_request(mut server.cache, "POST", path, "one", 16)
+        assert lane.join(retry, http.ConnId { slot: 3, gen: 2 })
+        assert results.try_send(DriverResult { id: "left", reply: ok("true") }).is_ok()
+        lane.advance_drivers(mut server)
+        assert requests.len() == 1 && lane.drivers.count() == 0
+        assert lane.fits(33554432)
+        let .Some(done) = server.sessions.get_view("left") else { assert false; return }
+        assert done.in_flight == 0
+        assert hemium.middleware.begin_request(mut server.cache, "POST", path, "one", 17).replay.is_some()
+    }
+}
+
+test "driver_lane waits for an image retry on the same device without blocking another session" {
+    let requests = std.sync.Channel.new<DriverRequest>(2)
+    let results = std.sync.Channel.new<DriverResult>(2)
+    defer requests.release()
+    defer results.release()
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.MemFs,
+              http.Client.Stub(http.ClientStubConfig {}), DriverWorkers.Live(requests, results, 2) } {
+        let server = driver_fixture()
+        let lane = RequestLane {}
+        lane.drivers.limit = DriverWorkers.capacity()
+        let path = "/session/left/element"
+        let plan = hemium.middleware.begin_request(mut server.cache, "POST", path, "lookup", 10)
+        let info = RequestInfo { method: "POST", path: path.clone(), context: "", start: 10, wall: 5010, plan: move plan }
+        let active = http.ConnId { slot: 1, gen: 1 }
+        assert lane.drivers.reserve(mut server, path).is_some()
+        lane.enqueue(active, move info, ImageWait { id: "left", due: 100 })
+        driver_enqueue(mut lane, mut server, 2, "/session/left/two", "two")
+        driver_enqueue(mut lane, mut server, 3, "/session/right/three", "three")
+        lane.advance_drivers(mut server)
+        assert requests.len() == 1
+        let .Ok(other) = requests.try_recv() else { assert false; return }
+        assert other.id == "right"
+        lane.cancel(mut server, .Some(active), 11)
+        lane.advance_drivers(mut server)
+        let .Ok(next) = requests.try_recv() else { assert false; return }
+        assert next.id == "left" && next.path == "/session/remote-left/two?color=blue"
+        for id in ["right", "left"] {
+            assert results.try_send(DriverResult { id: id.clone(), reply: ok("true") }).is_ok()
+        }
+        lane.advance_drivers(mut server)
+        assert lane.drivers.count() == 0 && lane.fits(33554432)
+        let .Some(done) = server.sessions.get_view("left") else { assert false; return }
+        assert done.in_flight == 0
+    }
+}

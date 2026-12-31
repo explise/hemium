@@ -1,0 +1,90 @@
+// Platform drivers can spend seconds waiting on a native app. The reactor
+// owns all session state. A worker sees only one immutable HTTP request.
+namespace hemium
+
+pub struct DriverRequest {
+    pub id: str
+    pub port: u16
+    pub path: str
+    pub method: str
+    pub body: str
+}
+
+pub struct DriverResult {
+    pub id: str
+    pub reply: Reply
+}
+
+pub service DriverWorkers default DriverWorkers.Off {
+    fn capacity() -> u64
+    fn submit(move request: DriverRequest) -> bool
+    fn take() -> Option<DriverResult>
+}
+
+pub layer hemium.DriverWorkers.Off: DriverWorkers {
+    fn capacity() -> u64 { 0 }
+    fn submit(move request: DriverRequest) -> bool { false }
+    fn take() -> Option<DriverResult> { .None }
+}
+
+pub layer hemium.DriverWorkers.Live(requests: std.sync.Channel<DriverRequest>,
+        results: std.sync.Channel<DriverResult>, limit: u64): DriverWorkers {
+    fn capacity() -> u64 { limit }
+    fn submit(move request: DriverRequest) -> bool { requests.try_send(move request).is_ok() }
+    fn take() -> Option<DriverResult> {
+        if results.try_recv() is .Ok(result) { return .Some(move result) }
+        .None
+    }
+}
+
+priv fn driver_loop(requests: std.sync.Channel<DriverRequest>, results: std.sync.Channel<DriverResult>)
+    needs { http.Client } {
+    loop {
+        let .Ok(req) = try requests.recv() else { break }
+        let reply = hemium.backend.request(req.port, req.method, req.path, req.body)
+        if results.send(DriverResult { id: req.id.clone(), reply: move reply }).is_err() { break }
+    }
+}
+
+pub fn run_listener(move options: Options, move settings: http.ServerConfig, signals: std.sys.SignalWatcher)
+    needs { std.sys.Host, http.Client, http.PipeLane, http.SseHub, tls.Tls, DriverWorkers }
+    fails { BadIdentity, std.sys.IoError, http.RouteConflict } {
+    if !options.ssl_certificate.is_empty() {
+        serve_secure(move options, move settings, signals)?
+        return
+    }
+    provide { Ingress.None, WebDriver(move options) } {
+        let (server, handle) = http.BoundServer.bind(move settings)?
+        defer handle.release()
+        server.run_on_signals(signals)?
+    }
+}
+
+pub fn run_with_workers(move options: Options, move settings: http.ServerConfig, signals: std.sys.SignalWatcher)
+    needs { std.sys.Host, http.Client, http.PipeLane, http.SseHub, tls.Tls, std.tasks.Tasks }
+    fails { BadIdentity, std.sys.IoError, http.RouteConflict } {
+    let limit = std.num.min(std.tasks.Tasks.width(), 2)
+    if (options.backend == 0 && options.backends.is_empty()) || options.override_sessions || limit < 2 {
+        provide { DriverWorkers.Off } {
+            run_listener(move options, move settings, signals)?
+        }
+        return
+    }
+    let requests = std.sync.Channel.new<DriverRequest>(limit)
+    let results = std.sync.Channel.new<DriverResult>(limit)
+    defer requests.release()
+    defer results.release()
+    scope {
+        let first = fork { driver_loop(requests, results) }
+        let second = fork { driver_loop(requests, results) }
+        defer {
+            requests.close()
+            results.close()
+            first.join_ok()
+            second.join_ok()
+        }
+        provide { DriverWorkers.Live(requests, results, limit) } {
+            run_listener(move options, move settings, signals)?
+        }
+    }
+}

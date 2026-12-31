@@ -170,16 +170,26 @@ pub fn Session.attach_backend(mut s: Session, port: u16, body: str) -> Reply nee
     ok("null")
 }
 
-pub fn Session.forward(s: Session, port: u16, method: str, path: str, body: str) -> Reply needs { http.Client } {
+priv fn Session.forward_path(s: Session, path: str) -> Option<str> {
     let prefix = "/session/${s.id}"
-    if path != prefix && !path.starts_with("$prefix/") && !path.starts_with("$prefix?") { return err("invalid session id", "") }
-    let target = hemium.backend.session_path(s.remote, path[prefix.len()..path.len()])
+    if path != prefix && !path.starts_with("$prefix/") && !path.starts_with("$prefix?") { return .None }
+    .Some(hemium.backend.session_path(s.remote, path[prefix.len()..path.len()]))
+}
+
+pub fn Session.forward(s: Session, port: u16, method: str, path: str, body: str) -> Reply needs { http.Client } {
+    let .Some(target) = s.forward_path(path) else { return err("invalid session id", "") }
     hemium.backend.request(port, method, target, body)
 }
 
 /// Native Android and iOS XML use different names. Web views keep their original DOM.
 pub fn Session.remote_command(mut s: Session, options: Options, method: str, path: str, cmd: str, body: str)
     -> Reply needs { http.Client } {
+    let dispatch = DriverPlan {}
+    s.route_driver_command(options, method, path, cmd, body, mut dispatch)
+}
+
+pub fn Session.route_driver_command(mut s: Session, options: Options, method: str, path: str,
+        cmd: str, body: str, mut plan: DriverPlan) -> Reply needs { http.Client } {
     let port = s.endpoint(options)
     let platform = lower(text(read(s.state, "caps"), "platformName"))
     if options.plugins.contains("universal-xml") && hemium.xml.should_translate(s.state, platform, cmd, body) {
@@ -199,6 +209,13 @@ pub fn Session.remote_command(mut s: Session, options: Options, method: str, pat
             if rewritten.status != 200 || rewritten.body == "[]" { return rewritten }
             return s.forward(port, method, path, rewritten.body)
         }
+    }
+    // Keep local plugin effects and timeout synchronization on the reactor.
+    if plan.enabled && cmd != "timeouts" && cmd != "getTimeouts" {
+        let .Some(target) = s.forward_path(path) else { return err("invalid session id", "") }
+        plan.request = .Some(DriverRequest { id: s.id.clone(), port, path: move target,
+            method: method.clone(), body: body.clone() })
+        return ok("null")
     }
     let result = s.forward(port, method, path, body)
     // The images plugin runs locally, even for a downstream session. Reflect

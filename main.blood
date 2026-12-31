@@ -65,7 +65,7 @@ priv fn read_configuration(path: str) -> str needs { std.sys.Fs } {
     raw
 }
 
-priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
+priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     if args.contains("-h") || args.contains("--help") { return print_result(HELP) }
     if args.contains("-v") || args.contains("--version") { return print_result(VERSION) }
     if !args.is_empty() && (args[0] == "driver" || args[0] == "plugin" || args[0] == "setup") {
@@ -184,7 +184,7 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         execute(std.os.args())
     }
 }

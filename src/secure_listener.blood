@@ -182,7 +182,7 @@ priv fn load_identity(cert_path: str, key_path: str) -> tls.Server
 }
 
 pub fn serve_secure(move options: Options, move settings: http.ServerConfig, signals: std.sys.SignalWatcher)
-    needs { std.sys.Host, http.Client, http.PipeLane, http.SseHub, tls.Tls }
+    needs { std.sys.Host, http.Client, http.PipeLane, http.SseHub, tls.Tls, DriverWorkers }
     fails { BadIdentity, std.sys.IoError, http.RouteConflict } {
     let .Ok(id) = try std.Uuid.v4() else { fail std.sys.IoError { kind: .Invalid, path: "" } }
     let root = std.sys.temp_dir()

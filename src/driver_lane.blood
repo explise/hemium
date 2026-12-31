@@ -1,0 +1,173 @@
+// Ordering and response ownership are confined to the HTTP reactor. At most
+// one command for a session may be in a worker, even across client sockets.
+namespace hemium
+
+pub struct DriverPlan {
+    pub enabled: bool = false
+    pub request: Option<DriverRequest> = .None
+    pub operation: str = ""
+    pub keep: bool = true
+}
+
+priv struct DriverJob {
+    priv id: str
+    priv info: RequestInfo
+    priv clients: Vec<http.ConnId>
+    priv query: str
+    priv body: str
+    priv size: u64
+    priv operation: str = ""
+    priv keep: bool = true
+}
+
+pub struct DriverLane {
+    pub limit: u64 = 0
+    pub bytes: u64 = 0
+    priv jobs: Vec<DriverJob> = []
+    priv running: u64 = 0
+}
+
+pub fn DriverLane.count(lane: DriverLane) -> u64 {
+    let count: u64 = 0
+    for job in lane.jobs {
+        count += std.num.max(job.clients.len(), 1)
+    }
+    count
+}
+
+pub fn DriverLane.reserve(lane: DriverLane, mut server: Server, path: str) -> Option<str> {
+    if lane.limit == 0 || !path.starts_with("/session/") { return .None }
+    let parts = path.split("/")
+    if parts.len() < 3 { return .None }
+    let id = parts[2].clone()
+    let .Some(s) = server.sessions.remove(id) else { return .None }
+    let remote = !s.remote.is_empty()
+    if remote { s.in_flight += 1 }
+    server.sessions.insert(id.clone(), move s)
+    if remote { .Some(move id) } else { .None }
+}
+
+pub fn DriverLane.enqueue(mut lane: DriverLane, move id: str, client: http.ConnId,
+        move info: RequestInfo, move query: str, move body: str) {
+    let size = body.len()
+    lane.bytes += size
+    lane.jobs.push(DriverJob { id: move id, clients: [client], info: move info,
+        query: move query, body: move body, size })
+}
+
+pub fn DriverLane.join(mut lane: DriverLane, plan: hemium.middleware.ReplayPlan, client: http.ConnId) -> bool {
+    if plan.cache_key.is_empty() { return false }
+    for job in mut lane.jobs {
+        if job.info.plan.cache_key == plan.cache_key && job.info.plan.route == plan.route {
+            if !job.clients.contains(client) { job.clients.push(client) }
+            return true
+        }
+    }
+    false
+}
+
+priv fn release_reservation(mut server: Server, id: str) {
+    if server.sessions.remove(id) is .Some(s) {
+        s.in_flight -= 1
+        server.sessions.insert(id.clone(), move s)
+    }
+}
+
+pub fn DriverLane.disconnect(mut lane: DriverLane, mut server: Server, client: Option<http.ConnId>) {
+    let i = lane.jobs.len()
+    while i > 0 {
+        i -= 1
+        if client is .Some(conn) {
+            lane.jobs[i].clients.retain { current => current != conn }
+            // A sent command can still change the remote device. Finish it
+            // before dispatching another command or accepting a keyed retry.
+            if !lane.jobs[i].clients.is_empty() || !lane.jobs[i].operation.is_empty() { continue }
+        }
+        let .Some(job) = lane.jobs.try_remove(i) else { continue }
+        release_reservation(mut server, job.id)
+        lane.bytes -= job.size
+        if !job.operation.is_empty() { lane.running -= 1 }
+    }
+}
+
+priv fn DriverLane.next_job(lane: DriverLane, pending: Vec<ImageJob>) -> Option<u64> {
+    if lane.running >= lane.limit { return .None }
+    for i in 0..lane.jobs.len() {
+        if !lane.jobs[i].operation.is_empty() { continue }
+        // An implicit image wait stays ahead of subsequent commands even
+        // when no worker is currently busy taking its next screenshot.
+        let blocked = false
+        for image in pending {
+            if image.wait.id == lane.jobs[i].id { blocked = true; break }
+        }
+        if blocked { continue }
+        for j in 0..i {
+            if lane.jobs[j].id == lane.jobs[i].id { blocked = true; break }
+        }
+        if !blocked { return .Some(i) }
+    }
+    .None
+}
+
+priv fn RequestLane.return_driver(mut lane: RequestLane, mut server: Server, job: DriverJob, reply: Reply)
+        needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    release_reservation(mut server, job.id)
+    lane.drivers.bytes -= job.size
+    server.record_response(job.info, reply)
+    for conn in job.clients {
+        let res = server.method_response(reply, job.info.path, job.info.method)
+        lane.respond(conn, move res, server.options.plugins.contains("fake"))
+    }
+}
+
+priv fn RequestLane.finish_driver(mut lane: RequestLane, mut server: Server, result: DriverResult)
+        needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    for i in 0..lane.drivers.jobs.len() {
+        if lane.drivers.jobs[i].id != result.id || lane.drivers.jobs[i].operation.is_empty() { continue }
+        let .Some(job) = lane.drivers.jobs.try_remove(i) else { return }
+        lane.drivers.running -= 1
+        if server.sessions.remove(job.id) is .Some(s) {
+            s.complete_command(job.operation, job.info.start, job.info.wall, std.sys.Clock.now() / 1000000,
+                job.keep, result.reply.status == 200)
+            if job.keep { server.sessions.insert(job.id.clone(), move s) }
+        }
+        lane.return_driver(mut server, job, result.reply)
+        return
+    }
+}
+
+pub fn RequestLane.advance_drivers(mut lane: RequestLane, mut server: Server)
+        needs { DriverWorkers, std.sys.Clock, std.sys.Random, http.Client, std.sys.Stdio, std.sys.Fs } {
+    if lane.drivers.limit == 0 { return }
+    loop {
+        let .Some(result) = DriverWorkers.take() else { break }
+        lane.finish_driver(mut server, result)
+    }
+    loop {
+        let .Some(i) = lane.drivers.next_job(lane.jobs) else { break }
+        let .Some(job) = lane.drivers.jobs.try_remove(i) else { break }
+        let plan = DriverPlan { enabled: true }
+        let wait = ImageWait { enabled: true }
+        let immediate = server.plan_command(job.info.method, job.info.path, job.body, job.info.start, job.info.wall,
+            job.query, mut wait, mut plan)
+        if std.mem.replace(mut plan.request, .None) is .Some(req) {
+            job.operation = move plan.operation
+            job.keep = plan.keep
+            job.body = ""
+            let id = job.id.clone()
+            lane.drivers.running += 1
+            let inserted = try lane.drivers.jobs.insert(i, move job)
+            assert inserted.is_ok()
+            if !DriverWorkers.submit(move req) {
+                let failure = DriverResult { id: move id, reply: err("unknown error", "Driver worker unavailable") }
+                lane.finish_driver(mut server, failure)
+            }
+        } else if !wait.id.is_empty() {
+            release_reservation(mut server, job.id)
+            lane.drivers.bytes -= job.size
+            lane.wait_for_image(move job.clients, move job.info, move wait)
+        } else {
+            lane.return_driver(mut server, job, immediate)
+        }
+    }
+}

@@ -13,7 +13,7 @@ blood test --offline --frozen -k subscriptions
 bash tools/check.sh
 ```
 
-Use `bash tools/check.sh --release` for the uncached release suite and a portable CPU target. The script defaults to two compiler jobs and two threads. It builds a temporary executable, runs the loopback checks, and removes the executable. If `openssl` is on the path, the HTTPS check creates a temporary identity, verifies a client connection and checks listener cleanup. Its test key stays in a temporary directory.
+Use `bash tools/check.sh --release` for the uncached release suite and a portable CPU target. The script defaults to two compiler jobs and two threads. It builds a temporary executable, runs the loopback checks, and removes the executable. The [scheduling check](tools/driver_queue.py) blocks one simulated device command and verifies progress on a second session, queue order and retry coalescing. If `openssl` is on the path, the HTTPS check creates a temporary identity, verifies a client connection and checks listener cleanup. Its test key stays in a temporary directory.
 
 ## Client integration
 

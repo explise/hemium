@@ -77,7 +77,7 @@ test "image_wait cancellation releases its byte budget and the idle timer only a
         let _ = server.start_command("POST", path, WHITE_SEARCH, 10, 8010, "", mut wait)
         let first = http.ConnId { slot: 1, gen: 1 }
         let retry = http.ConnId { slot: 2, gen: 1 }
-        let lane = ImageLane {}
+        let lane = RequestLane {}
         let plan = hemium.middleware.begin_request(mut server.cache, "POST", path, "key", 10)
         let info = RequestInfo { path: path.clone(), method: "POST", context: "", start: 10, wall: 8010, plan: plan.clone() }
         lane.enqueue(first, move info, move wait)

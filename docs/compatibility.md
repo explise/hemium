@@ -45,7 +45,7 @@ Images are limited to 4,194,304 decoded pixels, 100 million samples per template
 
 Image locators use grayscale absolute error and select non-overlapping hits by score. The `compareImages` endpoint supports the six OpenCV template method names. It defaults to normalized grayscale correlation, falls back to absolute error on a solid template and filters multiple results by distance in raster order. Feature comparison uses FAST corners, oriented binary patches and Hamming distance. The accepted detector and matcher names share this implementation. Small icons use local contrast patches. The image tests exercise representative fixtures, without guaranteeing pixel-identical results.
 
-Each session's image cache holds up to 100 entries or 32 MiB. A missed image search uses the session's implicit timeout. The HTTP reactor can advance other connections between retries. The image lookup queue allows 32 clients and 32 MiB of pending locator bodies. Ordinary Fake driver lookups return immediately.
+Each session's image cache holds up to 100 entries or 32 MiB. A missed image search uses the session's implicit timeout. The HTTP reactor can advance other connections between retries. Image retries and pending driver commands share an admission limit of 32 clients and 32 MiB of request bodies. Ordinary Fake driver lookups return immediately.
 
 Storage accepts up to 8 MiB per upload, 16 MiB of pending socket data and 32 MiB of serialized stored data. There are 20 pending upload slots. Idle pending uploads expire after five minutes. A completed upload's notification remains available for five seconds.
 
@@ -55,7 +55,8 @@ Storage accepts up to 8 MiB per upload, 16 MiB of pending socket data and 32 MiB
 - `--config FILE` accepts JSON or YAML. Header and body processing supports plain, gzip and deflate requests, with a 16 MiB body limit. JSON and list options can also read UTF-8 files up to 2 MiB. `--show-config` prints merged settings. A recognized setting does not imply that every upstream integration is active.
 - `--log FILE --log-level warn:debug` sets separate console and file thresholds. `--log-format json` selects structured output. Request logging includes method, operation, status and elapsed time. File output stops at 16 MiB. Webhook delivery is unavailable.
 - For **local TLS testing only**, supply `--ssl-cert-path chain.pem --ssl-key-path key.pem`. Blood's [TLS library](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/tls) is pre-alpha and unaudited. The listener accepts TLS 1.3, an unencrypted PEM key and a matching certificate chain. It advertises WSS and passes decrypted connections to the HTTP reactor through a private Unix socket. It allows 128 total TLS connections, including up to 16 handshakes. The downstream driver still uses loopback HTTP and WS.
-- Command execution and image computation share a reactor. A slow downstream command or expensive image can delay other sessions. In-memory sessions, replay entries, uploads and event history disappear on restart.
+- With external drivers configured, two workers can run ordinary downstream commands for different sessions in parallel. Requests to the same session wait in arrival order. A retry with the same method, path, query and idempotency key shares the in-flight response. Once a request has reached the device, losing the client connection does not undo it.
+- Session creation, timeout updates, image processing and plugin-specific transformations still run on the main HTTP thread. They can delay other clients. Session override and single-thread configurations use synchronous forwarding. In-memory sessions, replay entries, uploads and event history disappear on restart.
 
 ## Extension and tooling boundaries
 

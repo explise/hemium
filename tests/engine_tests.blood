@@ -105,7 +105,7 @@ test "engine initializes a wrapped app, clock and nonempty webviews from the fix
 test "lifecycleport HTTP preserves script results containing protocol and nested WebDriver errors as ordinary data" {
     let opts = Options { backend: 8100, plugins: ["fake"], base: "/wd/hub" }
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
-              std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig {}), Ingress.None, WebDriver(move opts) } {
+              std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig {}), Ingress.None, DriverWorkers.Off, WebDriver(move opts) } {
         http.ClientStubCtrl.on_post("/session", 200, r#"{"value":{"sessionId":"driver","capabilities":{}}}"#)
         let input = r#"{"capabilities":{"alwaysMatch":{"platformName":"iOS","appium:automationName":"XCUITest"}}}"#
         let created = http.call_exchange(http.TestReq.post("/wd/hub/session").body_json(input))
