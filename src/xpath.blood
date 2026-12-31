@@ -3,6 +3,17 @@ namespace hemium.xml
 
 // Split operators outside quoted strings, predicates and function arguments.
 // This keeps literals containing '/', '|' or ' and ' intact.
+priv fn separator_at(expr: str, i: u64, sep: str) -> bool {
+  if !at(expr, i, sep) { return false }
+  if sep != "and" && sep != "or" { return true }
+  let after = i + sep.len()
+  if i == 0 || after == expr.len() { return false }
+  let prev = expr.byte(i - 1)
+  let next = expr.byte(after)
+  return (is_ws(prev) || prev == 41 || prev == 93 || prev == 34 || prev == 39) &&
+         (is_ws(next) || next == 40 || next == 64 || next == 46)
+}
+
 priv fn split_expr(expr: str, sep: str) -> Vec<str> {
   let out = Vec.new<str>()
   let depth: u64 = 0
@@ -18,7 +29,7 @@ priv fn split_expr(expr: str, sep: str) -> Vec<str> {
     else if b == 93 || b == 41 {
       if depth == 0 { return [] }
       depth -= 1
-    } else if depth == 0 && b == sep.byte(0) && at(expr, i, sep) {
+    } else if depth == 0 && b == sep.byte(0) && separator_at(expr, i, sep) {
       out.push(expr[start..i].trim())
       i += sep.len()
       start = i
@@ -31,10 +42,19 @@ priv fn split_expr(expr: str, sep: str) -> Vec<str> {
   return out
 }
 
-priv struct QueryFilter {
+// Postfix terms let a predicate combine node tests with position() and
+// last() without evaluating a position until its axis group is known.
+priv struct QueryTerm {
   pub op: str = ""
-  pub position: u64 = 0
-  pub accepted: Vec<bool> = []
+  pub compare: str = "="
+  pub number: u64 = 0
+  pub from_end: bool = false
+  pub filter: hemium.elements.Predicate = hemium.elements.Predicate {}
+  pub counts: Vec<u64> = []
+}
+
+priv struct QueryFilter {
+  pub terms: Vec<QueryTerm> = []
 }
 
 // Charge scans and axis visits to the same per-query work limit, even when a
@@ -48,85 +68,167 @@ priv fn spend(mut budget: u64, amount: u64, mut reason: str) -> bool {
   return true
 }
 
-// Delegate atomic tests to the same attribute and string matching code used by
-// the Fake driver. Positional predicates must wait until the axis is ordered.
-priv fn query_filter(nodes: Vec<hemium.elements.XmlNode>, expr: str, depth: u64, mut reason: str, mut budget: u64) -> Option<QueryFilter> {
-  if depth > 32 || expr.is_empty() || !spend(mut budget, nodes.len() + 1, mut reason) { return .None }
-  if expr.starts_with("position()") {
-    let rhs = expr[10..expr.len()].trim()
-    if rhs.starts_with("=") {
-      return query_filter(nodes, rhs[1..rhs.len()].trim(), depth + 1, mut reason, mut budget)
+priv fn comparison(raw: str) -> str {
+  for op in ["<=", ">=", "!=", "=", "<", ">"] {
+    if raw.starts_with(op) { return op.clone() }
+  }
+  ""
+}
+
+priv fn position_term(expr: str) -> Option<QueryTerm> {
+  let number = expr.clone()
+  let op = "="
+  let explicit = expr.starts_with("position()")
+  if explicit {
+    let rest = expr[10..expr.len()].trim()
+    if rest.is_empty() { return .Some(QueryTerm { op: "true" }) }
+    op = comparison(rest)
+    if op.is_empty() { return .None }
+    number = rest[op.len()..rest.len()].trim()
+  }
+  let last = number.starts_with("last()")
+  if last {
+    number = number[6..number.len()].trim()
+    if number.is_empty() { number = "0" }
+    else if number.starts_with("-") { number = number[1..number.len()].trim() }
+    else { return .None }
+  }
+  let parsed: Option<u64> = try std.num.parse_u64(number)
+  let .Some(index) = parsed else { return .None }
+  let kind = if explicit { "position" } else { "index" }
+  .Some(QueryTerm { op: kind, compare: move op, number: index, from_end: last })
+}
+
+// Compile a single relative axis step once, recording its result size for
+// each context. For .//X[1], select each parent's first X and accumulate
+// upward. In contrast, descendant::X[1] takes only one X per subtree.
+priv fn relative_term(nodes: Vec<hemium.elements.XmlNode>, links: TreeLinks, raw: str,
+                      depth: u64, mut reason: str, mut budget: u64) -> Option<QueryTerm> {
+  let path = raw.clone()
+  let compare = ">"
+  let expected: u64 = 0
+  if raw.starts_with("count(") {
+    let expr = raw[5..raw.len()]
+    let end = group_end(expr)
+    if end >= expr.len() { return .None }
+    path = expr[1..end].trim()
+    let rest = expr[end + 1..expr.len()].trim()
+    if !rest.is_empty() {
+      compare = comparison(rest)
+      if compare.is_empty() { return .None }
+      let parsed: Option<u64> = try std.num.parse_u64(rest[compare.len()..rest.len()].trim())
+      let .Some(n) = parsed else { return .None }
+      expected = n
+    } else { compare = "" }
+  }
+  let accumulate = path.starts_with(".//")
+  if accumulate { path = path[3..path.len()].trim() }
+  else if path.starts_with("./") { path = path[2..path.len()].trim() }
+  else if path.starts_with("descendant::") && !path.contains("[") {
+    // Without a filter this axis also admits the linear reverse pass.
+    path = path[12..path.len()].trim()
+    accumulate = true
+  }
+  let tag = path[0..find_byte(path, 91, 0)].trim()
+  if tag.contains("::") {
+    let split = tag.find("::") ?? 0
+    if accumulate || tag[0..split].trim() == "attribute" { return .None }
+    tag = tag[split + 2..tag.len()].trim()
+  }
+  if tag != "*" && !hemium.elements.xpath_name(tag) { return .None }
+  let n = nodes.len()
+  if !spend(mut budget, 3 * n + 1, mut reason) { return .None }
+  let contexts = expand_context([n], links, n)
+  let .Some(counts) = step_query(nodes, links, contexts, path, depth + 1, mut reason, mut budget, true) else { return .None }
+  if counts.len() != n + 1 { return .None }
+  if accumulate {
+    let idx = links.end[n]
+    while idx > links.first[n] {
+      idx -= 1
+      let k = counts[idx]
+      counts[links.parent[idx]] += k
     }
   }
-  for op in [" or ", " and "] {
+  .Some(QueryTerm { op: "count", compare: move compare, number: expected, counts: move counts })
+}
+
+priv fn compile_filter(nodes: Vec<hemium.elements.XmlNode>, links: TreeLinks, expr: str,
+                       depth: u64, mut code: Vec<QueryTerm>, mut reason: str, mut budget: u64) -> bool {
+  if depth > 32 || expr.is_empty() || code.len() >= 256 ||
+     !spend(mut budget, expr.len() + 1, mut reason) { return false }
+  for op in ["or", "and"] {
     let parts = split_expr(expr, op)
     if parts.len() < 2 { continue }
-    let conjunction = op == " and "
-    let accepted = Vec.filled<bool>(nodes.len(), conjunction)
-    for part in parts {
-      let .Some(criterion) = query_filter(nodes, part, depth + 1, mut reason, mut budget) else { return .None }
-      if criterion.op != "mask" { return .None }
-      for i in 0..nodes.len() {
-        if criterion.accepted[i] != conjunction { accepted[i] = !conjunction }
-      }
+    for i in 0..parts.len() {
+      if !compile_filter(nodes, links, parts[i], depth + 1, mut code, mut reason, mut budget) { return false }
+      if i > 0 { code.push(QueryTerm { op: op.clone() }) }
     }
-    return .Some(QueryFilter { op: "mask", accepted: move accepted })
+    return true
   }
   if (expr.starts_with("not(") || expr.starts_with("(")) && expr.ends_with(")") {
     let negate = expr.starts_with("not(")
     let start: u64 = if negate { 4 } else { 1 }
-    let .Some(criterion) = query_filter(nodes, expr[start..expr.len() - 1].trim(), depth + 1, mut reason, mut budget) else { return .None }
-    if negate {
-      if criterion.op != "mask" { return .None }
-      for i in 0..nodes.len() { criterion.accepted[i] = !criterion.accepted[i] }
+    let inner = expr[start..expr.len() - 1].trim()
+    if !compile_filter(nodes, links, inner, depth + 1, mut code, mut reason, mut budget) { return false }
+    if negate { code.push(QueryTerm { op: "not" }) }
+    return true
+  }
+  if expr.starts_with("position()") || expr.starts_with("last()") || std.text.is_ascii_digit(expr.byte(0)) {
+    let .Some(term) = position_term(expr) else { return false }
+    code.push(move term)
+    return true
+  }
+  if expr == "true()" || expr == "false()" {
+    code.push(QueryTerm { op: if expr == "true()" { "true" } else { "false" } })
+    return true
+  }
+  if hemium.elements.xpath_predicate(expr) is .Some(predicate) {
+    code.push(QueryTerm { op: "node", filter: move predicate })
+    return true
+  }
+  if relative_term(nodes, links, expr, depth, mut reason, mut budget) is .Some(relative) {
+    code.push(move relative)
+    return true
+  }
+  let open = find_byte(expr, 40, 0)
+  if open > 0 && open < expr.len() && reason.is_empty() {
+    let function = expr[0..open].trim()
+    if hemium.elements.xpath_name(function) && function != "contains" && function != "starts-with" &&
+       function != "normalize-space" && function != "text" && function != "count" {
+      reason = " (Unknown function $function)"
     }
-    return .Some(move criterion)
   }
-  // Unlike not(@a='x'), @a!='x' requires the attribute to exist.
-  let unequal = split_expr(expr, "!=")
-  if unequal.len() == 2 && unequal[0].starts_with("@") {
-    let lhs = unequal[0]
-    let rhs = unequal[1]
-    return query_filter(nodes, "$lhs and not($lhs=$rhs)", depth + 1, mut reason, mut budget)
-  }
-  let parsed = hemium.elements.parse_xpath("//*[$expr]")
-  if !parsed.valid || parsed.segs.len() != 1 || parsed.segs[0].filters.len() != 1 {
-    let open = find_byte(expr, 40, 0)
-    if open > 0 && open < expr.len() {
-      let function = expr[0..open].trim()
-      if is_name_start(function.byte(0)) && function != "contains" && function != "starts-with" && function != "text" {
-        reason = " (Unknown function $function)"
-      }
-    }
-    return .None
-  }
-  let p = parsed.segs[0].filters[0]
-  if p.op == "index" || p.op == "last" {
-    return .Some(QueryFilter { op: p.op.clone(), position: p.position })
-  }
-  let accepted = Vec.filled<bool>(nodes.len(), false)
-  for idx in hemium.elements.xpath_run(nodes, std.u64.MAX, parsed.segs) { accepted[idx] = true }
-  return .Some(QueryFilter { op: "mask", accepted: move accepted })
+  false
 }
 
-priv fn predicates(nodes: Vec<hemium.elements.XmlNode>, raw: str, mut reason: str, mut budget: u64) -> Option<Vec<QueryFilter>> {
+priv fn predicates(nodes: Vec<hemium.elements.XmlNode>, links: TreeLinks, raw: str, depth: u64,
+                   mut reason: str, mut budget: u64) -> Option<Vec<QueryFilter>> {
   let out = Vec.new<QueryFilter>()
   let i: u64 = 0
   while i < raw.len() {
     if raw.byte(i) != 91 || out.len() == 64 { return .None }
     let start = i + 1
     i += 1
+    let nested: u64 = 0
     let q: u8 = 0
     while i < raw.len() {
       let b = raw.byte(i)
       if q != 0 {
         if b == q { q = 0 }
       } else if b == 34 || b == 39 { q = b }
-      else if b == 93 { break }
+      else if b == 91 { nested += 1 }
+      else if b == 93 {
+        if nested == 0 { break }
+        nested -= 1
+      }
       i += 1
     }
     if i == raw.len() { return .None }
-    let .Some(filter) = query_filter(nodes, raw[start..i].trim(), 0, mut reason, mut budget) else { return .None }
+    let filter = QueryFilter {}
+    if !compile_filter(nodes, links, raw[start..i].trim(), depth, mut filter.terms, mut reason, mut budget) ||
+       filter.terms.len() > 256 {
+      return .None
+    }
     out.push(move filter)
     i += 1
     while i < raw.len() && is_ws(raw.byte(i)) { i += 1 }
@@ -134,20 +236,55 @@ priv fn predicates(nodes: Vec<hemium.elements.XmlNode>, raw: str, mut reason: st
   return .Some(move out)
 }
 
-priv fn filter_group(mut group: Vec<u64>, filters: Vec<QueryFilter>) {
+priv fn filter_group(nodes: Vec<hemium.elements.XmlNode>, links: TreeLinks, mut group: Vec<u64>,
+                     filters: Vec<QueryFilter>, mut reason: str, mut budget: u64) -> bool {
+  let stack = Vec.new<bool>()
   for filter in filters {
     if group.is_empty() { break }
+    if !spend(mut budget, filter.terms.len() * group.len(), mut reason) { return false }
     let kept = Vec.new<u64>()
-    if filter.op == "mask" {
-      for idx in group {
-        if filter.accepted[idx] { kept.push(idx) }
+    for p in 0..group.len() {
+      let idx = group[p]
+      stack.clear()
+      for term in filter.terms {
+        if term.op == "and" || term.op == "or" {
+          let rhs = stack.try_pop() ?? false
+          let lhs = stack.try_pop() ?? false
+          stack.push(if term.op == "and" { lhs && rhs } else { lhs || rhs })
+        } else if term.op == "not" {
+          let value = stack.try_pop() ?? false
+          stack.push(!value)
+        } else if term.op == "node" {
+          let cost = hemium.elements.xpath_match_cost(nodes[idx], term.filter)
+          if !spend(mut budget, cost, mut reason) { return false }
+          let content = ""
+          if term.filter.attr == "." && (term.filter.op != "exists" || term.filter.normalized) {
+            for i in idx..links.end[idx] {
+              if !spend(mut budget, nodes[i].text.len() + 1, mut reason) { return false }
+              content.push(nodes[i].text)
+            }
+          }
+          stack.push(hemium.elements.xpath_matches(nodes[idx], term.filter, content))
+        } else if term.op == "count" {
+          let count = term.counts[idx]
+          if term.compare.is_empty() {
+            stack.push(if filter.terms.len() > 1 { count > 0 } else { count == p + 1 })
+          } else {
+            stack.push(hemium.elements.xpath_compare(count.to_f64(), term.compare, term.number.to_f64()))
+          }
+        } else if term.op == "position" || term.op == "index" {
+          let number = term.number.to_f64()
+          let target = if term.from_end { group.len().to_f64() - number } else { number }
+          // A numeric result filters by position only at the top level.
+          if term.op == "index" && filter.terms.len() > 1 { stack.push(target != 0.0) }
+          else { stack.push(hemium.elements.xpath_compare((p + 1).to_f64(), term.compare, target)) }
+        } else { stack.push(term.op == "true") }
       }
-    } else if filter.op == "last" { kept.push(group[group.len() - 1]) }
-    else if filter.position > 0 && filter.position <= group.len() {
-      kept.push(group[filter.position - 1])
+      if (stack.try_pop() ?? false) { kept.push(idx) }
     }
     group = move kept
   }
+  true
 }
 
 // The document is the synthetic parent at nodes.len(). Sibling links let a
@@ -160,7 +297,7 @@ priv struct TreeLinks {
   pub end: Vec<u64>
 }
 
-priv fn tree_links(nodes: Vec<hemium.elements.XmlNode>) -> TreeLinks {
+priv fn tree_links(nodes: Vec<hemium.elements.XmlNode>, root: u64) -> TreeLinks {
   let n = nodes.len()
   let links = TreeLinks {
     first: Vec.filled<u64>(n + 1, n),
@@ -169,17 +306,22 @@ priv fn tree_links(nodes: Vec<hemium.elements.XmlNode>) -> TreeLinks {
     parent: Vec.filled<u64>(n, n),
     end: Vec.filled<u64>(n + 1, n),
   }
-  let i = n
-  while i > 0 {
+  // FakeApp serializes a selected webview, frame or element as its own
+  // document. Keep the original indexes, but sever all links at that root.
+  let start = if root == std.u64.MAX { 0 } else { std.num.min(root, n) }
+  let end = hemium.elements.subtree_end(nodes, root)
+  links.end[n] = end
+  let i = end
+  while i > start {
     i -= 1
-    let p = if nodes[i].parent == std.u64.MAX { n } else { nodes[i].parent }
+    let p = if i == root || nodes[i].parent == std.u64.MAX { n } else { nodes[i].parent }
     links.parent[i] = p
     let next = links.first[p]
     links.next[i] = next
     if next < n { links.previous[next] = i }
     links.first[p] = i
   }
-  for idx in 0..n {
+  for idx in start..end {
     let next = links.next[idx]
     let p = links.parent[idx]
     links.end[idx] = if next < n { next } else { links.end[p] }
@@ -204,7 +346,7 @@ priv fn expand_context(current: Vec<u64>, links: TreeLinks, n: u64) -> Vec<u64> 
     let start = ctx
     if ctx == n {
       expanded.push(n)
-      start = 0
+      start = links.first[n]
     }
     if start >= last {
       last = links.end[ctx]
@@ -214,7 +356,10 @@ priv fn expand_context(current: Vec<u64>, links: TreeLinks, n: u64) -> Vec<u64> 
   return expanded
 }
 
-priv fn step_query(nodes: Vec<hemium.elements.XmlNode>, links: TreeLinks, contexts: Vec<u64>, raw: str, mut reason: str, mut budget: u64) -> Option<Vec<u64>> {
+// Predicate subqueries need a count per context before any deduplication.
+// Ordinary steps return the union of the axis groups in document order.
+priv fn step_query(nodes: Vec<hemium.elements.XmlNode>, links: TreeLinks, contexts: Vec<u64>, raw: str,
+                   depth: u64, mut reason: str, mut budget: u64, per_context: bool = false) -> Option<Vec<u64>> {
   let n = nodes.len()
   if !spend(mut budget, n + 1, mut reason) { return .None }
   let bracket = find_byte(raw, 91, 0)
@@ -229,11 +374,12 @@ priv fn step_query(nodes: Vec<hemium.elements.XmlNode>, links: TreeLinks, contex
   }
   let valid_axis = match axis {
     "child" | "attribute" | "self" | "parent" | "ancestor" | "ancestor-or-self" |
-    "preceding-sibling" | "following-sibling" | "descendant" | "descendant-or-self" => true,
+    "preceding" | "following" | "preceding-sibling" | "following-sibling" |
+    "descendant" | "descendant-or-self" => true,
     _ => false,
   }
   if !valid_axis { return .None }
-  let .Some(filters) = predicates(nodes, raw[bracket..raw.len()], mut reason, mut budget) else { return .None }
+  let .Some(filters) = predicates(nodes, links, raw[bracket..raw.len()], depth, mut reason, mut budget) else { return .None }
   if criterion == "node()" { criterion = "*" }
   if criterion == "text()" || criterion == "comment()" || criterion == "processing-instruction()" {
     return .Some([])
@@ -243,9 +389,12 @@ priv fn step_query(nodes: Vec<hemium.elements.XmlNode>, links: TreeLinks, contex
     criterion = criterion[1..criterion.len()].clone()
     axis = "attribute"
   }
-  if criterion.is_empty() || !hemium.elements.parse_xpath("/$criterion").valid { return .None }
+  if criterion != "*" && !hemium.elements.xpath_name(criterion) { return .None }
   if axis == "attribute" { return .Some([]) }
-  let selected = Vec.filled<bool>(n, false)
+  let counts = Vec.new<u64>()
+  let selected = Vec.new<bool>()
+  if per_context { counts = Vec.filled<u64>(n + 1, 0) }
+  else { selected = Vec.filled<bool>(n, false) }
   for ctx in contexts {
     let i = n
     let end = n
@@ -256,8 +405,15 @@ priv fn step_query(nodes: Vec<hemium.elements.XmlNode>, links: TreeLinks, contex
       "ancestor-or-self" => { i = ctx }
       "preceding-sibling" => { if ctx < n { i = links.previous[ctx] } }
       "following-sibling" => { if ctx < n { i = links.next[ctx] } }
+      "following" => {
+        if ctx < n { i = links.end[ctx] }
+        end = links.end[n]
+      }
+      "preceding" => {
+        if ctx < n && ctx > links.first[n] { i = ctx - 1 }
+      }
       "descendant" | "descendant-or-self" => {
-        i = if ctx == n { 0 } else if axis == "descendant" { ctx + 1 } else { ctx }
+        i = if ctx == n { links.first[n] } else if axis == "descendant" { ctx + 1 } else { ctx }
         end = links.end[ctx]
       }
       _ => { return .None }
@@ -265,21 +421,28 @@ priv fn step_query(nodes: Vec<hemium.elements.XmlNode>, links: TreeLinks, contex
     let group = Vec.new<u64>()
     while i < end {
       if !spend(mut budget, 1, mut reason) { return .None }
-      if criterion == "*" || nodes[i].tag == criterion {
+      // The preceding axis omits ancestors of its context node.
+      if (axis != "preceding" || links.end[i] <= ctx) && (criterion == "*" || nodes[i].tag == criterion) {
         group.push(i)
-        if !filters.is_empty() && filters[0].op == "index" && group.len() == filters[0].position { break }
+        if !filters.is_empty() && filters[0].terms.len() == 1 {
+          let first = filters[0].terms[0]
+          if first.op == "index" && !first.from_end && group.len() == first.number { break }
+        }
       }
       i = match axis {
         "child" | "following-sibling" => links.next[i],
         "preceding-sibling" => links.previous[i],
         "ancestor" | "ancestor-or-self" => links.parent[i],
-        "descendant" | "descendant-or-self" => i + 1,
+        "preceding" => if i > links.first[n] { i - 1 } else { n },
+        "following" | "descendant" | "descendant-or-self" => i + 1,
         _ => n,
       }
     }
-    filter_group(mut group, filters)
-    for idx in group { selected[idx] = true }
+    if !filter_group(nodes, links, mut group, filters, mut reason, mut budget) { return .None }
+    if per_context { counts[ctx] = group.len() }
+    else { for idx in group { selected[idx] = true } }
   }
+  if per_context { return .Some(move counts) }
   return .Some(ordered(selected))
 }
 
@@ -304,7 +467,7 @@ priv fn group_end(raw: str) -> u64 {
 priv fn query_branch(nodes: Vec<hemium.elements.XmlNode>, links: TreeLinks, query: str, depth: u64, mut reason: str, mut budget: u64) -> Option<Vec<u64>> {
   if query == "/" || query == "." { return .Some([]) }
   let parts = split_expr(query, "/")
-  if parts.is_empty() { return .None }
+  if parts.is_empty() || parts.len() > 1025 { return .None }
   let current: Vec<u64> = [nodes.len()]
   let i: u64 = if parts[0] == "" || parts[0] == "." { 1 } else { 0 }
   // A filter after a grouped path sees one document-ordered result set.
@@ -313,18 +476,21 @@ priv fn query_branch(nodes: Vec<hemium.elements.XmlNode>, links: TreeLinks, quer
     let end = group_end(head)
     if end == head.len() { return .None }
     let .Some(group) = run_query(nodes, links, head[1..end], depth + 1, mut reason, mut budget) else { return .None }
-    let .Some(filters) = predicates(nodes, head[end + 1..head.len()].trim(), mut reason, mut budget) else { return .None }
-    filter_group(mut group, filters)
+    let .Some(filters) = predicates(nodes, links, head[end + 1..head.len()].trim(), depth, mut reason, mut budget) else { return .None }
+    if !filter_group(nodes, links, mut group, filters, mut reason, mut budget) { return .None }
     current = move group
     i = 1
   }
+  let steps: u64 = 0
   while i < parts.len() {
+    steps += 1
+    if steps > 512 { return .None }
     if parts[i].is_empty() {
       current = expand_context(current, links, nodes.len())
       i += 1
       if i >= parts.len() || parts[i].is_empty() { return .None }
     }
-    let .Some(next) = step_query(nodes, links, current, parts[i], mut reason, mut budget) else { return .None }
+    let .Some(next) = step_query(nodes, links, current, parts[i], depth, mut reason, mut budget) else { return .None }
     current = move next
     i += 1
   }
@@ -366,7 +532,11 @@ pub fn node_attribute(node: hemium.elements.XmlNode, name: str) -> Option<str> {
 
 // Return node indexes in document order, including unindexed native wrappers.
 pub fn query_elements(selector: str, nodes: Vec<hemium.elements.XmlNode>, mut message: str) -> Option<Vec<u64>> {
-  let links = tree_links(nodes)
+  query_fragment(selector, nodes, std.u64.MAX, mut message)
+}
+
+pub fn query_fragment(selector: str, nodes: Vec<hemium.elements.XmlNode>, root: u64, mut message: str) -> Option<Vec<u64>> {
+  let links = tree_links(nodes, root)
   let budget: u64 = 10000000
   let reason = ""
   let result = run_query(nodes, links, selector, 0, mut reason, mut budget)

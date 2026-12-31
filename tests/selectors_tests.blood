@@ -156,3 +156,108 @@ test "selectors refresh webview identities on successful activation and preserve
     assert handle(mut s, "setContext", Map.new(), "{\"name\":\"NATIVE_APP\"}").status == 200
     assert locate_id(mut s, "id", "wv") == native
 }
+
+// Same fixture and classQuery conventions as packages/fake-driver/lib/fake-app.ts.
+test "selectors Fake XPath combines conditions and keeps absent attributes distinct" {
+    let s = fixture_state()
+    let first = locate_id(mut s, "id", "Button1")
+    let second = locate_id(mut s, "id", "Button2")
+    let both = locate(mut s, "xpath", "//MockButton[@enabled='false' or @selected='true']", true)
+    assert both.body == hemium.list([element_json(first), element_json(second)])
+    let query = "//MockButton[starts-with(@id,'Button') and not(@enabled='false')]"
+    assert locate_id(mut s, "xpath", query) == second
+    assert locate(mut s, "xpath", "//MockButton[@visible!='false']", true).body == "[]"
+    assert hemium.array(locate(mut s, "xpath", "//MockButton[not(@visible='false')]", true).body).len() == 3
+    let nested = "//MockButton[(@visible='false' or @selected)\n and (not(@enabled) or @enabled='true')]"
+    assert locate_id(mut s, "xpath", nested) == second
+    let label = "//*[local-name()='MockInputField' and @name='TypeMe']"
+    assert locate_id(mut s, "xpath", label) == locate_id(mut s, "id", "input")
+    let nav = locate_id(mut s, "id", "nav")
+    let list = locate_id(mut s, "id", "lv")
+    let sizes = locate(mut s, "xpath", "//*[@width > 25 and @height <= 100]", true)
+    assert sizes.body == hemium.list([element_json(nav), element_json(list)])
+}
+
+test "selectors Fake class and CSS queries accept the driver's path and predicate suffixes" {
+    let s = fixture_state()
+    let selected = locate_id(mut s, "id", "Button2")
+    assert locate_id(mut s, "css selector", ".MockButton[@selected='true']") == selected
+    assert locate_id(mut s, "css selector", "MockButton[not(@visible)][1]") == selected
+    assert locate_id(mut s, "class name", "MockButton[@selected and not(@enabled)]") == selected
+    let second = locate_id(mut s, "xpath", "//MockListItem[2]")
+    assert locate_id(mut s, "css selector", ".MockListView/MockListItem[2]") == second
+    assert locate_id(mut s, "tag name", "MockListView/MockListItem[last()-1]") == second
+    assert locate(mut s, "css selector", "#Button2/..", true).body == "[]"
+    assert locate(mut s, "id", "lv/MockListItem", true).body == "[]"
+}
+
+test "selectors Fake XPath applies position and last after grouping and in axis order" {
+    let s = fixture_state()
+    let first = locate_id(mut s, "id", "Button1")
+    let second = locate_id(mut s, "id", "Button2")
+    let alert = locate_id(mut s, "id", "AlertButton")
+    let query = "//MockButton[position()>1 and position()<last()]"
+    assert locate(mut s, "xpath", query, true).body == hemium.list([element_json(second), element_json(alert)])
+    assert locate_id(mut s, "xpath", "(//MockListItem | //MockButton)[last()-1]") == alert
+    assert locate_id(mut s, "xpath", "//MockButton[@id='Button2']/preceding-sibling::MockButton[1]") == first
+    let item = locate_id(mut s, "xpath", "//MockListItem[2]")
+    assert locate_id(mut s, "xpath", "//MockButton[@selected]/preceding::MockListItem[2]") == item
+    assert locate_id(mut s, "xpath", "//MockListItem[count(preceding-sibling::MockListItem)=1]") == item
+    let last = locate_id(mut s, "id", "AlertButton2")
+    assert locate_id(mut s, "xpath", "//MockButton[ancestor::app and not(following-sibling::MockButton)]") == last
+    let dialog = locate_id(mut s, "id", "alert1")
+    assert locate_id(mut s, "xpath", "//MockButton[@selected]/following::alert[1]") == dialog
+    let all = locate(mut s, "xpath", "//MockButton | //MockButton[@selected] | //MockButton", true)
+    assert hemium.array(all.body).len() == 4
+}
+
+test "selectors Fake XPath narrows children and descendants without crossing fragment roots" {
+    let s = fixture_state()
+    let list = locate_id(mut s, "id", "lv")
+    assert locate_id(mut s, "xpath", "//MockListView[MockListItem[@id='li']]") == list
+    assert locate_id(mut s, "xpath", "//MockListView[count(MockListItem)=3 and count(MockListItem[@id])=2]") == list
+    assert locate_id(mut s, "xpath", "//MockListItem[not(@id)]/parent::MockListView") == list
+    let web = locate_id(mut s, "id", "wv")
+    assert locate_id(mut s, "xpath", "//MockWebView[.//h1[contains(.,'Frame')]]") == web
+    let fragment = locate(mut s, "xpath", ".//MockListItem[position()=last()-1]", true, list)
+    assert hemium.array(fragment.body).len() == 1
+    assert locate(mut s, "xpath", "//MockListItem/ancestor::app", true, list).body == "[]"
+    assert locate(mut s, "xpath", "/MockListView/following::MockButton", true, list).body == "[]"
+    assert locate(mut s, "xpath", "//MockListItem/preceding::MockNavBar", true, list).body == "[]"
+    assert locate(mut s, "css selector", ".MockListItem[1]/ancestor::app", true, list).body == "[]"
+    let frame = locate_id(mut s, "id", "1")
+    assert locate(mut s, "xpath", "//h1[normalize-space(.)='Hello']", true, frame).body == "[]"
+    let iframe = locate(mut s, "xpath", "//h1[contains(normalize-space(text()),'iFrame')]", true, frame)
+    assert hemium.array(iframe.body).len() == 1
+}
+
+test "selectors Fake XPath handles normalized text, escaped operators and empty nodes" {
+    let s = fixture_state()
+    s.insert("source", "<app><text id='previous'>A  and B | C</text><text id='empty'/><row class='  a   b '/></app>")
+    let first = locate_id(mut s, "id", "previous")
+    assert locate_id(mut s, "xpath", "//text[normalize-space(.)='A and B | C' and @id]") == first
+    assert locate_id(mut s, "xpath", "//text[contains(text(),'and B | C') and @id!='empty']") == first
+    assert locate_id(mut s, "xpath", "//text[.='']") == locate_id(mut s, "id", "empty")
+    assert locate(mut s, "xpath", "//text[text()='']", true).body == "[]"
+    assert locate_id(mut s, "xpath", "//row[normalize-space(@class)='a b']") == locate_id(mut s, "tag name", "row")
+}
+
+test "selectors Fake XPath rejects malformed compound expressions and limits nesting" {
+    let s = fixture_state()
+    for expr in ["//MockButton[not(@selected]", "//MockButton[@selected and ]",
+                 "//MockButton[position()=]", "//MockButton[last()-bad]",
+                 "//MockButton | ", "//MockButton[(@selected or )]",
+                 "//app[MockButton[@enabled='false']", "//missing/invalid-axis::*"] {
+        let reply = locate(mut s, "xpath", expr, true)
+        assert hemium.text(reply.body, "error") == "invalid selector"
+    }
+    let nested = "@id"
+    for _ in 0..35 { nested = "not($nested)" }
+    assert !parse_xpath("//MockButton[$nested]").valid
+    let many = "//MockButton"
+    for _ in 0..65 { many.push("[@id]") }
+    assert !parse_xpath(many).valid
+    let long = "/app"
+    for _ in 0..512 { long.push("/app") }
+    assert !parse_xpath(long).valid
+}

@@ -170,3 +170,45 @@ test "xmlport element query API includes native wrappers and distinguishes inval
   assert query_elements("//Broken[", nodes, mut message).is_none()
   assert message == "Invalid XPath selector: //Broken["
 }
+
+test "xmlport XPath count and wildcard attributes respect node set and positional conversions" {
+  let xml = "<root><row id='a'><x/></row><row id='b'><x/><x/></row><row><x/></row></root>"
+  let nodes = hemium.elements.parse_xml(xml)
+  let message = ""
+  let a: Vec<u64> = [1, 3]
+  let b: Vec<u64> = [3]
+  let c: Vec<u64> = [6]
+  let d: Vec<u64> = [1, 6]
+  assert (query_elements("//row[count(x)]", nodes, mut message) ?? []) == a
+  assert (query_elements("//row[count(x) and @*]", nodes, mut message) ?? []) == a
+  assert (query_elements("//row[count(.//x)=2]", nodes, mut message) ?? []) == b
+  assert (query_elements("//row[not(@*)]", nodes, mut message) ?? []) == c
+  assert (query_elements("//row[@*='a' or position()=last()]", nodes, mut message) ?? []) == d
+  assert (query_elements("//row[@*!='a']", nodes, mut message) ?? []) == b
+}
+
+test "xmlport XPath keeps positional descendant tests separate from per-parent selection" {
+  let xml = "<root><row id='a'><cell><x/></cell><cell><x/></cell></row><row id='b'><cell><x/><x/></cell></row></root>"
+  let nodes = hemium.elements.parse_xml(xml)
+  let message = ""
+  let both: Vec<u64> = [1, 6]
+  let second: Vec<u64> = [6]
+  let cell: Vec<u64> = [4]
+  assert (query_elements("//row[count(descendant::x[1])=1]", nodes, mut message) ?? []) == both
+  assert (query_elements("//row[count(.//x[1])=1]", nodes, mut message) ?? []) == second
+  let predicate = "//cell[ancestor::row[@id='a'] and preceding-sibling::cell]"
+  assert (query_elements(predicate, nodes, mut message) ?? []) == cell
+}
+
+test "xmlport XPath nested child scans and text scans share a bounded work budget" {
+  let nodes = hemium.elements.parse_xml("<root><item id='first'/><item>abcdefghijklmnopqrstuvwxyz</item></root>")
+  let links = tree_links(nodes, std.u64.MAX)
+  for query in ["//root[item[@id='first']]", "//item[contains(.,'z')]"] {
+    let reason = ""
+    let budget: u64 = 35
+    assert run_query(nodes, links, query, 0, mut reason, mut budget).is_none()
+    assert reason.contains("evaluation limit")
+    let message = ""
+    assert (query_elements(query, nodes, mut message) ?? []).len() == 1
+  }
+}

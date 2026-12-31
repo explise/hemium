@@ -7,9 +7,14 @@ pub struct Predicate {
   pub value: str = ""
   pub op: str = ""
   pub position: u64 = 0
+  pub normalized: bool = false
+  pub numeric: bool = false
+  pub number: f64 = 0.0
 }
 
 pub struct XSeg {
+  // Compound paths are evaluated by the shared, bounded XML query engine.
+  pub query: str = ""
   pub desc: bool = false
   pub tag: str = ""
   pub filters: Vec<Predicate> = []
@@ -20,8 +25,8 @@ pub struct XPathParsed {
   pub segs: Vec<XSeg> = []
 }
 
-priv fn valid_name(name: str) -> bool {
-  if name.is_empty() { return false }
+pub fn xpath_name(name: str) -> bool {
+  if name.is_empty() || name.contains("::") { return false }
   for i in 0..name.len() {
     let b = name.byte(i)
     if b >= 128 || b == 95 || std.text.is_ascii_alpha(b) { continue }
@@ -31,7 +36,24 @@ priv fn valid_name(name: str) -> bool {
   return true
 }
 
-priv fn predicate(raw: str) -> Option<Predicate> {
+// A comparison or a function separator must be outside nested calls.
+priv fn operand_end(raw: str, comma: bool) -> u64 {
+  let depth: u64 = 0
+  for i in 0..raw.len() {
+    let b = raw.byte(i)
+    if b == 40 { depth += 1 }
+    else if b == 41 {
+      if depth == 0 { return raw.len() }
+      depth -= 1
+    } else if depth == 0 {
+      if comma && b == 44 { return i }
+      if !comma && (b == 61 || b == 33 || b == 60 || b == 62) { return i }
+    }
+  }
+  raw.len()
+}
+
+pub fn xpath_predicate(raw: str) -> Option<Predicate> {
   let expr = raw.trim()
   if expr == "last()" { return .Some(Predicate { op: "last" }) }
   if expr.is_empty() { return .None }
@@ -41,29 +63,48 @@ priv fn predicate(raw: str) -> Option<Predicate> {
     return .Some(Predicate { op: "index", position: index })
   }
   let op = "equal"
-  let divider: u8 = 61
-  if expr.starts_with("contains(") || expr.starts_with("starts-with(") {
+  let function = expr.starts_with("contains(") || expr.starts_with("starts-with(")
+  if function {
     if !expr.ends_with(")") { return .None }
     let open = find_byte(expr, 0, 40)
     op = expr[0..open].clone()
     expr = expr[open + 1..expr.len() - 1].trim()
-    divider = 44
   }
-  let split = find_byte(expr, 0, divider)
+  let split = operand_end(expr, function)
   let lhs = expr[0..split].trim()
-  if lhs.starts_with("@") {
-    if !valid_name(lhs[1..lhs.len()]) { return .None }
-  } else if lhs != "text()" && lhs != "." { return .None }
-  if split == expr.len() {
-    if op != "equal" { return .None }
-    return .Some(Predicate { attr: lhs.clone(), op: "exists" })
+  let normalized = lhs.starts_with("normalize-space(") && lhs.ends_with(")")
+  if normalized {
+    lhs = lhs[16..lhs.len() - 1].trim()
+    if lhs.is_empty() { lhs = "." }
   }
-  let literal = expr[split + 1..expr.len()].trim()
-  if literal.len() < 2 { return .None }
+  if lhs.starts_with("@") {
+    if lhs != "@*" && !xpath_name(lhs[1..lhs.len()]) { return .None }
+  } else if lhs != "text()" && lhs != "." && lhs != "name()" && lhs != "local-name()" { return .None }
+  if split == expr.len() {
+    if function { return .None }
+    return .Some(Predicate { attr: lhs.clone(), op: "exists", normalized })
+  }
+  let after = split + 1
+  if !function {
+    if after < expr.len() && expr.byte(after) == 61 { after += 1 }
+    let symbol = expr[split..after]
+    if symbol != "=" {
+      if symbol != "!=" && symbol != "<" && symbol != ">" && symbol != "<=" && symbol != ">=" { return .None }
+      op = symbol.clone()
+    }
+  }
+  let literal = expr[after..expr.len()].trim()
+  if literal.is_empty() { return .None }
   let q = literal.byte(0)
-  if (q != 34 && q != 39) || find_byte(literal, 1, q) != literal.len() - 1 { return .None }
-  let value = literal[1..literal.len() - 1].clone()
-  return .Some(Predicate { attr: lhs.clone(), op: move op, value: move value })
+  let quoted = q == 34 || q == 39
+  if quoted && (literal.len() < 2 || find_byte(literal, 1, q) != literal.len() - 1) { return .None }
+  let value = if quoted { literal[1..literal.len() - 1].clone() } else { literal.clone() }
+  if !quoted || (!function && op != "equal" && op != "!=") {
+    if function { return .None }
+    let .Ok(number) = try std.num.parse_f64(value) else { return .None }
+    return .Some(Predicate { attr: lhs.clone(), op: move op, normalized, numeric: true, number })
+  }
+  return .Some(Predicate { attr: lhs.clone(), op: move op, value: move value, normalized })
 }
 
 priv fn predicate_end(sel: str, start: u64) -> u64 {
@@ -79,6 +120,16 @@ priv fn predicate_end(sel: str, start: u64) -> u64 {
 }
 
 pub fn parse_xpath(selector: str) -> XPathParsed {
+  if selector.len() > 65536 { return XPathParsed {} }
+  let simple = simple_path(selector)
+  if simple.valid { return simple }
+  // Validate the complete grammar even if an early step has no matches.
+  let message = ""
+  if hemium.xml.query_elements(selector, [], mut message).is_none() { return XPathParsed {} }
+  XPathParsed { valid: true, segs: [XSeg { query: selector.clone() }] }
+}
+
+priv fn simple_path(selector: str) -> XPathParsed {
   let sel = selector.trim()
   let n = sel.len()
   let parsed = XPathParsed {}
@@ -91,44 +142,115 @@ pub fn parse_xpath(selector: str) -> XPathParsed {
     let start = i
     while i < n && sel.byte(i) != 47 && sel.byte(i) != 91 { i += 1 }
     let tag = sel[start..i].trim()
-    if tag != "*" && !valid_name(tag) { return XPathParsed {} }
+    if tag != "*" && !xpath_name(tag) { return XPathParsed {} }
     let seg = XSeg { desc: desc, tag: tag.clone() }
     while i < n && sel.byte(i) == 91 {
       let end = predicate_end(sel, i + 1)
       if end == n { return XPathParsed {} }
-      let .Some(filter) = predicate(sel[i + 1..end]) else { return XPathParsed {} }
+      let .Some(filter) = xpath_predicate(sel[i + 1..end]) else { return XPathParsed {} }
+      if filter.attr == "." || seg.filters.len() >= 64 { return XPathParsed {} }
       seg.filters.push(move filter)
       i = end + 1
       while i < n && is_space(sel.byte(i)) { i += 1 }
     }
+    if parsed.segs.len() >= 512 { return XPathParsed {} }
     parsed.segs.push(move seg)
   }
   parsed.valid = !parsed.segs.is_empty()
   return parsed
 }
 
-priv fn matches_value(value: str, filter: Predicate) -> bool {
+pub fn xpath_compare(left: f64, op: str, right: f64) -> bool {
+  match op {
+    "!=" => left != right,
+    "<=" => left <= right,
+    ">=" => left >= right,
+    "<" => left < right,
+    ">" => left > right,
+    _ => left == right,
+  }
+}
+
+priv fn normalized_text(text: str) -> str {
+  let result = ""
+  let i: u64 = 0
+  while i < text.len() {
+    while i < text.len() && is_space(text.byte(i)) { i += 1 }
+    let start = i
+    while i < text.len() && !is_space(text.byte(i)) { i += 1 }
+    if start == i { break }
+    if !result.is_empty() { result.push(" ") }
+    result.push(text[start..i])
+  }
+  result
+}
+
+priv fn matches_value(raw: str, filter: Predicate) -> bool {
+  if filter.normalized { return compare_value(normalized_text(raw), filter) }
+  compare_value(raw, filter)
+}
+
+priv fn compare_value(value: str, filter: Predicate) -> bool {
+  if filter.numeric {
+    let .Ok(n) = try std.num.parse_f64(value.trim()) else { return filter.op == "!=" }
+    return xpath_compare(n, filter.op, filter.number)
+  }
   match filter.op {
-    "exists" => true,
+    "exists" => !filter.normalized || !value.is_empty(),
     "contains" => value.contains(filter.value),
     "starts-with" => value.starts_with(filter.value),
+    "!=" => value != filter.value,
     _ => value == filter.value,
   }
 }
 
-priv fn matches_node(nodes: Vec<XmlNode>, idx: u64, filter: Predicate) -> bool {
-  if filter.attr == "text()" || filter.attr == "." {
-    if filter.op == "exists" { return !nodes[idx].text.is_empty() }
-    return matches_value(nodes[idx].text, filter)
-  }
+// Count the data read by each repeated comparison. Predicate evaluation is
+// bounded even when a small fixture contains one very long text or attribute.
+pub fn xpath_match_cost(node: XmlNode, filter: Predicate) -> u64 {
+  if filter.attr == "text()" { return node.text.len() }
+  if !filter.attr.starts_with("@") { return node.tag.len() }
   let attr = filter.attr[1..filter.attr.len()]
-  for pair in nodes[idx].attrs {
-    if pair.name == attr { return matches_value(pair.value, filter) }
+  let cost: u64 = 0
+  for pair in node.attrs {
+    cost += pair.name.len()
+    if attr == "*" || pair.name == attr {
+      cost += pair.value.len()
+      if attr != "*" { break }
+    }
   }
-  return false
+  cost
 }
 
-priv fn apply_filter(nodes: Vec<XmlNode>, candidates: Vec<u64>, filter: Predicate) -> Vec<u64> {
+pub fn xpath_matches(node: XmlNode, filter: Predicate, content: str = "") -> bool {
+  if filter.attr == "." { return matches_value(content, filter) }
+  if filter.attr == "name()" { return matches_value(node.tag, filter) }
+  if filter.attr == "local-name()" {
+    let split = node.tag.find(":") ?? node.tag.len()
+    if split < node.tag.len() { return matches_value(node.tag[split + 1..node.tag.len()], filter) }
+    return matches_value(node.tag, filter)
+  }
+  if filter.attr == "text()" {
+    if !node.text.is_empty() { return matches_value(node.text, filter) }
+  } else if filter.attr.starts_with("@") {
+    let attr = filter.attr[1..filter.attr.len()]
+    for pair in node.attrs {
+      if pair.name == attr { return matches_value(pair.value, filter) }
+      if attr == "*" {
+        let matched = matches_value(pair.value, filter)
+        // String functions see only the first member of the attribute set.
+        if matched || filter.normalized || filter.op == "contains" || filter.op == "starts-with" { return matched }
+      }
+    }
+  }
+  // A missing node-set fails both equality and inequality. String functions
+  // coerce that same node-set to the empty string.
+  if filter.normalized || filter.op == "contains" || filter.op == "starts-with" {
+    return matches_value("", filter)
+  }
+  false
+}
+
+priv fn apply_filter(nodes: Vec<XmlNode>, candidates: Vec<u64>, filter: Predicate, mut budget: u64) -> Vec<u64> {
   let out = Vec.new<u64>()
   if filter.op == "last" || filter.op == "index" {
     let counts = Map.new<u64,u64>()
@@ -149,7 +271,10 @@ priv fn apply_filter(nodes: Vec<XmlNode>, candidates: Vec<u64>, filter: Predicat
     }
   } else {
     for idx in candidates {
-      if matches_node(nodes, idx, filter) { out.push(idx) }
+      let cost = xpath_match_cost(nodes[idx], filter)
+      if cost > budget { return [] }
+      budget -= cost
+      if xpath_matches(nodes[idx], filter) { out.push(idx) }
     }
   }
   return out
@@ -162,8 +287,16 @@ pub fn xpath_run(nodes: Vec<XmlNode>, ctx: u64, segs: Vec<XSeg>) -> Vec<u64> {
   let end = subtree_end(nodes, ctx)
   let current = Vec.new<u64>()
   if start >= end { return current }
+  if segs.len() == 1 && !segs[0].query.is_empty() {
+    let message = ""
+    return hemium.xml.query_fragment(segs[0].query, nodes, ctx, mut message) ?? []
+  }
+  let budget: u64 = 10000000
   let first = true
   for seg in segs {
+    let cost = (end - start) * (seg.filters.len() + 1)
+    if cost > budget { return [] }
+    budget -= cost
     let selected = Vec.filled<bool>(end - start, false)
     for idx in current { selected[idx - start] = true }
     let candidates = Vec.new<u64>()
@@ -176,7 +309,7 @@ pub fn xpath_run(nodes: Vec<XmlNode>, ctx: u64, segs: Vec<XSeg>) -> Vec<u64> {
         if seg.tag == "*" || seg.tag == nodes[idx].tag { candidates.push(idx) }
       }
     }
-    for filter in seg.filters { candidates = apply_filter(nodes, candidates, filter) }
+    for filter in seg.filters { candidates = apply_filter(nodes, candidates, filter, mut budget) }
     if candidates.is_empty() { return candidates }
     current = move candidates
     first = false
@@ -196,13 +329,20 @@ pub fn simple_query(nodes: Vec<XmlNode>, ctx: u64, strategy: str, selector: str)
   let by_id = strategy == "id" || strategy == "accessibility id" || (css && selector.starts_with("#"))
   let strip = css && (selector.starts_with("#") || selector.starts_with("."))
   let sel = if strip { selector[1..selector.len()].clone() } else { selector.clone() }
+  // FakeApp maps CSS .Name and Name, tag name and class name to
+  // classQuery, which selects //Name. Keep literal IDs out of the parser.
+  if !by_id && sel != "*" && !xpath_name(sel) {
+    if sel.is_empty() || sel.len() > 65534 { return [] }
+    let message = ""
+    return hemium.xml.query_fragment("//$sel", nodes, ctx, mut message) ?? []
+  }
   let out = Vec.new<u64>()
   let start = if ctx == std.u64.MAX { 0 } else { ctx }
   let end = subtree_end(nodes, ctx)
   let filter = Predicate { op: "equal", attr: "@id", value: sel.clone() }
   for i in start..end {
     if by_id {
-      if matches_node(nodes, i, filter) { out.push(i) }
+      if xpath_matches(nodes[i], filter) { out.push(i) }
     } else if sel == "*" || nodes[i].tag == sel { out.push(i) }
   }
   return out
