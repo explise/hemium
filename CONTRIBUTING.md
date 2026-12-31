@@ -42,12 +42,25 @@ Omit the final prefix and its npm install to skip the published driver compariso
 | Runner | What it exercises |
 | --- | --- |
 | [Appium Python client](tools/appium_client.py) | Session creation, timeouts, settings, interactions, alerts, frames and isolation across overlapping and replacement sessions. The timeout check reads the wire value directly because Appium includes `command` alongside standard W3C fields. |
-| [Fake driver suites](tools/upstream-fake.mjs) | Five SHA-256-checked TypeScript suites from Appium with their original fixtures, assertions and skip markers. A session helper connects WebdriverIO to Hemium. The same cases can be rerun through the published Fake driver. |
+| [Fake driver suites](tools/upstream-fake.mjs) | Five SHA-256-checked TypeScript suites from Appium with their original fixtures, assertions and skip markers. A session helper connects WebdriverIO to Hemium. The same cases can be rerun through the published Fake driver using the optional [driver host](tools/driver-host.mjs). |
 | [Server and plugin suites](tools/upstream-server.mjs) | HTTP-facing sections from Appium's driver and plugin suites, pinned by file digest and line ranges. The adapter starts the compiled server and uses a local HTTP client. It omits a Node prototype stub and uses a wire-level driver clock check in place of one class metadata assertion. |
 | [Navigation and element lookup](tools/upstream-navigation.mjs) | Appium's synthetic downstream server and wire assertions, with and without the images plugin. Native cases check local validation and dispatch. Internal Node plugin counters and proxy avoidance lists are outside this harness. |
 | [Image and storage suites](tools/upstream-plugins.mjs) | Original image element and storage assertions, plus the OpenCV suite over `compare_images`. The adapter maps HTTP errors to the expected exception classes and wraps arrays in the helper's `multiple` field. Sharp is used only by the upstream test harness. |
 
 The Fake suites follow the order in [Appium's driver test file](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/fake-driver/test/e2e/driver.e2e.spec.ts#L355-L361). The published standalone driver reuses an instance, and an open dialog after the alerts suite can affect later interactions if the files are reordered. The Python integration checks alert isolation on Hemium's native driver independently. The three marked skips belong to the upstream alerts suite.
+
+## Android emulator
+
+This optional check launches Android Settings on a **disposable emulator** and installs the standard UiAutomator2 helper apps. It reads a visible label, compares the bounds reported by the native element and the image locator within two pixels, verifies a screenshot, scrolls and ends the session. Screenshots stay in memory. Use the [driver host instructions](README.md#use-an-installed-appium-driver) to start UiAutomator2 on port 4724. The check starts its own temporary Hemium listener. Use the serial of a booted, unlocked test emulator.
+
+In a Python virtual environment, run the following commands.
+
+```sh
+python3 -m pip install Appium-Python-Client==6.8.8 selenium==4.55.0
+python3 -B tools/android_client.py ./hemium emulator-5554 --driver-port 4724
+```
+
+`--adb-port` defaults to 5037 and `--system-port` to 8200. Supply separate free ports for isolated test environments. The tested setup used an Android 17 x86-64 emulator, SDK 37, JDK 17 and UiAutomator2 10.13.4. The [Android emulator documentation](https://developer.android.com/studio/run/emulator-commandline) covers headless boot and temporary profiles.
 
 ## Upstream snapshots
 

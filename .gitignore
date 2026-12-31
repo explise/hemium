@@ -7,3 +7,4 @@
 *.o
 *.obj
 /hemium
+/node-drivers/

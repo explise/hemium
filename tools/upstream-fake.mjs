@@ -2,6 +2,7 @@
 // The five pinned suites only import Node builtins and one session helper.
 import assert from 'node:assert/strict';
 import {launch} from './loopback.mjs';
+import {startDriver} from './driver-host.mjs';
 import {createHash} from 'node:crypto';
 import {mkdtemp, readFile, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -89,9 +90,7 @@ async function startReference() {
     const manifest = JSON.parse(await readFile(resolve(modules, name, 'package.json')));
     assert.equal(manifest.version, version, name);
   }
-  const url = pathToFileURL(resolve(modules, '@appium/fake-driver/build/lib/index.js'));
-  const {startServer} = await import(url.href);
-  return startServer(0, '127.0.0.1');
+  return startDriver(reference, '@appium/fake-driver');
 }
 
 const driver = reference ? 'proxied @appium/fake-driver' : 'native Fake driver';

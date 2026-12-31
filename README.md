@@ -2,7 +2,7 @@
 
 Hemium is an experimental [Blood](https://github.com/anomalyco/blood) port of the [Appium 4.2.0 server](https://github.com/appium/appium/tree/2d6de5e09b2faf968e8ff7f733388845f205b5c7). Run a native WebDriver server and a simulated application in one process. Use a regular WebDriver client to test sessions, element interactions, alerts, frames, settings and BiDi events. The executable runs without Node.js.
 
-**For Android or iOS**, connect Hemium to an existing local driver. The device driver and platform tools run separately. Device compatibility is unverified. Hemium implements part of Appium's behavior and does not load arbitrary npm extensions.
+**Android has been tested on an Android 17 emulator** with the Appium Python client and UiAutomator2. Physical devices and iOS remain unverified. The Blood server can connect to a local WebDriver endpoint. An optional Node helper runs an installed Appium driver in a separate process.
 
 The [compatibility guide](docs/compatibility.md) describes the supported commands, plugins, limits and remaining gaps. The [test inventory](docs/upstream-tests.md) links individual Appium suites to related Blood tests.
 
@@ -77,6 +77,20 @@ Start each external WebDriver on its own loopback port with the default `/` base
 
 You can also use `--driver-port 4724` as a default for non-Fake sessions. Hemium maps session IDs, forwards custom commands, and relays compatible BiDi connections. The operator manages the downstream software, including device access and driver installation. `./hemium setup mobile --dry-run` prints a setup plan without installing packages.
 
+### Use an installed Appium driver
+
+The optional [driver host](tools/driver-host.mjs) loads one trusted Appium 4 driver with Node.js. The following example uses Node 24.22.1, a configured [Android SDK and JDK](https://github.com/appium/appium-uiautomator2-driver) and an Android emulator. Start this process in a separate terminal from the repository root.
+
+```sh
+npm install --prefix ./node-drivers --ignore-scripts --no-save --no-audit --no-fund \
+  appium@4.2.0 @appium/base-driver@11.1.0 @appium/http-server@1.1.0 appium-uiautomator2-driver@10.13.4
+node tools/driver-host.mjs ./node-drivers appium-uiautomator2-driver 4724
+```
+
+Then run `./hemium --driver-ports '{"UiAutomator2":4724}'`. Point your client at Hemium on port 4723 and request `platformName: Android`, `appium:automationName: UiAutomator2` and the intended emulator's `appium:udid`. End the session before stopping the processes. See the [Android check](CONTRIBUTING.md#android-emulator) for a complete client example.
+
+The host runs the installed package with your account's permissions. Use only trusted packages. It binds to IPv4 loopback, serves one driver instance and accepts one active session. The operator manages the packages and devices. Node plugins are unsupported.
+
 ## Check a build
 
 ```sh
@@ -85,7 +99,7 @@ bash tools/check.sh --release
 
 The check script runs uncached Blood tests, builds a temporary server and uses Python 3.9+ to test it over loopback. With the `openssl` command available it also checks HTTPS and BiDi over WSS. Blood's TLS library is experimental and unaudited. Keep TLS tests local.
 
-[CONTRIBUTING.md](CONTRIBUTING.md) covers the optional Appium Python client, WebdriverIO, original upstream assertions and comparison with the published Fake driver. No phone or emulator is needed for those checks.
+[CONTRIBUTING.md](CONTRIBUTING.md) covers the optional Appium Python client, WebdriverIO, original upstream assertions and comparison with the published Fake driver. The main test suite runs without a phone or emulator.
 
 ## License
 
