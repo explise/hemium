@@ -204,6 +204,8 @@ pub struct IpcMessage {
   pub topic: str
   pub data: str
   pub sequence: u64
+  pub publisher: str = ""
+  pub timestamp_ms: u64 = 0
 }
 
 pub struct IpcSubscription {
@@ -213,15 +215,22 @@ pub struct IpcSubscription {
 }
 
 pub struct IpcBus {
-  pub messages: Vec<IpcMessage>
-  pub next_seq: u64
+  pub state: Map<str,str> = Map.new()
+  pub context: Map<str,str> = Map.new()
+  pub next_seq: u64 = 1
+  priv sequences: Map<str,u64> = Map.new()
+  priv next_id: u64 = 1
+  priv registrations: Map<u64,IpcSubscription> = Map.new()
+  priv observers: Vec<u64> = []
+  priv pending: Map<u64,u64> = Map.new()
+  priv ready: Map<u64,IpcMessage> = Map.new()
 }
 
-pub fn new_ipc_bus() -> IpcBus {
-  IpcBus {
-    messages: Vec.new<IpcMessage>()
-    next_seq: 1
-  }
+pub fn new_ipc_bus(max_topics: u64 = 1000, max_obj_size: u64 = 1048576) -> IpcBus {
+  let bus = IpcBus {}
+  bus.state.insert("ipcMaxTopics", "$max_topics")
+  bus.state.insert("ipcMaxObjSize", "$max_obj_size")
+  bus
 }
 
 pub fn empty_subscription() -> IpcSubscription {
@@ -241,37 +250,32 @@ pub fn ipc_subscribe(topic: str, subscriber: str) -> IpcSubscription {
 }
 
 pub fn ipc_publish(mut bus: IpcBus, topic: str, data: str) {
-  let seq = bus.next_seq
-  bus.messages.push(IpcMessage {
-    topic: topic.clone()
-    data: data.clone()
-    sequence: seq
-  })
-  bus.next_seq = seq + 1
+  let payload = if hemium.kind(data).is_empty() { hemium.quote(data) } else { data.clone() }
+  bus.publish(topic, "", payload) catch {
+    HookError { message, .. } => bus.context.insert("lastError", message.clone()),
+  }
 }
 
 pub fn ipc_latest(bus: IpcBus, topic: str) -> Option<IpcMessage> {
-  let found: Option<IpcMessage> = .None
-  for i in 0..bus.messages.len() {
-    if bus.messages.get_view(i) is .Some(msg) {
-      if msg.topic == topic {
-        found = .Some(IpcMessage {
-          topic: msg.topic.clone()
-          data: msg.data.clone()
-          sequence: msg.sequence
-        })
-      }
-    }
-  }
-  found
+  let raw = hemium.events.ipc_message_raw(bus.state, topic)
+  if raw.is_empty() { return .None }
+  .Some(IpcMessage {
+    topic: topic.clone(), publisher: hemium.text(raw, "publisher"),
+    data: hemium.field(raw, "data"), sequence: bus.sequences.get(topic) ?? 0,
+    timestamp_ms: std.num.parse_u64(hemium.field(raw, "timestampMs")) ?? 0,
+  })
 }
 
 pub fn ipc_latest_for_sub(bus: IpcBus, sub: IpcSubscription) -> Option<IpcMessage> {
+  if sub.cursor != 0 && !sub.is_active(bus) { return .None }
   ipc_latest(bus, sub.topic)
 }
 
 pub fn ipc_latest_data(bus: IpcBus, topic: str) -> str {
-  if ipc_latest(bus, topic) is .Some(msg) { return msg.data }
+  if ipc_latest(bus, topic) is .Some(msg) {
+    if hemium.kind(msg.data) == "string" { return hemium.string(msg.data) }
+    return msg.data
+  }
   ""
 }
 
@@ -375,7 +379,7 @@ pub fn core_bidi_status(core: ExtensionCore, bidi_cmd: str) -> str {
   let key = "${module}.${method}"
   if !core.bidi_commands.commands.contains(key.clone()) { return "unknown" }
   let command = hemium.read(core.bidi_commands.commands, key)
-  if command.is_empty() { return "not_implemented" }
+  if command.is_empty() { return "unknown" }
   "ok"
 }
 
@@ -429,10 +433,8 @@ pub fn core_update_bidi_commands(mut core: ExtensionCore, cmds: Vec<BidiCommandS
       core.bidi_commands.module_keys.insert(module.clone(), next)
     }
   }
-  for i in 0..overlaps.len() {
-    let name = overlaps.get_cloned(i) ?? ""
-    let line = "Overwriting existing bidi module: ${name}. This may not be intended"
-    core_log(mut core, "warn", line)
+  if !overlaps.is_empty() {
+    core_log(mut core, "warn", "Overwriting existing bidi modules: ${json_name_list(overlaps)}. This may not be intended!")
   }
   overlaps
 }
@@ -443,9 +445,18 @@ pub fn core_assign_ipc_new(mut core: ExtensionCore) -> bool {
   true
 }
 
-pub fn core_subscribe(core: ExtensionCore, topic: str, subscriber: str) -> Option<IpcSubscription> {
-  if !core.ipc_attached { return .None }
-  .Some(ipc_subscribe(topic, subscriber))
+pub fn core_subscribe(mut core: ExtensionCore, topic: str, subscriber: str) -> Option<IpcSubscription> {
+  if !core.ipc_attached {
+    core_log(mut core, "error", "Cannot subscribe to an IPC topic without an IPC object assigned. This is likely a programming error. ipcSubscribe should be called in the onIpcInit handler or after you are certain that createSession has completed successfully.")
+    return .None
+  }
+  let sub = core.ipc_bus.subscribe(topic, subscriber) catch {
+    HookError { message, .. } => {
+      core_log(mut core, "error", "Error running onIpcInit: $message")
+      return .None
+    },
+  }
+  .Some(sub)
 }
 
 pub struct PluginMethodSpec {
@@ -591,11 +602,20 @@ pub struct FakePlugin {
   pub clock_sub: IpcSubscription
   pub math_sub: IpcSubscription
   pub ipc_initialized: bool
-  pub math_published: Vec<i64>
+  pub math_published: Vec<f64>
   pub bidi_event_declarations: Vec<str>
   pub static_routes: Vec<HttpRoute>
   pub server_middleware_headers: Map<str,str>
   pub server_updated: bool
+}
+
+priv fn fake_execute_spec(script: str) -> Option<ExecuteScriptEntry> {
+  match script {
+    "fake: getThing" => .Some(new_execute_entry(script, "getFakeThing", [], [])),
+    "fake: plugMeIn" => .Some(new_execute_entry(script, "plugMeIn", ["socket"], [])),
+    "fake: getFakeDriverClockStatus" => .Some(new_execute_entry(script, "getFakeDriverClockStatus", [], [])),
+    _ => .None,
+  }
 }
 
 pub fn new_fake_plugin(name: str, cli_args: Map<str,str>) -> FakePlugin {
@@ -611,7 +631,7 @@ pub fn new_fake_plugin(name: str, cli_args: Map<str,str>) -> FakePlugin {
     clock_sub: empty_subscription()
     math_sub: empty_subscription()
     ipc_initialized: false
-    math_published: Vec.new<i64>()
+    math_published: Vec.new<f64>()
     bidi_event_declarations: Vec.new<str>()
     static_routes: Vec.new<HttpRoute>()
     server_middleware_headers: Map.new<str,str>()
@@ -622,9 +642,9 @@ pub fn new_fake_plugin(name: str, cli_args: Map<str,str>) -> FakePlugin {
   p.base.new_methods.push(new_plugin_method("/session/:sessionId/fake_data", "GET", "getFakeSessionData", true, empty_names()))
   p.base.new_methods.push(new_plugin_method("/session/:sessionId/fake_data", "POST", "setFakeSessionData", true, vec_one("data")))
   p.base.new_methods.push(new_plugin_method("/session/:sessionId/fakepluginargs", "GET", "getFakePluginArgs", true, empty_names()))
-  p.base.execute_methods.push(new_execute_entry("fake: getThing", "getFakeThing", empty_names(), empty_names()))
-  p.base.execute_methods.push(new_execute_entry("fake: plugMeIn", "plugMeIn", vec_one("socket"), empty_names()))
-  p.base.execute_methods.push(new_execute_entry("fake: getFakeDriverClockStatus", "getFakeDriverClockStatus", empty_names(), empty_names()))
+  for name in ["fake: getThing", "fake: plugMeIn", "fake: getFakeDriverClockStatus"] {
+    if fake_execute_spec(name) is .Some(spec) { p.base.execute_methods.push(move spec) }
+  }
   let cmds = Vec.new<BidiCommandSpec>()
   cmds.push(new_bidi_command("appium:fake", "getPluginThing", "getPluginThing", empty_names(), empty_names()))
   cmds.push(new_bidi_command("appium:fake", "setPluginThing", "setPluginThing", vec_one("thing"), empty_names()))
@@ -648,10 +668,11 @@ pub fn fake_emit_event(mut p: FakePlugin, method: str, params: str) {
 }
 
 pub fn fake_publish_math(mut p: FakePlugin, value: i64) {
-  p.math_published.push(value)
-  if p.base.core.ipc_attached {
-    let raw = "${value}"
-    ipc_publish(mut p.base.core.ipc_bus, "pluginMath", raw)
+  p.math_published.push(value.to_f64())
+  if p.base.core.ipc_attached && p.ipc_initialized {
+    p.math_sub.publish(mut p.base.core.ipc_bus, "$value") catch {
+      HookError { message, .. } => core_log(mut p.base.core, "error", message),
+    }
   }
 }
 
@@ -664,6 +685,8 @@ pub fn fake_tick_clock(mut p: FakePlugin, now_ms: u64) -> bool {
 }
 
 pub fn fake_attach_ipc(mut p: FakePlugin) -> bool {
+  p.ipc_initialized = false
+  p.fake_driver_clock_is_running = false
   core_assign_ipc_new(mut p.base.core)
 }
 
@@ -681,28 +704,30 @@ pub fn fake_sync_clock(mut p: FakePlugin) -> bool {
 
 pub fn fake_on_ipc_init(mut p: FakePlugin) -> bool {
   if !p.base.core.ipc_attached { return false }
-  let clock = core_subscribe(p.base.core, "clockLifecycle", p.base.name.clone())
-  let math = core_subscribe(p.base.core, "pluginMath", p.base.name.clone())
-  if clock.is_none() || math.is_none() { return false }
-  p.clock_sub = clock ?? empty_subscription()
-  p.math_sub = math ?? empty_subscription()
+  if p.ipc_initialized { return true }
+  let subscriber = p.base.core.log_prefix.clone()
+  let .Some(clock) = core_subscribe(mut p.base.core, "clockLifecycle", subscriber) else { return false }
+  let .Some(math) = core_subscribe(mut p.base.core, "pluginMath", subscriber) else {
+    let _ = clock.unsubscribe(mut p.base.core.ipc_bus) ?? false
+    return false
+  }
+  p.clock_sub = clock
+  p.math_sub = math
   p.ipc_initialized = true
   let _ = fake_sync_clock(mut p)
   true
 }
 
 pub fn fake_assign_ipc(mut p: FakePlugin) -> bool {
-  core_assign_ipc_new(mut p.base.core)
+  let _ = fake_attach_ipc(mut p)
   fake_on_ipc_init(mut p)
 }
 
 pub fn fake_refresh_session_data(mut p: FakePlugin, mut driver: DriverRuntime, fails: bool, new_value: str) -> bool {
-  fake_trace(mut p, "refresh:start")
-  timeout_suspend(mut driver.timeout)
-  if !fails { driver.fake_session_data = new_value.clone() }
-  timeout_resume(mut driver.timeout)
-  fake_trace(mut p, "refresh:done")
-  !fails
+  let reply = fake_refresh_with(mut p, mut driver) { _ =>
+    if fails { hemium.err("unknown error", "data retrieval failed") } else { hemium.ok(new_value) }
+  }
+  reply.status == 200
 }
 
 pub fn fake_on_unexpected_shutdown(mut p: FakePlugin, cause: str) {
@@ -783,6 +808,7 @@ pub fn fake_handle_command(mut p: FakePlugin, cmd: str, params: Map<str,str>, bo
     }
     PluginOutcome { handled: true, reply: hemium.ok("null") }
   } else if cmd == "getFakeDriverClockStatus" {
+    let _ = fake_sync_clock(mut p)
     PluginOutcome { handled: true, reply: hemium.ok(bool_json(p.fake_driver_clock_is_running)) }
   } else if cmd == "doSomeMath" {
     let n1 = parse_i64_loose(plain_arg(params, body, "num1"))
@@ -798,7 +824,7 @@ pub fn fake_handle_command(mut p: FakePlugin, cmd: str, params: Map<str,str>, bo
     PluginOutcome { handled: true, reply: hemium.ok("${result}") }
   } else if cmd == "plugMeIn" {
     let socket = plain_arg(params, body, "socket")
-    if socket.is_empty() {
+    if !params.contains("socket") && hemium.field(body, "socket").is_empty() {
       return PluginOutcome { handled: true, reply: hemium.err("invalid argument", "The following required parameter is missing: [\"socket\"]") }
     }
     let text = "Plugged in to ${socket}"
@@ -898,12 +924,20 @@ pub struct PluginChain {
 }
 
 pub fn new_plugin_chain(primary_name: str, secondary_name: str, secondary_enabled: bool, session_id: str) -> PluginChain {
-  PluginChain {
+  let chain = PluginChain {
     primary: new_fake_plugin(primary_name, Map.new<str,str>())
     secondary: new_fake_plugin(secondary_name, Map.new<str,str>())
     secondary_enabled: secondary_enabled
     driver: new_driver_runtime(session_id, 60000)
   }
+  let _ = core_update_bidi_commands(mut chain.driver.core, [
+    new_bidi_command("appium:fake", "doSomeMath", "doSomeMath", ["num1", "num2"], []),
+    new_bidi_command("appium:fake", "doSomeMath2", "doSomeMath2", ["num1", "num2"], []),
+  ])
+  init_chain_ipc(mut chain) catch {
+    HookError { message, .. } => core_log(mut chain.driver.core, "error", "Error running onIpcInit: $message"),
+  }
+  chain
 }
 
 pub fn plugin_trace(mut chain: PluginChain, stage: u64, msg: str) {
@@ -936,21 +970,22 @@ pub fn dispatch_stage(mut chain: PluginChain, stage: u64, cmd: str, params: Map<
     return hemium.ok("null")
   }
   if cmd == "deleteSession" {
-    let next = dispatch_stage(mut chain, stage + 1, cmd, params, body)
     if stage == 0 { chain.primary.clock_running = false } else { chain.secondary.clock_running = false }
+    let next = dispatch_stage(mut chain, stage + 1, cmd, params, body)
     plugin_trace(mut chain, stage, "after:${cmd}")
     return next
   }
   if cmd == "execute" {
     let script = hemium.text(body, "script")
     let args_raw = hemium.field(body, "args")
-    let args = if args_raw.is_empty() { Map.new<str,str>() } else { hemium.obj(args_raw) }
     let entry = if stage == 0 { base_lookup_execute(chain.primary.base, script) } else { base_lookup_execute(chain.secondary.base, script) }
     if entry is .Some(spec) {
-      let req = split_csv(spec.required_csv)
-      let opt = split_csv(spec.optional_csv)
-      let err = validate_named_params(req, opt, args)
-      if !err.is_empty() { return hemium.err("invalid argument", err) }
+      let known = if stage == 0 { fake_supports_command(chain.primary, spec.command) }
+        else { fake_supports_command(chain.secondary, spec.command) }
+      if !known { return dispatch_stage(mut chain, stage + 1, cmd, params, body) }
+      let checked = execute_params(spec, args_raw)
+      if checked.status != 200 { return checked }
+      let args = hemium.obj(checked.body)
       let outcome = if stage == 0 {
         fake_handle_command(mut chain.primary, spec.command, args, "{}", "")
       } else {
@@ -987,6 +1022,8 @@ pub fn dispatch_stage(mut chain: PluginChain, stage: u64, cmd: str, params: Map<
 }
 
 pub fn dispatch_chain(mut chain: PluginChain, cmd: str, params: Map<str,str>, body: str) -> hemium.Reply {
+  timeout_suspend(mut chain.driver.timeout)
+  defer timeout_resume(mut chain.driver.timeout)
   dispatch_stage(mut chain, 0, cmd, params, body)
 }
 
@@ -1019,17 +1056,17 @@ pub fn driver_route_command(http_method: str, path: str) -> Option<RouteMatch> {
 pub fn dispatch_http(mut chain: PluginChain, http_method: str, path: str, body: str) -> hemium.Reply {
   let first = base_match_route(chain.primary.base, http_method, path)
   if first is .Some(route) {
-    return dispatch_stage(mut chain, 0, route.command, route.params, body)
+    return dispatch_chain(mut chain, route.command, route.params, body)
   }
   if chain.secondary_enabled {
     let second = base_match_route(chain.secondary.base, http_method, path)
     if second is .Some(route2) {
-      return dispatch_stage(mut chain, 1, route2.command, route2.params, body)
+      return dispatch_chain(mut chain, route2.command, route2.params, body)
     }
   }
   let inferred = driver_route_command(http_method, path)
   if inferred is .Some(route3) {
-    return dispatch_stage(mut chain, 0, route3.command, route3.params, body)
+    return dispatch_chain(mut chain, route3.command, route3.params, body)
   }
   hemium.err("unknown command", "${http_method} ${path}")
 }
@@ -1045,9 +1082,7 @@ pub fn bidi_echo_result(required_csv: str, optional_csv: str, provided: Map<str,
   }
   for i in 0..opt.len() {
     let name = opt.get_cloned(i) ?? ""
-    let raw0 = hemium.read(provided, name)
-    let raw = if raw0.is_empty() { "null" } else { raw0.clone() }
-    out.insert(name.clone(), raw.clone())
+    if provided.lookup(name) is .Some(value) { out.insert(name.clone(), value.clone()) }
   }
   hemium.pack(out)
 }
@@ -1067,15 +1102,13 @@ pub fn bidi_stage(mut chain: PluginChain, stage: u64, bidi_cmd: str, bidi_params
   let status = if stage == 0 { core_bidi_status(chain.primary.base.core, bidi_cmd) } else { core_bidi_status(chain.secondary.base.core, bidi_cmd) }
   if status == "invalid" || status == "not_implemented" { return hemium.err("unknown command", bidi_cmd) }
   if status != "ok" { return bidi_stage(mut chain, stage + 1, bidi_cmd, bidi_params, fallback_ok) }
-  let parts = bidi_cmd.split(".")
-  let module = parts.get_cloned(0) ?? ""
-  let method = parts.get_cloned(1) ?? ""
-  let key = "${module}.${method}"
-  let handler = if stage == 0 { hemium.read(chain.primary.base.core.bidi_commands.commands, key) } else { hemium.read(chain.secondary.base.core.bidi_commands.commands, key) }
-  let req_csv = if stage == 0 { hemium.read(chain.primary.base.core.bidi_commands.required, key) } else { hemium.read(chain.secondary.base.core.bidi_commands.required, key) }
-  let opt_csv = if stage == 0 { hemium.read(chain.primary.base.core.bidi_commands.optional, key) } else { hemium.read(chain.secondary.base.core.bidi_commands.optional, key) }
-  let err = validate_named_params(split_csv(req_csv), split_csv(opt_csv), bidi_params)
-  if !err.is_empty() { return hemium.err("invalid argument", err) }
+  let prepared = if stage == 0 { try prepare_bidi_call(chain.primary.base.core, bidi_cmd, bidi_params) }
+    else { try prepare_bidi_call(chain.secondary.base.core, bidi_cmd, bidi_params) }
+  let call = match prepared {
+    .Ok(command) => command,
+    .Err(e) => return hemium.err(e.code, e.message),
+  }
+  let handler = call.command.clone()
   if handler == "getPluginThing" {
     if stage == 0 {
       fake_emit_event(mut chain.primary, "appium:fake.pluginThingRetrieved", "{}")
@@ -1085,7 +1118,7 @@ pub fn bidi_stage(mut chain: PluginChain, stage: u64, bidi_cmd: str, bidi_params
     return hemium.ok(chain.secondary.plugin_thing)
   }
   if handler == "setPluginThing" {
-    let raw = hemium.read(bidi_params, "thing")
+    let raw = hemium.read(call.named, "thing")
     if stage == 0 { chain.primary.plugin_thing = raw.clone() } else { chain.secondary.plugin_thing = raw.clone() }
     return hemium.ok("{}")
   }
@@ -1101,50 +1134,48 @@ pub fn bidi_stage(mut chain: PluginChain, stage: u64, bidi_cmd: str, bidi_params
     if stage == 0 { return hemium.ok(hemium.pack(chain.primary.base.cli_args)) }
     return hemium.ok(hemium.pack(chain.secondary.base.cli_args))
   }
-  if handler == "doSomeMath" {
-    let n1 = parse_i64_loose(hemium.read(bidi_params, "num1"))
-    let n2 = parse_i64_loose(hemium.read(bidi_params, "num2"))
+  if handler == "doSomeMath" || handler == "doSomeMath2" {
+    let numbers = math_args(call.named) catch {
+      HookError { code, message } => return hemium.err(code, message),
+    }
+    let product = numbers.0 * numbers.1
+    if !product.is_finite() { return hemium.err("invalid argument", "Result out of range") }
+    if handler == "doSomeMath2" { return publish_chain_math(mut chain, stage, product) }
     let next = bidi_stage(mut chain, stage + 1, bidi_cmd, bidi_params, true)
     if next.status != 200 { return next }
-    let sum = parse_i64_loose(next.body)
-    let result = n1 * n2 + sum
-    return hemium.ok("${result}")
-  }
-  if handler == "doSomeMath2" {
-    let n1 = parse_i64_loose(hemium.read(bidi_params, "num1"))
-    let n2 = parse_i64_loose(hemium.read(bidi_params, "num2"))
-    let result = n1 * n2
-    if stage == 0 { fake_publish_math(mut chain.primary, result) } else { fake_publish_math(mut chain.secondary, result) }
-    return hemium.ok("${result}")
+    let .Ok(sum) = try std.num.parse_f64(next.body) else { return hemium.err("invalid argument", "Expected numeric result") }
+    let result = product + sum
+    if !result.is_finite() { return hemium.err("invalid argument", "Result out of range") }
+    return hemium.ok(std.json.encode(result))
   }
   if handler == "bidiGreet" || handler == "echo" || handler == "echoParams" {
-    return hemium.ok(bidi_echo_result(req_csv, opt_csv, bidi_params))
+    return hemium.ok(hemium.pack(call.named))
   }
   hemium.err("unknown command", handler)
 }
 
 pub fn driver_bidi_stage(mut driver: DriverRuntime, bidi_cmd: str, bidi_params: Map<str,str>) -> hemium.Reply {
-  let status = core_bidi_status(driver.core, bidi_cmd)
-  if status == "ok" {
-    let parts = bidi_cmd.split(".")
-    let module = parts.get_cloned(0) ?? ""
-    let method = parts.get_cloned(1) ?? ""
-    let key = "${module}.${method}"
-    let handler = hemium.read(driver.core.bidi_commands.commands, key)
-    let req_csv = hemium.read(driver.core.bidi_commands.required, key)
-    let opt_csv = hemium.read(driver.core.bidi_commands.optional, key)
-    let err = validate_named_params(split_csv(req_csv), split_csv(opt_csv), bidi_params)
-    if !err.is_empty() { return hemium.err("invalid argument", err) }
-    if handler == "bidiGreet" || handler == "echo" || handler == "echoParams" {
-      return hemium.ok(bidi_echo_result(req_csv, opt_csv, bidi_params))
-    }
-    if handler == "getStatus" { return hemium.ok("{\"ready\":true}") }
-    return hemium.err("unknown command", handler)
+  let call = prepare_bidi_call(driver.core, bidi_cmd, bidi_params) catch {
+    HookError { code, message } => return hemium.err(code, message),
   }
-  hemium.err("unknown command", bidi_cmd)
+  match call.command {
+    "bidiGreet" | "echo" | "echoParams" => hemium.ok(hemium.pack(call.named)),
+    "getStatus" => hemium.ok("{\"ready\":true}"),
+    "doSomeMath" | "doSomeMath2" => {
+      let pair = math_args(call.named) catch {
+        HookError { code, message } => return hemium.err(code, message),
+      }
+      let result = pair.0 + pair.1
+      if !result.is_finite() { return hemium.err("invalid argument", "Result out of range") }
+      hemium.ok(std.json.encode(result))
+    },
+    _ => hemium.err("unsupported operation", "Not yet implemented: ${call.command}"),
+  }
 }
 
 pub fn dispatch_bidi_chain(mut chain: PluginChain, bidi_cmd: str, bidi_params: Map<str,str>) -> hemium.Reply {
+  timeout_suspend(mut chain.driver.timeout)
+  defer timeout_resume(mut chain.driver.timeout)
   bidi_stage(mut chain, 0, bidi_cmd, bidi_params, false)
 }
 
@@ -1355,7 +1386,7 @@ pub fn handle(mut state: Map<str,str>, cmd: str, params: Map<str,str>, body: str
   }
   if cmd == "plugMeIn" {
     let socket = plain_arg(params, body, "socket")
-    if socket.is_empty() {
+    if !params.contains("socket") && hemium.field(body, "socket").is_empty() {
       return hemium.err("invalid argument", "The following required parameter is missing: [\"socket\"]")
     }
     let text = "Plugged in to ${socket}"
@@ -1385,22 +1416,10 @@ pub fn handle(mut state: Map<str,str>, cmd: str, params: Map<str,str>, body: str
     if script.is_empty() {
       return hemium.err("invalid argument", "The following required parameter is missing: [\"script\"]")
     }
-    let args_raw = hemium.field(body, "args")
-    let args = if args_raw.is_empty() { Map.new<str,str>() } else { hemium.obj(args_raw) }
-    if script == "fake: getThing" {
-      let thing = state_raw(state, "fakeThing", "PLUGIN_FAKE_THING")
-      return hemium.ok(hemium.quote(thing))
-    }
-    if script == "fake: plugMeIn" {
-      let socket = plain_arg(args, "", "socket")
-      if socket.is_empty() {
-        return hemium.err("invalid argument", "The following required parameter is missing: [\"socket\"]")
-      }
-      let text = "Plugged in to ${socket}"
-      return hemium.ok(hemium.quote(text))
-    }
-    if script == "fake: getFakeDriverClockStatus" {
-      return hemium.ok(state_raw(state, "fakeDriverClockIsRunning", "false"))
+    if fake_execute_spec(script) is .Some(spec) {
+      let checked = execute_params(spec, hemium.field(body, "args"))
+      if checked.status != 200 { return checked }
+      return handle(mut state, spec.command, hemium.obj(checked.body), "{}")
     }
     let next = state_raw(state, "nextResult", "")
     if !next.is_empty() { return hemium.ok(next) }

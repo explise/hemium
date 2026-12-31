@@ -1,0 +1,301 @@
+// Appium packages/base-driver/lib/basedriver/{ipc,extension-core}.ts and
+// packages/{base-plugin,fake-plugin}/lib/plugin.ts.
+namespace hemium.plugins
+
+pub struct HookError { pub message: str, pub code: str = "unknown error" }
+
+/// Payloads are raw JSON. The event store owns the per-session limits, inboxes and latest values.
+pub enum IpcEvent { Message(IpcMessage), Unsubscribed }
+
+pub fn IpcBus.subscription_exists(bus: IpcBus, topic: str, subscriber: str) -> bool {
+    hemium.events.ipc_subscription_exists(bus.state, topic, subscriber)
+}
+
+pub fn IpcBus.subscribe(mut bus: IpcBus, topic: str, subscriber: str) -> IpcSubscription fails { HookError } {
+    let reply = hemium.events.ipc_subscribe(mut bus.state, topic, subscriber)
+    if reply.status != 200 { fail HookError { message: hemium.text(reply.body, "message") } }
+    let sub = IpcSubscription { topic: topic.clone(), subscriber: subscriber.clone(), cursor: bus.next_id }
+    bus.next_id += 1
+    bus.registrations.insert(sub.cursor, sub.clone())
+    sub
+}
+
+pub fn IpcSubscription.is_active(sub: IpcSubscription, bus: IpcBus) -> bool {
+    let .Some(current) = bus.registrations.get_view(sub.cursor) else { return false }
+    current.topic == sub.topic && current.subscriber == sub.subscriber
+}
+
+pub fn IpcSubscription.get_message(sub: IpcSubscription, bus: IpcBus) -> Option<IpcMessage> fails { HookError } {
+    if !sub.is_active(bus) { fail HookError { message: "Cannot get message from subscription after unsubscribing" } }
+    ipc_latest(bus, sub.topic)
+}
+
+/// Register an observer. Supply executable callbacks at dispatch time with publish_with or
+/// unsubscribe_with so session state can safely cross server worker boundaries.
+pub fn IpcSubscription.observe(sub: IpcSubscription, mut bus: IpcBus) fails { HookError } {
+    if !sub.is_active(bus) { fail HookError { message: "Cannot observe an inactive subscription" } }
+    bus.observers.push(sub.cursor)
+}
+
+pub enum IpcPoll { Pending, Message(IpcMessage), Done }
+
+/// One outstanding iterator next() request. Independent waiters each receive their own message.
+pub struct IpcWait { priv id: u64 }
+
+pub fn IpcSubscription.wait(sub: IpcSubscription, mut bus: IpcBus) -> IpcWait {
+    if !sub.is_active(bus) { return IpcWait { id: 0 } }
+    let id = bus.next_id
+    bus.next_id += 1
+    bus.pending.insert(id, sub.cursor)
+    IpcWait { id }
+}
+
+pub fn IpcWait.poll(waiter: IpcWait, mut bus: IpcBus) -> IpcPoll {
+    if bus.ready.remove(waiter.id) is .Some(message) { return .Message(message) }
+    if bus.pending.contains(waiter.id) { return .Pending }
+    .Done
+}
+
+pub fn IpcWait.cancel(waiter: IpcWait, mut bus: IpcBus) {
+    let _ = bus.pending.remove(waiter.id)
+    let _ = bus.ready.remove(waiter.id)
+}
+
+pub fn IpcSubscription.listener_count(sub: IpcSubscription, bus: IpcBus) -> u64 {
+    let count: u64 = 0
+    for obs in bus.observers { if obs == sub.cursor { count += 1 } }
+    for id in bus.pending.values_view() { if id == sub.cursor { count += 1 } }
+    count
+}
+
+pub fn IpcSubscription.unsubscribe_with(sub: IpcSubscription, mut bus: IpcBus,
+    callback: fn(IpcEvent, Map<str,str>, mut Map<str,str>) -> str) -> bool fails { HookError } {
+    if !sub.is_active(bus) { return false }
+    let _ = hemium.events.ipc_unsubscribe(mut bus.state, sub.topic, sub.subscriber)
+    let _ = bus.registrations.remove(sub.cursor)
+    bus.pending.retain { _, registration => registration != sub.cursor }
+    let notify = bus.observers.filter { obs => obs == sub.cursor }
+    bus.observers.retain { obs => obs != sub.cursor }
+    // Cleanup precedes user callbacks so even a failed notification ends every wait.
+    for _ in notify {
+        let error = callback(.Unsubscribed, bus.state, mut bus.context)
+        if !error.is_empty() { fail HookError { message: error.clone() } }
+    }
+    true
+}
+
+pub fn IpcBus.unsubscribe_with(mut bus: IpcBus, topic: str, subscriber: str,
+    callback: fn(IpcEvent, Map<str,str>, mut Map<str,str>) -> str) -> bool fails { HookError } {
+    let selected: Option<IpcSubscription> = .None
+    for sub in bus.registrations.values_view() {
+        if sub.topic == topic && sub.subscriber == subscriber {
+            selected = .Some(sub.clone())
+            break
+        }
+    }
+    let .Some(sub) = selected else { return false }
+    sub.unsubscribe_with(mut bus, callback)?
+}
+
+pub fn IpcBus.publish_with(mut bus: IpcBus, topic: str, publisher: str, data: str, now_ms: u64,
+    callback: fn(IpcEvent, Map<str,str>, mut Map<str,str>) -> str) fails { HookError } {
+    bus.state.insert("now", "$now_ms")
+    let reply = hemium.events.ipc_publish(mut bus.state, topic, publisher, data)
+    if reply.status != 200 { fail HookError { message: hemium.text(reply.body, "message") } }
+    bus.sequences.insert(topic.clone(), bus.next_seq)
+    bus.next_seq += 1
+    let .Some(message) = ipc_latest(bus, topic) else { fail HookError { message: "Missing IPC message" } }
+    let delivered = std.Set.new<u64>()
+    for sub in bus.registrations.values_view() {
+        if sub.topic != topic || sub.subscriber == publisher { continue }
+        // Drain the underlying inbox even when no iterator is listening.
+        let _ = hemium.events.ipc_next_message(mut bus.state, topic, sub.subscriber)
+        let _ = delivered.insert(sub.cursor)
+    }
+    let waiting = bus.pending.keys()
+    for id in waiting {
+        if delivered.contains(bus.pending.get(id) ?? 0) {
+            let _ = bus.pending.remove(id)
+            bus.ready.insert(id, message.clone())
+        }
+    }
+    for obs in bus.observers {
+        if !delivered.contains(obs) { continue }
+        let error = callback(.Message(message.clone()), bus.state, mut bus.context)
+        if !error.is_empty() { fail HookError { message: error.clone() } }
+    }
+}
+
+pub fn IpcSubscription.publish_with(sub: IpcSubscription, mut bus: IpcBus, data: str, now_ms: u64,
+    callback: fn(IpcEvent, Map<str,str>, mut Map<str,str>) -> str) fails { HookError } {
+    if !sub.is_active(bus) {
+        fail HookError { message: "Cannot publish data to topic from subscription after unsubscribing" }
+    }
+    bus.publish_with(sub.topic, sub.subscriber, data, now_ms, callback)?
+}
+
+/// Keep missing optionals distinct from explicitly supplied JSON null.
+pub struct BidiCall {
+    pub command: str
+    pub args: Vec<Option<str>>
+    pub named: Map<str,str>
+}
+
+pub fn prepare_bidi_call(core: ExtensionCore, method: str, params: Map<str,str>) -> BidiCall fails { HookError } {
+    let status = core_bidi_status(core, method)
+    if status != "ok" {
+        let message = if status == "invalid" {
+            "Did not receive a valid BiDi module and method name of the form moduleName.methodName. Instead received '$method'"
+        } else { method.clone() }
+        fail HookError { code: "unknown command", message }
+    }
+    let spec = core.bidi_commands
+    let required = split_csv(hemium.read(spec.required, method))
+    let optional = split_csv(hemium.read(spec.optional, method))
+    let message = validate_named_params(required, optional, params)
+    if !message.is_empty() { fail HookError { code: "invalid argument", message } }
+    let args: Vec<Option<str>> = []
+    let named = Map.new<str,str>()
+    for group in [required, optional] {
+        for name in group {
+            let raw = params.lookup(name)
+            if raw is .Some(value) { named.insert(name.clone(), value.clone()) }
+            args.push(move raw)
+        }
+    }
+    BidiCall { command: hemium.read(spec.commands, method), args, named }
+}
+
+priv fn bidi_response(result: hemium.Reply) -> hemium.Reply {
+    if result.status == 200 && result.body.is_empty() { return hemium.ok("{}") }
+    result.clone()
+}
+
+pub fn execute_bidi_hook(core: ExtensionCore, method: str, params: Map<str,str>, handler: BidiCall -> hemium.Reply)
+    -> hemium.Reply {
+    let call = prepare_bidi_call(core, method, params) catch {
+        HookError { code, message } => return hemium.err(code, message),
+    }
+    bidi_response(handler(call))
+}
+
+pub fn execute_bidi_plugin(core: ExtensionCore, method: str, params: Map<str,str>, mut driver: DriverRuntime,
+    next: fn(mut DriverRuntime) -> hemium.Reply,
+    handler: (fn(mut DriverRuntime) -> hemium.Reply, mut DriverRuntime, BidiCall) -> hemium.Reply) -> hemium.Reply {
+    let call = prepare_bidi_call(core, method, params) catch {
+        HookError { code, message } => return hemium.err(code, message),
+    }
+    bidi_response(handler(next, mut driver, call))
+}
+
+/// Only registered execute methods enter this path. The caller forwards unmatched names unchanged.
+pub fn execute_params(entry: ExecuteScriptEntry, raw_args: str) -> hemium.Reply {
+    let args = if raw_args.is_empty() { "[]" } else { raw_args.clone() }
+    let required = json_name_list(split_csv(entry.required_csv))
+    let optional = json_name_list(split_csv(entry.optional_csv))
+    let spec = "{\"required\":$required,\"optional\":$optional}"
+    let items = hemium.array(args)
+    let raw = if items.len() == 1 && items[0] == "null" { "[]" } else { args.clone() }
+    let checked = hemium.payload.validate_execute(entry.command, raw, spec)
+    if checked.status != 200 { return checked }
+    let object = if items.len() == 1 && items[0] != "null" { items[0].clone() } else { "{}" }
+    hemium.payload.check_params(spec, object, false)
+}
+
+/// Keep the idle timer suspended through the entire fetch and commit, including nested commands.
+pub fn fake_refresh_with(mut p: FakePlugin, mut driver: DriverRuntime, fetch: (mut DriverRuntime) -> hemium.Reply)
+    -> hemium.Reply {
+    fake_trace(mut p, "refresh:start")
+    timeout_suspend(mut driver.timeout)
+    defer timeout_resume(mut driver.timeout)
+    let reply = fetch(mut driver).clone()
+    if reply.status == 200 { driver.fake_session_data = reply.body.clone() }
+    fake_trace(mut p, "refresh:done")
+    reply
+}
+
+// The Fake driver and its plugins exchange messages on the driver's single session bus.
+priv fn record_driver_event(event: IpcEvent, _state: Map<str,str>, mut context: Map<str,str>) -> str {
+    if event is .Message(message) {
+        if message.topic == "pluginMath" {
+            let data = "{\"pluginName\":${hemium.quote(message.publisher)},\"result\":${message.data}}"
+            context.insert("lastPluginMath", move data)
+        }
+        if message.topic == "clockLifecycle" {
+            context.insert("clockRunning", hemium.field(message.data, "running"))
+        }
+    }
+    ""
+}
+
+priv fn bind_fake_plugin(mut plugin: FakePlugin, mut bus: IpcBus, subscriber: str) fails { HookError } {
+    plugin.clock_sub = bus.subscribe("clockLifecycle", subscriber)?
+    plugin.clock_sub.observe(mut bus)?
+    if plugin.clock_sub.get_message(bus)? is .Some(current) {
+        plugin.fake_driver_clock_is_running = hemium.field(current.data, "running") == "true"
+    }
+    plugin.math_sub = bus.subscribe("pluginMath", subscriber)?
+    plugin.ipc_initialized = true
+}
+
+pub fn init_chain_ipc(mut chain: PluginChain, now_ms: u64 = 0) fails { HookError } {
+    let bus = new_ipc_bus()
+    let math = bus.subscribe("pluginMath", "FakeDriver")?
+    math.observe(mut bus)?
+    let _ = bus.subscribe("fakeThing", "FakeDriver")?
+    let clock = bus.subscribe("clockLifecycle", "FakeDriver")?
+    let running = hemium.read(chain.driver.state, "clockRunning") == "true"
+    clock.publish(mut bus, "{\"running\":$running}", now_ms)?
+    bind_fake_plugin(mut chain.primary, mut bus, "FakePlugin")?
+    if chain.secondary_enabled { bind_fake_plugin(mut chain.secondary, mut bus, "FakePlugin2")? }
+    chain.driver.core.ipc_bus = bus
+    chain.driver.core.ipc_attached = true
+}
+
+pub fn publish_driver_clock(mut chain: PluginChain, running: bool, now_ms: u64 = 0) fails { HookError } {
+    chain.driver.core.ipc_bus.publish("clockLifecycle", "FakeDriver", "{\"running\":$running}", now_ms)?
+    let observed = hemium.read(chain.driver.core.ipc_bus.context, "clockRunning") == "true"
+    chain.driver.state.insert("clockRunning", bool_json(running))
+    chain.primary.fake_driver_clock_is_running = observed
+    if chain.secondary_enabled { chain.secondary.fake_driver_clock_is_running = observed }
+}
+
+priv fn publish_chain_math(mut chain: PluginChain, stage: u64, result: f64) -> hemium.Reply {
+    let raw = std.json.encode(result)
+    let sub = if stage == 0 { chain.primary.math_sub.clone() } else { chain.secondary.math_sub.clone() }
+    let timestamp = std.num.parse_u64(hemium.read(chain.driver.state, "now")) ?? 0
+    sub.publish(mut chain.driver.core.ipc_bus, raw, timestamp) catch {
+        HookError { code, message } => return hemium.err(code, message),
+    }
+    let last = hemium.read(chain.driver.core.ipc_bus.context, "lastPluginMath")
+    chain.driver.state.insert("lastPluginMath", move last)
+    if stage == 0 { chain.primary.math_published.push(result) }
+    else { chain.secondary.math_published.push(result) }
+    hemium.ok(raw)
+}
+
+priv fn math_args(params: Map<str,str>) -> (f64, f64) fails { HookError } {
+    let .Ok(a) = try std.num.parse_f64(hemium.read(params, "num1")) else {
+        fail HookError { code: "invalid argument", message: "Expected numeric num1" }
+    }
+    let .Ok(b) = try std.num.parse_f64(hemium.read(params, "num2")) else {
+        fail HookError { code: "invalid argument", message: "Expected numeric num2" }
+    }
+    (a, b)
+}
+
+pub fn IpcBus.publish(mut bus: IpcBus, topic: str, publisher: str, data: str, now_ms: u64 = 0) fails { HookError } {
+    bus.publish_with(topic, publisher, data, now_ms, record_driver_event)?
+}
+
+pub fn IpcSubscription.publish(sub: IpcSubscription, mut bus: IpcBus, data: str, now_ms: u64 = 0) fails { HookError } {
+    sub.publish_with(mut bus, data, now_ms, record_driver_event)?
+}
+
+pub fn IpcBus.unsubscribe(mut bus: IpcBus, topic: str, subscriber: str) -> bool fails { HookError } {
+    bus.unsubscribe_with(topic, subscriber, record_driver_event)?
+}
+
+pub fn IpcSubscription.unsubscribe(sub: IpcSubscription, mut bus: IpcBus) -> bool fails { HookError } {
+    sub.unsubscribe_with(mut bus, record_driver_event)?
+}

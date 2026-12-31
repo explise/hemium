@@ -1,0 +1,278 @@
+// Appium packages/base-driver/test/unit/basedriver/{ipc,extension-core}.spec.ts
+// and packages/{base-plugin,fake-plugin}/test/unit/{plugin,command-timeout}.spec.ts
+namespace hemium.plugins
+
+priv fn record_notification(event: IpcEvent, state: Map<str,str>, mut context: Map<str,str>) -> str {
+    match event {
+        .Message(message) => {
+            let current = hemium.events.ipc_get_message(state, message.topic)
+            context.insert("latest", current.body.clone())
+            context.insert("received", message.data.clone())
+            ""
+        },
+        .Unsubscribed => {
+            let n = std.num.parse_u64(hemium.read(context, "closed")) ?? 0
+            context.insert("closed", "${n + 1}")
+            hemium.read(context, "fail")
+        },
+    }
+}
+
+test "hookport IPC handles reject duplicates, enforce limits and share topics" {
+    let bus = new_ipc_bus(2, 20)
+    assert !bus.subscription_exists("food", "a")
+    let first = bus.subscribe("food", "a")?
+    assert first.is_active(bus)
+    assert !bus.subscription_exists("food", "b")
+    assert (try bus.subscribe("food", "a")).is_err()
+    let _ = bus.subscribe("food", "b")?
+    bus.publish("second", "writer", "true")?
+    let err = try bus.subscribe("third", "c")
+    assert err.is_err()
+    if err is .Err(e) {
+        assert e.message == "Cannot create new IPC topic 'third': maximum of 2 topics per session reached. Adjust with the --max-ipc-topics server arg."
+    }
+    assert (try bus.publish("third", "writer", "1")).is_err()
+    assert (try first.publish(mut bus, hemium.quote("123456789012345678901"))).is_err()
+    assert first.get_message(bus)?.is_none()
+}
+
+test "hookport IPC delivers independent copies in publish order and excludes the publisher" {
+    let bus = new_ipc_bus()
+    let writer = bus.subscribe("foo", "writer")?
+    let reader = bus.subscribe("foo", "reader")?
+    reader.observe(mut bus)?
+    let sender_wait = writer.wait(mut bus)
+    for time in 1..4 {
+        let first = reader.wait(mut bus)
+        let second = reader.wait(mut bus)
+        assert first.poll(mut bus) is .Pending
+        let raw = "{\"n\":$time}"
+        writer.publish_with(mut bus, raw, time, record_notification)?
+        assert hemium.read(bus.context, "received") == raw
+        assert hemium.field(hemium.read(bus.context, "latest"), "data") == raw
+        let .Message(message) = first.poll(mut bus) else { assert false; return }
+        assert message.topic == "foo" && message.publisher == "writer"
+        assert message.timestamp_ms == time && message.sequence == time
+        assert message.data == raw
+        message.data = "changed"
+        let .Message(copy) = second.poll(mut bus) else { assert false; return }
+        assert copy.data == raw
+        assert sender_wait.poll(mut bus) is .Pending
+        assert first.poll(mut bus) is .Done
+    }
+    sender_wait.cancel(mut bus)
+    assert sender_wait.poll(mut bus) is .Done
+    assert reader.unsubscribe_with(mut bus, record_notification)?
+    assert hemium.read(bus.context, "closed") == "1"
+    assert !reader.is_active(bus)
+    assert (try reader.publish(mut bus, "true")).is_err()
+    assert (try reader.get_message(bus)).is_err()
+    let _ = bus.subscribe("foo", "reader")?
+    assert !reader.is_active(bus)
+}
+
+test "hookport unsubscribe finishes all waiting iterators once even when a listener fails" {
+    for via_subscription in [true, false] {
+        for after_delivery in [true, false] {
+            for observer_fails in [true, false] {
+                let bus = new_ipc_bus()
+                let sub = bus.subscribe("foo", "bar")?
+                sub.observe(mut bus)?
+                if observer_fails { bus.context.insert("fail", "observer failed") }
+                if after_delivery {
+                    let pending = sub.wait(mut bus)
+                    bus.publish_with("foo", "other", "42", 0, record_notification)?
+                    assert pending.poll(mut bus) is .Message(_)
+                }
+                let one = sub.wait(mut bus)
+                let two = sub.wait(mut bus)
+                assert sub.listener_count(bus) == 3
+                let result = if via_subscription { try sub.unsubscribe_with(mut bus, record_notification) } else { try bus.unsubscribe_with("foo", "bar", record_notification) }
+                if observer_fails { assert result.is_err() } else { assert result is .Ok(true) }
+                assert !sub.unsubscribe(mut bus)?
+                assert !bus.unsubscribe("foo", "bar")?
+                assert !sub.is_active(bus)
+                assert sub.listener_count(bus) == 0
+                assert one.poll(mut bus) is .Done
+                assert two.poll(mut bus) is .Done
+                bus.publish("foo", "other", "99")?
+                assert hemium.read(bus.context, "closed") == "1"
+                if after_delivery { assert hemium.read(bus.context, "received") == "42" }
+                else { assert !bus.context.contains("received") }
+            }
+        }
+    }
+}
+
+priv fn greeting_core() -> ExtensionCore {
+    let core = new_extension_core("Example")
+    let _ = core_update_bidi_commands(mut core, [new_bidi_command("test", "greet", "bidiGreet", ["name"], ["greeting"])])
+    core
+}
+
+priv fn continue_greeting(mut driver: DriverRuntime) -> hemium.Reply {
+    driver.command_log.push("next")
+    hemium.ok("{\"ok\":true}")
+}
+
+test "hookport extension core orders BiDi arguments and drops all unknown keys" {
+    let core = greeting_core()
+    let params = hemium.obj(r#"{"id":9,"greeting":"Hi","sessionId":"other","name":"Alice","unknown":true}"#)
+    let call = prepare_bidi_call(core, "test.greet", params)?
+    assert call.command == "bidiGreet"
+    assert call.args.len() == 2
+    assert call.args[0] == .Some("\"Alice\"")
+    assert call.args[1] == .Some("\"Hi\"")
+    assert hemium.pack(call.named) == "{\"name\":\"Alice\",\"greeting\":\"Hi\"}"
+    let omitted = pair_map("name", "\"Bob\"")
+    let short = prepare_bidi_call(core, "test.greet", omitted)?
+    assert short.args[1].is_none() && !short.named.contains("greeting")
+    let nulls = prepare_bidi_call(core, "test.greet", hemium.obj("{\"name\":null,\"greeting\":null}"))?
+    assert nulls.args[1] == .Some("null")
+    let response = execute_bidi_hook(core, "test.greet", omitted) { received => hemium.ok(hemium.pack(received.named)) }
+    assert response.body == "{\"name\":\"Bob\"}"
+    let done = execute_bidi_hook(core, "test.greet", omitted) { _ => hemium.ok("") }
+    assert done.body == "{}"
+}
+
+test "hookport extension core reports missing arguments and invalid commands before invoking hooks" {
+    let core = greeting_core()
+    let bad = execute_bidi_hook(core, "test.greet", pair_map("greeting", "\"Hi\"")) { _ => hemium.ok("0") }
+    assert bad.status == 400
+    assert hemium.text(bad.body, "message") == "The following required parameter is missing: [\"name\"]\nKnown required parameters are: [\"name\"]\nKnown optional parameters are: [\"greeting\"]\nYou have provided: [\"greeting\"]"
+    let empty = execute_bidi_hook(core, "test.greet", Map.new()) { _ => hemium.ok("0") }
+    assert hemium.text(empty.body, "message").ends_with("You have provided none")
+    let unknown = execute_bidi_hook(core, "nope.nope", Map.new()) { _ => hemium.ok("0") }
+    assert hemium.text(unknown.body, "error") == "unknown command"
+}
+
+test "hookport plugin BiDi callback receives the actual driver and callable next" {
+    let core = greeting_core()
+    let driver = new_driver_runtime("session", 1000)
+    let result = execute_bidi_plugin(core, "test.greet", pair_map("name", "\"Dora\""), mut driver, continue_greeting) {
+        next, active, call =>
+        active.command_log.push(hemium.read(call.named, "name"))
+        next(mut active).clone()
+    }
+    assert result.body == "{\"ok\":true}"
+    assert driver.command_log.len() == 2
+    assert driver.command_log[0] == "\"Dora\"" && driver.command_log[1] == "next"
+}
+
+test "hookport plugin background refresh survives overlapping commands in both completion paths" {
+    for fails in [false, true] {
+        let plugin = new_fake_plugin("fake", Map.new())
+        let driver = new_driver_runtime("session", 1000)
+        driver.fake_session_data = "\"old\""
+        let result = fake_refresh_with(mut plugin, mut driver) { current =>
+            let _ = driver_handle_command(mut current, "getStatus", Map.new(), "{}")
+            assert !timeout_tick(mut current.timeout, 2000)
+            assert current.timeout.session_id == "session"
+            assert current.fake_session_data == "\"old\""
+            if fails { hemium.err("unknown error", "data retrieval failed") } else { hemium.ok("\"updated\"") }
+        }
+        assert (result.status != 200) == fails
+        if fails { assert driver.fake_session_data == "\"old\"" }
+        else { assert driver.fake_session_data == "\"updated\"" }
+        assert !timeout_tick(mut driver.timeout, 999)
+        assert timeout_tick(mut driver.timeout, 1)
+        assert driver.timeout.session_id.is_empty()
+    }
+}
+
+test "hookport base plugin defaults and fake server registration match the declared hooks" {
+    let config = pair_map("enabled", "true")
+    let base = new_base_plugin("foo", config, "driver")
+    config.insert("enabled", "false")
+    assert base.name == "foo" && base.core.log_prefix.contains("driver")
+    assert hemium.read(base.cli_args, "enabled") == "true"
+    assert base.new_methods.is_empty() && base.execute_methods.is_empty()
+    let fake = new_fake_plugin("fake", config)
+    assert fake_serve_static(mut fake, "/fake").status == 404
+    assert fake_update_server(mut fake)
+    assert fake_serve_static(mut fake, "/fake").body == "{\"fake\":\"fakeResponse\"}"
+    assert fake_serve_static(mut fake, "/cliArgs").body == "{\"enabled\":false}"
+    let route = base_match_route(fake.base, "POST", "/session/s/fake_data")
+    let .Some(post) = route else { assert false; return }
+    assert post.never_proxy && post.required_csv == "data"
+    assert hemium.read(post.params, "sessionId") == "s"
+}
+
+test "hookport fake driver wraps downstream element and window results and owns source and session data" {
+    let chain = new_plugin_chain("fake", "", false, "s")
+    let el = dispatch_chain(mut chain, "findElement", Map.new(), r#"{"args":["arg1","arg2"]}"#)
+    assert hemium.text(el.body, "el") == "fakeEl"
+    assert hemium.field(el.body, "fake") == "true"
+    let source = dispatch_chain(mut chain, "getPageSource", Map.new(), r#"{"args":["arg1","arg2"]}"#)
+    assert hemium.string(source.body) == "<Fake>[\"arg1\",\"arg2\"]</Fake>"
+    assert chain.driver.command_log.len() == 1
+    let window = dispatch_http(mut chain, "GET", "/session/s/window", "{}")
+    assert hemium.string(window.body) == "<<driver-window>>"
+    assert dispatch_http(mut chain, "GET", "/session/s/fake_data", "{}").body == "null"
+    assert dispatch_http(mut chain, "POST", "/session/s/fake_data", "{\"data\":\"foobar\"}").body == "null"
+    assert dispatch_http(mut chain, "GET", "/session/s/fake_data", "{}").body == "\"foobar\""
+}
+
+test "hookport registered execute methods validate named arguments and pass unknown methods to the driver" {
+    let chain = new_plugin_chain("fake", "", false, "s")
+    let path = "/session/s/execute/sync"
+    let good = r#"{"script":"fake: plugMeIn","args":[{"socket":"A","ignored":true}]}"#
+    assert dispatch_http(mut chain, "POST", path, good).body == "\"Plugged in to A\""
+    for bad in ["[{},{}]", "[1]", "{}", "[]"] {
+        let body = "{\"script\":\"fake: plugMeIn\",\"args\":$bad}"
+        assert dispatch_http(mut chain, "POST", path, body).status == 400
+    }
+    assert chain.driver.command_log.is_empty()
+    chain.driver.state.insert("executeResult", "42")
+    let forwarded = dispatch_http(mut chain, "POST", path, r#"{"script":"other","args":[1,2]}"#)
+    assert forwarded.body == "42"
+    assert chain.driver.command_log.len() == 1
+}
+
+test "hookport Fake driver and plugins share clock and math IPC only in their own session" {
+    let first = new_plugin_chain("fake", "", false, "first")
+    let other = new_plugin_chain("fake", "", false, "second")
+    publish_driver_clock(mut first, true, 90)?
+    let body = r#"{"script":"fake: getFakeDriverClockStatus","args":[]}"#
+    assert dispatch_chain(mut first, "execute", Map.new(), body).body == "true"
+    assert dispatch_chain(mut other, "execute", Map.new(), body).body == "false"
+    let args = hemium.obj("{\"num1\":1.5,\"num2\":4}")
+    let wrapped = dispatch_bidi_chain(mut first, "appium:fake.doSomeMath", args)
+    assert (std.num.parse_f64(wrapped.body) ?? 0.0) == 11.5
+    let product = dispatch_bidi_chain(mut first, "appium:fake.doSomeMath2", args)
+    assert (std.num.parse_f64(product.body) ?? 0.0) == 6.0
+    let received = hemium.read(first.driver.state, "lastPluginMath")
+    assert hemium.text(received, "pluginName") == "FakePlugin"
+    assert hemium.field(received, "result") == product.body
+    assert !other.driver.state.contains("lastPluginMath")
+    assert dispatch_bidi_chain(mut first, "appium:fake.setPluginThing", pair_map("thing", "5")).body == "{}"
+    assert dispatch_bidi_chain(mut first, "appium:fake.getPluginThing", Map.new()).body == "5"
+    assert first.primary.base.core.events[0].method == "appium:fake.pluginThingRetrieved"
+    assert dispatch_bidi_chain(mut first, "appium:fake.doSomeMath2", Map.new()).status == 400
+}
+
+test "hookport standalone plugin initializes from prior clock messages and tracks subsequent events" {
+    let plugin = new_fake_plugin("fake", Map.new())
+    assert !fake_on_ipc_init(mut plugin)
+    assert fake_attach_ipc(mut plugin)
+    plugin.base.core.ipc_bus.publish("clockLifecycle", "driver", "{\"running\":true}")?
+    assert fake_on_ipc_init(mut plugin)
+    assert plugin.fake_driver_clock_is_running
+    plugin.base.core.ipc_bus.publish("clockLifecycle", "driver", "{\"running\":false}")?
+    let current = fake_handle_command(mut plugin, "getFakeDriverClockStatus", Map.new(), "{}", "")
+    assert current.reply.body == "false"
+    fake_publish_math(mut plugin, 7)
+    assert ipc_latest_data(plugin.base.core.ipc_bus, "pluginMath") == "7"
+    assert fake_tick_clock(mut plugin, 250)
+    fake_on_unexpected_shutdown(mut plugin, "finished")
+    assert !fake_tick_clock(mut plugin, 500)
+}
+
+test "hookport session-state dispatch follows execute map argument validation" {
+    let state = Map.new<str,str>()
+    let body = r#"{"script":"fake: plugMeIn","args":[{"socket":"A"}]}"#
+    assert handle(mut state, "execute", Map.new(), body).body == "\"Plugged in to A\""
+    let missing = r#"{"script":"fake: plugMeIn","args":[]}"#
+    assert handle(mut state, "execute", Map.new(), missing).status == 400
+}
