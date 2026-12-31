@@ -1,0 +1,1123 @@
+// Manifest operations adapted from appium/lib/extension. No package installation or code execution.
+namespace hemium.extensions
+
+pub fn current_schema_rev() -> u64 {
+    return 4
+}
+
+pub fn normalize_ext_type(ext_type: str) -> str {
+    let t = hemium.lower(ext_type.trim())
+    if t == "driver" { return "driver" }
+    if t == "drivers" { return "driver" }
+    if t == "plugin" { return "plugin" }
+    if t == "plugins" { return "plugin" }
+    return ""
+}
+
+priv fn section_key(ext_type: str) -> str {
+    if ext_type == "driver" { return "drivers" }
+    return "plugins"
+}
+
+pub fn describe_errors(errors: Vec<str>) -> str {
+    return std.text.join(errors, "; ")
+}
+
+priv fn has_string_field(raw: str, key: str) -> bool {
+    let v = hemium.field(raw, key)
+    if v == "" { return false }
+    return hemium.kind(v) == "string"
+}
+
+pub fn map_keys(m: Map<str,str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let ks = m.keys_view()
+    for i in 0..ks.len() {
+        out.push(ks[i].clone())
+    }
+    return out
+}
+
+pub fn decoded_array(raw: str, key: str) -> Vec<str> {
+    let items = hemium.array(hemium.field(raw, key))
+    let out = Vec.new<str>()
+    for i in 0..items.len() {
+        out.push(hemium.string(items[i]))
+    }
+    return out
+}
+
+pub fn json_string_array(items: Vec<str>) -> str {
+    let out = Vec.new<str>()
+    for i in 0..items.len() {
+        out.push(hemium.quote(items[i]))
+    }
+    return hemium.list(out)
+}
+
+priv fn error_json(code: str, message: str) -> str {
+    let m = Map.new<str,str>()
+    m.insert("ok", "false")
+    m.insert("code", hemium.quote(code))
+    m.insert("error", hemium.quote(message))
+    return hemium.pack(m)
+}
+
+priv fn extension_success(name: str, record: str, updated: str) -> str {
+    let m = Map.new<str,str>()
+    m.insert("ok", "true")
+    m.insert("name", hemium.quote(name))
+    m.insert("record", record.clone())
+    m.insert("manifest", hemium.quote(updated))
+    return hemium.pack(m)
+}
+
+priv fn uninstall_success(name: str, removed: str, updated: str) -> str {
+    let m = Map.new<str,str>()
+    m.insert("ok", "true")
+    m.insert("name", hemium.quote(name))
+    m.insert("removed", removed.clone())
+    m.insert("manifest", hemium.quote(updated))
+    return hemium.pack(m)
+}
+
+pub fn parse_version(v: str) -> Vec<u64> {
+    let s = v.trim()
+    let out = Vec.new<u64>()
+    let cur: u64 = 0
+    let has: bool = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 48 {
+            if b <= 57 {
+                cur = cur * 10 + (b - 48).to_u64()
+                has = true
+            } else {
+                if has {
+                    out.push(cur)
+                    cur = 0
+                    has = false
+                    if out.len() >= 3 { break }
+                }
+            }
+        } else {
+            if has {
+                out.push(cur)
+                cur = 0
+                has = false
+                if out.len() >= 3 { break }
+            }
+        }
+        i += 1
+    }
+    if has {
+        if out.len() < 3 { out.push(cur) }
+    }
+    while out.len() < 3 { out.push(0) }
+    return out
+}
+
+pub fn compare_versions(a: str, b: str) -> i64 {
+    let pa = parse_version(a)
+    let pb = parse_version(b)
+    for i in 0..pa.len() {
+        if pa[i] > pb[i] { return 1 }
+        if pa[i] < pb[i] { return -1 }
+    }
+    return 0
+}
+
+pub fn version_component_count(v: str) -> u64 {
+    let s = v.trim()
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 46 { count += 1 }
+        i += 1
+    }
+    return count + 1
+}
+
+priv fn is_numeric_part(part: str) -> bool {
+    let s = part.trim()
+    if s.len() == 0 { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48 { return false }
+        if b > 57 { return false }
+        i += 1
+    }
+    return true
+}
+
+pub fn is_semver(v: str) -> bool {
+    let s = v.trim()
+    if s.len() == 0 { return false }
+    let count = version_component_count(s)
+    if count > 3 { return false }
+    let parts = s.split(".")
+    if parts.len() != count { return false }
+    for i in 0..parts.len() {
+        if !is_numeric_part(parts[i]) { return false }
+    }
+    return true
+}
+
+pub fn bump_patch(v: str) -> str {
+    let p = parse_version(v)
+    let major = p[0]
+    let minor = p[1]
+    let patch = p[2] + 1
+    return "${major}.${minor}.${patch}"
+}
+
+priv fn wildcard_matches(pattern: str, version: str) -> bool {
+    let p = pattern.replace("x", "*")
+    let parts = p.split(".")
+    let vp = parse_version(version)
+    for i in 0..parts.len() {
+        let part = parts[i].trim()
+        if part == "*" { continue }
+        if i >= 3 { continue }
+        if !is_numeric_part(part) { return false }
+        let n = parse_version(part)
+        if vp[i] != n[0] { return false }
+    }
+    return true
+}
+
+priv fn caret_matches(base: str, version: str) -> bool {
+    if compare_versions(version, base) < 0 { return false }
+    let b = parse_version(base)
+    let v = parse_version(version)
+    if b[0] > 0 { return v[0] == b[0] }
+    if b[1] > 0 {
+        if v[0] != 0 { return false }
+        return v[1] == b[1]
+    }
+    if v[0] != 0 { return false }
+    if v[1] != 0 { return false }
+    return v[2] == b[2]
+}
+
+priv fn tilde_matches(base: str, version: str) -> bool {
+    if compare_versions(version, base) < 0 { return false }
+    let b = parse_version(base)
+    let v = parse_version(version)
+    let dots = version_component_count(base)
+    if dots == 1 { return v[0] == b[0] }
+    if dots == 2 {
+        if v[0] != b[0] { return false }
+        return v[1] == b[1]
+    }
+    if v[0] != b[0] { return false }
+    if v[1] != b[1] { return false }
+    return true
+}
+
+priv fn range_term_matches(term: str, version: str) -> bool {
+    let t = term.trim()
+    if t.len() == 0 { return true }
+    let lt = hemium.lower(t)
+    if lt == "*" { return true }
+    if lt == "latest" { return true }
+    if lt == "any" { return true }
+    if t.starts_with(">=") {
+        let base = t[2..t.len()].trim()
+        return compare_versions(version, base) >= 0
+    }
+    if t.starts_with("<=") {
+        let base = t[2..t.len()].trim()
+        return compare_versions(version, base) <= 0
+    }
+    if t.starts_with(">") {
+        let base = t[1..t.len()].trim()
+        return compare_versions(version, base) > 0
+    }
+    if t.starts_with("<") {
+        let base = t[1..t.len()].trim()
+        return compare_versions(version, base) < 0
+    }
+    if t.starts_with("==") {
+        let base = t[2..t.len()].trim()
+        return compare_versions(version, base) == 0
+    }
+    if t.starts_with("=") {
+        let base = t[1..t.len()].trim()
+        return compare_versions(version, base) == 0
+    }
+    if t.starts_with("^") {
+        return caret_matches(t[1..t.len()].trim(), version)
+    }
+    if t.starts_with("~") {
+        return tilde_matches(t[1..t.len()].trim(), version)
+    }
+    if t.contains("*") { return wildcard_matches(t, version) }
+    if lt.contains("x") { return wildcard_matches(t, version) }
+    return compare_versions(version, t) == 0
+}
+
+priv fn range_alt_matches(alt: str, version: str) -> bool {
+    let normalized = alt.replace(",", " ")
+    let terms = normalized.split(" ")
+    for i in 0..terms.len() {
+        let term = terms[i].trim()
+        if term.len() > 0 {
+            if !range_term_matches(term, version) { return false }
+        }
+    }
+    return true
+}
+
+pub fn version_matches(range: str, version: str) -> bool {
+    let r = range.trim()
+    if r.len() == 0 { return true }
+    let lr = hemium.lower(r)
+    if lr == "*" { return true }
+    if lr == "latest" { return true }
+    if lr == "any" { return true }
+    let alts = r.split("||")
+    for i in 0..alts.len() {
+        if range_alt_matches(alts[i].trim(), version) { return true }
+    }
+    return false
+}
+
+pub fn appium_compatible(required: str, actual: str) -> bool {
+    return version_matches(required, actual)
+}
+
+pub fn validate_manifest_envelope(manifest: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if hemium.kind(manifest) != "object" {
+        out.push("Manifest must be an object")
+        return out
+    }
+    let rev = hemium.field(manifest, "schemaRev")
+    if rev == "" {
+        out.push("Missing `schemaRev`")
+    } else {
+        if hemium.kind(rev) != "number" { out.push("`schemaRev` must be a number") }
+    }
+    let drv = hemium.field(manifest, "drivers")
+    if drv == "" {
+        out.push("Missing `drivers` section")
+    } else {
+        if hemium.kind(drv) != "object" { out.push("`drivers` must be an object") }
+    }
+    let plg = hemium.field(manifest, "plugins")
+    if plg == "" {
+        out.push("Missing `plugins` section")
+    } else {
+        if hemium.kind(plg) != "object" { out.push("`plugins` must be an object") }
+    }
+    return out
+}
+
+priv fn version_error() -> str {
+    return "Invalid or missing `version` field in my `package.json` and/or `extensions.yaml` (must be a string)"
+}
+
+priv fn pkg_error() -> str {
+    return "Invalid or missing `name` field in my `package.json` and/or `extensions.yaml` (must be a string)"
+}
+
+priv fn main_error() -> str {
+    return "Invalid or missing `appium.mainClass` field in my `package.json` and/or `mainClass` field in `extensions.yaml` (must be a string)"
+}
+
+pub fn common_problems(entry: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if hemium.kind(entry) != "object" {
+        out.push(version_error())
+        out.push(pkg_error())
+        out.push(main_error())
+        return out
+    }
+    if !has_string_field(entry, "version") { out.push(version_error()) }
+    if !has_string_field(entry, "pkgName") { out.push(pkg_error()) }
+    if !has_string_field(entry, "mainClass") { out.push(main_error()) }
+    return out
+}
+
+pub fn driver_problems(entry: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if hemium.kind(entry) != "object" {
+        out.push("Missing or incorrect supported platformNames list.")
+        out.push("Missing or incorrect automationName")
+        return out
+    }
+    let p_raw = hemium.field(entry, "platformNames")
+    if p_raw == "" {
+        out.push("Missing or incorrect supported platformNames list.")
+    } else {
+        if hemium.kind(p_raw) != "array" {
+            out.push("Missing or incorrect supported platformNames list.")
+        } else {
+            let arr = hemium.array(p_raw)
+            if arr.len() == 0 {
+                out.push("Empty platformNames list.")
+            } else {
+                for i in 0..arr.len() {
+                    if hemium.kind(arr[i]) != "string" {
+                        out.push("Incorrectly formatted platformName.")
+                    } else {
+                        if hemium.string(arr[i]).trim().len() == 0 {
+                            out.push("Incorrectly formatted platformName.")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let auto_raw = hemium.field(entry, "automationName")
+    if auto_raw == "" {
+        out.push("Missing or incorrect automationName")
+    } else {
+        if hemium.kind(auto_raw) != "string" {
+            out.push("Missing or incorrect automationName")
+        } else {
+            if hemium.string(auto_raw).trim().len() == 0 {
+                out.push("Missing or incorrect automationName")
+            }
+        }
+    }
+    return out
+}
+
+pub fn schema_problems(entry: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if hemium.kind(entry) != "object" { return out }
+    let s_raw = hemium.field(entry, "schema")
+    if s_raw == "" { return out }
+    if hemium.kind(s_raw) != "string" {
+        out.push("`schema` must be a string path")
+        return out
+    }
+    let path = hemium.string(s_raw).trim()
+    if path.len() == 0 {
+        out.push("`schema` path cannot be empty")
+        return out
+    }
+    let lp = hemium.lower(path)
+    if lp.ends_with(".json") { return out }
+    if lp.ends_with(".yaml") { return out }
+    if lp.ends_with(".yml") { return out }
+    out.push("Unsupported schema file extension; expected .json, .yaml, or .yml")
+    return out
+}
+
+pub fn extension_problems(entry: str, ext_type: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let common = common_problems(entry)
+    for i in 0..common.len() {
+        out.push(common[i].clone())
+    }
+    if ext_type == "driver" {
+        let dp = driver_problems(entry)
+        for i in 0..dp.len() {
+            out.push(dp[i].clone())
+        }
+    }
+    let sp = schema_problems(entry)
+    for i in 0..sp.len() {
+        out.push(sp[i].clone())
+    }
+    return out
+}
+
+pub fn manifest_section(manifest: str, ext_type: str) -> Map<str,str> {
+    let key = section_key(ext_type)
+    return hemium.obj(hemium.field(manifest, key))
+}
+
+priv fn replace_section(manifest: str, ext_type: str, section: Map<str,str>) -> str {
+    let top = hemium.obj(manifest)
+    let raw = hemium.pack(section)
+    if ext_type == "driver" {
+        top.insert("drivers", raw.clone())
+    } else {
+        top.insert("plugins", raw.clone())
+    }
+    return hemium.pack(top)
+}
+
+priv fn all_extension_entries(manifest: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let drivers = hemium.obj(hemium.field(manifest, "drivers"))
+    let dk = map_keys(drivers)
+    for i in 0..dk.len() {
+        out.push(hemium.read(drivers, dk[i]))
+    }
+    let plugins = hemium.obj(hemium.field(manifest, "plugins"))
+    let pk = map_keys(plugins)
+    for i in 0..pk.len() {
+        out.push(hemium.read(plugins, pk[i]))
+    }
+    return out
+}
+
+priv fn migration_refresh(manifest: str, rev: u64) -> bool {
+    let entries = all_extension_entries(manifest)
+    for i in 0..entries.len() {
+        let e = entries[i].clone()
+        if hemium.kind(e) == "object" {
+            if hemium.field(e, "installPath") == "" { return true }
+        }
+    }
+    if rev < 4 {
+        for i in 0..entries.len() {
+            let e = entries[i].clone()
+            if hemium.kind(e) == "object" {
+                if hemium.text(e, "installType") == "npm" { return true }
+            }
+        }
+    }
+    return false
+}
+
+pub fn migrate_manifest_meta(manifest: str) -> str {
+    if hemium.kind(manifest) != "object" {
+        let m = Map.new<str,str>()
+        m.insert("manifest", hemium.quote(manifest))
+        m.insert("refresh", "false")
+        m.insert("changed", "false")
+        m.insert("schemaRev", "0")
+        return hemium.pack(m)
+    }
+    let top = hemium.obj(manifest)
+    let rev_raw = hemium.field(manifest, "schemaRev")
+    let rev: u64 = 0
+    if rev_raw != "" {
+        let rp = parse_version(rev_raw)
+        rev = rp[0]
+    }
+    let refresh = migration_refresh(manifest, rev)
+    let changed = refresh
+    let new_rev = rev
+    if rev < 4 {
+        new_rev = 4
+        changed = true
+    }
+    let updated = manifest.clone()
+    if changed {
+        top.insert("schemaRev", "${new_rev}")
+        updated = hemium.pack(top)
+    }
+    let m = Map.new<str,str>()
+    m.insert("manifest", hemium.quote(updated))
+    m.insert("refresh", if refresh { "true" } else { "false" })
+    m.insert("changed", if changed { "true" } else { "false" })
+    m.insert("schemaRev", "${new_rev}")
+    return hemium.pack(m)
+}
+
+pub fn migrate_manifest(manifest: str) -> str {
+    let meta = migrate_manifest_meta(manifest)
+    return hemium.text(meta, "manifest")
+}
+
+pub fn migrate_refresh(manifest: str) -> bool {
+    let meta = migrate_manifest_meta(manifest)
+    return hemium.field(meta, "refresh") == "true"
+}
+
+pub fn duplicate_automation_problems(manifest: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let drivers = manifest_section(manifest, "driver")
+    let names = map_keys(drivers)
+    let seen = Map.new<str,str>()
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        let rec = hemium.read(drivers, name)
+        if hemium.kind(rec) == "object" {
+            let auto_raw = hemium.field(rec, "automationName")
+            if hemium.kind(auto_raw) == "string" {
+                let auto = hemium.string(auto_raw).trim()
+                if auto.len() > 0 {
+                    let key = hemium.lower(auto)
+                    if seen.contains(key) {
+                        out.push("Multiple drivers claim support for the same automationName")
+                    } else {
+                        seen.insert(key.clone(), names[i].clone())
+                    }
+                }
+            }
+        }
+    }
+    return out
+}
+
+pub fn config_problems(manifest: str, ext_type: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let section = manifest_section(manifest, ext_type)
+    let names = map_keys(section)
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        let rec = hemium.read(section, name)
+        let probs = extension_problems(rec, ext_type)
+        for j in 0..probs.len() {
+            out.push("${name}: ${probs[j]}")
+        }
+    }
+    if ext_type == "driver" {
+        let dup = duplicate_automation_problems(manifest)
+        for i in 0..dup.len() {
+            out.push(dup[i].clone())
+        }
+    }
+    return out
+}
+
+priv fn doctor_json(problems: Vec<str>, warnings: Vec<str>) -> str {
+    let pjson = json_string_array(problems)
+    let wjson = json_string_array(warnings)
+    let ok_text = if problems.len() == 0 { "true" } else { "false" }
+    let m = Map.new<str,str>()
+    m.insert("ok", ok_text.clone())
+    m.insert("problems", pjson.clone())
+    m.insert("warnings", wjson.clone())
+    return hemium.pack(m)
+}
+
+pub fn doctor_extensions(manifest: str, ext_type: str) -> str {
+    let problems = Vec.new<str>()
+    let warnings = Vec.new<str>()
+    let env = validate_manifest_envelope(manifest)
+    for i in 0..env.len() {
+        problems.push(env[i].clone())
+    }
+    let rev_raw = hemium.field(manifest, "schemaRev")
+    let rev = if rev_raw == "" { 0 } else { parse_version(rev_raw)[0] }
+    if rev < 4 {
+        warnings.push("Manifest schema revision is outdated; run migration")
+    }
+    let cp = config_problems(manifest, ext_type)
+    for i in 0..cp.len() {
+        problems.push(cp[i].clone())
+    }
+    let section = manifest_section(manifest, ext_type)
+    let names = map_keys(section)
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        let rec = hemium.read(section, name)
+        if hemium.kind(rec) == "object" {
+            if hemium.field(rec, "installPath") == "" {
+                warnings.push("${name}: missing installPath")
+            }
+            if hemium.field(rec, "installType") == "" {
+                warnings.push("${name}: missing installType")
+            }
+            let av = hemium.text(rec, "appiumVersion")
+            if av.len() == 0 {
+                warnings.push("${name}: missing appiumVersion")
+            } else {
+                if !version_matches(av, "2.0.0") {
+                    warnings.push("${name}: appiumVersion ${av} is not compatible with 2.0.0")
+                }
+            }
+        }
+    }
+    return doctor_json(problems, warnings)
+}
+
+pub fn doctor_extension(manifest: str, ext_type: str, name: str) -> str {
+    let problems = Vec.new<str>()
+    let warnings = Vec.new<str>()
+    let kind = normalize_ext_type(ext_type)
+    if kind == "" {
+        problems.push("Unknown extension type")
+        return doctor_json(problems, warnings)
+    }
+    let section = manifest_section(manifest, kind)
+    if !section.contains(name) {
+        problems.push("Extension '${name}' is not installed")
+        return doctor_json(problems, warnings)
+    }
+    let rec = hemium.read(section, name)
+    let probs = extension_problems(rec, kind)
+    for i in 0..probs.len() {
+        problems.push(probs[i].clone())
+    }
+    if kind == "driver" {
+        let dup = duplicate_automation_problems(manifest)
+        for i in 0..dup.len() {
+            problems.push(dup[i].clone())
+        }
+    }
+    if hemium.kind(rec) == "object" {
+        if hemium.field(rec, "installPath") == "" { warnings.push("Missing installPath") }
+        if hemium.field(rec, "installType") == "" { warnings.push("Missing installType") }
+        let av = hemium.text(rec, "appiumVersion")
+        if av.len() == 0 {
+            warnings.push("Missing appiumVersion")
+        } else {
+            if !version_matches(av, "2.0.0") {
+                warnings.push("appiumVersion '${av}' is not compatible with 2.0.0")
+            }
+        }
+    }
+    return doctor_json(problems, warnings)
+}
+
+pub fn describe_extension(ext_type: str, name: str, record: str) -> str {
+    let version = hemium.text(record, "version")
+    if ext_type == "driver" {
+        let auto = hemium.text(record, "automationName")
+        return "${name}@${version} (automationName '${auto}')"
+    }
+    return "${name}@${version}"
+}
+
+priv fn but_first_unused() {}
+
+priv fn last_at(s: str) -> u64 {
+    let idx: u64 = 0
+    let found: bool = false
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 64 {
+            idx = i
+            found = true
+        }
+        i += 1
+    }
+    if found { return idx }
+    return std.u64.MAX
+}
+
+pub fn parse_spec(spec: str) -> Map<str,str> {
+    let s = spec.trim()
+    let m = Map.new<str,str>()
+    let at = last_at(s)
+    if at == std.u64.MAX {
+        m.insert("name", s.clone())
+        m.insert("version", "")
+        return m
+    }
+    if at == 0 {
+        m.insert("name", s.clone())
+        m.insert("version", "")
+        return m
+    }
+    let name_part = s[0..at].trim()
+    let ver_part = s[at + 1..s.len()].trim()
+    m.insert("name", name_part.clone())
+    m.insert("version", ver_part.clone())
+    return m
+}
+
+priv fn find_byte(s: str, target: u8) -> u64 {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == target { return i }
+        i += 1
+    }
+    return std.u64.MAX
+}
+
+priv fn parse_flags(args: Vec<str>, start: u64) -> Map<str,str> {
+    let m = Map.new<str,str>()
+    let i: u64 = start
+    while i < args.len() {
+        let a = args[i].clone()
+        if a.starts_with("--") {
+            let body = a[2..a.len()]
+            let eq = find_byte(body, 61)
+            let key_raw = if eq == std.u64.MAX { body.clone() } else { body[0..eq].clone() }
+            let val = if eq == std.u64.MAX { "true" } else { body[eq + 1..body.len()].clone() }
+            let key = hemium.lower(key_raw)
+            m.insert(key.clone(), val.clone())
+        }
+        i += 1
+    }
+    return m
+}
+
+priv fn option_default(m: Map<str,str>, key: str, fallback: str) -> str {
+    let v = hemium.read(m, key)
+    if v != "" { return v }
+    return fallback.clone()
+}
+
+priv fn positional_arg(args: Vec<str>, index: u64) -> str {
+    if index < args.len() { return args[index].clone() }
+    return ""
+}
+
+// Only explicit versions can be resolved offline. This module transforms
+// manifest data and never asserts that a package exists in a registry.
+priv fn requested_version(spec_ver: str, opts: Map<str,str>) -> str {
+    let version = option_default(opts, "version", spec_ver)
+    if version_component_count(version) != 3 || !is_semver(version) { return "" }
+    version
+}
+
+priv fn parse_platforms(flags: Map<str,str>) -> Vec<str> {
+    let raw = hemium.read(flags, "platform")
+    let alt = hemium.read(flags, "platforms")
+    let spec = if raw != "" { raw.clone() } else { alt.clone() }
+    let out = Vec.new<str>()
+    if spec == "" {
+        out.push("Android")
+        return out
+    }
+    let parts = spec.split(",")
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if p.len() > 0 { out.push(p.clone()) }
+    }
+    if out.len() == 0 { out.push("Android") }
+    return out
+}
+
+priv fn make_record(name: str, version: str, pkg_name: str, main_class: str, automation_name: str, platforms: Vec<str>, install_type: str, install_path: str, install_spec: str, appium_version: str, ext_type: str) -> str {
+    let m = Map.new<str,str>()
+    m.insert("version", hemium.quote(version))
+    m.insert("pkgName", hemium.quote(pkg_name))
+    m.insert("mainClass", hemium.quote(main_class))
+    if ext_type == "driver" {
+        m.insert("automationName", hemium.quote(automation_name))
+        m.insert("platformNames", json_string_array(platforms))
+    }
+    m.insert("installType", hemium.quote(install_type))
+    m.insert("installPath", hemium.quote(install_path))
+    m.insert("installSpec", hemium.quote(install_spec))
+    m.insert("appiumVersion", hemium.quote(appium_version))
+    return hemium.pack(m)
+}
+
+priv fn apply_string_option(mut rec: Map<str,str>, opts: Map<str,str>, opt_key: str, rec_key: str) {
+    let v = hemium.read(opts, opt_key)
+    if v != "" {
+        rec.insert(rec_key.clone(), hemium.quote(v))
+    }
+}
+
+pub fn install_extension(manifest: str, ext_type: str, spec: str, opts: Map<str,str>) -> str {
+    let kind = normalize_ext_type(ext_type)
+    if kind == "" { return error_json("invalid argument", "Unknown extension type") }
+    let base = migrate_manifest(manifest)
+    let env = validate_manifest_envelope(base)
+    if env.len() > 0 { return error_json("invalid manifest", describe_errors(env)) }
+    let parsed = parse_spec(spec)
+    let name = hemium.read(parsed, "name")
+    if name == "" { return error_json("invalid argument", "Missing extension name") }
+    let section = manifest_section(base, kind)
+    let force = hemium.read(opts, "force")
+    if section.contains(name) {
+        if force != "true" {
+            return error_json("conflict", "Extension '${name}' is already installed")
+        }
+    }
+    let spec_ver = hemium.read(parsed, "version")
+    let version = requested_version(spec_ver, opts)
+    if version.is_empty() || !is_semver(version) {
+        return error_json("invalid argument", "Invalid version '${version}'")
+    }
+    let pkg_name = option_default(opts, "pkgname", name)
+    let main_class = option_default(opts, "mainclass", "${name}.main")
+    let automation = option_default(opts, "automationname", name)
+    let platforms = parse_platforms(opts)
+    let install_type = option_default(opts, "installtype", "npm")
+    let install_path = option_default(opts, "installpath", "/extensions/${kind}/${name}")
+    let install_spec = option_default(opts, "installspec", spec)
+    let appium_version = option_default(opts, "appiumversion", "2.0.0")
+    let record = make_record(name, version, pkg_name, main_class, automation, platforms, install_type, install_path, install_spec, appium_version, kind)
+    let probs = extension_problems(record, kind)
+    if probs.len() > 0 {
+        return error_json("invalid manifest", "Invalid extension manifest: ${describe_errors(probs)}")
+    }
+    section.insert(name.clone(), record.clone())
+    let updated = replace_section(base, kind, section)
+    return extension_success(name, record, updated)
+}
+
+pub fn update_extension(manifest: str, ext_type: str, spec: str, opts: Map<str,str>) -> str {
+    let kind = normalize_ext_type(ext_type)
+    if kind == "" { return error_json("invalid argument", "Unknown extension type") }
+    let base = migrate_manifest(manifest)
+    let env = validate_manifest_envelope(base)
+    if env.len() > 0 { return error_json("invalid manifest", describe_errors(env)) }
+    let parsed = parse_spec(spec)
+    let name = hemium.read(parsed, "name")
+    if name == "" { return error_json("invalid argument", "Missing extension name") }
+    let section = manifest_section(base, kind)
+    if !section.contains(name) {
+        return error_json("not found", "Extension '${name}' is not installed")
+    }
+    let old_raw = hemium.read(section, name)
+    let old_version = hemium.text(old_raw, "version")
+    let spec_ver = hemium.read(parsed, "version")
+    let target = requested_version(spec_ver, opts)
+    if !is_semver(target) {
+        return error_json("invalid argument", "Invalid version '${target}'")
+    }
+    let force = hemium.read(opts, "force")
+    if compare_versions(target, old_version) <= 0 {
+        if force != "true" {
+            return error_json("conflict", "New version '${target}' must be greater than installed version '${old_version}'")
+        }
+    }
+    let rec = hemium.obj(old_raw)
+    rec.insert("version", hemium.quote(target))
+    apply_string_option(mut rec, opts, "pkgname", "pkgName")
+    apply_string_option(mut rec, opts, "mainclass", "mainClass")
+    apply_string_option(mut rec, opts, "automationname", "automationName")
+    apply_string_option(mut rec, opts, "installtype", "installType")
+    apply_string_option(mut rec, opts, "installpath", "installPath")
+    apply_string_option(mut rec, opts, "installspec", "installSpec")
+    apply_string_option(mut rec, opts, "appiumversion", "appiumVersion")
+    if hemium.read(opts, "platform") != "" {
+        rec.insert("platformNames", json_string_array(parse_platforms(opts)))
+    } else {
+        if hemium.read(opts, "platforms") != "" {
+            rec.insert("platformNames", json_string_array(parse_platforms(opts)))
+        }
+    }
+    let record = hemium.pack(rec)
+    let probs = extension_problems(record, kind)
+    if probs.len() > 0 {
+        return error_json("invalid manifest", "Invalid extension manifest: ${describe_errors(probs)}")
+    }
+    section.insert(name.clone(), record.clone())
+    let updated = replace_section(base, kind, section)
+    return extension_success(name, record, updated)
+}
+
+pub fn uninstall_extension(manifest: str, ext_type: str, name: str) -> str {
+    let kind = normalize_ext_type(ext_type)
+    if kind == "" { return error_json("invalid argument", "Unknown extension type") }
+    let base = migrate_manifest(manifest)
+    let env = validate_manifest_envelope(base)
+    if env.len() > 0 { return error_json("invalid manifest", describe_errors(env)) }
+    let parsed = parse_spec(name)
+    let ext_name = hemium.read(parsed, "name")
+    if ext_name == "" { return error_json("invalid argument", "Missing extension name") }
+    let section = manifest_section(base, kind)
+    if !section.contains(ext_name) {
+        return error_json("not found", "Extension '${ext_name}' is not installed")
+    }
+    let removed = section.remove(ext_name)
+    if removed is .Some(old) {
+        let updated = replace_section(base, kind, section)
+        return uninstall_success(ext_name, old, updated)
+    }
+    return error_json("not found", "Extension '${ext_name}' is not installed")
+}
+
+priv fn with_name(rec: str, name: str) -> str {
+    if hemium.kind(rec) == "object" {
+        let m = hemium.obj(rec)
+        m.insert("name", hemium.quote(name))
+        return hemium.pack(m)
+    }
+    let m = Map.new<str,str>()
+    m.insert("name", hemium.quote(name))
+    m.insert("invalid", "true")
+    m.insert("raw", hemium.quote(rec))
+    return hemium.pack(m)
+}
+
+pub fn list_extensions(manifest: str, ext_type: str) -> str {
+    let kind = normalize_ext_type(ext_type)
+    if kind == "" { return hemium.list(Vec.new<str>()) }
+    let section = manifest_section(manifest, kind)
+    let names = map_keys(section)
+    names.sort()
+    let out = Vec.new<str>()
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        let rec = hemium.read(section, name)
+        out.push(with_name(rec, name))
+    }
+    return hemium.list(out)
+}
+
+pub fn extension_record(manifest: str, ext_type: str, name: str) -> str {
+    let kind = normalize_ext_type(ext_type)
+    if kind == "" { return "" }
+    let section = manifest_section(manifest, kind)
+    return hemium.read(section, name)
+}
+
+pub fn is_installed(manifest: str, ext_type: str, name: str) -> bool {
+    let kind = normalize_ext_type(ext_type)
+    if kind == "" { return false }
+    let section = manifest_section(manifest, kind)
+    return section.contains(name)
+}
+
+pub fn find_driver_record(manifest: str, automation_name: str, platform_name: str) -> str {
+    let section = manifest_section(manifest, "driver")
+    let names = map_keys(section)
+    let target_auto = hemium.lower(automation_name)
+    let target_platform = hemium.lower(platform_name)
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        let rec = hemium.read(section, name)
+        if hemium.kind(rec) == "object" {
+            let auto = hemium.text(rec, "automationName")
+            if hemium.lower(auto) == target_auto {
+                let platforms = decoded_array(rec, "platformNames")
+                for j in 0..platforms.len() {
+                    if hemium.lower(platforms[j]) == target_platform {
+                        return rec
+                    }
+                }
+                return ""
+            }
+        }
+    }
+    return ""
+}
+
+pub fn match_driver(manifest: str, automation_name: str, platform_name: str) -> str {
+    if automation_name == "" {
+        return error_json("invalid argument", "You must include an automationName capability")
+    }
+    if platform_name == "" {
+        return error_json("invalid argument", "You must include a platformName capability")
+    }
+    let section = manifest_section(manifest, "driver")
+    let names = map_keys(section)
+    let target_auto = hemium.lower(automation_name)
+    let target_platform = hemium.lower(platform_name)
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        let rec = hemium.read(section, name)
+        if hemium.kind(rec) == "object" {
+            let auto = hemium.text(rec, "automationName")
+            if hemium.lower(auto) == target_auto {
+                let platforms = decoded_array(rec, "platformNames")
+                for j in 0..platforms.len() {
+                    if hemium.lower(platforms[j]) == target_platform {
+                        let m = Map.new<str,str>()
+                        m.insert("ok", "true")
+                        m.insert("driverName", hemium.quote(name))
+                        m.insert("version", hemium.quote(hemium.text(rec, "version")))
+                        m.insert("automationName", hemium.quote(auto))
+                        m.insert("driver", rec.clone())
+                        return hemium.pack(m)
+                    }
+                }
+                let supported = json_string_array(platforms)
+                return error_json("not found", "Driver '${name}' supports automationName '${auto}', but Appium could not find support for platformName '${platform_name}'. Supported platformNames are: ${supported}")
+            }
+        }
+    }
+    return error_json("not found", "Could not find installed driver to support given caps")
+}
+
+pub fn lookup_driver(manifest: str, automation_name: str, platform_name: str) -> str {
+    return match_driver(manifest, automation_name, platform_name)
+}
+
+pub fn find_plugin_record(manifest: str, name: str) -> str {
+    let section = manifest_section(manifest, "plugin")
+    let exact = hemium.read(section, name)
+    if exact != "" { return exact }
+    let names = map_keys(section)
+    let target = hemium.lower(name)
+    for i in 0..names.len() {
+        let candidate = names[i].clone()
+        if hemium.lower(candidate) == target {
+            return hemium.read(section, candidate)
+        }
+    }
+    return ""
+}
+
+pub fn match_plugin(manifest: str, name: str) -> str {
+    if name == "" {
+        return error_json("invalid argument", "Missing plugin name")
+    }
+    let rec = find_plugin_record(manifest, name)
+    if rec == "" {
+        return error_json("not found", "Plugin '${name}' is not installed")
+    }
+    let m = Map.new<str,str>()
+    m.insert("ok", "true")
+    m.insert("pluginName", hemium.quote(name))
+    m.insert("plugin", rec.clone())
+    return hemium.pack(m)
+}
+
+priv fn result_reply(res: str) -> hemium.Reply {
+    if hemium.field(res, "ok") == "true" {
+        return hemium.ok(res)
+    }
+    let code = hemium.text(res, "code")
+    let msg = hemium.text(res, "error")
+    if code == "" { return hemium.err("extension error", msg) }
+    return hemium.err(code, msg)
+}
+
+pub fn run(manifest: str, args: Vec<str>) -> hemium.Reply {
+    if args.len() == 0 {
+        return hemium.err("invalid argument", "Missing extension type; expected 'driver' or 'plugin'")
+    }
+    let raw_type = args[0].clone()
+    let kind = normalize_ext_type(raw_type)
+    if kind == "" {
+        return hemium.err("invalid argument", "Unknown extension type '${raw_type}'; expected 'driver' or 'plugin'")
+    }
+    let cmd: str = if args.len() > 1 { hemium.lower(args[1].trim()) } else { "list" }
+    let base = migrate_manifest(manifest)
+    let env = validate_manifest_envelope(base)
+    if env.len() > 0 {
+        return hemium.err("invalid manifest", describe_errors(env))
+    }
+    if cmd == "list" {
+        return hemium.ok(list_extensions(base, kind))
+    }
+    if cmd == "install" {
+        if args.len() < 3 { return hemium.err("invalid argument", "Missing extension specification") }
+        let opts = parse_flags(args, 3)
+        return result_reply(install_extension(base, kind, args[2], opts))
+    }
+    if cmd == "update" {
+        if args.len() < 3 { return hemium.err("invalid argument", "Missing extension name") }
+        let opts = parse_flags(args, 3)
+        return result_reply(update_extension(base, kind, args[2], opts))
+    }
+    if cmd == "uninstall" {
+        if args.len() < 3 { return hemium.err("invalid argument", "Missing extension name") }
+        return result_reply(uninstall_extension(base, kind, args[2]))
+    }
+    if cmd == "doctor" {
+        let res = if args.len() > 2 {
+            if args[2].starts_with("--") {
+                doctor_extensions(base, kind)
+            } else {
+                doctor_extension(base, kind, args[2])
+            }
+        } else {
+            doctor_extensions(base, kind)
+        }
+        return hemium.ok(res)
+    }
+    if cmd == "find" {
+        if kind == "driver" {
+            let opts = parse_flags(args, 2)
+            let automation = option_default(opts, "automationname", positional_arg(args, 2))
+            let platform = option_default(opts, "platformname", positional_arg(args, 3))
+            return result_reply(match_driver(base, automation, platform))
+        }
+        let pname = if args.len() > 2 { args[2].clone() } else { "" }
+        return result_reply(match_plugin(base, pname))
+    }
+    if cmd == "info" {
+        if args.len() < 3 { return hemium.err("invalid argument", "Missing extension name") }
+        let rec = extension_record(base, kind, args[2])
+        if rec == "" { return hemium.err("not found", "Extension '${args[2]}' is not installed") }
+        let m = Map.new<str,str>()
+        m.insert("ok", "true")
+        m.insert("name", hemium.quote(args[2]))
+        m.insert("record", rec.clone())
+        return hemium.ok(hemium.pack(m))
+    }
+    return hemium.err("unknown command", cmd)
+}
