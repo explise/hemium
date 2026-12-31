@@ -51,7 +51,8 @@ test "android_cmd unknown routes, wrong methods and nonmobile scripts never hit 
             assert hemium.text(reply.body, "error") == "unknown method"
         }
         assert android_call("POST", "/appium/device/install_app", r#"{"appPath":"unknown"}"#).status == 400
-        for path in ["/appium/device/info", "/appium/device/remove_app", "/network_connection", "/screenshot",
+        assert android_call("POST", "/appium/device/remove_app", r#"{"appId":"unselected.app"}"#).status == 400
+        for path in ["/appium/device/info", "/network_connection", "/screenshot",
             "/element/item/name", "/element/item/attribute/text", "/appium/gestures/unknown", "/source"] {
             assert android_call("POST", path).status == 405
         }

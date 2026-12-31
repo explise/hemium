@@ -3,19 +3,25 @@
 // 17.0.24 and appium-uiautomator2-driver 10.13.4 (Apache-2.0).
 namespace hemium.inspector
 
-// Keep the upstream command spellings and argument order. The native path
-// uses the current Android user and has no per-call termination timeout.
+// Keep the upstream command spellings and argument order. Restrict the
+// advertised options to values the native implementation consumes.
 // Do not expose private servlet actions as additional Appium extensions.
 pub const ANDROID_EXECUTE: str = """
 {
   "mobile: getDeviceTime": {"command":"mobileGetDeviceTime","params":{"optional":["format"]}},
   "mobile: listApps": {"command":"mobileListApps","params":{"optional":["user"]}},
   "mobile: backgroundApp": {"command":"mobileBackgroundApp","params":{"optional":["seconds"]}},
-  "mobile: isAppInstalled": {"command":"mobileIsAppInstalled","params":{"required":["appId"]}},
-  "mobile: installApp": {"command":"mobileInstallApp","params":{"required":["appPath"]}},
+  "mobile: isAppInstalled": {"command":"mobileIsAppInstalled","params":{"required":["appId"],"optional":["user"]}},
+  "mobile: clearApp": {"command":"mobileClearApp","params":{"required":["appId"]}},
+  "mobile: removeApp": {
+    "command":"mobileRemoveApp","params":{"required":["appId"],"optional":["timeout","keepData","skipInstallCheck"]}
+  },
+  "mobile: installApp": {
+    "command":"mobileInstallApp","params":{"required":["appPath"],"optional":["timeout","allowTestPackages","replace","noIncremental"]}
+  },
   "mobile: queryAppState": {"command":"queryAppState","params":{"required":["appId"]}},
   "mobile: activateApp": {"command":"activateApp","params":{"required":["appId"]}},
-  "mobile: terminateApp": {"command":"mobileTerminateApp","params":{"required":["appId"]}},
+  "mobile: terminateApp": {"command":"mobileTerminateApp","params":{"required":["appId"],"optional":["timeout"]}},
   "mobile: hideKeyboard": {"command":"hideKeyboard"},
   "mobile: isKeyboardShown": {"command":"isKeyboardShown"},
   "mobile: getDisplayDensity": {"command":"getDisplayDensity"},

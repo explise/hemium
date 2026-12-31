@@ -8,6 +8,8 @@ pub struct Device {
     pub adb_port: u16 = 5037
     pub system_port: u16 = 8200
     pub terminate: str = ""
+    pub primary: str = ""
+    pub full_reset: bool = false
     pub apps: Map<str,App> = Map.new()
 }
 
@@ -114,9 +116,11 @@ pub fn validate(d: Device, caps: str) -> str {
     }
     if hemium.field(caps, "autoGrantPermissions") == "true" { return "Native Android mode does not auto-grant permissions" }
     if selected_apps(d, caps) is .Err(note) { return note }
-    if hemium.field(caps, "fullReset") == "true" || hemium.field(caps, "webSocketUrl") == "true" {
-        return "Native Android mode does not support fullReset or BiDi"
+    if hemium.field(caps, "fullReset") == "true" {
+        if hemium.text(caps, "app").is_empty() { return "fullReset requires a named application from --android-apps" }
+        if hemium.field(caps, "noReset") == "true" { return "noReset and fullReset are mutually exclusive" }
     }
+    if hemium.field(caps, "webSocketUrl") == "true" { return "Native Android mode does not support BiDi" }
     let app = hemium.text(caps, "appPackage")
     let activity = hemium.text(caps, "appActivity")
     for key in ["appPackage", "appActivity"] {
@@ -135,6 +139,7 @@ pub fn close(d: Device) needs { std.sys.Process } {
     if !d.terminate.is_empty() && identifier(d.terminate, false) {
         let _ = invoke(d, ["shell", "am", "force-stop", d.terminate.clone()])
     }
+    if d.full_reset { let _ = reset_package(d) }
     unforward(d)
 }
 
@@ -183,6 +188,13 @@ pub fn start(mut s: hemium.Session, d: Device, requested: str, settings: str) ->
     if invoke(d, ["forward", "--no-rebind", "tcp:${d.system_port}", "tcp:6790"]).is_err() {
         return hemium.err("session not created", "Cannot reserve the Android system port")
     }
+    let device = d.clone()
+    device.primary = hemium.text(caps, "app")
+    device.full_reset = hemium.field(caps, "fullReset") == "true"
+    if device.full_reset && !reset_package(device) {
+        unforward(d)
+        return hemium.err("session not created", "Cannot reset the selected APK")
+    }
     let keep_data = hemium.field(caps, "noReset") == "true"
     for alias in names {
         if install_named(d, alias, keep_data && hemium.field(caps, "enforceAppInstall") != "true") is .Err(reason) {
@@ -195,34 +207,34 @@ pub fn start(mut s: hemium.Session, d: Device, requested: str, settings: str) ->
     let shell = invoke(d, ["shell", "-n",
         "am instrument -w -e disableAnalytics true $RUNNER </dev/null >/dev/null 2>&1 &"])
     if shell.is_err() {
+        if device.full_reset { let _ = reset_package(device) }
         unforward(d)
         return hemium.err("session not created", "Cannot start UiAutomator2 instrumentation")
     }
     if !wait_ready(d) {
-        close(d)
+        close(device)
         return hemium.err("session not created", "UiAutomator2 did not become ready in 30 seconds")
     }
     let created = hemium.backend.request(d.system_port, "POST", "/session", hemium.caps.downstream_request(caps))
-    if created.status != 200 { close(d); return created }
+    if created.status != 200 { close(device); return created }
     let remote = hemium.proxy.session_id_from_value(created.body)
     if remote.is_empty() || remote == "." || remote == ".." {
-        close(d)
+        close(device)
         return hemium.err("session not created", "UiAutomator2 supplied no usable session ID")
     }
     s.driver_port = d.system_port
     s.remote = move remote
     let applied = hemium.driver_lifecycle.apply_driver_settings(s, settings)
-    if applied.status != 200 { close(d); return applied }
+    if applied.status != 200 { close(device); return applied }
     let app = hemium.text(caps, "appPackage")
     let activity = hemium.text(caps, "appActivity")
     let stop_app = !keep_data && hemium.field(caps, "dontStopAppOnReset") != "true"
     let force = hemium.field(caps, "forceAppLaunch") == "true" || stop_app
     if !app.is_empty() && hemium.field(caps, "autoLaunch") != "false" && !launch(d, app, activity, force) {
         let _ = hemium.backend.request(d.system_port, "DELETE", hemium.backend.session_path(s.remote, ""), "{}")
-        close(d)
+        close(device)
         return hemium.err("session not created", "Could not start the requested application activity")
     }
-    let device = d.clone()
     if stop_app || hemium.field(caps, "shouldTerminateApp") == "true" { device.terminate = app.clone() }
     let result = hemium.obj(caps)
     result.insert("deviceName", hemium.quote(d.serial))
@@ -316,20 +328,9 @@ pub fn device_command(d: Device, action: str, args: str) -> hemium.Reply needs {
         }
         return hemium.ok(if shown { "true" } else { "false" })
     }
-    if action == "installApp" {
-        let name = hemium.text(args, "appPath")
-        if !d.apps.contains(name) { return hemium.err("invalid argument", "Expected a name from --android-apps") }
-        let fields = hemium.obj(args)
-        // The Appium Python client supplies the same alias under both keys.
-        let _ = fields.remove("appPath")
-        if hemium.text(args, "app") == name { let _ = fields.remove("app") }
-        let options = fields.remove("options") ?? "{}"
-        if !fields.is_empty() || hemium.kind(options) != "object" || !hemium.obj(options).is_empty() {
-            return hemium.err("invalid argument", "Custom installation options are unsupported")
-        }
-        if install_named(d, name, false) is .Err(reason) { return hemium.err("unknown error", reason) }
-        return hemium.ok("null")
-    }
+    if action == "installApp" { return install_package(d, args) }
+    if action == "removeApp" { return remove_test_package(d, args) }
+    if action == "clearApp" { return clear_test_package(d, args) }
     let app = hemium.text(args, "appId")
     if app.is_empty() { app = hemium.text(args, "packageName") }
     if !identifier(app, false) { return hemium.err("invalid argument", "Expected an installed Android package name") }
@@ -337,15 +338,8 @@ pub fn device_command(d: Device, action: str, args: str) -> hemium.Reply needs {
         if !launch(d, app, "", false) { return hemium.err("unknown error", "Cannot activate app") }
         return hemium.ok("null")
     }
-    if action == "terminateApp" {
-        let running = invoke(d, ["shell", "pidof", app.clone()]).is_ok()
-        if running && invoke(d, ["shell", "am", "force-stop", app.clone()]).is_err() {
-            return hemium.err("unknown error", "Cannot stop app")
-        }
-        return hemium.ok(if running { "true" } else { "false" })
-    }
+    if action == "isAppInstalled" { return check_installed(d, app, args) }
     let present = installed(d, app)
-    if action == "isAppInstalled" { return hemium.ok(if present { "true" } else { "false" }) }
     if action == "queryAppState" {
         if !present { return hemium.ok("0") }
         if invoke(d, ["shell", "pidof", app.clone()]).is_err() { return hemium.ok("1") }

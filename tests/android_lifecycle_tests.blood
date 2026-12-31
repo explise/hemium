@@ -1,0 +1,42 @@
+namespace hemium.android
+
+test "android_lifecycle package deletion is confined to the selected application" {
+    provide { AndroidProcess } {
+        let d = test_device()
+        let body = r#"{"appId":"org.hemium.fixture"}"#
+        d.apps.insert("form", App { apk: "/pkg/fixture.apk", package_name: "org.hemium.fixture" })
+        for op in ["clearApp","removeApp"] {
+            assert device_command(d, op, body).status == 400
+        }
+        d.primary = "form"
+        for op in ["clearApp","removeApp"] {
+            assert device_command(d, op, r#"{"appId":"other.app"}"#).status == 400
+            assert device_command(d, op, body).status == 200
+        }
+        assert reset_package(d)
+        assert device_command(d, "removeApp", r#"{"appId":"org.hemium.fixture","keepData":true,"timeout":700}"#).body == "true"
+        assert device_command(d, "removeApp", r#"{"appId":"org.hemium.fixture","timeout":0}"#).status == 400
+        assert device_command(d, "isAppInstalled", r#"{"appId":"org.hemium.fixture","user":"current"}"#).body == "true"
+        assert device_command(d, "isAppInstalled", r#"{"appId":"org.hemium.fixture","user":"bad id"}"#).status == 400
+    }
+}
+
+test "android_lifecycle full reset requires the primary APK and preserves mutual exclusion" {
+    let d = test_device()
+    d.apps.insert("form", App { apk: "/pkg/fixture.apk", package_name: "org.hemium.fixture" })
+    assert validate(d, r#"{"platformName":"Android","app":"form","fullReset":true}"#).is_empty()
+    assert !validate(d, r#"{"platformName":"Android","appPackage":"org.hemium.fixture","fullReset":true}"#).is_empty()
+    assert !validate(d, r#"{"platformName":"Android","app":"form","fullReset":true,"noReset":true}"#).is_empty()
+}
+
+test "android_lifecycle handles restarted processes and constrains timeouts" {
+    assert app_still_running("12 34", "34 56")
+    assert !app_still_running("12 34", "123 345")
+    assert !app_still_running("12", "")
+    assert app_timeout("{}", 500) is .Some(500)
+    assert app_timeout(r#"{"options":{"timeout":1000}}"#, 500) is .Some(1000)
+    assert app_timeout(r#"{"timeout":0}"#, 500) is .Some(0)
+    for value in ["false", "180001", "-1","\"42\""] {
+        assert app_timeout("{\"timeout\":$value}", 500) is .None
+    }
+}

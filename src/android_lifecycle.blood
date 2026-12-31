@@ -1,0 +1,148 @@
+// Only the named test application currently selected by the operator's
+// catalog can be cleared or removed. An installed package name alone never
+// selects an application for destructive lifecycle operations.
+namespace hemium.android
+
+priv fn current_test_package(d: Device) -> str {
+    if d.primary.is_empty() { return "" }
+    let .Some(app) = d.apps.get_view(d.primary) else { return "" }
+    app.package_name.clone()
+}
+
+priv fn app_option(args: str, key: str) -> str {
+    let direct = hemium.field(args, key)
+    if !direct.is_empty() { return direct }
+    hemium.field(hemium.field(args, "options"), key)
+}
+
+priv fn app_timeout(args: str, fallback: u64) -> Option<u64> {
+    let raw = app_option(args, "timeout")
+    if raw.is_empty() { return .Some(fallback) }
+    if hemium.kind(raw) != "number" { return .None }
+    let number: Option<u64> = try std.num.parse_u64(raw)
+    let .Some(ms) = number else { return .None }
+    if ms > 180000 { return .None }
+    .Some(ms)
+}
+
+priv fn remove_test_package(d: Device, args: str) -> hemium.Reply needs { std.sys.Process } {
+    let app = current_test_package(d)
+    if app.is_empty() || app != hemium.text(args, "appId") {
+        return hemium.err("invalid argument", "Only the named application selected for this session may be removed")
+    }
+    let .Some(ms) = app_timeout(args, 120000) else { return hemium.err("invalid argument", "Invalid uninstall timeout") }
+    if ms == 0 { return hemium.err("invalid argument", "Expected a positive uninstall timeout") }
+    for name in ["keepData", "skipInstallCheck"] {
+        let raw = app_option(args, name)
+        if !raw.is_empty() && hemium.kind(raw) != "boolean" {
+            return hemium.err("invalid argument", "Expected a boolean for $name")
+        }
+    }
+    if app_option(args, "skipInstallCheck") != "true" && !installed(d, app) { return hemium.ok("false") }
+    let argv: Vec<str> = ["shell", "pm", "uninstall"]
+    if app_option(args, "keepData") == "true" { argv.push("-k") }
+    argv.push(app.clone())
+    if invoke(d, argv, ms) is .Ok(output) {
+        if output.contains("Success") { return hemium.ok("true") }
+    }
+    hemium.err("unknown error", "Android could not uninstall the selected application")
+}
+
+priv fn clear_test_package(d: Device, args: str) -> hemium.Reply needs { std.sys.Process } {
+    let app = current_test_package(d)
+    if app.is_empty() || app != hemium.text(args, "appId") {
+        return hemium.err("invalid argument", "Only the named application selected for this session may be cleared")
+    }
+    if invoke(d, ["shell", "pm", "clear", app.clone()], 30000) is .Ok(output) {
+        if output.contains("Success") { return hemium.ok("null") }
+    }
+    hemium.err("unknown error", "Android could not clear the selected application")
+}
+
+priv fn reset_package(d: Device) -> bool needs { std.sys.Process } {
+    let pkg = current_test_package(d)
+    if pkg.is_empty() { return false }
+    let result = remove_test_package(d, "{\"appId\":${hemium.quote(pkg)}}")
+    result.status == 200
+}
+
+priv fn app_still_running(old: str, current: str) -> bool {
+    let now = current.split(" ")
+    for pid in old.split(" ") {
+        if !pid.is_empty() && now.contains(pid) { return true }
+    }
+    false
+}
+
+priv fn terminate_package(d: Device, args: str) -> hemium.Reply needs { std.sys.Process, std.sys.Clock } {
+    let app = hemium.text(args, "appId")
+    if !identifier(app, false) { return hemium.err("invalid argument", "Expected an Android package") }
+    let .Some(ms) = app_timeout(args, 500) else { return hemium.err("invalid argument", "Invalid termination timeout") }
+    let .Ok(pids) = invoke(d, ["shell", "pidof", app.clone()]) else { return hemium.ok("false") }
+    if pids.is_empty() { return hemium.ok("false") }
+    if invoke(d, ["shell", "am", "force-stop", app.clone()]).is_err() {
+        return hemium.err("unknown error", "Cannot stop app")
+    }
+    if ms == 0 { return hemium.ok("true") }
+    let started = std.sys.Clock.now() / 1000000
+    loop {
+        let .Ok(current) = invoke(d, ["shell", "pidof", app.clone()]) else { return hemium.ok("true") }
+        if !app_still_running(pids, current) { return hemium.ok("true") }
+        let elapsed = elapsed_ms(started)
+        if elapsed >= ms { break }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min(ms - elapsed, 100) * 1000000))
+    }
+    hemium.err("unknown error", "Application did not terminate within $ms ms")
+}
+
+priv fn check_installed(d: Device, app: str, args: str) -> hemium.Reply needs { std.sys.Process } {
+    let raw = app_option(args, "user")
+    if raw.is_empty() || raw == "null" { return hemium.ok(if installed(d, app) { "true" } else { "false" }) }
+    let id = if hemium.kind(raw) == "string" { hemium.string(raw) } else { raw.clone() }
+    let number = std.num.parse_u64(id) ?? std.u64.MAX
+    if number > 2147483647 && id != "current" {
+        return hemium.err("invalid argument", "Expected an Android user ID or current")
+    }
+    let user = if id == "current" { "current" } else { std.text.show(number) }
+    if invoke(d, ["shell", "pm", "path", "--user", move user, app.clone()]) is .Ok(output) {
+        if output.starts_with("package:") { return hemium.ok("true") }
+    }
+    hemium.ok("false")
+}
+
+priv fn install_package(d: Device, args: str) -> hemium.Reply needs { std.sys.Process } {
+    let name = hemium.text(args, "appPath")
+    let .Some(app) = d.apps.get_view(name) else {
+        return hemium.err("invalid argument", "Expected a name from --android-apps")
+    }
+    let fields = hemium.obj(args)
+    let _ = fields.remove("appPath")
+    if hemium.text(args, "app") == name { let _ = fields.remove("app") }
+    let options = fields.remove("options") ?? "{}"
+    if hemium.kind(options) != "object" { return hemium.err("invalid argument", "Expected installation options") }
+    let nested = hemium.obj(options)
+    for key in nested.keys_view() {
+        if fields.contains(key) { return hemium.err("invalid argument", "Duplicate installation option $key") }
+        fields.insert(key.clone(), hemium.read(nested, key))
+    }
+    let .Some(ms) = app_timeout(args, 120000) else { return hemium.err("invalid argument", "Invalid install timeout") }
+    if ms == 0 { return hemium.err("invalid argument", "Expected a positive install timeout") }
+    let _ = fields.remove("timeout")
+    for key in fields.keys_view() {
+        if key != "allowTestPackages" && key != "replace" && key != "noIncremental" {
+            return hemium.err("invalid argument", "Unsupported installation option $key")
+        }
+        if hemium.kind(hemium.read(fields, key)) != "boolean" {
+            return hemium.err("invalid argument", "Expected a boolean for $key")
+        }
+    }
+    let argv: Vec<str> = ["install"]
+    if hemium.read(fields, "noIncremental") != "false" { argv.push("--no-incremental") }
+    if hemium.read(fields, "replace") == "false" { argv.push("-R") } else { argv.push("-r") }
+    if hemium.read(fields, "allowTestPackages") != "false" { argv.push("-t") }
+    argv.push(app.apk.clone())
+    if invoke(d, argv, ms) is .Ok(output) {
+        if output.contains("Success") { return hemium.ok("null") }
+    }
+    hemium.err("unknown error", "Android did not install $name")
+}

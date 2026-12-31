@@ -189,7 +189,7 @@ priv fn mobile(action: str, args: str) -> Result<Command,str> {
             .Ok(Command { route: move route, body: fields(args, ["name"]) })
         },
         "viewportRect" | "viewportScreenshot" => .Ok(Command { local: action.clone() }),
-        "getDeviceTime" | "listApps" | "backgroundApp" |
+        "getDeviceTime" | "listApps" | "backgroundApp" | "clearApp" | "removeApp" |
         "getCurrentPackage" | "getCurrentActivity" | "activateApp" | "terminateApp" | "isAppInstalled" | "installApp" |
         "queryAppState" | "isKeyboardShown" | "hideKeyboard" => .Ok(Command { local: action.clone(), body: args.clone() }),
         _ => unsupported(),
@@ -540,7 +540,7 @@ pub fn translate(method: str, tail: str, body: str) -> Result<Command,str> {
             "/appium/device/current_activity" => "getCurrentActivity", "/appium/device/current_package" => "getCurrentPackage",
             "/appium/device/activate_app" => "activateApp", "/appium/device/terminate_app" => "terminateApp",
             "/appium/device/app_installed" => "isAppInstalled", "/appium/device/app_state" => "queryAppState",
-            "/appium/device/install_app" => "installApp",
+            "/appium/device/install_app" => "installApp", "/appium/device/remove_app" => "removeApp",
             "/appium/device/is_keyboard_shown" => "isKeyboardShown", "/appium/device/hide_keyboard" => "hideKeyboard",
             _ => "",
         }
@@ -664,6 +664,7 @@ pub fn request(d: Device, method: str, path: str, body: str, implicit_ms: u64) -
         if cmd.local == "viewportRect" || cmd.local == "viewportScreenshot" {
             return viewport(d, base, cmd.local == "viewportScreenshot")
         }
+        if cmd.local == "terminateApp" { return terminate_package(d, cmd.body) }
         if cmd.local == "getDeviceTime" { return device_time(d, cmd.body) }
         if cmd.local == "listApps" { return list_apps(d, cmd.body) }
         if cmd.local == "background" || cmd.local == "backgroundApp" {

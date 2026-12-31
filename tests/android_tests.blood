@@ -81,7 +81,9 @@ priv layer AndroidProcess: std.sys.Process {
             "shell am force-stop io.appium.uiautomator2.server" | "shell am force-stop org.hemium.fixture" => "",
             "shell getprop ro.build.version.release" => "15\n",
             "install --no-incremental -r -t /pkg/fixture.apk" => "Success\n",
-            "shell pm path org.hemium.fixture" => "package:/data/app/org.hemium.fixture/base.apk\n",
+            "shell pm uninstall org.hemium.fixture" | "shell pm uninstall -k org.hemium.fixture" |
+            "shell pm clear org.hemium.fixture" => "Success",
+            "shell pm path --user current org.hemium.fixture" | "shell pm path org.hemium.fixture" => "package:/data/app/org.hemium.fixture/base.apk\n",
             "shell am start -W -S -n org.hemium.fixture/.MainActivity" => "Status: ok\n",
             "shell dumpsys window windows" => "mCurrentFocus=Window{3 u0 org.hemium.fixture/.MainActivity}",
             _ => {

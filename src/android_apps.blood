@@ -4,6 +4,7 @@ namespace hemium.android
 
 pub struct App {
     pub apk: str
+    pub aapt2: str = ""
     pub package_name: str
     pub activity: str = ""
 }
@@ -53,6 +54,7 @@ priv fn app_catalog(raw: str) -> Result<Map<str,App>,str> needs { std.sys.Env, s
         let .Ok(output) = try std.sys.Process.run_status(cmd) else { return .Err("Unable to run aapt2 for $name") }
         if output.timed_out || output.status != .Code(0) { return .Err("Cannot inspect APK for $name") }
         let .Ok(app) = apk_info(path, output.stdout) else { return .Err("Cannot identify package for $name") }
+        app.aapt2 = aapt.clone()
         apps.insert(name.clone(), move app)
     }
     .Ok(move apps)
@@ -101,9 +103,7 @@ priv fn installed(d: Device, package_name: str) -> bool needs { std.sys.Process 
 priv fn install_named(d: Device, alias: str, keep_installed: bool) -> Result<(),str> needs { std.sys.Process } {
     let .Some(app) = d.apps.get_view(alias) else { return .Err("Unknown Android app name") }
     if keep_installed && installed(d, app.package_name) { return .Ok(()) }
-    let result = invoke(d, ["install", "--no-incremental", "-r", "-t", app.apk.clone()], 120000)
-    if result is .Ok(output) {
-        if output.contains("Success") { return .Ok(()) }
-    }
+    let result = install_package(d, "{\"appPath\":${hemium.quote(alias)}}")
+    if result.status == 200 { return .Ok(()) }
     .Err("Android did not install $alias")
 }
