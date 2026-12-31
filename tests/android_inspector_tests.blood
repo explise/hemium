@@ -13,6 +13,13 @@ priv fn android_sample_args(spec: str) -> str {
       "keycode":62,"metastate":0,"flags":0,"isLongPress":false,"source":0,
       "name":"poll","steps":[],"maxPass":1,"maxFail":1,"times":1,"intervalMs":50,"maxHistoryItems":5,
       "keepData":true,"timeout":1000,"skipInstallCheck":false,"allowTestPackages":false,"replace":true,"noIncremental":true,
+      "mode":"night","command":"collapse","language":"fr","services":["wifi"],"displayId":"0",
+      "appPackage":"org.example.demo","appActivity":".Main","intentAction":"android.intent.action.MAIN",
+      "intentCategory":"android.intent.category.DEFAULT","intentFlags":"0x10000000","dontStopAppOnReset":true,
+      "wait":true,"stop":false,"windowingMode":1,"activityType":1,"display":0,"action":"android.intent.action.VIEW",
+      "uri":"example://one","component":"org.example.demo/.Main","categories":["android.intent.category.DEFAULT"],
+      "url":"example://one","package":"org.example.demo","waitForLaunch":true,
+      "packageName":"org.example.demo","dataType":"memoryinfo","dataReadTimeout":1,
       "seconds":0.25,"user":0,"format":"YYYY-MM-DD",
       "filters":[],"skipScreenshots":true
     }
@@ -42,7 +49,7 @@ test "android_inspector every advertised mobile method translates with the param
     let rest = hemium.field(result, "rest")
     assert hemium.field(result, "bidi").is_empty() && hemium.field(rest, "base").is_empty()
     let scripts = hemium.obj(hemium.field(rest, "driver"))
-    assert scripts.len() == 44
+    assert scripts.len() == 56
     for name in scripts.keys_view() {
         assert name.starts_with("mobile: ")
         let spec = hemium.read(scripts, name)
@@ -51,7 +58,7 @@ test "android_inspector every advertised mobile method translates with the param
         let body = "{\"script\":${hemium.quote(name)},\"args\":[$args]}"
         check_android_translation("POST", "/execute/sync", body)
     }
-    for name in ["shell", "deepLink", "installMultipleApks", "setClipboard", "viewportElementRect", "getPixelRatio"] {
+    for name in ["shell", "execEmuConsoleCommand", "installMultipleApks", "setClipboard", "viewportElementRect", "getPixelRatio"] {
         assert !scripts.contains("mobile: $name")
     }
 }
@@ -83,7 +90,7 @@ test "android_inspector lists only translated non-base HTTP routes with their de
     let rest = hemium.field(result, "rest")
     let base = hemium.obj(hemium.field(rest, "base"))
     let driver = hemium.obj(hemium.field(rest, "driver"))
-    assert base.contains("/session/:sessionId/orientation") && driver.len() == 16
+    assert base.contains("/session/:sessionId/orientation") && driver.len() == 21
     assert hemium.field(hemium.field(result, "bidi"), "driver") == "{}"
     for path in driver.keys_view() {
         assert path.starts_with("/session/:sessionId/") && !base.contains(path)

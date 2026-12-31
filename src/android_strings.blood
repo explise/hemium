@@ -1,0 +1,117 @@
+// Appium Android driver commands/resources.ts and appium-adb apk-utils.ts.
+// Only the operator's launch catalog supplies executable and APK paths.
+namespace hemium.android
+
+priv fn app_string_locale(args: str) -> Result<str,str> {
+    if hemium.kind(args) != "object" { return .Err("Expected an object of app string options") }
+    let file = hemium.field(args, "stringFile")
+    if !file.is_empty() && file != "null" && file != "\"\"" {
+        return .Err("stringFile is unsupported. Select a configured APK with appium:app")
+    }
+    let raw = hemium.field(args, "language")
+    if raw.is_empty() || raw == "null" { return .Ok("") }
+    let .Ok(value) = try std.json.decode<str>(raw) else { return .Err("Expected a string language code") }
+    if value.len() > 64 { return .Err("Invalid language code") }
+    let tag = hemium.lower(value.trim()).replace("_", "-")
+    for i in 0..tag.len() {
+        let ch = tag.byte(i)
+        if !std.text.is_ascii_alnum(ch) && ch != '-' && ch != '+' { return .Err("Invalid language code") }
+    }
+    if tag.is_empty() || tag == "default" { return .Ok("") }
+    if tag.starts_with("b+") { return .Ok(tag) }
+    let parts = tag.split("-")
+    for part in parts {
+        if part.is_empty() { return .Err("Invalid language code") }
+    }
+    if parts.len() == 1 { return .Ok(tag) }
+    if parts[1].len() == 4 && !parts[1].starts_with("r") {
+        let script = tag.replace("-", "+")
+        return .Ok("b+$script")
+    }
+    if parts[1].starts_with("r") && parts[1].len() >= 3 { return .Ok(tag) }
+    let rest = tag[parts[0].len() + 1..tag.len()]
+    .Ok("${parts[0]}-r$rest")
+}
+
+priv fn app_string_id(line: str) -> str {
+    let .Ok(start) = try line.find("string/") else { return "" }
+    if start == 0 { return "" }
+    let before = line.byte(start - 1)
+    if before != ' ' && before != ':' && before != '\t' { return "" }
+    let first = start + 7
+    let end = first
+    while end < line.len() && line.byte(end) > 32 { end += 1 }
+    line[first..end].clone()
+}
+
+priv fn resource_boundary(line: str) -> bool {
+    line.starts_with("resource ") || line.starts_with("type ") || line.starts_with("Package ")
+}
+
+// AAPT2 quotes the complete value, including literal quotes inside it. Its
+// dump is not JSON. Preserve backslashes and join wrapped lines as Appium's
+// parseAapt2Strings does. References, arrays and plural bags are not scalars.
+priv fn app_string_map(raw: str, locale: str) -> str {
+    let exact = Map.new<str,str>()
+    let defaults = Map.new<str,str>()
+    let english = locale == "en" || locale.starts_with("en-")
+    let available = false
+    let id = ""
+    let lines = std.text.lines_views(raw)
+    let index: u64 = 0
+    while index < lines.len() {
+        let line = lines[index].trim()
+        index += 1
+        if resource_boundary(line) {
+            id = if line.starts_with("resource ") { app_string_id(line) } else { "" }
+            continue
+        }
+        if !line.starts_with("(") { continue }
+        let .Ok(close) = try line.find(")") else { continue }
+        let marker = hemium.lower(line[1..close].clone())
+        let selected = marker == locale
+        if selected { available = true }
+        if id.is_empty() || (!selected && !(english && marker.is_empty())) { continue }
+        let content = line[close + 1..line.len()].trim()
+        if !content.starts_with("\"") { continue }
+        let value = content[1..content.len()].clone()
+        while !value.ends_with("\"") && index < lines.len() {
+            let next = lines[index].trim_start()
+            if resource_boundary(next) || next.starts_with("(") { break }
+            index += 1
+            value.push("\\n")
+            value.push(next)
+        }
+        if !value.ends_with("\"") { continue }
+        let text = value[0..value.len() - 1].clone()
+        if selected { exact.insert(id.clone(), move text) }
+        else { defaults.insert(id.clone(), move text) }
+    }
+    // The upstream configuration fallback is global, not per resource.
+    if english && !available { return std.json.encode(defaults) }
+    std.json.encode(exact)
+}
+
+pub fn app_strings(apk: str, aapt2: str, args: str) -> hemium.Reply needs { std.sys.Process } {
+    let locale = match app_string_locale(args) {
+        .Ok(marker) => marker,
+        .Err(message) => return hemium.err("invalid argument", message),
+    }
+    if !std.path.is_abs(apk) || !apk.ends_with(".apk") || apk.contains(std.text.from_scalar(0)) {
+        return hemium.err("unknown error", "Could not extract app strings, no configured APK selected. Use --android-apps and appium:app")
+    }
+    if !std.path.is_abs(aapt2) || aapt2.contains(std.text.from_scalar(0)) {
+        return hemium.err("unknown error", "An Android SDK aapt2 executable is required to extract app strings")
+    }
+    let cmd = std.sys.Command {
+        program: aapt2.clone(), args: ["dump", "resources", apk.clone()], cwd: "",
+        stdout: .Capture, stderr: .Null, timeout_ns: 30_000_000_000,
+    }
+    let .Ok(output) = try std.sys.Process.run_status(cmd) else {
+        return hemium.err("unknown error", "Unable to run aapt2 to extract app strings")
+    }
+    if output.timed_out { return hemium.err("timeout", "Timed out extracting Android app strings") }
+    if output.status != .Code(0) { return hemium.err("unknown error", "Cannot extract resources from the configured APK") }
+    if output.stdout.len() > 33_554_432 { return hemium.err("unknown error", "Android resource dump exceeds 32 MiB") }
+    hemium.ok(app_string_map(output.stdout, locale))
+}

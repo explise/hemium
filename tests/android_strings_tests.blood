@@ -1,0 +1,104 @@
+namespace hemium.android
+
+priv const STRINGS_FIXTURE: str = """
+    Binary APK
+    Package name=org.hemium.demo id=7f
+      type string id=01 entryCount=4
+        resource 0x7f010000 string/title PUBLIC
+          () "Controls"
+          (fr) "Commandes"
+          (fr-rCA) "Contrôles"
+          (ja) "操作 🚀"
+          (b+sr+Latn) "Dugme"
+        resource 0x7f010001 string/label
+          () "Default only"
+          (en-rGB) "Colour"
+        resource 0x7f010002 string/empty
+          () ""
+        resource 0x7f010003 string/ref
+          () @string/title
+      type plurals id=02 entryCount=1
+        resource 0x7f020000 plurals/things
+          () (plurals) size=1
+            one="thing"
+      type integer id=03 entryCount=1
+        resource 0x7f030000 integer/version
+          () 42
+    """
+
+test "android_strings extracts scalar default values and falls back for absent English configurations" {
+    let expected = r#"{"title":"Controls","label":"Default only","empty":""}"#
+    for locale in ["", "en", "en-rus"] {
+        assert hemium.support.is_equal(app_string_map(STRINGS_FIXTURE, locale), expected)
+    }
+    assert app_string_map(STRINGS_FIXTURE, "en-rgb") == r#"{"label":"Colour"}"#
+    let explicit = "resource 0x1234 string/a\n  () \"Default\"\n  (en) \"English\"\n"
+    assert app_string_map(explicit, "en") == r#"{"a":"English"}"#
+}
+
+test "android_strings locale selection handles regions scripts Unicode and missing translations" {
+    assert app_string_map(STRINGS_FIXTURE, "fr") == r#"{"title":"Commandes"}"#
+    assert app_string_map(STRINGS_FIXTURE, "ja") == r#"{"title":"操作 🚀"}"#
+    for requested in ["fr-CA","fr_CA","fr-rCA"] {
+        let locale = app_string_locale("{\"language\":${hemium.quote(requested)}}").value()?
+        assert app_string_map(STRINGS_FIXTURE, locale) == r#"{"title":"Contrôles"}"#
+    }
+    let script = app_string_locale(r#"{"language":"sr-Latn"}"#).value()?
+    assert app_string_map(STRINGS_FIXTURE, script) == r#"{"title":"Dugme"}"#
+    assert app_string_map(STRINGS_FIXTURE, "it") == "{}"
+    assert app_string_map("Binary APK\n", "") == "{}"
+}
+
+test "android_strings preserves quotes backslashes newlines and key boundaries" {
+    let raw = "resource 0x1 org.demo:string/quoted PUBLIC\r\n    () \"Say \"Hi\" at C:\\demo\"\r\nresource 0x2 string/multiline\n  () \"first\n    second\"\nresource 0x3 string/malformed\n  () \"unfinished\nresource 0x4 string/end\n  () \"  padded  \"\n"
+    let values = app_string_map(raw, "")
+    assert hemium.text(values, "quoted") == "Say \"Hi\" at C:\\demo"
+    assert hemium.text(values, "multiline") == "first\\nsecond"
+    assert hemium.text(values, "end") == "  padded  "
+    assert hemium.field(values, "malformed").is_empty()
+}
+
+priv layer AppStringsProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        assert cmd.program == "/sdk/aapt2" && cmd.cwd.is_empty()
+        assert cmd.args.len() == 3 && cmd.args[0] == "dump" && cmd.args[1] == "resources"
+        assert cmd.timeout_ns == 30_000_000_000
+        let path = cmd.args[2]
+        if path == "/trusted/broken.apk" {
+            return std.sys.Output { status: .Code(1), stdout: "partial", stderr: "sensitive path" }
+        }
+        if path == "/trusted/slow.apk" {
+            return std.sys.Output { status: .Code(0), stdout: "", stderr: "", timed_out: true }
+        }
+        assert path == "/trusted/app name.apk"
+        std.sys.Output { status: .Code(0), stdout: STRINGS_FIXTURE, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/hemium" }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { assert false }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) { assert false }
+}
+
+test "android_strings fixed process arguments use only the configured APK and tool" {
+    provide { AppStringsProcess } {
+        let apk = "/trusted/app name.apk"
+        let tool = "/sdk/aapt2"
+        let req = r#"{"language":"fr","app":"/client.apk","aapt2":"other","stringFile":null}"#
+        let reply = app_strings(apk, tool, req)
+        assert reply.status == 200 && reply.body == r#"{"title":"Commandes"}"#
+        for args in ["{}", r#"{"language":null}"#, r#"{"language":""}"#] {
+            assert hemium.text(app_strings(apk, tool, args).body, "title") == "Controls"
+        }
+        for args in [r#"{"stringFile":"/client.apk"}"#, r#"{"language":42}"#, r#"{"language":"../fr"}"#] {
+            assert app_strings(apk, tool, args).status == 400
+        }
+        assert app_strings("", tool, "{}").status == 500
+        assert app_strings("relative.apk", tool, "{}").status == 500
+        assert app_strings(apk, "aapt2", "{}").status == 500
+        let failed = app_strings("/trusted/broken.apk", tool, "{}")
+        assert failed.status == 500 && !failed.body.contains("sensitive")
+        let timeout = app_strings("/trusted/slow.apk", tool, "{}")
+        assert hemium.text(timeout.body, "error") == "timeout"
+    }
+}

@@ -1,0 +1,134 @@
+// Explicit activity starts and deep links in appium-android-driver 17.0.24
+// and appium-uiautomator2-driver 10.13.4. The caller supplies structured
+// fields. Neither optionalIntentArguments nor a raw am command is accepted.
+namespace hemium.android
+
+priv fn intent_flag(value: str) -> bool {
+    if value.is_empty() || value.len() > 10 { return false }
+    if !value.starts_with("0x") && !value.starts_with("0X") {
+        return (std.num.parse_u64(value) ?? std.u64.MAX) <= 4294967295
+    }
+    if value.len() == 2 { return false }
+    for i in 2..value.len() {
+        let b = value.byte(i)
+        if !std.text.is_ascii_digit(b) && !(b >= 65 && b <= 70) && !(b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
+priv fn intent_uri(raw: str) -> Option<str> {
+    // adb shell joins the arguments with spaces. Require an encoded URL
+    // with an explicit scheme and pass it as a single quoted argument.
+    if raw.len() < 3 || raw.len() > 8192 || !std.text.is_ascii_alpha(raw.byte(0)) { return .None }
+    let colon = std.text.find_byte_in(raw, 0, raw.len(), 58)
+    if colon + 1 >= raw.len() { return .None }
+    for i in 1..raw.len() {
+        let c = raw.byte(i)
+        if c < 33 || c > 126 || c == 39 || c == 92 { return .None }
+        if i < colon && !std.text.is_ascii_alpha(c) && !std.text.is_ascii_digit(c) && c != 43 && c != 45 && c != 46 {
+            return .None
+        }
+    }
+    .Some("'$raw'")
+}
+
+priv fn intent_args(action: str, body: str) -> Result<Vec<str>,str> {
+    let deep = action == "deepLink"
+    let legacy = action == "startActivityLegacy"
+    let args = hemium.obj(body)
+    let allowed: Vec<str> = if deep {
+        ["url", "package", "waitForLaunch"]
+    } else if legacy {
+        ["appPackage","appActivity","intentAction","intentCategory","intentFlags","dontStopAppOnReset"]
+    } else {
+        ["wait","stop","windowingMode","activityType","display","user","action","package","uri",
+         "component","categories","flags"]
+    }
+    for key in args.keys_view() {
+        if !allowed.contains(key) { return .Err("Unsupported Android activity argument $key") }
+        let raw = hemium.read(args, key)
+        if key == "wait" || key == "stop" || key == "waitForLaunch" || key == "dontStopAppOnReset" {
+            if hemium.kind(raw) != "boolean" { return .Err("Expected a boolean for $key") }
+        } else if key == "categories" || key == "windowingMode" || key == "activityType" || key == "display" || key == "user" {
+            continue
+        } else if hemium.kind(raw) != "string" || hemium.string(raw).is_empty() {
+            return .Err("Expected a nonempty string for $key")
+        }
+    }
+    let cmd: Vec<str> = ["shell","am","start-activity"]
+    let wait = legacy || (deep && hemium.read(args, "waitForLaunch") != "false") || hemium.read(args, "wait") == "true"
+    if wait { cmd.push("-W") }
+    if hemium.read(args, "stop") == "true" || (legacy && hemium.read(args, "dontStopAppOnReset") != "true") {
+        cmd.push("-S")
+    }
+    for key in ["user","windowingMode","activityType","display"] {
+        let raw = hemium.read(args,key)
+        if raw.is_empty() { continue }
+        let value = if hemium.kind(raw) == "string" { hemium.string(raw) } else { raw.clone() }
+        cmd.push("--$key")
+        if key == "user" && value == "current" { cmd.push("current"); continue }
+        let number = std.num.parse_u64(value) ?? std.u64.MAX
+        if number > 2147483647 { return .Err("Expected a numeric $key") }
+        cmd.push(std.text.show(number))
+    }
+    let pkg = hemium.text(body, if legacy { "appPackage" } else { "package" })
+    let component = hemium.text(body,"component")
+    if legacy { component = "$pkg/${hemium.text(body,"appActivity")}" }
+    if !pkg.is_empty() && !identifier(pkg, false) { return .Err("Invalid package") }
+    if !component.is_empty() {
+        let pair = component.split("/")
+        if pair.len() != 2 || !identifier(pair[0], false) || !identifier(pair[1], false) {
+            return .Err("Expected package/activity for component")
+        }
+        if !pkg.is_empty() && pkg != pair[0] { return .Err("Component belongs to a different package") }
+    }
+    let name = if deep { "android.intent.action.VIEW" } else {
+        hemium.text(body, if legacy { "intentAction" } else { "action" })
+    }
+    if !name.is_empty() {
+        if !identifier(name, false) { return .Err("Invalid intent action") }
+        cmd.push("-a")
+        cmd.push(name.clone())
+    }
+    let uri = hemium.text(body, if deep { "url" } else { "uri" })
+    if deep || !uri.is_empty() {
+        let .Some(value) = intent_uri(uri) else { return .Err("Expected an encoded URL with a scheme") }
+        cmd.push("-d")
+        cmd.push(move value)
+    }
+    let raw = hemium.read(args, if legacy { "intentCategory" } else { "categories" })
+    if !raw.is_empty() {
+        let items: Vec<str> = if hemium.kind(raw) == "array" { hemium.array(raw) } else { [raw.clone()] }
+        if items.len() > 16 { return .Err("Too many intent categories") }
+        for item in items {
+            let category = hemium.string(item)
+            if !identifier(category, false) { return .Err("Invalid intent category") }
+            cmd.push("-c")
+            cmd.push(move category)
+        }
+    }
+    if !component.is_empty() { cmd.push("-n"); cmd.push(component.clone()) }
+    else if !pkg.is_empty() { cmd.push("-p"); cmd.push(pkg.clone()) }
+    else if name.is_empty() { return .Err("Expected a package, component or intent action") }
+    let flags = hemium.text(body, if legacy { "intentFlags" } else { "flags" })
+    if !flags.is_empty() {
+        if !intent_flag(flags) { return .Err("Expected decimal or hexadecimal intent flags") }
+        cmd.push("-f")
+        cmd.push(move flags)
+    }
+    .Ok(move cmd)
+}
+
+priv fn start_activity(d: Device, action: str, body: str) -> hemium.Reply needs { std.sys.Process } {
+    let cmd = match intent_args(action, body) {
+        .Err(message) => return hemium.err("invalid argument", message),
+        .Ok(argv) => move argv,
+    }
+    let .Ok(output) = invoke(d, cmd, 30000) else {
+        return hemium.err("unknown error","Android could not start this activity")
+    }
+    if output.contains("Error:") || output.contains("Error type ") || output.contains("Status: timeout") {
+        return hemium.err("unknown error", "Could not resolve or start the requested activity")
+    }
+    hemium.ok(if action == "startActivity" { hemium.quote(output) } else { "null" })
+}

@@ -1,0 +1,27 @@
+namespace hemium.android
+
+test "android_intents deep links keep encoded URL and query parameters in a single argument" {
+    let .Ok(argv) = intent_args("deepLink", r#"{"url":"hemium://form?q=hello%20there&next=2","package":"org.hemium.fixture"}"#) else {
+        assert false; return
+    }
+    assert std.text.join(argv, " ") == "shell am start-activity -W -a android.intent.action.VIEW -d 'hemium://form?q=hello%20there&next=2' -p org.hemium.fixture"
+    for value in ["", "broken", ":abc", "http://a b", "scheme:bad'url", "file://bad\narg"] {
+        assert intent_uri(value) is .None
+    }
+    assert intent_args("deepLink", r#"{"url":"test://x","waitForLaunch":7}"#).is_err()
+}
+
+test "android_intents explicit modern and legacy requests validate all launch arguments" {
+    let .Ok(modern) = intent_args("startActivity", """
+        {"component":"org.hemium.fixture/.MainActivity","wait":true,"stop":true,"user":"current","display":0,
+         "flags":"0x10000000","categories":["android.intent.category.DEFAULT"]}
+    """) else { assert false; return }
+    assert std.text.join(modern," ") == "shell am start-activity -W -S --user current --display 0 -c android.intent.category.DEFAULT -n org.hemium.fixture/.MainActivity -f 0x10000000"
+    let .Ok(legacy) = intent_args("startActivityLegacy", r#"{"appPackage":"org.hemium.fixture","appActivity":".MainActivity","dontStopAppOnReset":true}"#) else { assert false; return }
+    assert std.text.join(legacy," ") == "shell am start-activity -W -n org.hemium.fixture/.MainActivity"
+    for args in ["{}", r#"{"component":"bad"}"#, r#"{"package":"one","component":"two/.Main"}"#,
+            r#"{"action":"unexpected value"}"#, r#"{"action":"test","flags":"0xffffg"}"#,
+            r#"{"component":"org.test/.Main","display":-1}"#, r#"{"package":"org.test","extras":[]}"#] {
+        assert intent_args("startActivity", args).is_err()
+    }
+}

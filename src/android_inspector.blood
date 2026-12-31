@@ -8,6 +8,21 @@ namespace hemium.inspector
 // Do not expose private servlet actions as additional Appium extensions.
 pub const ANDROID_EXECUTE: str = """
 {
+  "mobile: startActivity": {
+    "command":"mobileStartActivity",
+    "params":{"optional":["wait","stop","windowingMode","activityType","display","user","action","package","uri","component","categories","flags"]}
+  },
+  "mobile: deepLink": {"command":"mobileDeepLink","params":{"required":["url"],"optional":["package","waitForLaunch"]}},
+  "mobile: getAppStrings": {"command":"getStrings","params":{"optional":["language"]}},
+  "mobile: screenshots": {"command":"mobileScreenshots","params":{"optional":["displayId"]}},
+  "mobile: isLocked": {"command":"isLocked"},
+  "mobile: isGpsEnabled": {"command":"isLocationServicesEnabled"},
+  "mobile: getConnectivity": {"command":"mobileGetConnectivity","params":{"optional":["services"]}},
+  "mobile: setUiMode": {"command":"mobileSetUiMode","params":{"required":["mode","value"]}},
+  "mobile: getUiMode": {"command":"mobileGetUiMode","params":{"required":["mode"]}},
+  "mobile: statusBar": {"command":"mobilePerformStatusBarCommand","params":{"required":["command"]}},
+  "mobile: getPerformanceDataTypes": {"command":"getPerformanceDataTypes"},
+  "mobile: getPerformanceData": {"command":"mobileGetPerformanceData","params":{"required":["packageName","dataType"]}},
   "mobile: getDeviceTime": {"command":"mobileGetDeviceTime","params":{"optional":["format"]}},
   "mobile: listApps": {"command":"mobileListApps","params":{"optional":["user"]}},
   "mobile: backgroundApp": {"command":"mobileBackgroundApp","params":{"optional":["seconds"]}},
@@ -90,6 +105,19 @@ pub const ANDROID_EXECUTE: str = """
 // Paths already present in the base method map stay in rest.base.
 pub const ANDROID_METHODS: str = """
 {
+  "/session/:sessionId/appium/device/start_activity": {
+    "POST":{"command":"startActivity","deprecated":true,
+      "payloadParams":{"required":["appPackage","appActivity"],"optional":["intentAction","intentCategory","intentFlags","dontStopAppOnReset"]}}
+  },
+  "/session/:sessionId/appium/device/is_locked": {"POST":{"command":"isLocked","deprecated":true}},
+  "/session/:sessionId/appium/app/strings": {
+    "POST":{"command":"getStrings","deprecated":true,"payloadParams":{"optional":["language"]}}
+  },
+  "/session/:sessionId/appium/performanceData/types": {"POST":{"command":"getPerformanceDataTypes","deprecated":true}},
+  "/session/:sessionId/appium/getPerformanceData": {
+    "POST":{"command":"getPerformanceData","deprecated":true,
+      "payloadParams":{"required":["packageName","dataType"],"optional":["dataReadTimeout"]}}
+  },
   "/session/:sessionId/appium/app/background": {
     "POST":{"command":"background","payloadParams":{"required":["seconds"]},"deprecated":true}
   },

@@ -189,6 +189,9 @@ priv fn mobile(action: str, args: str) -> Result<Command,str> {
             .Ok(Command { route: move route, body: fields(args, ["name"]) })
         },
         "viewportRect" | "viewportScreenshot" => .Ok(Command { local: action.clone() }),
+        "screenshots" | "getAppStrings" | "startActivity" | "deepLink" |
+        "isLocked" | "isGpsEnabled" | "getConnectivity" | "getUiMode" | "setUiMode" | "statusBar" |
+        "getPerformanceData" | "getPerformanceDataTypes" |
         "getDeviceTime" | "listApps" | "backgroundApp" | "clearApp" | "removeApp" |
         "getCurrentPackage" | "getCurrentActivity" | "activateApp" | "terminateApp" | "isAppInstalled" | "installApp" |
         "queryAppState" | "isKeyboardShown" | "hideKeyboard" => .Ok(Command { local: action.clone(), body: args.clone() }),
@@ -528,6 +531,17 @@ pub fn translate(method: str, tail: str, body: str) -> Result<Command,str> {
     if method == "POST" && (tail == "/context" || tail == "/appium/context") {
         return .Ok(Command { local: "setContext", body: body.clone() })
     }
+    if method == "POST" {
+        let native = match tail {
+            "/appium/device/is_locked" => "isLocked",
+            "/appium/device/start_activity" => "startActivityLegacy",
+            "/appium/app/strings" => "getAppStrings",
+            "/appium/performanceData/types" => "getPerformanceDataTypes",
+            "/appium/getPerformanceData" => "getPerformanceData",
+            _ => "",
+        }
+        if !native.is_empty() { return .Ok(Command { local: move native, body: body.clone() }) }
+    }
     if tail == "/appium/device/system_time" && (method == "GET" || method == "POST") {
         return mobile("getDeviceTime", body)
     }
@@ -663,6 +677,20 @@ pub fn request(d: Device, method: str, path: str, body: str, implicit_ms: u64) -
         }
         if cmd.local == "viewportRect" || cmd.local == "viewportScreenshot" {
             return viewport(d, base, cmd.local == "viewportScreenshot")
+        }
+        match cmd.local {
+            "startActivity" | "startActivityLegacy" | "deepLink" => return start_activity(d, cmd.local, cmd.body),
+            "screenshots" => return display_screenshots(d, cmd.body),
+            "getAppStrings" => {
+                let .Some(app) = d.apps.get_view(d.primary) else {
+                    return hemium.err("unknown error", "App strings require a named application from --android-apps")
+                }
+                return app_strings(app.apk, app.aapt2, cmd.body)
+            },
+            "isLocked" | "isGpsEnabled" | "getConnectivity" | "getUiMode" | "setUiMode" | "statusBar" =>
+                return device_status(d, cmd.local, cmd.body),
+            "getPerformanceData" | "getPerformanceDataTypes" => return performance_data(d, cmd.local, cmd.body),
+            _ => {},
         }
         if cmd.local == "terminateApp" { return terminate_package(d, cmd.body) }
         if cmd.local == "getDeviceTime" { return device_time(d, cmd.body) }
