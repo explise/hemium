@@ -1,0 +1,1198 @@
+namespace hemium.logging
+
+pub struct Style {
+  pub fg: str = ""
+  pub bg: str = ""
+  pub bold: bool = false
+  pub underline: bool = false
+  pub inverse: bool = false
+  pub bell: bool = false
+}
+
+pub fn make_style(fg: str, bg: str, bold: bool, underline: bool, inverse: bool, bell: bool) -> Style {
+  return Style {
+    fg: fg.clone()
+    bg: bg.clone()
+    bold: bold
+    underline: underline
+    inverse: inverse
+    bell: bell
+  }
+}
+
+pub fn ansi_code(name: str) -> str {
+  if name == "reset" { return "0" }
+  if name == "bold" { return "1" }
+  if name == "underline" { return "4" }
+  if name == "inverse" { return "7" }
+  if name == "white" { return "37" }
+  if name == "black" { return "30" }
+  if name == "blue" { return "34" }
+  if name == "cyan" { return "36" }
+  if name == "green" { return "32" }
+  if name == "magenta" { return "35" }
+  if name == "red" { return "31" }
+  if name == "yellow" { return "33" }
+  if name == "bgWhite" { return "47" }
+  if name == "bgBlack" { return "40" }
+  if name == "bgBlue" { return "44" }
+  if name == "bgCyan" { return "46" }
+  if name == "bgGreen" { return "42" }
+  if name == "bgMagenta" { return "45" }
+  if name == "bgRed" { return "41" }
+  if name == "bgYellow" { return "43" }
+  return ""
+}
+
+pub fn ansi_color(styles: Vec<str>) -> str {
+  let joined: str = ""
+  for i in 0..styles.len() {
+    let name = styles[i].clone()
+    let code = ansi_code(name)
+    if code.len() > 0 {
+      if joined.len() > 0 {
+        joined = "${joined};${code}"
+      } else {
+        joined = code
+      }
+    }
+  }
+  return "\x1b[${joined}m"
+}
+
+pub fn ansi_beep() -> str {
+  return "\x07"
+}
+
+pub fn style_settings(st: Style) -> Vec<str> {
+  let out: Vec<str> = Vec.new()
+  if st.fg.len() > 0 { out.push(st.fg.clone()) }
+  if st.bg.len() > 0 { out.push(st.bg.clone()) }
+  if st.bold { out.push("bold") }
+  if st.underline { out.push("underline") }
+  if st.inverse { out.push("inverse") }
+  return out
+}
+
+pub fn render_style(msg: str, st: Style) -> str {
+  let beep = if st.bell { ansi_beep() } else { "" }
+  let settings = style_settings(st)
+  let start = if settings.len() > 0 { ansi_color(settings) } else { "" }
+  return "${start}${beep}${msg}\x1b[0m"
+}
+
+pub fn prefix_style() -> Style {
+  return make_style("magenta", "", false, false, false, false)
+}
+
+pub fn heading_style() -> Style {
+  return make_style("white", "bgBlack", false, false, false, false)
+}
+
+pub fn level_style(level: str) -> Style {
+  if level == "silly" { return make_style("", "", false, false, true, false) }
+  if level == "verbose" { return make_style("cyan", "bgBlack", false, false, false, false) }
+  if level == "debug" { return make_style("cyan", "bgBlack", false, false, false, false) }
+  if level == "info" { return make_style("green", "", false, false, false, false) }
+  if level == "timing" { return make_style("green", "bgBlack", false, false, false, false) }
+  if level == "http" { return make_style("green", "bgBlack", false, false, false, false) }
+  if level == "notice" { return make_style("cyan", "bgBlack", false, false, false, false) }
+  if level == "warn" { return make_style("black", "bgYellow", false, false, false, false) }
+  if level == "error" { return make_style("red", "bgBlack", false, false, false, false) }
+  return make_style("", "", false, false, false, false)
+}
+
+pub fn level_display(level: str) -> str {
+  if level == "silly" { return "sill" }
+  if level == "verbose" { return "verb" }
+  if level == "debug" { return "dbug" }
+  if level == "warn" { return "WARN" }
+  if level == "error" { return "ERR!" }
+  return level.clone()
+}
+
+pub fn level_rank(level: str) -> i64 {
+  if level == "silly" { return -1000000 }
+  if level == "verbose" { return 1000 }
+  if level == "debug" { return 1500 }
+  if level == "info" { return 2000 }
+  if level == "timing" { return 2500 }
+  if level == "http" { return 3000 }
+  if level == "notice" { return 3500 }
+  if level == "warn" { return 4000 }
+  if level == "error" { return 5000 }
+  if level == "silent" { return 9000000 }
+  return -2000000000
+}
+
+pub fn is_valid_level(level: str) -> bool {
+  return level_rank(level) != -2000000000
+}
+
+pub fn should_log(level: str, threshold: str) -> bool {
+  if !is_valid_level(level) { return false }
+  if level == "silent" { return false }
+  if !is_valid_level(threshold) { return false }
+  if threshold == "silent" { return false }
+  let l = level_rank(level)
+  let t = level_rank(threshold)
+  return l >= t
+}
+
+pub fn route_stream(level: str, stderr_level: str) -> str {
+  if !is_valid_level(level) { return "" }
+  if !is_valid_level(stderr_level) { return "stream" }
+  if level_rank(level) >= level_rank(stderr_level) { return "errorStream" }
+  return "stream"
+}
+
+pub fn format_line(level: str, prefix: str, msg: str, colors: bool) -> str {
+  let display = level_display(level)
+  let d = if colors { render_style(display, level_style(level)) } else { display.clone() }
+  let p = if colors && prefix.len() > 0 { render_style(prefix, prefix_style()) } else { prefix.clone() }
+  if p.len() > 0 {
+    return "${d} ${p} ${msg}\n"
+  }
+  return "${d} ${msg}\n"
+}
+
+pub struct LogRecord {
+  pub id: u64 = 0
+  pub timestamp: u64 = 0
+  pub level: str = "info"
+  pub prefix: str = ""
+  pub message: str = ""
+}
+
+pub fn new_record(id: u64, timestamp: u64, level: str, prefix: str, message: str) -> LogRecord {
+  return LogRecord {
+    id: id
+    timestamp: timestamp
+    level: level.clone()
+    prefix: prefix.clone()
+    message: message.clone()
+  }
+}
+
+pub fn split_log_lines(message: str) -> Vec<str> {
+  let lines: Vec<str> = Vec.new()
+  let n = message.len()
+  let start: u64 = 0
+  let i: u64 = 0
+  while i < n {
+    if message.byte(i) == 10 {
+      let end: u64 = i
+      if end > start && message.byte(end - 1) == 13 { end -= 1 }
+      let line = if end > start { "${message[start..end]}" } else { "" }
+      lines.push(move line)
+      start = i + 1
+    }
+    i += 1
+  }
+  let tail = if n > start { "${message[start..n]}" } else { "" }
+  lines.push(move tail)
+  return lines
+}
+
+pub fn format_record(record: LogRecord, colors: bool, heading: str) -> str {
+  let lines = split_log_lines(record.message)
+  let lvl = record.level.clone()
+  let pfx = record.prefix.clone()
+  let h = if heading.len() > 0 {
+    if colors { render_style(heading, heading_style()) } else { heading.clone() }
+  } else { "" }
+  let out: str = ""
+  for i in 0..lines.len() {
+    let line_text = lines[i].clone()
+    let line = format_line(lvl, pfx, line_text, colors)
+    if h.len() > 0 {
+      out = "${out}${h} ${line}"
+    } else {
+      out = "${out}${line}"
+    }
+  }
+  return out
+}
+
+pub fn filter_records(records: Vec<LogRecord>, threshold: str) -> Vec<LogRecord> {
+  let out: Vec<LogRecord> = Vec.new()
+  for i in 0..records.len() {
+    if should_log(records[i].level, threshold) {
+      let rec = LogRecord {
+        id: records[i].id
+        timestamp: records[i].timestamp
+        level: records[i].level.clone()
+        prefix: records[i].prefix.clone()
+        message: records[i].message.clone()
+      }
+      out.push(move rec)
+    }
+  }
+  return out
+}
+
+pub fn default_secure_replacer() -> str {
+  return "**SECURE**"
+}
+
+pub struct PreprocessRule {
+  pub pattern: str = ""
+  pub replacer: str = "**SECURE**"
+  pub flags: str = "g"
+  pub exact: bool = false
+  pub valid: bool = true
+  pub issue: str = ""
+}
+
+pub struct RuleSet {
+  pub rules: Vec<PreprocessRule>
+  pub issues: Vec<str>
+}
+
+pub struct MaskResult {
+  pub issues: Vec<str>
+  pub texts: Vec<str>
+}
+
+pub fn make_rule(pattern: str, replacer: str, flags: str, exact: bool) -> PreprocessRule {
+  return PreprocessRule {
+    pattern: pattern.clone()
+    replacer: replacer.clone()
+    flags: flags.clone()
+    exact: exact
+    valid: true
+    issue: ""
+  }
+}
+
+pub fn invalid_rule(issue: str) -> PreprocessRule {
+  return PreprocessRule {
+    pattern: ""
+    replacer: "**SECURE**"
+    flags: "g"
+    exact: false
+    valid: false
+    issue: issue.clone()
+  }
+}
+
+pub fn normalized_flags(raw: str) -> str {
+  let flags = hemium.text(raw, "flags")
+  let out: str = "g"
+  if flags.contains("i") { out = "${out}i" }
+  if flags.contains("m") { out = "${out}m" }
+  if flags.contains("s") { out = "${out}s" }
+  if flags.contains("u") { out = "${out}u" }
+  if flags.contains("y") { out = "${out}y" }
+  return out
+}
+
+pub fn rule_replacer(raw: str) -> str {
+  let f = hemium.field(raw, "replacer")
+  if hemium.kind(f) == "string" {
+    return hemium.string(f)
+  }
+  return default_secure_replacer()
+}
+
+pub fn parse_rule_json(raw: str) -> PreprocessRule {
+  let k = hemium.kind(raw)
+  if k == "string" {
+    let text = hemium.string(raw)
+    if text.len() == 0 {
+      return invalid_rule("${raw} -> The value must not be empty")
+    }
+    return make_rule(text, default_secure_replacer(), "g", true)
+  }
+  if k == "object" {
+    let has_pattern = hemium.field(raw, "pattern").len() > 0
+    if has_pattern {
+      let pattern = hemium.text(raw, "pattern")
+      if pattern.len() == 0 {
+        return invalid_rule("${raw} -> The value of 'pattern' must be a valid non-empty string")
+      }
+      if !validate_pattern(pattern) {
+        return invalid_rule("${raw} -> Invalid regular expression: ${pattern}")
+      }
+      return make_rule(pattern, rule_replacer(raw), normalized_flags(raw), false)
+    }
+    let has_text = hemium.field(raw, "text").len() > 0
+    if has_text {
+      let text = hemium.text(raw, "text")
+      if text.len() == 0 {
+        return invalid_rule("${raw} -> The value of 'text' must be a valid non-empty string")
+      }
+      return make_rule(text, rule_replacer(raw), normalized_flags(raw), true)
+    }
+    return invalid_rule("${raw} -> Must either have a field named 'pattern' or 'text'")
+  }
+  return invalid_rule("${raw} must be a valid log filtering rule")
+}
+
+pub fn load_rules(raw: str) -> RuleSet {
+  let rules: Vec<PreprocessRule> = Vec.new()
+  let issues: Vec<str> = Vec.new()
+  let k = hemium.kind(raw)
+  if k == "array" {
+    let items = hemium.array(raw)
+    for i in 0..items.len() {
+      let item = items[i].clone()
+      let parsed = parse_rule_json(item)
+      if parsed.valid {
+        rules.push(move parsed)
+      } else {
+        issues.push(move parsed.issue)
+      }
+    }
+    return RuleSet {
+      rules: rules
+      issues: issues
+    }
+  }
+  if k == "object" || k == "string" {
+    let parsed = parse_rule_json(raw)
+    if parsed.valid {
+      rules.push(move parsed)
+    } else {
+      issues.push(move parsed.issue)
+    }
+    return RuleSet {
+      rules: rules
+      issues: issues
+    }
+  }
+  issues.push("${raw} must be a valid log filtering rule")
+  return RuleSet {
+    rules: rules
+    issues: issues
+  }
+}
+
+pub struct MatchSpan {
+  pub found: bool = false
+  pub start: u64 = 0
+  pub end: u64 = 0
+}
+
+pub fn is_word_byte(b: u8) -> bool {
+  if b >= 48 && b <= 57 { return true }
+  if b >= 65 && b <= 90 { return true }
+  if b >= 97 && b <= 122 { return true }
+  return b == 95
+}
+
+pub fn is_digit_byte(b: u8) -> bool {
+  return b >= 48 && b <= 57
+}
+
+pub fn is_space_byte(b: u8) -> bool {
+  if b == 32 || b == 9 || b == 10 || b == 13 || b == 12 || b == 11 { return true }
+  return false
+}
+
+pub fn lower_byte(b: u8) -> u8 {
+  if b >= 65 && b <= 90 { return b + 32 }
+  return b
+}
+
+pub fn word_before(text: str, pos: u64) -> bool {
+  if pos == 0 { return false }
+  return is_word_byte(text.byte(pos - 1))
+}
+
+pub fn word_at(text: str, pos: u64) -> bool {
+  if pos >= text.len() { return false }
+  return is_word_byte(text.byte(pos))
+}
+
+pub fn is_boundary(text: str, pos: u64) -> bool {
+  return word_before(text, pos) != word_at(text, pos)
+}
+
+pub fn literal_match(a: u8, b: u8, flags: str) -> bool {
+  if flags.contains("i") { return lower_byte(a) == lower_byte(b) }
+  return a == b
+}
+
+pub fn range_match(c: u8, lo: u8, hi: u8, flags: str) -> bool {
+  let x = if flags.contains("i") { lower_byte(c) } else { c }
+  let l = if flags.contains("i") { lower_byte(lo) } else { lo }
+  let h = if flags.contains("i") { lower_byte(hi) } else { hi }
+  return x >= l && x <= h
+}
+
+pub fn token_matches_byte(e: u8, c: u8) -> bool {
+  if e == 119 { return is_word_byte(c) }
+  if e == 87 { return !is_word_byte(c) }
+  if e == 100 { return is_digit_byte(c) }
+  if e == 68 { return !is_digit_byte(c) }
+  if e == 115 { return is_space_byte(c) }
+  if e == 83 { return !is_space_byte(c) }
+  return false
+}
+
+pub fn validate_pattern(pattern: str) -> bool {
+  if pattern.len() == 0 { return false }
+  let n = pattern.len()
+  let i: u64 = 0
+  let depth: i64 = 0
+  let in_class: bool = false
+  while i < n {
+    let b = pattern.byte(i)
+    if b == 92 {
+      if i + 1 >= n { return false }
+      i += 2
+    } else if in_class {
+      if b == 93 { in_class = false }
+      i += 1
+    } else if b == 91 {
+      in_class = true
+      i += 1
+    } else if b == 40 {
+      depth += 1
+      i += 1
+    } else if b == 41 {
+      depth -= 1
+      if depth < 0 { return false }
+      i += 1
+    } else {
+      i += 1
+    }
+  }
+  if in_class { return false }
+  return depth == 0
+}
+
+pub fn find_top_bar(pat: str, start: u64, end: u64) -> i64 {
+  let depth: i64 = 0
+  let in_class: bool = false
+  let i: u64 = start
+  while i < end {
+    let b = pat.byte(i)
+    if b == 92 {
+      i += 2
+    } else if in_class {
+      if b == 93 { in_class = false }
+      i += 1
+    } else if b == 91 {
+      in_class = true
+      i += 1
+    } else if b == 40 {
+      depth += 1
+      i += 1
+    } else if b == 41 {
+      depth -= 1
+      i += 1
+    } else if b == 124 && depth == 0 {
+      return i.to_i64()
+    } else {
+      i += 1
+    }
+  }
+  return -1
+}
+
+pub fn atom_pattern_end(pat: str, pi: u64, pend: u64) -> u64 {
+  let b = pat.byte(pi)
+  if b == 92 {
+    if pi + 1 < pend { return pi + 2 }
+    return pi + 1
+  }
+  if b == 91 {
+    let i: u64 = pi + 1
+    if i < pend && pat.byte(i) == 94 { i += 1 }
+    while i < pend {
+      let c = pat.byte(i)
+      if c == 92 {
+        i += 2
+      } else if c == 93 {
+        return i + 1
+      } else {
+        i += 1
+      }
+    }
+    return pend
+  }
+  if b == 40 {
+    let depth: i64 = 1
+    let i: u64 = pi + 1
+    let in_class: bool = false
+    while i < pend {
+      let c = pat.byte(i)
+      if c == 92 {
+        i += 2
+      } else if in_class {
+        if c == 93 { in_class = false }
+        i += 1
+      } else if c == 91 {
+        in_class = true
+        i += 1
+      } else if c == 40 {
+        depth += 1
+        i += 1
+      } else if c == 41 {
+        depth -= 1
+        if depth == 0 { return i + 1 }
+        i += 1
+      } else {
+        i += 1
+      }
+    }
+    return pend
+  }
+  return pi + 1
+}
+
+pub fn match_escape_end(text: str, ti: u64, pat: str, pi: u64, atom_end: u64, flags: str) -> i64 {
+  if pi + 1 >= atom_end { return -1 }
+  let e = pat.byte(pi + 1)
+  if e == 98 {
+    if is_boundary(text, ti) { return ti.to_i64() }
+    return -1
+  }
+  if e == 66 {
+    if !is_boundary(text, ti) { return ti.to_i64() }
+    return -1
+  }
+  if ti >= text.len() { return -1 }
+  let c = text.byte(ti)
+  if e == 119 {
+    if is_word_byte(c) { return (ti + 1).to_i64() }
+    return -1
+  }
+  if e == 87 {
+    if !is_word_byte(c) { return (ti + 1).to_i64() }
+    return -1
+  }
+  if e == 100 {
+    if is_digit_byte(c) { return (ti + 1).to_i64() }
+    return -1
+  }
+  if e == 68 {
+    if !is_digit_byte(c) { return (ti + 1).to_i64() }
+    return -1
+  }
+  if e == 115 {
+    if is_space_byte(c) { return (ti + 1).to_i64() }
+    return -1
+  }
+  if e == 83 {
+    if !is_space_byte(c) { return (ti + 1).to_i64() }
+    return -1
+  }
+  let lit = if e == 110 { 10 } else if e == 114 { 13 } else if e == 116 { 9 } else { e }
+  if literal_match(c, lit, flags) { return (ti + 1).to_i64() }
+  return -1
+}
+
+pub fn match_class_end(text: str, ti: u64, pat: str, pi: u64, atom_end: u64, flags: str) -> i64 {
+  if ti >= text.len() { return -1 }
+  if atom_end <= pi + 2 { return -1 }
+  let c = text.byte(ti)
+  let end = atom_end - 1
+  let i: u64 = pi + 1
+  let neg: bool = false
+  if i < end && pat.byte(i) == 94 {
+    neg = true
+    i += 1
+  }
+  let matched: bool = false
+  while i < end {
+    let a = pat.byte(i)
+    if a == 92 && i + 1 < end {
+      let e = pat.byte(i + 1)
+      if e == 119 || e == 87 || e == 100 || e == 68 || e == 115 || e == 83 {
+        if token_matches_byte(e, c) { matched = true }
+      } else {
+        let lit = if e == 110 { 10 } else if e == 114 { 13 } else if e == 116 { 9 } else { e }
+        if literal_match(c, lit, flags) { matched = true }
+      }
+      i += 2
+    } else if i + 2 < end && pat.byte(i + 1) == 45 {
+      let hi = pat.byte(i + 2)
+      if range_match(c, a, hi, flags) { matched = true }
+      i += 3
+    } else {
+      if literal_match(c, a, flags) { matched = true }
+      i += 1
+    }
+  }
+  if neg { matched = !matched }
+  if matched { return (ti + 1).to_i64() }
+  return -1
+}
+
+pub fn match_atom_end(text: str, ti: u64, pat: str, pi: u64, atom_end: u64, flags: str) -> i64 {
+  let b = pat.byte(pi)
+  if b == 40 {
+    return match_here_end(text, ti, pat, pi + 1, atom_end - 1, flags)
+  }
+  if b == 92 { return match_escape_end(text, ti, pat, pi, atom_end, flags) }
+  if b == 91 { return match_class_end(text, ti, pat, pi, atom_end, flags) }
+  if b == 46 {
+    if ti >= text.len() { return -1 }
+    if !flags.contains("s") && text.byte(ti) == 10 { return -1 }
+    return (ti + 1).to_i64()
+  }
+  if ti >= text.len() { return -1 }
+  if literal_match(text.byte(ti), b, flags) { return (ti + 1).to_i64() }
+  return -1
+}
+
+pub fn anchor_start(text: str, ti: u64, flags: str) -> bool {
+  if ti == 0 { return true }
+  if flags.contains("m") && text.byte(ti - 1) == 10 { return true }
+  return false
+}
+
+pub fn anchor_end(text: str, ti: u64, flags: str) -> bool {
+  if ti >= text.len() { return true }
+  if flags.contains("m") && text.byte(ti) == 10 { return true }
+  return false
+}
+
+pub fn match_here_end(text: str, ti: u64, pat: str, pi: u64, pend: u64, flags: str) -> i64 {
+  if pi >= pend { return ti.to_i64() }
+  let bar = find_top_bar(pat, pi, pend)
+  if bar >= 0 {
+    let bu = bar.to_u64()
+    let left = match_here_end(text, ti, pat, pi, bu, flags)
+    if left >= 0 { return left }
+    return match_here_end(text, ti, pat, bu + 1, pend, flags)
+  }
+  let b = pat.byte(pi)
+  if b == 94 {
+    if anchor_start(text, ti, flags) {
+      return match_here_end(text, ti, pat, pi + 1, pend, flags)
+    }
+    return -1
+  }
+  if b == 36 {
+    if anchor_end(text, ti, flags) {
+      return match_here_end(text, ti, pat, pi + 1, pend, flags)
+    }
+    return -1
+  }
+  let atom_end = atom_pattern_end(pat, pi, pend)
+  if atom_end <= pi || atom_end > pend { return -1 }
+  let rest: u64 = atom_end
+  let q: u8 = 0
+  if atom_end < pend {
+    let c = pat.byte(atom_end)
+    if c == 42 || c == 43 || c == 63 {
+      q = c
+      rest = atom_end + 1
+    }
+  }
+  if q == 0 {
+    let one = match_atom_end(text, ti, pat, pi, atom_end, flags)
+    if one < 0 { return -1 }
+    return match_here_end(text, one.to_u64(), pat, rest, pend, flags)
+  }
+  if q == 63 {
+    let one = match_atom_end(text, ti, pat, pi, atom_end, flags)
+    if one >= 0 {
+      let r = match_here_end(text, one.to_u64(), pat, rest, pend, flags)
+      if r >= 0 { return r }
+    }
+    return match_here_end(text, ti, pat, rest, pend, flags)
+  }
+  let positions: Vec<u64> = Vec.new()
+  if q == 42 { positions.push(ti) }
+  let cur: u64 = ti
+  let keep: bool = true
+  while keep {
+    let nxt = match_atom_end(text, cur, pat, pi, atom_end, flags)
+    if nxt < 0 {
+      keep = false
+    } else {
+      let nu = nxt.to_u64()
+      if nu == cur {
+        if q == 43 && positions.len() == 0 { positions.push(cur) }
+        keep = false
+      } else {
+        cur = nu
+        positions.push(cur)
+      }
+    }
+  }
+  let idx: u64 = positions.len()
+  while idx > 0 {
+    idx -= 1
+    let pos = positions[idx]
+    let r = match_here_end(text, pos, pat, rest, pend, flags)
+    if r >= 0 { return r }
+  }
+  return -1
+}
+
+pub fn exact_at(text: str, pos: u64, rule: PreprocessRule) -> bool {
+  let lit_len = rule.pattern.len()
+  if pos + lit_len > text.len() { return false }
+  let ci = rule.flags.contains("i")
+  for i in 0..lit_len {
+    let a = text.byte(pos + i)
+    let b = rule.pattern.byte(i)
+    if ci {
+      if lower_byte(a) != lower_byte(b) { return false }
+    } else {
+      if a != b { return false }
+    }
+  }
+  return true
+}
+
+pub fn find_match(text: str, from: u64, rule: PreprocessRule) -> MatchSpan {
+  if rule.pattern.len() == 0 {
+    return MatchSpan {
+      found: false
+      start: 0
+      end: 0
+    }
+  }
+  let n = text.len()
+  if rule.exact {
+    let lit_len = rule.pattern.len()
+    if lit_len > n {
+      return MatchSpan {
+        found: false
+        start: 0
+        end: 0
+      }
+    }
+    let max = n - lit_len
+    let pos: u64 = from
+    while pos <= max {
+      if exact_at(text, pos, rule) {
+        let start_word = is_word_byte(rule.pattern.byte(0))
+        let end_word = is_word_byte(rule.pattern.byte(lit_len - 1))
+        let ok: bool = true
+        if start_word && word_before(text, pos) { ok = false }
+        if end_word && word_at(text, pos + lit_len) { ok = false }
+        if ok {
+          return MatchSpan {
+            found: true
+            start: pos
+            end: pos + lit_len
+          }
+        }
+      }
+      pos += 1
+    }
+    return MatchSpan {
+      found: false
+      start: 0
+      end: 0
+    }
+  }
+  let pos: u64 = from
+  while pos <= n {
+    let r = match_here_end(text, pos, rule.pattern, 0, rule.pattern.len(), rule.flags)
+    if r >= 0 {
+      return MatchSpan {
+        found: true
+        start: pos
+        end: r.to_u64()
+      }
+    }
+    pos += 1
+  }
+  return MatchSpan {
+    found: false
+    start: 0
+    end: 0
+  }
+}
+
+pub fn replace_rule(text: str, rule: PreprocessRule) -> str {
+  if !rule.valid || rule.pattern.len() == 0 { return text.clone() }
+  let out: str = ""
+  let cursor: u64 = 0
+  let search: u64 = 0
+  let n = text.len()
+  while search <= n {
+    let m = find_match(text, search, rule)
+    if !m.found {
+      search = n + 1
+    } else {
+      if m.start > cursor {
+        out = "${out}${text[cursor..m.start]}"
+      }
+      out = "${out}${rule.replacer}"
+      cursor = m.end
+      if m.end > m.start {
+        search = m.end
+      } else if m.end >= n {
+        search = n + 1
+      } else {
+        search = m.end + 1
+      }
+    }
+  }
+  if cursor < n {
+    out = "${out}${text[cursor..n]}"
+  }
+  return out
+}
+
+pub fn preprocess(text: str, rules: Vec<PreprocessRule>) -> str {
+  if text.len() == 0 || rules.len() == 0 { return text.clone() }
+  let result: str = text.clone()
+  for i in 0..rules.len() {
+    result = replace_rule(result, rules[i])
+  }
+  return result
+}
+
+pub fn mask_secure_values(filters_raw: str, texts: Vec<str>) -> MaskResult {
+  let loaded = load_rules(filters_raw)
+  let rules = loaded.rules
+  let issues = loaded.issues
+  let out: Vec<str> = Vec.new()
+  for i in 0..texts.len() {
+    let t = texts[i].clone()
+    let masked = preprocess(t, rules)
+    out.push(move masked)
+  }
+  return MaskResult {
+    issues: issues
+    texts: out
+  }
+}
+
+pub fn strip_color_codes(text: str) -> str {
+  let n = text.len()
+  let out: str = ""
+  let start: u64 = 0
+  let i: u64 = 0
+  while i < n {
+    if text.byte(i) == 27 && i + 1 < n && text.byte(i + 1) == 91 {
+      if i > start {
+        out = "${out}${text[start..i]}"
+      }
+      let j: u64 = i + 2
+      let done: bool = false
+      while j < n && !done {
+        let b = text.byte(j)
+        j += 1
+        if b >= 64 && b <= 126 { done = true }
+      }
+      i = j
+      start = i
+    } else {
+      i += 1
+    }
+  }
+  if n > start {
+    out = "${out}${text[start..n]}"
+  }
+  return out
+}
+
+pub fn index_of(s: str, needle: str) -> i64 {
+  if needle.len() == 0 { return 0 }
+  if s.len() < needle.len() { return -1 }
+  let limit = s.len() - needle.len()
+  let i: u64 = 0
+  while i <= limit {
+    let j: u64 = 0
+    let ok: bool = true
+    while j < needle.len() && ok {
+      if s.byte(i + j) != needle.byte(j) { ok = false } else { j += 1 }
+    }
+    if ok { return i.to_i64() }
+    i += 1
+  }
+  return -1
+}
+
+pub fn last_index_of(s: str, needle: str) -> i64 {
+  if needle.len() == 0 { return s.len().to_i64() }
+  if s.len() < needle.len() { return -1 }
+  let limit = s.len() - needle.len()
+  let i: u64 = 0
+  let last: i64 = -1
+  while i <= limit {
+    let j: u64 = 0
+    let ok: bool = true
+    while j < needle.len() && ok {
+      if s.byte(i + j) != needle.byte(j) { ok = false } else { j += 1 }
+    }
+    if ok { last = i.to_i64() }
+    i += 1
+  }
+  return last
+}
+
+pub fn parse_u64_or(text: str, fallback: u64) -> u64 {
+  let t = text.trim()
+  if t.len() == 0 { return fallback }
+  let v: u64 = 0
+  for i in 0..t.len() {
+    let b = t.byte(i)
+    if b < 48 || b > 57 { return fallback }
+    v = v * 10 + (b - 48).to_u64()
+  }
+  return v
+}
+
+pub fn truthy(s: str) -> bool {
+  let l = hemium.lower(s)
+  if l == "true" || l == "1" || l == "yes" || l == "on" { return true }
+  return false
+}
+
+pub fn is_all_digits(s: str) -> bool {
+  if s.len() == 0 { return false }
+  for i in 0..s.len() {
+    let b = s.byte(i)
+    if b < 48 || b > 57 { return false }
+  }
+  return true
+}
+
+pub struct WebhookUri {
+  pub valid: bool = false
+  pub scheme: str = ""
+  pub host: str = ""
+  pub port: str = ""
+  pub path: str = ""
+  pub raw: str = ""
+}
+
+pub fn invalid_webhook_uri(uri: str) -> WebhookUri {
+  return WebhookUri {
+    valid: false
+    scheme: ""
+    host: ""
+    port: ""
+    path: ""
+    raw: uri.clone()
+  }
+}
+
+pub fn parse_webhook_uri(uri: str) -> WebhookUri {
+  let scheme_end = index_of(uri, "://")
+  if scheme_end < 0 { return invalid_webhook_uri(uri) }
+  let se = scheme_end.to_u64()
+  if se == 0 { return invalid_webhook_uri(uri) }
+  let ulen = uri.len()
+  let scheme = hemium.lower("${uri[0..se]}")
+  let rest_start = se + 3
+  if rest_start >= ulen { return invalid_webhook_uri(uri) }
+  let rest = "${uri[rest_start..ulen]}"
+  let cut: u64 = rest.len()
+  let first_sep: u8 = 0
+  let i: u64 = 0
+  while i < rest.len() {
+    let b = rest.byte(i)
+    if b == 47 || b == 63 || b == 35 {
+      if cut == rest.len() {
+        cut = i
+        first_sep = b
+      }
+    }
+    i += 1
+  }
+  let authority = if cut > 0 { "${rest[0..cut]}" } else { "" }
+  if authority.len() == 0 { return invalid_webhook_uri(uri) }
+  let path = if first_sep == 47 { "${rest[cut..rest.len()]}" } else { "/" }
+  let host: str = authority.clone()
+  let port: str = ""
+  if authority.starts_with("[") {
+    let rb = index_of(authority, "]")
+    if rb < 0 { return invalid_webhook_uri(uri) }
+    let rbu = rb.to_u64()
+    host = "${authority[0..rbu + 1]}"
+    if rbu + 1 < authority.len() && authority.byte(rbu + 1) == 58 {
+      port = "${authority[rbu + 2..authority.len()]}"
+    }
+  } else {
+    let colon = last_index_of(authority, ":")
+    if colon > 0 {
+      let cu = colon.to_u64()
+      let candidate = "${authority[cu + 1..authority.len()]}"
+      if is_all_digits(candidate) {
+        host = "${authority[0..cu]}"
+        port = candidate
+      }
+    }
+  }
+  if host.len() == 0 { return invalid_webhook_uri(uri) }
+  if scheme != "http" && scheme != "https" { return invalid_webhook_uri(uri) }
+  return WebhookUri {
+    valid: true
+    scheme: scheme
+    host: host
+    port: port
+    path: path
+    raw: uri.clone()
+  }
+}
+
+pub struct LogSink {
+  pub level: str = "info"
+  pub stderr_level: str = "error"
+  pub colors: bool = false
+  pub heading: str = ""
+  pub paused: bool = false
+  pub stream_name: str = "stderr"
+  pub error_stream_name: str = "stderr"
+  pub max_record_size: u64 = 10000
+  pub history: Vec<LogRecord>
+  pub buffer: Vec<LogRecord>
+  pub rules: Vec<PreprocessRule>
+  pub next_id: u64 = 0
+  pub last_error: str = ""
+}
+
+pub fn new_log_sink() -> LogSink {
+  return LogSink {
+    level: "info"
+    stderr_level: "error"
+    colors: false
+    heading: ""
+    paused: false
+    stream_name: "stderr"
+    error_stream_name: "stderr"
+    max_record_size: 10000
+    history: Vec.new()
+    buffer: Vec.new()
+    rules: Vec.new()
+    next_id: 0
+    last_error: ""
+  }
+}
+
+pub fn init(args: Map<str,str>) -> LogSink {
+  let sink = new_log_sink()
+  let lvl = hemium.read(args, "logLevel")
+  if is_valid_level(lvl) { sink.level = lvl }
+  let stderr_lvl = hemium.read(args, "stderrLevel")
+  if is_valid_level(stderr_lvl) { sink.stderr_level = stderr_lvl }
+  let no_color = hemium.read(args, "logNoColors")
+  if no_color.len() > 0 && truthy(no_color) { sink.colors = false }
+  let color = hemium.read(args, "logColor")
+  if color.len() > 0 && truthy(color) { sink.colors = true }
+  let heading = hemium.read(args, "logHeading")
+  if heading.len() > 0 { sink.heading = heading }
+  let max_size = hemium.read(args, "maxRecordSize")
+  if max_size.len() > 0 { sink.max_record_size = parse_u64_or(max_size, sink.max_record_size) }
+  let filters = hemium.read(args, "logFilters")
+  if filters.len() > 0 {
+    let loaded = load_rules(filters)
+    sink.rules = loaded.rules
+  }
+  return sink
+}
+
+pub fn clear() -> LogSink {
+  return new_log_sink()
+}
+
+pub fn clear_sink(mut sink: LogSink) {
+  sink.history.clear()
+  sink.buffer.clear()
+  sink.last_error = ""
+}
+
+pub fn pause_sink(mut sink: LogSink) {
+  sink.paused = true
+}
+
+pub fn enable_color_sink(mut sink: LogSink) {
+  sink.colors = true
+}
+
+pub fn disable_color_sink(mut sink: LogSink) {
+  sink.colors = false
+}
+
+pub fn set_level_sink(mut sink: LogSink, level: str) {
+  if is_valid_level(level) { sink.level = level.clone() }
+}
+
+pub fn sink_route(sink: LogSink, level: str) -> str {
+  if !is_valid_level(level) { return "" }
+  let route = route_stream(level, sink.stderr_level)
+  if route == "errorStream" { return sink.error_stream_name.clone() }
+  return sink.stream_name.clone()
+}
+
+pub fn sink_accepts(sink: LogSink, level: str) -> bool {
+  if !should_log(level, sink.level) { return false }
+  return sink_route(sink, level).len() > 0
+}
+
+pub fn load_sink_rules(mut sink: LogSink, raw: str) -> Vec<str> {
+  let loaded = load_rules(raw)
+  let rules = loaded.rules
+  let issues = loaded.issues
+  sink.rules = rules
+  return issues
+}
+
+pub fn log_sink_emit(mut sink: LogSink, level: str, prefix: str, msg: str, timestamp: u64) -> str {
+  if !is_valid_level(level) {
+    sink.last_error = "Undefined log level: \"${level}\""
+    return ""
+  }
+  sink.last_error = ""
+  let pre_prefix = preprocess(prefix, sink.rules)
+  let pre_msg = preprocess(msg, sink.rules)
+  let rid = sink.next_id
+  sink.next_id += 1
+  let rec = LogRecord {
+    id: rid
+    timestamp: timestamp
+    level: level.clone()
+    prefix: pre_prefix.clone()
+    message: pre_msg.clone()
+  }
+  let output = if !sink.paused && sink_accepts(sink, level) {
+    format_record(rec, sink.colors, sink.heading)
+  } else {
+    ""
+  }
+  sink.history.push(move rec)
+  if sink.max_record_size == 0 {
+    sink.history.clear()
+  } else if sink.history.len() > sink.max_record_size {
+    let start = sink.history.len() - sink.max_record_size
+    let total = sink.history.len()
+    let kept = sink.history.slice(start, total)
+    sink.history = kept
+  }
+  if sink.paused {
+    let buffered = LogRecord {
+      id: rid
+      timestamp: timestamp
+      level: level.clone()
+      prefix: pre_prefix
+      message: pre_msg
+    }
+    sink.buffer.push(move buffered)
+  }
+  return output
+}
+
+pub fn resume_sink(mut sink: LogSink) -> str {
+  if !sink.paused { return "" }
+  sink.paused = false
+  let pending = std.mem.replace(mut sink.buffer, Vec.new())
+  let out: str = ""
+  for i in 0..pending.len() {
+    let rec = LogRecord {
+      id: pending[i].id
+      timestamp: pending[i].timestamp
+      level: pending[i].level.clone()
+      prefix: pending[i].prefix.clone()
+      message: pending[i].message.clone()
+    }
+    if sink_accepts(sink, rec.level) {
+      let line = format_record(rec, sink.colors, sink.heading)
+      out = "${out}${line}"
+    }
+  }
+  return out
+}

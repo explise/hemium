@@ -1,0 +1,188 @@
+namespace hemium.logging
+
+test "ansi colors and style codes" {
+  assert ansi_color(["red"].to_vec()) == "\x1b[31m"
+  assert ansi_color(["cyan", "bgBlack", "bold"].to_vec()) == "\x1b[36;40;1m"
+  assert ansi_color(["reset"].to_vec()) == "\x1b[0m"
+  assert ansi_beep() == "\x07"
+  assert ansi_code("not-a-style") == ""
+}
+
+test "format line uses appium displays and colors" {
+  assert format_line("info", "appium", "hello", false) == "info appium hello\n"
+  assert format_line("error", "", "boom", false) == "ERR! boom\n"
+  assert format_line("info", "appium", "hello", true) == "\x1b[32minfo\x1b[0m \x1b[35mappium\x1b[0m hello\n"
+  assert format_line("warn", "", "careful", true) == "\x1b[30;43mWARN\x1b[0m careful\n"
+  assert format_line("silly", "p", "x", true) == "\x1b[7msill\x1b[0m \x1b[35mp\x1b[0m x\n"
+}
+
+test "levels thresholds routing and filtering" {
+  assert level_rank("debug") < level_rank("info")
+  assert level_rank("error") > level_rank("warn")
+  assert level_display("verbose") == "verb"
+  assert level_display("error") == "ERR!"
+  assert should_log("info", "info")
+  assert !should_log("debug", "info")
+  assert should_log("error", "warn")
+  assert !should_log("silent", "silly")
+  assert route_stream("warn", "error") == "stream"
+  assert route_stream("error", "error") == "errorStream"
+  assert route_stream("error", "warn") == "errorStream"
+  assert route_stream("info", "warn") == "stream"
+  let r1 = new_record(1, 10, "debug", "p", "d")
+  let r2 = new_record(2, 20, "info", "p", "i")
+  let r3 = new_record(3, 30, "error", "p", "e")
+  let recs: Vec<LogRecord> = Vec.new()
+  recs.push(move r1)
+  recs.push(move r2)
+  recs.push(move r3)
+  let kept = filter_records(recs, "info")
+  assert kept.len() == 2
+  assert kept[0].level == "info"
+  assert kept[1].level == "error"
+}
+
+test "secure preprocessing exact text and boundaries" {
+  let rs = load_rules("[\"yolo\"]")
+  assert rs.issues.len() == 0
+  assert rs.rules.len() == 1
+  let masked = preprocess(":yolo\" yo Yolo yyolo", rs.rules)
+  assert masked == ":**SECURE**\" yo Yolo yyolo"
+  let rs2 = load_rules("[\"yolo\",\"yo\"]")
+  assert preprocess(":yolo\" yo Yolo yyolo", rs2.rules) == ":**SECURE**\" **SECURE** Yolo yyolo"
+  let rs3 = load_rules("[\"P@ssw0rd!\",\"+15550100\",\"#hunter2\"]")
+  assert preprocess("P@ssw0rd! call +15550100 tag #hunter2", rs3.rules) == "**SECURE** call **SECURE** tag **SECURE**"
+  assert preprocess("yolos yyolo", rs.rules) == "yolos yyolo"
+  let dollar = load_rules("[{\"text\":\"$$ecret\"}]")
+  assert preprocess("the token is $$ecret", dollar.rules) == "the token is **SECURE**"
+  let single = load_rules("\"yolo\"")
+  assert single.rules.len() == 1
+  assert preprocess("yolo", single.rules) == "**SECURE**"
+}
+
+test "secure preprocessing complex and pattern rules" {
+  let complex = load_rules("[{\"text\":\"yolo\",\"flags\":\"i\"},{\"pattern\":\"^:\",\"replacer\":\"***\"}]")
+  assert complex.issues.len() == 0
+  assert complex.rules.len() == 2
+  assert preprocess(":yolo\" yo Yolo yyolo", complex.rules) == "*****SECURE**\" yo **SECURE** yyolo"
+  let priority = load_rules("[{\"pattern\":\"^:\",\"text\":\"yo\",\"replacer\":\"***\"}]")
+  assert priority.rules.len() == 1
+  assert preprocess(":yolo\" yo Yolo yyolo", priority.rules) == "***yolo\" yo Yolo yyolo"
+  let bad = load_rules("[{\"text\":\"yolo\",\"flags\":\"i\"},{\"pattern\":\"^:(\",\"replacer\":\"***\"}]")
+  assert bad.issues.len() == 1
+  assert bad.rules.len() == 1
+  assert preprocess(":yolo\" yo Yolo yyolo", bad.rules) == ":**SECURE**\" yo **SECURE** yyolo"
+  let none = load_rules("[null,{\"flags\":\"i\"},{\"pattern\":\"^:(\",\"replacer\":\"***\"}]")
+  assert none.issues.len() == 3
+  assert none.rules.len() == 0
+  assert preprocess(":yolo\" yo Yolo yyolo", none.rules) == ":yolo\" yo Yolo yyolo"
+}
+
+test "mask secure values returns issues and texts" {
+  let texts: Vec<str> = Vec.new()
+  texts.push("a yolo")
+  texts.push("yolo kept")
+  let res = mask_secure_values("[{\"text\":\"yolo\",\"replacer\":\"***\"}]", texts)
+  assert res.issues.len() == 0
+  assert res.texts.len() == 2
+  assert res.texts[0] == "a ***"
+  assert res.texts[1] == "*** kept"
+  let bad = mask_secure_values("[{\"pattern\":\"^:(\"}]", res.texts)
+  assert bad.issues.len() == 1
+  assert bad.texts.len() == 2
+  assert bad.texts[0] == "a ***"
+}
+
+test "split lines record formatting and heading" {
+  let rec = new_record(1, 100, "warn", "appium", "one\ntwo")
+  assert format_record(rec, false, "") == "WARN appium one\nWARN appium two\n"
+  assert format_record(rec, false, "Appium") == "Appium WARN appium one\nAppium WARN appium two\n"
+  let rec2 = new_record(2, 101, "info", "p", "one\r\ntwo\n")
+  assert format_record(rec2, false, "") == "info p one\ninfo p two\ninfo p \n"
+  assert strip_color_codes(format_record(rec, true, "Appium")) == "Appium WARN appium one\nAppium WARN appium two\n"
+}
+
+test "color stripping" {
+  let colored = format_line("error", "appium", "boom", true)
+  assert strip_color_codes(colored) == "ERR! appium boom\n"
+  assert strip_color_codes("\x1b[31mred\x1b[0m plain") == "red plain"
+  assert strip_color_codes("plain") == "plain"
+}
+
+test "webhook uri parsing" {
+  let u = parse_webhook_uri("https://example.com:8443/hooks/appium")
+  assert u.valid
+  assert u.scheme == "https"
+  assert u.host == "example.com"
+  assert u.port == "8443"
+  assert u.path == "/hooks/appium"
+  let u2 = parse_webhook_uri("http://[::1]:8080/hook")
+  assert u2.valid
+  assert u2.host == "[::1]"
+  assert u2.port == "8080"
+  assert u2.path == "/hook"
+  let bad = parse_webhook_uri("example.com/hook")
+  assert !bad.valid
+  let bad2 = parse_webhook_uri("ftp://example.com/hook")
+  assert !bad2.valid
+}
+
+test "log sink pause resume routing and history" {
+  let sink = new_log_sink()
+  let out0 = log_sink_emit(mut sink, "info", "appium", "hello", 10)
+  assert out0 == "info appium hello\n"
+  assert sink.history.len() == 1
+  assert sink.next_id == 1
+  pause_sink(mut sink)
+  let out1 = log_sink_emit(mut sink, "info", "appium", "buffered", 11)
+  assert out1 == ""
+  assert sink.buffer.len() == 1
+  assert sink.history.len() == 2
+  let out2 = resume_sink(mut sink)
+  assert out2 == "info appium buffered\n"
+  assert sink.buffer.len() == 0
+  assert !sink.paused
+  set_level_sink(mut sink, "error")
+  let out3 = log_sink_emit(mut sink, "info", "appium", "hidden", 12)
+  assert out3 == ""
+  assert sink.history.len() == 3
+  let out4 = log_sink_emit(mut sink, "error", "appium", "visible", 13)
+  assert out4 == "ERR! appium visible\n"
+  let disabled = new_log_sink()
+  disabled.stream_name = ""
+  let out5 = log_sink_emit(mut disabled, "info", "p", "m", 14)
+  assert out5 == ""
+  assert disabled.history.len() == 1
+  let limited = new_log_sink()
+  limited.max_record_size = 2
+  let _a = log_sink_emit(mut limited, "info", "p", "a", 1)
+  let _b = log_sink_emit(mut limited, "info", "p", "b", 2)
+  let _c = log_sink_emit(mut limited, "info", "p", "c", 3)
+  assert limited.history.len() == 2
+  assert limited.history[0].message == "b"
+}
+
+test "sink init from args and filters" {
+  let args: Map<str,str> = Map.new()
+  args.insert("logLevel", "debug")
+  args.insert("logNoColors", "true")
+  args.insert("maxRecordSize", "3")
+  args.insert("logFilters", "[{\"text\":\"secret\",\"replacer\":\"###\"}]")
+  let sink = init(args)
+  assert sink.level == "debug"
+  assert !sink.colors
+  assert sink.max_record_size == 3
+  assert sink.rules.len() == 1
+  let out = log_sink_emit(mut sink, "debug", "p", "my secret", 1)
+  assert out == "dbug p my ###\n"
+  enable_color_sink(mut sink)
+  let colored = log_sink_emit(mut sink, "info", "p", "hi", 2)
+  assert strip_color_codes(colored) == "info p hi\n"
+  assert colored.contains("\x1b[32m")
+  let issues = load_sink_rules(mut sink, "[{\"pattern\":\"^:(\"}]")
+  assert issues.len() == 1
+  assert sink.rules.len() == 0
+  let reset = clear()
+  assert reset.level == "info"
+  assert reset.history.len() == 0
+}
