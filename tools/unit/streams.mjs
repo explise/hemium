@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import {once} from 'node:events';
-import {Transform, Writable} from 'node:stream';
+import {createRequire} from 'node:module';
+import {resolve} from 'node:path';
+import {Readable, Transform, Writable} from 'node:stream';
 import {loadSuite} from '../suites.mjs';
 import {createSandbox} from './timeouts.mjs';
 
@@ -53,13 +55,43 @@ async function binaryFields(fields) {
   return binary;
 }
 
-class AxiosError extends Error {
-  static ECONNABORTED = 'ECONNABORTED';
+// Run the same Axios HTTP adapter as Appium for the two comparisons of
+// implicit Content-Type. A memory-only transport collects the bytes and
+// headers that the adapter would have passed to the socket.
+function referenceClient(fixtures) {
+  const prefix = process.env.APPIUM_PREFIX;
+  if (!prefix) throw new Error('Set APPIUM_PREFIX to the reference installation containing axios');
+  const client = createRequire(import.meta.url)(resolve(prefix, 'node_modules/axios/dist/node/axios.cjs'));
+  assert.equal(client.VERSION, '1.23.0');
+  const transport = {
+    request({protocol, hostname, path, method, headers}, respond) {
+      assert.equal(protocol, 'http:');
+      assert.equal(hostname, '127.0.0.1');
+      const fixture = fixtures.get('http://127.0.0.1' + path);
+      assert(fixture, 'Unregistered reference upload URL');
+      const chunks = [];
+      const request = new Writable({
+        write(chunk, _encoding, next) { chunks.push(Buffer.from(chunk)); next(); },
+        final(next) {
+          const fields = Object.entries(headers).map(([name, value]) => [name.toLowerCase(), value]);
+          fixture.requests.push({method, headers: Object.fromEntries(fields), body: Buffer.concat(chunks)});
+          respond(Object.assign(Readable.from([]), {statusCode: fixture.status, headers: {}, req: request}));
+          next();
+        },
+      });
+      request.setTimeout = ms => { assert.equal(ms, 0); return request; };
+      return request;
+    },
+  };
+  const axios = client.create({adapter: 'http', transport, proxy: false, maxRedirects: 0});
+  return {axios, AxiosError: client.AxiosError};
 }
 
 function uploadBindings(invoke) {
   const files = new Map();
   const fixtures = new Map();
+  const {axios, AxiosError} = referenceClient(fixtures);
+  const createReadStream = path => Readable.from([files.get(path)]);
   let serial = 0;
   const fs = {
     async writeFile(path, data) { files.set(path, Buffer.from(data)); },
@@ -89,7 +121,7 @@ function uploadBindings(invoke) {
       fixture.requests.push({...request, body: Buffer.from(request.body)});
     }
     if (result.failure?.name === 'TypeError') throw new TypeError(result.failure.message);
-    if (result.failure) throw Object.assign(new AxiosError(), result.failure);
+    if (result.failure) throw new AxiosError('Upload failed', result.failure.code, undefined, undefined, result.failure.response);
   }
   async function closeStream(stream) {
     let completion;
@@ -100,7 +132,7 @@ function uploadBindings(invoke) {
     }
     await completion;
   }
-  return {fs, tempDir, startServer, uploadFileToHttp, createWriteStream, closeStream, AxiosError};
+  return {fs, tempDir, startServer, uploadFileToHttp, createWriteStream, createReadStream, closeStream, axios, AxiosError};
 }
 
 export default async function register({pinned, invoke, packages}) {
@@ -108,19 +140,17 @@ export default async function register({pinned, invoke, packages}) {
     'e2ba47f9a0a7c58101acc1a2374e38d8b4a5c45d23087eecbec606b497627213');
   const upload = await pinned('support/test/unit/internal/http-upload.spec.ts',
     '4ab1ade2cb225829436bb3c75ba9850dc292407a493bf00a63af5df4380b3268');
-  // Omit the server implementation and two comparison cases which send a
-  // second request through axios directly. Keep the original multipart parser.
+  // Replace the listener with the memory fixture, keeping both the original
+  // multipart parser and the reference client's independent comparisons.
   const run = await loadSuite('hemium:unit-streams', `
 import assert from 'node:assert/strict';
 import {posix as path} from 'node:path';
 import {after, before, describe, it} from 'node:test';
-export default function run({createBase64EncodeStream, fs, tempDir, createWriteStream, closeStream,
+export default function run({createBase64EncodeStream, fs, tempDir, createWriteStream, createReadStream, closeStream, axios,
                              startServer, uploadFileToHttp, AxiosError, sinon, toAxiosAuth, DEFAULT_TIMEOUT_MS}) {
   ${encoding(6, 96)}
   ${upload(21, 29)}
-  ${upload(58, 248)}
-  ${upload(269, 282)}
-  ${upload(297, 416)}
+  ${upload(58, 416)}
 }
 `);
   const sandbox = createSandbox();

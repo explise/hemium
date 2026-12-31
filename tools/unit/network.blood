@@ -14,17 +14,19 @@ priv fn network_error(error: hemium.network.PortError) -> hemium.Reply {
 }
 
 priv fn network_ports(name: str, bindings: str, options: str) -> hemium.Reply {
-    let .Ok(bound) = try std.json.decode<Vec<u16>>(bindings) else {
-        return hemium.err("invalid argument", "Invalid port snapshot")
-    }
     let pool = hemium.network.PortPool.new()
-    for port in bound { pool.bindings.insert(port, hemium.network.PortBinding {}) }
+    for item in hemium.array(bindings) {
+        let .Ok(port) = try std.json.decode<u16>(hemium.field(item, "port")) else {
+            return hemium.err("invalid argument", "Invalid port snapshot")
+        }
+        pool.bindings.insert(port, hemium.network.PortBinding { host: hemium.text(item, "host") })
+    }
     let raw = hemium.field(options, "port")
     let host = std.json.decode<str>(hemium.field(options, "host")) ?? hemium.network.TEST_HOST
     let timeout = std.num.parse_u64(hemium.field(options, "timeoutMs")) ?? 400
     if name == "bindFixture" {
         let .Ok(port) = try std.json.decode<u16>(raw) else { return hemium.err("invalid argument", "Invalid port") }
-        return match try pool.bind_fixture(port) {
+        return match try pool.bind_fixture(port, hemium.network.PortBinding { host: host.clone() }) {
             .Ok(number) => hemium.ok(std.json.encode(number)),
             .Err(error) => network_error(error),
         }
@@ -66,10 +68,95 @@ priv fn network_reservations(count: u64) -> hemium.Reply {
     hemium.ok(std.json.encode(results))
 }
 
+// Render headers with the HTTP library's wire formatter. In particular,
+// Content-Length belongs to the transport, not the application headers.
+priv fn network_request(req: http.ClientRequest) -> str {
+    let extra = Vec.new<str>()
+    for entry in req.headers.entries() {
+        let value = std.text.from_utf8_slice(entry.value) ?? ""
+        extra.push("${entry.name}: $value\r\n")
+    }
+    let .Ok(parsed) = try http.parse_url(req.url) else { return "null" }
+    let fields = std.text.join(extra, "")
+    let .Ok(head) = try http.format_request_head(req.method, parsed, "*/*", fields, req.body.len(), false) else {
+        return "null"
+    }
+    let data = match req.body {
+        .Bytes { data } => std.enc.base64_str(data, .Standard),
+        _ => "",
+    }
+    "{\"url\":${hemium.quote(req.url)},\"head\":${hemium.quote(head)},\"body\":${hemium.quote(data)}}"
+}
+
+// A missing reply is a request capture pass. Never interpret it as a
+// successful transfer. The server callback supplies the reply for replay.
+priv fn network_reply(response: str) -> Result<http.StubReply,str> {
+    if response.is_empty() || response == "null" { return .Ok(.Err { kind: .Timeout { phase: .Header } }) }
+    let .Ok(status) = try std.json.decode<u16>(hemium.field(response, "status")) else {
+        return .Err("Malformed HTTP status")
+    }
+    let fields = hemium.obj(hemium.field(response, "headers"))
+    let headers = http.ClientHeaders.new()
+    for key in fields.keys_view() {
+        if (try headers.set(key, hemium.string(hemium.read(fields, key)))).is_err() {
+            return .Err("Malformed HTTP response header")
+        }
+    }
+    let .Ok(data) = try std.enc.base64_decode_vec(hemium.text(response, "body"), .Standard) else {
+        return .Err("Malformed HTTP body")
+    }
+    if hemium.field(response, "aborted") == "true" {
+        return .Ok(.BodyErr { status, headers: move headers, prefix: move data, kind: .BodyRead { detail: "closed" } })
+    }
+    .Ok(.Ok { status, headers: move headers, body: move data })
+}
+
+priv fn network_file(name: str, request: str, raw: str) -> hemium.Reply {
+    let .Ok(state) = try std.json.decode<FsState>(raw) else { return hemium.err("invalid argument", "Invalid FS state") }
+    let url = hemium.text(request, "url")
+    let path = hemium.text(request, "path")
+    let options = hemium.field(request, "options")
+    let env = hemium.obj(hemium.field(request, "env"))
+    let .Ok(reply) = network_reply(hemium.field(request, "response")) else {
+        return hemium.err("invalid argument", "Invalid response fixture")
+    }
+    let route = http.StubRoute.any(.Url { url: url.clone() }, move reply)
+    let client = http.ClientStubConfig { routes: [move route], chunk_size: 16 }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Fixed, http.Client.Stub(move client) } {
+        if (try fs_restore(state.files)).is_err() { return hemium.err("unknown error", "Cannot mount files") }
+        for key in env.keys_view() { std.sys.Env.Test.set(key, hemium.string(hemium.read(env, key))) }
+        let events = Vec.new<str>()
+        let failure = "null"
+        if name == "uploadFile" {
+            if hemium.network.upload_file(path, url, options) is .Err(reason) { failure = hemium.quote(reason) }
+        } else {
+            let result = hemium.network.download_file_observed(url, path, options) { event, data =>
+                events.push(match event {
+                    .Opened => "open",
+                    .Written => "write:${std.enc.base64_str(data, .Standard)}",
+                    .Aborted => "abort",
+                    .Committed => "commit",
+                })
+            }
+            if result is .Err(reason) { failure = hemium.quote(reason) }
+        }
+        if http.ClientStubCtrl.open_body_count() != 0 {
+            return hemium.err("unknown error", "HTTP response still open")
+        }
+        let requests = Vec.new<str>()
+        for req in http.ClientStubCtrl.requests() { requests.push(network_request(req)) }
+        let .Ok(files) = try fs_capture() else { return hemium.err("unknown error", "Cannot capture files") }
+        state.files = move files
+        let result = "{\"requests\":${hemium.list(requests)},\"events\":${std.json.encode(events)},\"failure\":$failure}"
+        hemium.ok("{\"state\":${std.json.encode(state)},\"result\":$result}")
+    }
+}
+
 pub fn test_network(name: str, args: Vec<str>) -> hemium.Reply {
     let a = args.get(0) ?? "null"
     let b = args.get(1) ?? "{}"
     match name {
+        "downloadFile" | "uploadFile" => network_file(name, a, b),
         "fetchInterfaces" | "logServerAddress" => {
             let .Ok(snapshot) = try std.json.decode<Vec<hemium.network.Interface>>(a) else {
                 return hemium.err("invalid argument", "Invalid interface snapshot")

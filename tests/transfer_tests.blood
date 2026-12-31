@@ -105,6 +105,25 @@ test "transfer raw body ignores form fields and preserves explicit type and auth
     assert bin.body.len() == 3 && bin.headers.is_empty()
 }
 
+test "transfer HTTP defaults match untyped file parts and raw streams while retaining explicit types" {
+    provide { std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        http.ClientStubCtrl.on_put("/file", 204, "")
+        let opts = Upload { method: "PUT" }
+        assert upload(TARGET, "data.unknown", b"opaque", opts).is_ok()
+        assert upload(TARGET, "data.json", b"{}", opts).is_ok()
+        opts.field = ""
+        assert upload(TARGET, "data.json", b"{}", opts).is_ok()
+        opts.headers = r#"{"content-type":"application/json"}"#
+        assert upload(TARGET, "data.json", b"{}", opts).is_ok()
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 4
+        assert content(calls[0]).contains("Content-Type: application/octet-stream\r\n")
+        assert content(calls[1]).contains("Content-Type: application/json\r\n")
+        assert (calls[2].headers.get("Content-Type") ?? "") == "application/x-www-form-urlencoded"
+        assert (calls[3].headers.get("Content-Type") ?? "") == "application/json"
+    }
+}
+
 test "transfer malformed fields and boundaries cannot alter request headers" {
     for boundary in ["", "a\n", "a b", "a;"] { assert prepare(TARGET, "file", b"x", Upload {}, boundary).is_err() }
     let opts = Upload { headers: r#"{"X-Foo":"ok\r\nOther: 1"}"# }

@@ -234,6 +234,16 @@ pub fn upload_file(local_path: str, remote_url: str, options: str = "{}") -> Res
 
 pub fn download_file(remote_url: str, dst_path: str, options: str = "{}") -> Result<u64,str>
     needs { std.sys.Fs, http.Client } {
+    download_file_observed(remote_url, dst_path, options, { _, _ => () })
+}
+
+/// Events describe completed operations on the temporary destination. A
+/// partial body can be observed, but it is never published at the final path.
+pub enum DownloadEvent { Opened, Written, Committed, Aborted }
+
+pub fn download_file_observed(remote_url: str, dst_path: str, options: str,
+    observe: (DownloadEvent, [u8]) -> ()) -> Result<u64,str>
+    needs { std.sys.Fs, http.Client } {
     if !loopback_url(remote_url) { return .Err("Expected a loopback HTTP or HTTPS download URL") }
     let opts = match transfer_options(options) {
         .Ok(value) => value,
@@ -263,23 +273,67 @@ pub fn download_file(remote_url: str, dst_path: str, options: str = "{}") -> Res
     }
     let auth = hemium.transfer.authorization(opts.auth)
     if !auth.is_empty() && (try req.headers.set("Authorization", auth)).is_err() { return .Err("Invalid authorization") }
-    let .Ok(res) = try http.Client.execute(req) else { return .Err("Cannot download the file: HTTP request failed") }
-    if !res.is_ok() { return .Err("Cannot download the file: HTTP ${res.status}") }
+    let .Ok(opened) = try http.Client.open(req) else { return .Err("Cannot download the file: HTTP request failed") }
+    let (status, response_headers, body) = http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+    if status < 200 || status >= 300 { return .Err("Cannot download the file: HTTP $status") }
+    let .Ok(file) = try std.sys.AtomicFile.create(dst_path, 0o600) else {
+        return .Err("Cannot open the download destination")
+    }
+    observe(.Opened, b"")
+    let result = write_download(response_headers, mut body, file, observe)
+    if result.is_err() {
+        std.sys.AtomicFile.abort(move file)
+        observe(.Aborted, b"")
+        return result
+    }
+    if (try std.sys.AtomicFile.commit(move file)).is_err() {
+        observe(.Aborted, b"")
+        return .Err("Cannot save the downloaded file")
+    }
+    observe(.Committed, b"")
+    result
+}
+
+// Stream unencoded bytes to the staging file. Only compressed content needs
+// buffering for the decoder. Cap both wire bytes and decoded bytes.
+priv fn write_download(headers: http.ClientHeaders, mut body: http.BodyHandle, file: std.sys.AtomicFile,
+    observe: (DownloadEvent, [u8]) -> ()) -> Result<u64,str>
+    needs { std.sys.Fs, http.Client } {
+    let encoding = std.text.join(headers.get_all("Content-Encoding"), ",")
+    let compressed = std.bytes.Bytes.new()
+    let received = 0u64
+    loop {
+        let .Ok(chunk) = try http.Client.read_body(mut body, 65536) else {
+            return .Err("Cannot download the file: HTTP response interrupted")
+        }
+        if chunk.data.len() > hemium.transfer.LIMIT - received {
+            return .Err("Cannot download the file: response is too large")
+        }
+        if !chunk.data.is_empty() {
+            received += chunk.data.len()
+            if encoding.is_empty() {
+                if (try file.write_all(chunk.data)).is_err() { return .Err("Cannot save the downloaded file") }
+                observe(.Written, chunk.data)
+            } else {
+                compressed.push_bytes(chunk.data)
+            }
+        } else if !chunk.done {
+            return .Err("Cannot download the file: empty chunk without EOF")
+        }
+        if chunk.done { break }
+    }
     // Content-Length counts bytes on the wire, before decompression.
-    for size in res.headers.get_all("Content-Length") {
+    for size in headers.get_all("Content-Length") {
         let parsed: Option<u64> = try std.num.parse_u64(size.trim())
         let .Some(n) = parsed else { return .Err("Invalid Content-Length") }
-        if n != res.body.len() { return .Err("Cannot download the file: incorrect Content-Length") }
+        if n != received { return .Err("Cannot download the file: incorrect Content-Length") }
     }
-    let encoding = std.text.join(res.headers.get_all("Content-Encoding"), ",")
-    let data = if encoding.is_empty() {
-        move res.body
-    } else {
-        let .Ok(decoded) = try http.decode_content(encoding, res.body, hemium.transfer.LIMIT) else {
-            return .Err("Cannot download the file: invalid or oversized encoded body")
-        }
-        move decoded
+    if encoding.is_empty() { return .Ok(received) }
+    let .Ok(decoded) = try http.decode_content(encoding, compressed.view_of(), hemium.transfer.LIMIT) else {
+        return .Err("Cannot download the file: invalid or oversized encoded body")
     }
-    if (try std.sys.Fs.write_atomic(dst_path, data)).is_err() { return .Err("Cannot save the downloaded file") }
-    .Ok(data.len())
+    if (try file.write_all(decoded)).is_err() { return .Err("Cannot save the downloaded file") }
+    observe(.Written, decoded)
+    .Ok(decoded.len())
 }

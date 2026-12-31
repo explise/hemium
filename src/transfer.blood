@@ -151,7 +151,7 @@ priv fn add_field(mut buf: std.bytes.Bytes, boundary: str, opts: Upload, index: 
     .Ok(())
 }
 
-priv fn multipart(boundary: str, path: str, data: [u8], opts: Upload) -> Result<Vec<u8>,str> {
+priv fn multipart(boundary: str, path: str, data: [u8], opts: Upload, fallback: str) -> Result<Vec<u8>,str> {
     if boundary.is_empty() || boundary.len() > 70 { return .Err("Invalid multipart boundary") }
     for i in 0..boundary.len() {
         let b = boundary.byte(i)
@@ -187,13 +187,18 @@ priv fn multipart(boundary: str, path: str, data: [u8], opts: Upload) -> Result<
         if !add_part(mut buf, boundary, blob.field, blob.data, "blob", blob.mime) { return .Err("Invalid attachment") }
     }
     // Some upload destinations require the file to be the last part.
-    if !add_part(mut buf, boundary, opts.field, data, filename, mime_type(filename)) { return .Err("Invalid file part") }
+    let media = mime_type(filename)
+    if media.is_empty() { media = fallback.clone() }
+    if !add_part(mut buf, boundary, opts.field, data, filename, media) { return .Err("Invalid file part") }
     buf.push_str("--$boundary--\r\n")
     if buf.len() > LIMIT { return .Err("Upload exceeds the body limit") }
     .Ok(std.bytes.Bytes.into_vec(move buf))
 }
 
-pub fn prepare(url: str, filename: str, data: [u8], opts: Upload, boundary: str) -> Result<http.ClientRequest,str> {
+/// The transport may supply its default media type when neither a raw header
+/// nor a recognized multipart file extension specifies one.
+pub fn prepare(url: str, filename: str, data: [u8], opts: Upload, boundary: str, fallback: str = "")
+    -> Result<http.ClientRequest,str> {
     let parts = hemium.policy.parse_url(url)
     if !endpoint(parts) || !hemium.read(parts, "username").is_empty() || !hemium.read(parts, "password").is_empty() {
         return .Err("Expected an HTTPS or loopback upload URL without user information")
@@ -218,11 +223,14 @@ pub fn prepare(url: str, filename: str, data: [u8], opts: Upload, boundary: str)
     let auth = authorization(opts.auth)
     if !auth.is_empty() && (try req.headers.set("Authorization", auth)).is_err() { return .Err("Invalid authorization header") }
     if opts.field.is_empty() {
+        if !fallback.is_empty() && !req.headers.contains("Content-Type") {
+            if (try req.headers.set("Content-Type", fallback)).is_err() { return .Err("Invalid default content type") }
+        }
         let buf = std.bytes.Bytes.new()
         buf.push_bytes(data)
         return .Ok(req.with_bytes_body(std.bytes.Bytes.into_vec(move buf)))
     }
-    let bytes = match multipart(boundary, filename, data, opts) {
+    let bytes = match multipart(boundary, filename, data, opts, fallback) {
         .Ok(body) => move body,
         .Err(error) => return .Err(move error),
     }
@@ -245,7 +253,10 @@ pub fn upload_observed(url: str, filename: str, data: [u8], opts: Upload, log: (
     -> Result<u16,UploadError> needs { http.Client, std.sys.Random } {
     let .Ok(bytes) = try std.sys.Random.bytes(16) else { return .Err(.Boundary) }
     let boundary = "hemium-${hemium.support.hex_encode(bytes)}"
-    let req = match prepare(url, filename, data, opts, boundary) {
+    // Axios dispatches raw streams as form data and treats untyped Blob
+    // attachments as binary. Explicit caller types retain precedence.
+    let fallback = if opts.field.is_empty() { "application/x-www-form-urlencoded" } else { "application/octet-stream" }
+    let req = match prepare(url, filename, data, opts, boundary, fallback) {
         .Ok(request) => move request,
         .Err(message) => return .Err(.Invalid { message: move message }),
     }
