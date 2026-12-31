@@ -109,18 +109,84 @@ priv fn extension_command(mut state: Map<str,str>, cmd: str, body: str, register
     hemium.missing_handler(cmd, registered)
 }
 
+// Core.proxyRouteIsAvoided. A native route matcher is a method paired with
+// the source and flags of a regular expression. Prefixes are literal paths.
+pub fn proxy_route_is_avoided(rules: str, method: str, url: str, base_path: str = "") -> hemium.Reply {
+    if hemium.kind(rules) != "array" {
+        return hemium.err("invalid argument", "Proxy avoidance must be a list of pairs")
+    }
+    let path = if url.starts_with(base_path) { url[base_path.len()..url.len()].clone() } else { url.clone() }
+    for rule in hemium.array(rules) {
+        let pair = hemium.array(rule)
+        if pair.len() != 2 {
+            return hemium.err("invalid argument", "Proxy avoidance must be a list of pairs")
+        }
+        let verb = hemium.string(pair[0])
+        if verb != "GET" && verb != "POST" && verb != "DELETE" {
+            return hemium.err("invalid argument", "Unrecognized proxy avoidance method '$verb'")
+        }
+        let raw = hemium.field(pair[1], "source")
+        if hemium.kind(raw) != "string" {
+            return hemium.err("invalid argument", "Proxy avoidance path must be a regular expression")
+        }
+        let flags = hemium.text(pair[1], "flags")
+        let modifiers = ""
+        for flag in ["i", "m", "s"] {
+            if flags.contains(flag) { modifiers.push(flag) }
+        }
+        if flags.contains("y") || flags.contains("g") {
+            return hemium.err("invalid argument", "Stateful proxy avoidance expressions are unsupported")
+        }
+        let source = hemium.string(raw).replace("\\/", "/")
+        let pattern = if modifiers.is_empty() { source.clone() } else { "(?$modifiers)$source" }
+        let .Ok(matcher) = try regex.Matcher.compile(pattern, regex.CompileOptions {}) else {
+            return hemium.err("invalid argument", "Invalid proxy avoidance expression")
+        }
+        if verb == method && regex.is_match(matcher, path) { return hemium.ok("true") }
+    }
+    hemium.ok("false")
+}
+
+// Automation names are case-insensitive, but Core.isFeatureEnabled compares
+// the part after the first colon exactly. An explicit denial wins.
+pub fn is_feature_enabled(name: str, driver: str, allow: Vec<str>, deny: Vec<str>, relaxed: bool) -> hemium.Reply {
+    for denied in [true, false] {
+        let entries = if denied { deny.clone() } else { allow.clone() }
+        if !hemium.policy.validate_insecure_features(entries) {
+            return hemium.err("invalid argument", "The full feature name must include the automation name or wildcard and the feature name split by a colon")
+        }
+        for entry in hemium.policy.filter_features_for_driver(entries, driver) {
+            if (try entry.split_once(":")) is .Ok(pair) {
+                if pair.after == name { return hemium.ok(std.json.encode(!denied)) }
+            }
+        }
+    }
+    hemium.ok(std.json.encode(relaxed))
+}
+
+// A caller with an asynchronous command dispatcher can retain the activity
+// slot across both the queued window command and the subsequent callback.
+pub fn begin_window_post_processing(mut state: Map<str,str>) -> str {
+    hemium.timeouts.begin_command(mut state)
+    "getWindowHandle"
+}
+
+pub fn finish_window_post_processing(mut state: Map<str,str>, now: u64) {
+    hemium.timeouts.finish_command(mut state, now, true)
+}
+
 // FakeDriver.getWindowHandleWithPostProcessing is a direct driver entry point.
 // Keep both the session and the command timeout active until the callback exits.
 pub fn get_window_handle_with_post_processing(mut session: hemium.Session,
         post_process: (mut hemium.Session, str) -> () fails E) -> hemium.Reply needs { std.sys.Clock } fails E {
     session.in_flight += 1
-    hemium.timeouts.begin_command(mut session.state)
+    let command = begin_window_post_processing(mut session.state)
     defer {
         session.last = std.sys.Clock.now() / 1000000
         session.in_flight -= 1
-        hemium.timeouts.finish_command(mut session.state, session.last, true)
+        finish_window_post_processing(mut session.state, session.last)
     }
-    let reply = handle(mut session.state, "getWindowHandle", Map.new(), "{}")
+    let reply = handle(mut session.state, command, Map.new(), "{}")
     if reply.status == 200 { post_process(mut session, hemium.string(reply.body))? }
     reply
 }

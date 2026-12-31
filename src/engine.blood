@@ -53,19 +53,8 @@ priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
         }
         if ws == "true" { session.advertise_bidi(server.options) }
         let source = server.options.fixtures.get(app) ?? server.options.source.clone()
-        let nodes = hemium.elements.parse_xml(source)
-        if nodes.is_empty() { return err("session not created", "The XML fixture is empty") }
-        let views = hemium.elements.count_webviews(nodes)
-        let root: u64 = 0
-        for i in 0..nodes.len() { if nodes[i].tag == "app" { root = i; break } }
-        session.state.insert("webviewCount", "$views")
-        session.state.insert("width", hemium.elements.attr_or(nodes, root, "width", "400"))
-        session.state.insert("height", hemium.elements.attr_or(nodes, root, "height", "852"))
-        session.state.insert("source", hemium.elements.app_source(source))
-        if field(caps, "runClock") == "true" { session.state.insert("clockRunning", "true") }
-        session.state.insert("context", "NATIVE_APP")
-        session.state.insert("screenshot", server.options.screenshot.clone())
-        session.state.insert("orientation", "PORTRAIT")
+        let loaded = hemium.fake.load_app(mut session.state, source, server.options.screenshot)
+        if loaded.status != 200 { return loaded }
     } else {
         let port = server.options.backends.get(driver) ?? server.options.backend
         let attached = session.attach_backend(port, hemium.caps.downstream_request(caps))

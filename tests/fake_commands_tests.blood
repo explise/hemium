@@ -10,6 +10,83 @@ priv fn execute_fake(mut state: Map<str,str>, name: str, args: str = "[]") -> he
     run_fake(mut state, "execute", "{\"script\":${hemium.quote(name)},\"args\":$args}")
 }
 
+// packages/fake-driver/test/unit/driver.spec.ts
+test "fakedriver direct sessions validate caps, load the chosen fixture and retain queued activity" {
+    provide { std.sys.Random.Fixed } {
+        let state = Map.new<str,str>()
+        let request = """
+        {"alwaysMatch":{"platformName":"Fake","appium:app":"App","appium:runClock":true}}
+        """
+        let missing = "{\"alwaysMatch\":{\"platformName\":\"Fake\"}}"
+        assert create_session(mut state, missing, hemium.fixture.XML).status != 200
+        assert create_session(mut state, request, "").status != 200
+        assert !state.contains("sessionId")
+        let ticket = hemium.events.schedule_command(mut state, "createSession", 14)
+        assert hemium.events.claim_command(mut state, ticket)
+        let result = create_session(mut state, request, "<app width=\"320\" height=\"560\"/>")
+        assert result.status == 200
+        assert hemium.timeouts.active_command_count(state) == 1
+        assert hemium.events.settle_command(mut state, ticket, result, 24)
+        assert hemium.timeouts.command_deadline_ms(state) == .Some(60024)
+        assert hemium.read(state, "protocol") == "W3C"
+        let id = hemium.read(state, "sessionId")
+        assert !id.is_empty()
+        assert hemium.read(driver_for_session(state, id), "sessionId") == id
+        assert run_fake(mut state, "getStatus").body == "{}"
+        assert run_fake(mut state, "getClockStatus").body == "{\"running\":true}"
+        assert hemium.field(run_fake(mut state, "getWindowSize").body, "height") == "560"
+        let info = run_fake(mut state, "getAppiumSessionCapabilities")
+        assert hemium.field(info.body, "capabilities") == hemium.read(state, "caps")
+        assert create_session(mut state, request, hemium.fixture.XML).status != 200
+        assert hemium.read(state, "sessionId") == id
+    }
+}
+
+test "fakedriver validation switches belong to the direct driver and never to a request capability" {
+    provide { std.sys.Random.Fixed } {
+        let state = Map.new<str,str>()
+        let request = """
+        {"alwaysMatch":{"appium:app":"App","appium:shouldValidateCaps":false}}
+        """
+        assert create_session(mut state, request, hemium.fixture.XML).status == 400
+        assert create_session(mut state, request, hemium.fixture.XML, "", true).status == 400
+        assert create_session(mut state, "{}", hemium.fixture.XML, "", false).status == 400
+        assert !state.contains("sessionId")
+        assert create_session(mut state, request, hemium.fixture.XML, "", false).status == 200
+        let body = """
+        {"capabilities":{"alwaysMatch":{"appium:automationName":"Fake","appium:shouldValidateCaps":false}}}
+        """
+        assert hemium.caps.negotiate(body, "{}", false).status == 400
+    }
+}
+
+test "fakedriver proxy route pairs match literal base paths and validate regular expressions" {
+    let rules = """
+    [["POST",{"source":"^/foo(/|$)","flags":"i"}],["GET",{"source":"^/bar"}]]
+    """
+    assert proxy_route_is_avoided(rules, "POST", "/wd.v1/FOO/query", "/wd.v1").body == "true"
+    assert proxy_route_is_avoided(rules, "POST", "/wd-v1/foo", "/wd.v1").body == "false"
+    assert proxy_route_is_avoided(rules, "POST", "/fooled").body == "false"
+    assert proxy_route_is_avoided(rules, "GET", "/bars").body == "true"
+    assert proxy_route_is_avoided(rules, "DELETE", "/foo").body == "false"
+    assert proxy_route_is_avoided("[[\"GET\",\"/foo\"]]", "GET", "/foo").status == 400
+    assert proxy_route_is_avoided("[[\"GET\",{\"source\":\"(\"}]]", "GET", "/foo").status == 400
+    let state = fresh_state()
+    assert run_fake(mut state, "proxyActive").body == "false"
+    assert run_fake(mut state, "canProxy").body == "true"
+    assert run_fake(mut state, "getProxyAvoidList").body == "[]"
+    assert run_fake(mut state, "setContext", "{\"name\":\"PROXY\"}").status == 200
+    assert run_fake(mut state, "proxyActive").body == "true"
+}
+
+test "fakedriver feature names preserve case, allow wildcards and honor explicit denial before global settings" {
+    assert is_feature_enabled("A:B", "Fake", ["fake:A:B"], [], false).body == "true"
+    assert is_feature_enabled("a:b", "Fake", ["fake:A:B"], [], false).body == "false"
+    assert is_feature_enabled("run", "Fake", ["*:run"], ["FAKE:run"], true).body == "false"
+    assert is_feature_enabled("run", "Fake", ["other:run"], [], false).body == "false"
+    assert is_feature_enabled("run", "Fake", ["run"], [], false).status == 400
+}
+
 test "fakedriver counts real webview documents and scopes iframe ids to the active document" {
     let state = fresh_state()
     let source = """

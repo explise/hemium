@@ -1,0 +1,61 @@
+// packages/fake-driver/test/unit/{driver,command-timeout}.spec.ts
+namespace hemium.unit_api
+
+// Keep the same snapshot convention as the event queue. Fake-specific
+// strings are stored unquoted inside the native driver.
+priv fn fake_string_fields() -> Vec<str> {
+    ["protocol", "context", "orientation", "source", "screenshot", "width", "height"]
+}
+
+priv fn fake_state(snapshot: str) -> Map<str,str> {
+    let state = events_state(snapshot)
+    for field in fake_string_fields() {
+        if state.remove(field) is .Some(raw) { state.insert(field.clone(), hemium.string(raw)) }
+    }
+    state
+}
+
+priv fn fake_snapshot(state: Map<str,str>) -> str {
+    let snapshot = state.clone()
+    for field in fake_string_fields() {
+        if state.lookup(field) is .Some(text) { snapshot.insert(field.clone(), hemium.quote(text)) }
+    }
+    events_snapshot(snapshot)
+}
+
+pub fn test_fake(name: str, args: Vec<str>) -> hemium.Reply needs { std.sys.Random } {
+    let input = args.get(0) ?? "{}"
+    let arg = args.get(1) ?? "null"
+    if name == "baseVersion" { return hemium.ok(hemium.quote(hemium.VERSION)) }
+    if name == "proxyRouteIsAvoided" {
+        return hemium.fake.proxy_route_is_avoided(input, hemium.text(arg, "method"),
+            hemium.text(arg, "url"), hemium.text(arg, "basePath"))
+    }
+    if name == "isFeatureEnabled" {
+        let allow = std.json.decode<Vec<str>>(hemium.field(input, "allowInsecure")) ?? []
+        let deny = std.json.decode<Vec<str>>(hemium.field(input, "denyInsecure")) ?? []
+        return hemium.fake.is_feature_enabled(hemium.string(arg), hemium.text(input, "automationName"),
+            allow, deny, hemium.field(input, "relaxedSecurityEnabled") == "true")
+    }
+    let state = fake_state(input)
+    match name {
+        "createSession" => {
+            let validate = (args.get(2) ?? "true") != "false"
+            let result = hemium.fake.create_session(mut state, arg, hemium.fixture.XML, hemium.fixture.PNG, validate)
+            if result.status != 200 { return result }
+            hemium.ok("{\"state\":${fake_snapshot(state)},\"result\":${result.body}}")
+        },
+        "driverForSession" => hemium.ok(fake_snapshot(hemium.fake.driver_for_session(state, hemium.string(arg)))),
+        "beginWindowPostProcessing" => {
+            let command = hemium.fake.begin_window_post_processing(mut state)
+            hemium.ok("{\"state\":${fake_snapshot(state)},\"command\":${hemium.quote(command)}}")
+        },
+        "finishWindowPostProcessing" => {
+            hemium.fake.finish_window_post_processing(mut state, std.num.parse_u64(arg) ?? 0)
+            hemium.ok(fake_snapshot(state))
+        },
+        "getStatus" | "getAppiumSessionCapabilities" | "canProxy" | "proxyActive" | "getProxyAvoidList" |
+        "getWindowHandle" => hemium.fake.handle(mut state, name, Map.new(), "{}"),
+        _ => hemium.err("unknown command", name),
+    }
+}

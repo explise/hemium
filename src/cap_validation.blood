@@ -209,9 +209,11 @@ pub fn configure_session_options(initial: str, caps: str) -> hemium.Reply {
 
 /// Start a concrete driver from W3C capabilities that the umbrella server
 /// has already selected. Standalone drivers can supply additional constraints.
+/// should_validate is the driver's local validation switch. The HTTP server
+/// negotiates independently and does not accept this option from clients.
 /// Commit the ID, timeouts and options only after all checks have passed.
 pub fn create_base_session(mut state: Map<str,str>, request: str, extra_constraints: str = "{}",
-        initial_options: str = "{}") -> hemium.Reply needs { std.sys.Random } {
+        initial_options: str = "{}", should_validate: bool = true) -> hemium.Reply needs { std.sys.Random } {
     if hemium.timeouts.session_is_active(state) {
         return hemium.err("session not created", "Cannot create a new session while one is in progress")
     }
@@ -219,13 +221,15 @@ pub fn create_base_session(mut state: Map<str,str>, request: str, extra_constrai
         return hemium.err("invalid argument", "Appium only supports W3C-style capability objects. Your client is sending an older capabilities format. Please update your client library.")
     }
     let constraints = hemium.objects.merge_plain_objects(hemium.inspector.BASE_CONSTRAINTS, [extra_constraints.clone()])
-    let selected = process_capabilities(request, constraints)
+    let selected = process_capabilities(request, constraints, should_validate)
     if selected.status != 200 { return selected }
     let caps = fix_caps(selected.body, constraints)
-    let validated = validate_caps(caps, constraints)
-    if validated.status != 200 {
-        let reason = hemium.text(validated.body, "message")
-        return hemium.err("session not created", "Session capabilities were not valid for the following reason(s): $reason")
+    if should_validate {
+        let validated = validate_caps(caps, constraints)
+        if validated.status != 200 {
+            let reason = hemium.text(validated.body, "message")
+            return hemium.err("session not created", "Session capabilities were not valid for the following reason(s): $reason")
+        }
     }
     let options = configure_session_options(initial_options, caps)
     if options.status != 200 { return options }

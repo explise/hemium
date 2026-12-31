@@ -1,6 +1,51 @@
 // Adapted from packages/fake-driver/lib/{fake-app,commands/general,commands/contexts,commands/alert}.ts.
 namespace hemium.fake
 
+/// Initialize the same app model for direct drivers and the HTTP server.
+/// The caller supplies the resolved fixture. Client paths are never opened here.
+pub fn load_app(mut state: Map<str,str>, source: str, screenshot: str) -> hemium.Reply {
+    let nodes = hemium.elements.parse_xml(source)
+    if nodes.is_empty() { return hemium.err("session not created", "The XML fixture is empty") }
+    let root: u64 = 0
+    for i in 0..nodes.len() { if nodes[i].tag == "app" { root = i; break } }
+    let views = hemium.elements.count_webviews(nodes)
+    let running = hemium.field(hemium.read(state, "caps"), "runClock") == "true"
+    state.insert("webviewCount", "$views")
+    state.insert("width", hemium.elements.attr_or(nodes, root, "width", "400"))
+    state.insert("height", hemium.elements.attr_or(nodes, root, "height", "852"))
+    state.insert("source", hemium.elements.app_source(source))
+    state.insert("clockRunning", std.json.encode(running))
+    state.insert("proxyActive", "false")
+    state.insert("context", "NATIVE_APP")
+    state.insert("screenshot", screenshot.clone())
+    state.insert("orientation", "PORTRAIT")
+    hemium.ok("null")
+}
+
+// Direct FakeDriver.createSession validates the driver-specific capabilities
+// after W3C selection. The umbrella server performs its own driver selection.
+pub fn create_session(mut state: Map<str,str>, request: str, source: str,
+        screenshot: str = hemium.fixture.PNG, should_validate: bool = true) -> hemium.Reply needs { std.sys.Random } {
+    let constraints = """
+    {"app":{"presence":true,"isString":true},"runClock":{"isBoolean":true}}
+    """
+    let next = state.clone()
+    let created = hemium.caps.create_base_session(mut next, request, constraints, "{}", should_validate)
+    if created.status != 200 { return created }
+    // A createSession running through executeCommand owns an activity slot.
+    // Preserve that slot until the queue settles the command.
+    next.insert("activeCommands", std.text.show(hemium.timeouts.active_command_count(state)))
+    next.insert("protocol", "W3C")
+    let loaded = load_app(mut next, source, screenshot)
+    if loaded.status != 200 { return loaded }
+    state = move next
+    created
+}
+
+/// Core.driverForSession returns this driver. The umbrella driver performs
+/// the session-ID lookup before forwarding a request to the concrete driver.
+pub fn driver_for_session(state: Map<str,str>, _id: str) -> view Map<str,str> from { state } { state }
+
 priv fn text_or(state: Map<str,str>, key: str, fallback: str) -> str {
     let v = hemium.read(state, key)
     if v.is_empty() {
@@ -145,6 +190,14 @@ priv fn set_alert_text(mut state: Map<str,str>, text: str) -> hemium.Reply {
 }
 
 pub fn handle(mut state: Map<str,str>, cmd: str, params: Map<str,str>, body: str, registered: bool = false) -> hemium.Reply {
+    if cmd == "getStatus" { return hemium.ok("{}") }
+    if cmd == "getAppiumSessionCapabilities" {
+        let caps = text_or(state, "caps", "null")
+        return hemium.ok("{\"capabilities\":$caps}")
+    }
+    if cmd == "proxyActive" { return hemium.ok(text_or(state, "proxyActive", "false")) }
+    if cmd == "canProxy" { return hemium.ok("true") }
+    if cmd == "getProxyAvoidList" { return hemium.ok(text_or(state, "proxyAvoidList", "[]")) }
     if alert_blocks(cmd) && has_alert(state) {
         return hemium.err("unexpected alert open", "")
     }
