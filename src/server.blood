@@ -38,9 +38,21 @@ pub fn Server.serve_request(mut server: Server, req: http.Request) -> http.Respo
         let static_reply = hemium.plugins.fake_serve_static(mut server.fake_plugin, path)
         return http.Response.text(static_reply.status.to_u16(), static_reply.body.clone())
             .with_content_type("application/json; charset=utf-8")
+            .with_header("Cache-Control", "no-cache")
+    }
+    if method == "HEAD" {
+        let verbs = server.allowed_methods(path)
+        let code: u16 = if verbs.is_empty() { 404 } else { 405 }
+        let head = http.Response.empty(code)
+            .with_content_type("application/json; charset=utf-8")
+            .with_header("Cache-Control", "no-cache")
+        if !verbs.is_empty() { head = head.with_header("Allow", std.text.join(verbs, ", ")) }
+        return head
     }
     let body = if req.body_bytes().len() == 0 { "{}" } else { std.text.from_utf8_slice(req.body_bytes()) ?? "" }
-    if kind(body) == "" { return response(err("invalid argument", "Malformed JSON body"), cors) }
+    if kind(body) == "" {
+        return server.method_response(server.malformed_request(method, path), path, method)
+    }
     let now = std.sys.Clock.now() / 1000000
     let wall = std.time.wall_ns().to_u64() / 1000000
     let key = req.header("X-Idempotency-Key") ?? ""
@@ -64,7 +76,18 @@ pub fn Server.serve_request(mut server: Server, req: http.Request) -> http.Respo
         if !line.is_empty() { std.sys.Stdio.eprintln(line.trim()) }
     }
     if cacheable { hemium.middleware.remember(mut server.cache, cache_key, now, reply) }
-    response(reply, cors)
+    server.method_response(reply, path, method)
+}
+
+priv fn Server.method_response(server: Server, reply: Reply, path: str, method: str) -> http.Response {
+    if reply.status == 405 || (reply.status == 404 && text(reply.body, "error") == "unknown command") {
+        let verbs = server.allowed_methods(path)
+        if !verbs.is_empty() && !verbs.contains(method) {
+            return response(err("unknown method", ""), server.options.cors)
+                .with_header("Allow", std.text.join(verbs, ", "))
+        }
+    }
+    response(reply, server.options.cors)
 }
 
 priv fn make_server(move options: Options) -> Mutex<Server> {

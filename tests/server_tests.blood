@@ -1,0 +1,56 @@
+// Based on http-server/test/unit/express/server.spec.ts.
+// These calls exercise the HTTP exchange over Blood's simulated transport.
+namespace hemium
+
+test "server rejects implicit HEAD before session lookup or driver execution" {
+    for base in ["", "/wd/hub"] {
+        let options = Options { base: base.clone(), plugins: ["fake"] }
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+                  std.sys.Random.Fixed, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig {}), WebDriver(move options) } {
+            for path in ["/status", "/session/foo/url", "/session/missing/title", "/session/foo/fake_data", "/session"] {
+                let res = http.call_exchange(http.TestReq.head("$base$path"))
+                assert res.status == 405 && res.body.is_empty()
+                assert (res.header("Cache-Control") ?? "") == "no-cache"
+                assert (res.header("Content-Type") ?? "") == "application/json; charset=utf-8"
+                let expected = if path.ends_with("/url") || path.ends_with("fake_data") { "GET, POST" }
+                    else if path == "/session" { "POST" } else { "GET" }
+                assert (res.header("Allow") ?? "") == expected
+            }
+            let missing = http.call_exchange(http.TestReq.head("$base/unknown"))
+            assert missing.status == 404 && missing.body.is_empty()
+            assert http.ClientStubCtrl.request_count() == 0
+        }
+    }
+}
+
+test "server distinguishes a malformed command from a missing session and unknown path" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+              std.sys.Random.Fixed, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig {}), WebDriver(Options {}) } {
+        for path in ["/session", "/session/missing/url", "/no-such"] {
+            let res = http.call_exchange(http.TestReq.post(path).body_json("{invalid"))
+            let expected = if path == "/session" { "invalid argument" }
+                else if path == "/no-such" { "unknown command" } else { "invalid session id" }
+            let raw = res.body_text() ?? ""
+            assert text(field(raw, "value"), "error") == expected
+            assert res.status.to_u64() == hemium.errors.status(expected)
+            assert (res.header("cache-control") ?? "") == "no-cache"
+        }
+    }
+}
+
+test "server adds no-cache to HTTP successes, plugin responses and errors" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+              std.sys.Random.Fixed, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig {}), WebDriver(Options { plugins: ["fake"] }) } {
+        for path in ["/status", "/fake", "/session/missing/title", "/no-such"] {
+            let res = http.call_exchange(http.TestReq.get(path))
+            assert (res.header("cache-control") ?? "") == "no-cache"
+            assert (res.header("x-fake-plugin-pre-server") ?? "") == "true"
+            if path == "/status" || path == "/fake" { assert res.status == 200 }
+            else { assert res.status == 404 }
+        }
+        let wrong = http.call_exchange(http.TestReq.delete("/session/foo/fake_data"))
+        assert wrong.status == 405 && (wrong.header("Allow") ?? "") == "GET, POST"
+        let bad = http.call_exchange(http.TestReq.get("/status").host("external.example"))
+        assert bad.status == 403
+    }
+}

@@ -180,6 +180,10 @@ priv fn resolve(server: Server, method: str, path: str) -> hemium.routes.Hit {
         hit.payload = "{\"required\":[\"mode\",\"firstImage\",\"secondImage\"],\"optional\":[\"options\"]}"
     }
     if hit.command != "" { hit.driver = "plugin" }
+    if hit.command.is_empty() && !server.allowed_methods(path).is_empty() {
+        hit.wrong_method = true
+        return hit
+    }
     if hit.command == "" && server.sessions.get_view(id) is .Some(s) {
         if !s.remote.is_empty() { hit.command = "proxy" }
     }
@@ -215,4 +219,38 @@ pub fn Server.dispatch(mut server: Server, method: str, path: str, body: str, no
         server.sessions.insert(id.clone(), move s)
     }
     reply
+}
+
+pub fn Server.allowed_methods(server: Server, path: str) -> Vec<str> {
+    let verbs = hemium.routes.allowed_methods(server.routes, path)
+    let parts = path.split("/")
+    if server.options.plugins.contains("fake") {
+        for method in ["GET", "POST", "DELETE", "PATCH", "PUT"] {
+            if !verbs.contains(method) && hemium.plugins.base_match_route(server.fake_plugin.base, method, path).is_some() {
+                verbs.push(method.clone())
+            }
+        }
+    }
+    if server.options.plugins.contains("images") && parts.len() == 5 && parts[1] == "session" &&
+        !parts[2].is_empty() && path.ends_with("/appium/compare_images") && !verbs.contains("POST") {
+        verbs.push("POST")
+    }
+    if server.options.plugins.contains("storage") {
+        let last = parts[parts.len() - 1].clone()
+        if path == "/appium/storage/$last" || path == "/storage/$last" {
+            if last == "list" { verbs.push("GET") }
+            if last == "add" || last == "delete" || last == "reset" || last == "read" { verbs.push("POST") }
+        }
+    }
+    verbs
+}
+
+pub fn Server.malformed_request(server: Server, method: str, path: str) -> Reply {
+    let hit = resolve(server, method, path)
+    let verbs = server.allowed_methods(path)
+    if hit.command.is_empty() && verbs.is_empty() { return err("unknown command", "") }
+    if !verbs.is_empty() && !verbs.contains(method) { return err("unknown method", "") }
+    let id = read(hit.params, "sessionId")
+    if !id.is_empty() && !server.sessions.contains(id) { return err("invalid session id", "") }
+    err("invalid argument", "Malformed JSON body")
 }

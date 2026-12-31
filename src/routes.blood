@@ -92,3 +92,14 @@ pub fn name(routes: Vec<Route>, endpoint: str, method: str, base: str) -> str {
     }
     lookup(routes, method, path).command.clone()
 }
+
+/// Enumerate methods without decoding arguments, consulting a session, or
+/// calling a driver. The route order defines the order in the Allow header.
+pub fn allowed_methods(routes: Vec<Route>, path: str) -> Vec<str> {
+    let parts = path.split("/")
+    let verbs = Vec.new<str>()
+    for route in routes {
+        if matches(route, parts) && !verbs.contains(route.method) { verbs.push(route.method.clone()) }
+    }
+    verbs
+}
