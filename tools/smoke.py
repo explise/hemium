@@ -22,7 +22,7 @@ def running(binary, *flags):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    process = subprocess.Popen([str(binary), "--port", str(port), *flags])
+    process = subprocess.Popen([str(binary), "--port", str(port), "--log-level", "silent", *flags])
     try:
         for _ in range(100):
             if process.poll() is not None:

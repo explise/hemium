@@ -69,13 +69,6 @@ priv fn bool_json(value: bool) -> str {
     return "false"
 }
 
-priv fn is_log_level(value: str) -> bool {
-    if (value == "error" || value == "warn" || value == "info" || value == "debug") {
-        return true
-    }
-    return false
-}
-
 priv fn normalize_text_arg(key: str, value: str) -> Option<str> {
     if (key == "address" || key == "callbackAddress") {
         let v: str = value.trim()
@@ -93,7 +86,7 @@ priv fn normalize_text_arg(key: str, value: str) -> Option<str> {
     }
     if (key == "logLevel") {
         let lv: str = hemium.lower(value.trim())
-        if (!is_log_level(lv)) {
+        if (!hemium.logging.is_valid_level(lv)) {
             return .None
         }
         return .Some(lv)

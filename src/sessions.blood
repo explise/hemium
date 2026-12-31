@@ -9,6 +9,11 @@ pub struct Options {
     pub backend: u16 = 0
     pub cors: bool = false
     pub discover: bool = false
+    pub override_sessions: bool = false
+    pub drivers: Vec<str> = []
+    pub log_level: str = "info"
+    pub log_timestamp: bool = false
+    pub log_filters: str = ""
     pub relaxed: bool = false
     pub defaults: str = "{}"
     pub plugins: Vec<str> = []
@@ -26,6 +31,7 @@ pub struct Session {
 
 pub struct Server {
     pub options: Options
+    pub logger: hemium.logging.LogSink
     pub routes: Vec<hemium.routes.Route>
     pub sessions: Map<str,Session> = Map.new()
     pub waiting: Map<u64,Handshake> = Map.new()
@@ -36,7 +42,12 @@ pub struct Server {
 }
 
 pub fn Server.new(move options: Options) -> Server {
-    Server { options: move options, routes: hemium.routes.compile() }
+    let args = Map.new<str,str>()
+    args.insert("logLevel", options.log_level.clone())
+    args.insert("logFilters", options.log_filters.clone())
+    args.insert("maxRecordSize", "0")
+    let logger = hemium.logging.init(args)
+    Server { options: move options, routes: hemium.routes.compile(), logger: move logger }
 }
 
 pub fn Server.discover(server: Server) -> Reply {
@@ -67,7 +78,11 @@ pub fn Server.expire(mut server: Server, now: u64) needs { http.Client } {
             if s.expired(now) { expired.push(id.clone()) }
         }
     }
-    for id in expired {
+    server.release_sessions(expired)
+}
+
+pub fn Server.release_sessions(mut server: Server, ids: Vec<str>) needs { http.Client } {
+    for id in ids {
         if server.sessions.remove(id) is .Some(s) {
             if !s.remote.is_empty() {
                 let _ = hemium.backend.request(server.options.backend, "DELETE",

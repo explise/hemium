@@ -17,6 +17,10 @@ Hemium • local WebDriver automation
   --allow-insecure LIST          Enable *:session_discovery explicitly
   --deny-insecure LIST           Deny specific features even if enabled
   --allow-cors                   Allow browser-origin requests
+  --use-drivers LIST             Limit sessions to these automation names
+  --session-override             Close active sessions before starting a new one
+  --log-level LEVEL              Set the minimum log level, or silent
+  --log-timestamp                Include the UTC timestamp in milliseconds
   --show-config                  Print merged options and exit
   -v, --version                  Print version and exit
   -h, --help                     Show this message
@@ -78,12 +82,22 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
             return diagnostic("Unknown plugin $name")
         }
     }
-    let discover = hemium.policy.permitted("session_discovery", "appium",
-        string_list(raw, "allowInsecure"), string_list(raw, "denyInsecure"), field(raw, "relaxedSecurity") == "true")
+    let allow = string_list(raw, "allowInsecure")
+    let deny = string_list(raw, "denyInsecure")
+    if !hemium.policy.validate_insecure_features(allow) || !hemium.policy.validate_insecure_features(deny) {
+        return diagnostic("Feature names must be scoped, e.g. *:session_discovery")
+    }
+    let discover = hemium.policy.permitted("session_discovery", "appium", allow, deny,
+        field(raw, "relaxedSecurity") == "true")
+    let drivers = Vec.new<str>()
+    for name in string_list(raw, "useDrivers") { drivers.push(lower(name)) }
+    let level = text(raw, "logLevel")
+    if level.is_empty() { level = "info" }
     let options = Options {
         port: port.to_u16(), backend: backend.to_u16(), base: base.clone(), discover: discover,
         cors: field(raw, "allowCors") == "true", relaxed: plugins.contains("relaxed-caps"),
-        plugins: move plugins,
+        plugins: move plugins, drivers: move drivers, override_sessions: field(raw, "sessionOverride") == "true",
+        log_level: level.clone(), log_timestamp: field(raw, "logTimestamp") == "true", log_filters: field(raw, "logFilters"),
     }
     let defaults = field(raw, "defaultCapabilities")
     if !defaults.is_empty() { options.defaults = move defaults }
@@ -100,7 +114,9 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
         }
         options.screenshot = std.enc.base64_str(data, .Standard)
     }
-    std.sys.Stdio.eprintln("Hemium $VERSION • http://127.0.0.1:$port$base")
+    if hemium.logging.should_log("info", level) {
+        std.sys.Stdio.eprintln("Hemium $VERSION • http://127.0.0.1:$port$base")
+    }
     let served: Option<()> = try serve(move options)
     if served.is_none() { return diagnostic("HTTP server failed. Check the port and listener permissions.") }
     0

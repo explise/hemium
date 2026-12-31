@@ -23,7 +23,7 @@ pub fn response(reply: Reply, cors: bool) -> http.Response {
 }
 
 pub fn Server.serve_request(mut server: Server, req: http.Request) -> http.Response
-    needs { std.sys.Clock, std.sys.Random, http.Client } {
+    needs { std.sys.Clock, std.sys.Random, http.Client, std.sys.Stdio } {
     let cors = server.options.cors
     let host = req.header("Host") ?? ""
     let origin = req.header("Origin") ?? ""
@@ -47,6 +47,16 @@ pub fn Server.serve_request(mut server: Server, req: http.Request) -> http.Respo
         }
     }
     let reply = server.dispatch(method, path, body, now, wall)
+    if hemium.logging.sink_accepts(server.logger, "http") {
+        let command = hemium.routes.lookup(server.routes, method, path).command
+        let operation = if command.is_empty() { "extension" } else { command.clone() }
+        let end = std.sys.Clock.now() / 1000000
+        let elapsed = if end >= now { end - now } else { 0 }
+        let stamp = if server.options.log_timestamp { "[$wall] " } else { "" }
+        let line = hemium.logging.log_sink_emit(mut server.logger, "http", "Hemium",
+            "$stamp$method $operation ${reply.status} ${elapsed}ms", wall)
+        if !line.is_empty() { std.sys.Stdio.eprintln(line.trim()) }
+    }
     if cacheable { hemium.middleware.remember(mut server.cache, cache_key, now, reply) }
     response(reply, cors)
 }
@@ -56,7 +66,7 @@ priv fn make_server(move options: Options) -> Mutex<Server> {
 }
 
 pub layer WebDriver(move options: Options): http.Exchange, http.Ticker
-    needs { std.sys.Clock, std.sys.Random, http.Client, std.sys.Net } {
+    needs { std.sys.Clock, std.sys.Random, http.Client, std.sys.Net, std.sys.Stdio } {
     let peers: Mutex<Vec<Peer>> = Mutex.new(Vec.new<Peer>())
     defer shutdown_peers(move peers)
     let server: Mutex<Server> = make_server(move options)

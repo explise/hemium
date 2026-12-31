@@ -4,10 +4,16 @@ namespace hemium
 
 priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
     needs { std.sys.Random, http.Client } {
-    let chosen = hemium.caps.negotiate_for(body, server.options.defaults, server.options.relaxed, true, server.options.backend != 0)
+    let chosen = hemium.caps.negotiate_for(body, server.options.defaults, server.options.relaxed,
+        true, server.options.backend != 0, server.options.drivers)
     if chosen.status != 200 { return chosen }
     let caps = chosen.body.clone()
     let driver = lower(text(caps, "automationName"))
+    if server.options.override_sessions {
+        let ids = server.sessions.keys()
+        server.release_sessions(ids)
+        server.cache.clear()
+    }
     if server.sessions.len() >= 128 { return err("session not created", "Session capacity reached") }
     let .Ok(uuid) = try std.Uuid.v4() else { return err("session not created", "Session ID unavailable") }
     let id = uuid.text()

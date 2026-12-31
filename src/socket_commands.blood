@@ -52,8 +52,10 @@ priv fn SocketState.command_result(mut ws: SocketState, mut server: Server, raw:
         if !ws.session.is_empty() {
             return hemium.bidi.error_response(id, "session not created", "This socket already owns a session")
         }
-        let chosen = hemium.caps.negotiate(params, server.options.defaults, server.options.relaxed)
-        if chosen.status == 200 && lower(text(chosen.body, "automationName")) != "fake" {
+        let chosen = hemium.caps.negotiate_for(params, server.options.defaults, server.options.relaxed,
+            true, server.options.backend != 0, server.options.drivers)
+        if chosen.status != 200 { return hemium.bidi.error_response(id, text(chosen.body, "error"), text(chosen.body, "message")) }
+        if lower(text(chosen.body, "automationName")) != "fake" {
             return hemium.bidi.error_response(id, "session not created", "External drivers require HTTP session creation")
         }
         let created = server.dispatch("POST", "/session", params, now, wall)

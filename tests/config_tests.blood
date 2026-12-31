@@ -34,3 +34,12 @@ test "version, help, default capabilities and boolean arguments" {
     assert hemium.field(cfg.body, "allowCors") == "false"
     assert hemium.text(hemium.field(cfg.body, "defaultCapabilities"), "label") == "a=b"
 }
+
+test "config accepts every logger level including silent and rejects unknown names" {
+    for level in ["silly", "verbose", "debug", "info", "timing", "http", "notice", "warn", "error", "silent"] {
+        let parsed = parse(["--log-level", level.clone()], "{}")
+        assert parsed.status == 200
+        assert hemium.text(parsed.body, "logLevel") == level
+    }
+    assert parse(["--log-level", "bogus"], "{}").status == 400
+}
