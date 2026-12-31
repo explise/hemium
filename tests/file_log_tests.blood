@@ -1,0 +1,25 @@
+namespace hemium.logging
+
+test "filelog appends without truncating existing content and rejects directories" {
+    provide { std.sys.MemFs } {
+        assert append_file("/records", "first\n")
+        assert append_file("/records", "second\n")
+        assert std.sys.Fs.read_text("/records")? == "first\nsecond\n"
+        assert !append_file("/", "line\n")
+        assert !append_file("/missing/dir/records", "line\n")
+    }
+}
+
+test "filelog filters independent of the console with no terminal colors" {
+    let sink = new_log_sink()
+    sink.format = "json"
+    sink.level = "error"
+    sink.colors = true
+    assert !sink_accepts(sink, "http")
+    let line = file_record(sink, "debug", "http", "Hemium", "GET getStatus 200 1ms", 0)
+    assert hemium.text(line, "message").contains("GET getStatus")
+    assert hemium.text(line, "level") == "info"
+    assert file_record(sink, "error", "http", "Hemium", "GET getStatus 200 1ms", 0).is_empty()
+    sink.format = "text"
+    assert !file_record(sink, "debug", "http", "Hemium", "request", 0).contains("\x1b")
+}

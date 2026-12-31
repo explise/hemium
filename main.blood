@@ -22,7 +22,8 @@ Hemium • local WebDriver automation
   --allow-cors                   Allow browser-origin requests
   --use-drivers LIST             Limit sessions to these automation names
   --session-override             Close active sessions before starting a new one
-  --log-level LEVEL              Set the minimum log level, or silent
+  -g, --log FILE                 Append request logs to a local file (up to 16 MiB)
+  --log-level LEVEL              Minimum level, silent, or console:file levels
   --log-format FORMAT            text, json, or pretty_json
   --log-timestamp                Include the UTC timestamp in milliseconds
   --app-url-rules JSON           Check application URLs before session creation
@@ -122,7 +123,12 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
     for name in string_list(raw, "useDrivers") { drivers.push(lower(name)) }
     let level = text(raw, "logLevel")
     if level.is_empty() { level = "info" }
-    if level.contains(":") { level = level.split(":")[0].clone() }
+    let file_level = level.clone()
+    if level.contains(":") {
+        let pair = level.split(":")
+        level = pair[0].clone()
+        file_level = pair[1].clone()
+    }
     let options = Options {
         port: port.to_u16(), backend: backend.to_u16(), backends: move backends, base: base.clone(), discover: discover,
         cors: field(raw, "allowCors") == "true", relaxed: plugins.contains("relaxed-caps"),
@@ -138,6 +144,7 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
         buffered_ms: option_number(raw, "bidiMaxBufferedMs", 30000),
         buffered_bytes: option_number(raw, "bidiMaxBufferedBytes", 33554432),
         log_format: text(raw, "logFormat"), log_no_colors: field(raw, "logNoColors") == "true",
+        log_file: text(raw, "logFile"), file_level: move file_level,
         log_level: level.clone(), log_timestamp: field(raw, "logTimestamp") == "true", log_filters: field(raw, "logFilters"),
     }
     let defaults = field(raw, "defaultCapabilities")
@@ -164,10 +171,15 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
         }
         options.screenshot = std.enc.base64_str(data, .Standard)
     }
-    if hemium.logging.should_log("info", level) {
-        let hint = hemium.network.connection_hint(hemium.network.TEST_HOST, options.port, base, true)
-        std.sys.Stdio.eprintln(hemium.logging.startup_line("info", options.log_format, "Hemium $VERSION • $hint"))
+    let hint = hemium.network.connection_hint(hemium.network.TEST_HOST, options.port, base, true)
+    let greeting = hemium.logging.startup_line("info", options.log_format, "Hemium $VERSION • $hint")
+    if !options.log_file.is_empty() {
+        let record = if hemium.logging.should_log("info", options.file_level) { "$greeting\n" } else { "" }
+        if !hemium.logging.append_file(options.log_file, record) {
+            return diagnostic("Cannot append to log file or it exceeds the 16 MiB limit")
+        }
     }
+    if hemium.logging.should_log("info", level) { std.sys.Stdio.eprintln(greeting) }
     let served: Option<()> = try serve(move options)
     if served.is_none() { return diagnostic("HTTP server failed. Check the port and listener permissions.") }
     0

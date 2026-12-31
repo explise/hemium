@@ -1,0 +1,39 @@
+// File transport for the request records in packages/appium/lib/logsink.ts.
+// Preserve existing logs on restart. Do not follow a path supplied over HTTP.
+namespace hemium.logging
+
+pub const FILE_LIMIT: u64 = 16_777_216
+
+pub fn append_file(path: str, line: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || line.len() > FILE_LIMIT { return false }
+    let existing = try std.sys.Fs.lstat(path)
+    let mode: std.sys.OpenHow = match existing {
+        .Ok(info) => {
+            if !(info.kind is .File) || info.len > FILE_LIMIT - line.len() { return false }
+            .Append
+        },
+        .Err(error) => {
+            if !(error.kind is .NotFound) { return false }
+            .CreateNew
+        },
+    }
+    let .Ok(fd) = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), mode, 0o600) else { return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(current) = try std.sys.Fs.stat_fd(fd) else { return false }
+    if !(current.kind is .File) || current.len > FILE_LIMIT - line.len() { return false }
+    if existing is .Ok(previous) {
+        if current.dev != previous.dev || current.inode != previous.inode || current.inode_hi != previous.inode_hi {
+            return false
+        }
+    }
+    line.is_empty() || (try std.sys.Fs.write_all(fd, line)).is_ok()
+}
+
+pub fn file_record(sink: LogSink, level: str, severity: str, prefix: str, message: str, at: u64) -> str {
+    if !should_log(transport_level(severity), level) { return "" }
+    let record = LogRecord {
+        id: sink.next_id, timestamp: at, level: severity.clone(), prefix: preprocess(prefix, sink.rules),
+        message: preprocess(message, sink.rules), context: sink.context.clone(),
+    }
+    strip_color_codes(format_sink_record(sink, record))
+}

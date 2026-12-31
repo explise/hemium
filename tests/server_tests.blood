@@ -6,7 +6,7 @@ test "server rejects implicit HEAD before session lookup or driver execution" {
     for base in ["", "/wd/hub"] {
         let options = Options { base: base.clone(), plugins: ["fake"] }
         provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
-                  std.sys.Random.Fixed, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig {}), WebDriver(move options) } {
+                  std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig {}), WebDriver(move options) } {
             for path in ["/status", "/session/foo/url", "/session/missing/title", "/session/foo/fake_data", "/session"] {
                 let res = http.call_exchange(http.TestReq.head("$base$path"))
                 assert res.status == 405 && res.body.is_empty()
@@ -25,7 +25,7 @@ test "server rejects implicit HEAD before session lookup or driver execution" {
 
 test "server distinguishes a malformed command from a missing session and unknown path" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
-              std.sys.Random.Fixed, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig {}), WebDriver(Options {}) } {
+              std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig {}), WebDriver(Options {}) } {
         for path in ["/session", "/session/missing/url", "/no-such"] {
             let res = http.call_exchange(http.TestReq.post(path).body_json("{invalid"))
             let expected = if path == "/session" { "invalid argument" }
@@ -40,7 +40,7 @@ test "server distinguishes a malformed command from a missing session and unknow
 
 test "server adds no-cache to HTTP successes, plugin responses and errors" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
-              std.sys.Random.Fixed, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig {}), WebDriver(Options { plugins: ["fake"] }) } {
+              std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig {}), WebDriver(Options { plugins: ["fake"] }) } {
         for path in ["/status", "/fake", "/session/missing/title", "/no-such"] {
             let res = http.call_exchange(http.TestReq.get(path))
             assert (res.header("cache-control") ?? "") == "no-cache"
@@ -58,7 +58,7 @@ test "server adds no-cache to HTTP successes, plugin responses and errors" {
 test "server exposes raw Fake driver front routes and only the driver's CLI options" {
     let opts = Options { base: "/wd/hub", appium_home: "/example/appium", fake_driver_args: "{\"sillyWebServerPort\":4444}" }
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
-              std.sys.Random.Fixed, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig {}), WebDriver(move opts) } {
+              std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig {}), WebDriver(move opts) } {
         let res = http.call_exchange(http.TestReq.get("/wd/hub/fakedriver"))
         assert res.status == 200 && (res.body_text() ?? "") == "{\"fakedriver\":\"fakeResponse\"}"
         let args = http.call_exchange(http.TestReq.post("/wd/hub/fakedriverCliArgs"))
@@ -66,5 +66,17 @@ test "server exposes raw Fake driver front routes and only the driver's CLI opti
         assert text(raw, "appiumHome") == "/example/appium"
         assert field(raw, "sillyWebServerPort") == "4444"
         assert field(raw, "defaultCapabilities").is_empty()
+    }
+}
+
+test "filelog HTTP exchange writes structured filtered records independently of stdout" {
+    let opts = Options { log_file: "/log", log_level: "error", log_format: "json", file_level: "debug" }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+              std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig {}), WebDriver(move opts) } {
+        let res = http.call_exchange(http.TestReq.get("/status"))
+        assert res.status == 200
+        let record = std.sys.Fs.read_text("/log")?
+        assert text(record, "level") == "info" && text(record, "message").contains("GET getStatus 200")
+        assert !record.contains("\x1b")
     }
 }

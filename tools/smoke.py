@@ -324,7 +324,9 @@ def check_configuration(binary):
         fixture.write_text('<app><MockButton id="from-xml"/></app>')
         catalog = root / "fixtures.json"
         catalog.write_text(json.dumps({"first": str(archive), "second": str(fixture)}))
-        args = ["-c", str(config), "-dc", str(caps), "--allow-insecure", str(features),
+        request_log = root / "hemium.log"
+        request_log.write_text('{"message":"existing"}\n')
+        args = ["--log", str(request_log), "-c", str(config), "-dc", str(caps), "--allow-insecure", str(features),
                 "--fixtures", str(catalog), "--log-level", "debug"]
         merged = json.loads(subprocess.check_output([str(binary), *args, "--show-config"], timeout=5))
         assert merged["allowInsecure"] == ["*:session_discovery"] and merged["basePath"] == "/test"
@@ -350,6 +352,8 @@ def check_configuration(binary):
             assert records[0]["level"] == "info" and "Hemium" in records[0]["message"]
             assert any("createSession" in row["message"] for row in records)
             assert all("from-zip" not in row["message"] for row in records)
+        saved = [json.loads(line) for line in request_log.read_text().splitlines()]
+        assert saved[0] == {"message": "existing"} and saved[1:] == records
         broken = root / "invalid.zip"
         broken.write_bytes(b"invalid")
         result = subprocess.run([str(binary), "--fixture", str(broken)], capture_output=True, timeout=5)

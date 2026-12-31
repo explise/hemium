@@ -23,7 +23,7 @@ pub fn response(reply: Reply, cors: bool) -> http.Response {
 }
 
 pub fn Server.serve_request(mut server: Server, req: http.Request) -> http.Response
-    needs { std.sys.Clock, std.sys.Random, http.Client, std.sys.Stdio } {
+    needs { std.sys.Clock, std.sys.Random, http.Client, std.sys.Stdio, std.sys.Fs } {
     let cors = server.options.cors
     let host = req.header("Host") ?? ""
     let origin = req.header("Origin") ?? ""
@@ -77,13 +77,21 @@ pub fn Server.serve_request(mut server: Server, req: http.Request) -> http.Respo
         }
     }
     let reply = server.dispatch(method, path, body, now, wall, query)
-    if hemium.logging.sink_accepts(server.logger, "http") {
+    let file = server.options.log_file.clone()
+    if !file.is_empty() || hemium.logging.sink_accepts(server.logger, "http") {
         let command = hemium.routes.lookup(server.routes, method, path).command
         let operation = if command.is_empty() { "extension" } else { command.clone() }
         let end = std.sys.Clock.now() / 1000000
         let elapsed = if end >= now { end - now } else { 0 }
-        let line = hemium.logging.log_sink_emit(mut server.logger, "http", "Hemium",
-            "$method $operation ${reply.status} ${elapsed}ms", wall)
+        let message = "$method $operation ${reply.status} ${elapsed}ms"
+        if !file.is_empty() {
+            let record = hemium.logging.file_record(server.logger, server.options.file_level, "http", "Hemium", message, wall)
+            if !record.is_empty() && !hemium.logging.append_file(file, record) {
+                server.options.log_file = ""
+                std.sys.Stdio.eprintln("hemium: file logging stopped after a write error or the 16 MiB limit")
+            }
+        }
+        let line = hemium.logging.log_sink_emit(mut server.logger, "http", "Hemium", message, wall)
         hemium.logging.write_sink_line(server.logger, "http", line)
     }
     if cacheable { hemium.middleware.remember(mut server.cache, cache_key, now, reply) }
@@ -106,7 +114,7 @@ priv fn make_server(move options: Options) -> Mutex<Server> {
 }
 
 pub layer WebDriver(move options: Options): http.Exchange, http.Ticker
-    needs { std.sys.Clock, std.sys.Random, http.Client, std.sys.Net, std.sys.Stdio } {
+    needs { std.sys.Clock, std.sys.Random, http.Client, std.sys.Net, std.sys.Stdio, std.sys.Fs } {
     let peers: Mutex<Vec<Peer>> = Mutex.new(Vec.new<Peer>())
     defer shutdown_peers(move peers)
     let server: Mutex<Server> = make_server(move options)

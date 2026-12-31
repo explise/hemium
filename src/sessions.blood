@@ -14,6 +14,8 @@ pub struct Options {
     pub drivers: Vec<str> = []
     pub log_level: str = "info"
     pub log_format: str = "text"
+    pub log_file: str = ""
+    pub file_level: str = "info"
     pub log_no_colors: bool = false
     pub log_timestamp: bool = false
     pub log_filters: str = ""
