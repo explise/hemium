@@ -1,0 +1,150 @@
+namespace hemium.xml
+
+test "ios source maps nodes and attributes" {
+  let src = "<AppiumAUT><XCUIElementTypeWindow name='main' x='0' y='0' width='375' height='812' visible='true'><XCUIElementTypeButton label='Go' enabled='true' /></XCUIElementTypeWindow></AppiumAUT>"
+  let out = transform(src, "ios")
+  assert out.contains("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+  assert out.contains("<UI>")
+  assert out.contains("<Window")
+  assert out.contains("axId=\"main\"")
+  assert out.contains("text=\"Go\"")
+  assert out.contains("<Button")
+  assert out.contains("enabled=\"true\"")
+  assert !out.contains("XCUIElementTypeWindow")
+}
+
+test "android source maps nodes bounds and resource id" {
+  let src = "<hierarchy rotation='0'><android.widget.FrameLayout class='android.widget.FrameLayout' package='com.example' bounds='[0,0][100,200]'><android.widget.Button text='Tap' resource-id='com.example:id/ok' bounds='[10,20][40,60]' displayed='true' /></android.widget.FrameLayout></hierarchy>"
+  let out = transform(src, "android")
+  assert out.contains("<UI>")
+  assert out.contains("<View")
+  assert out.contains("<Button")
+  assert out.contains("text=\"Tap\"")
+  assert out.contains("id=\"ok\"")
+  assert out.contains("x=\"10\"")
+  assert out.contains("y=\"20\"")
+  assert out.contains("width=\"30\"")
+  assert out.contains("height=\"40\"")
+  assert out.contains("visible=\"true\"")
+  assert !out.contains("bounds=")
+  assert !out.contains("resource-id=")
+  assert !out.contains("class=")
+  assert !out.contains("package=")
+  assert !out.contains("rotation=")
+}
+
+test "android strips resource id without package metadata" {
+  let src = "<hierarchy><android.widget.TextView text='Hi' resource-id='com.other:id/title' /></hierarchy>"
+  let out = transform(src, "android")
+  assert out.contains("id=\"title\"")
+  assert !out.contains("com.other")
+}
+
+test "removes attributes and keeps unknown nodes and attrs" {
+  let src = "<Custom foo='bar' index='2' type='x'><Unknown keep='yes' /></Custom>"
+  let out = transform(src, "ios")
+  assert out.contains("<Custom foo=\"bar\">")
+  assert out.contains("<Unknown keep=\"yes\"></Unknown>")
+  assert !out.contains("index=")
+  assert !out.contains("type=")
+}
+
+test "keeps text content inline" {
+  let src = "<AppiumAUT><XCUIElementTypeStaticText label='Hello'>World</XCUIElementTypeStaticText></AppiumAUT>"
+  let out = transform(src, "ios")
+  assert out.contains("<Text text=\"Hello\">World</Text>")
+}
+
+test "preserves sibling order when universal names collide" {
+  let src = "<hierarchy><android.widget.Button text='first' /><android.widget.ImageButton text='second' /><android.widget.Button text='third' /></hierarchy>"
+  let out = transform(src, "android")
+  let p1 = out.find("first") ?? 0
+  let p2 = out.find("second") ?? 0
+  let p3 = out.find("third") ?? 0
+  assert p1 < p2
+  assert p2 < p3
+}
+
+test "drops comments and preserves processing instructions" {
+  let src = "<AppiumAUT><!-- hidden --><?app test?><XCUIElementTypeButton label='ok' /></AppiumAUT>"
+  let out = transform(src, "ios")
+  assert !out.contains("hidden")
+  assert out.contains("<?app test?>")
+  assert out.contains("text=\"ok\"")
+}
+
+test "empty mapped nodes remain valid xml" {
+  let a = transform("<hierarchy><android.widget.VideoView /></hierarchy>", "android")
+  assert a.contains("<Video></Video>")
+  let b = transform("<AppiumAUT><XCUIElementTypeWebView /></AppiumAUT>", "ios")
+  assert b.contains("<WebView></WebView>")
+}
+
+test "xpath ios maps single and multiple node names" {
+  let a = xpath("//Alert", "ios")
+  assert a == "//XCUIElementTypeAlert"
+  let b = xpath("//Button", "ios")
+  assert b.contains("*[self::XCUIElementTypeButton")
+  assert b.contains("self::XCUIElementTypeLink")
+  let c = xpath("//Window", "ios")
+  assert c == "//XCUIElementTypeWindow"
+}
+
+test "xpath android maps nodes and attributes" {
+  let a = xpath("//Alert", "android")
+  assert a == "//android.widget.Toast"
+  let b = xpath("//Button[@id='go']", "android")
+  assert b.contains("*[self::android.widget.Button")
+  assert b.contains("@resource-id='go'")
+  let c = xpath("//View[@visible='true']", "android")
+  assert c.contains("*[self::android.widget.FrameLayout")
+  assert c.contains("@displayed='true'")
+}
+
+test "xpath ios maps attributes and predicates" {
+  let a = xpath("//TextInput[@text='Name' and @axId='field']", "ios")
+  assert a.contains("@label='Name'")
+  assert a.contains("@name='field'")
+  assert a.contains("self::XCUIElementTypeTextField")
+  assert a.contains("self::XCUIElementTypeComboBox")
+}
+
+test "xpath leaves function names axes literals and unknown names" {
+  let out = xpath("//Button[@text='Button']/ancestor::View", "android")
+  assert out.contains("'Button'")
+  assert out.contains("ancestor::")
+  assert out.contains("android.widget.FrameLayout")
+  let u = xpath("//Custom[@foo='bar']", "ios")
+  assert u == "//Custom[@foo='bar']"
+}
+
+test "xpath does not translate function calls" {
+  let out = xpath("contains(//Text, 'x')", "ios")
+  assert out.contains("contains(")
+  assert out.contains("self::XCUIElementTypeStaticText")
+}
+
+test "xpath leaves already platform specific attrs unchanged" {
+  let a = xpath("//Button[@content-desc='ok']", "android")
+  assert a.contains("@content-desc='ok'")
+  let b = xpath("//Button[@label='ok']", "ios")
+  assert b.contains("@label='ok'")
+}
+
+test "xpath rewrites unions and predicates" {
+  let out = xpath("//Alert | //SearchInput[@text='Find']", "ios")
+  assert out.contains("//XCUIElementTypeAlert")
+  assert out.contains("//XCUIElementTypeSearchField")
+  assert out.contains("@label='Find'")
+}
+
+test "full platform maps include less common nodes" {
+  let a = transform("<hierarchy><android.widget.Magnifier /><android.widget.QuickContactBadge /><android.widget.TextClock /></hierarchy>", "android")
+  assert a.contains("<Modal></Modal>")
+  assert a.contains("<Button></Button>")
+  assert a.contains("<Text></Text>")
+  let b = transform("<AppiumAUT><XCUIElementTypeColorWell /><XCUIElementTypeDockItem /><XCUIElementTypeHelpTag /></AppiumAUT>", "ios")
+  assert b.contains("<Input></Input>")
+  assert b.contains("<Icon></Icon>")
+  assert b.contains("<Text></Text>")
+}

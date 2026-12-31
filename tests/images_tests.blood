@@ -1,0 +1,311 @@
+namespace hemium.images
+
+fn approx(a: f64, b: f64) -> bool {
+  let d = a - b
+  let ad = if d < 0.0 { -d } else { d }
+  ad < 0.001
+}
+
+fn checkerboard(n: u64) -> Image {
+  let img = blank_image(n, n)
+  let y = 0
+  while y < n {
+    let x = 0
+    while x < n {
+      if (x + y) % 2 == 0 {
+        set_pixel(mut img, x, y, 255, 255, 255)
+      } else {
+        set_pixel(mut img, x, y, 0, 0, 0)
+      }
+      x += 1
+    }
+    y += 1
+  }
+  img
+}
+
+test "base64 encodes and decodes bytes" {
+  let b = Vec.new<u8>()
+  b.push(65)
+  b.push(66)
+  b.push(67)
+  assert base64_encode(b) == "QUJD"
+  let d = base64_decode("QUJD")
+  assert d.len() == 3
+  assert d[0] == 65
+  assert d[1] == 66
+  assert d[2] == 67
+}
+
+test "raw image codec round trips" {
+  let img = blank_image(4, 3)
+  fill_image(mut img, 10, 20, 30)
+  set_pixel(mut img, 1, 2, 200, 100, 50)
+  let b64 = image_to_base64(img)
+  let back = image_from_base64(b64)
+  assert back.width == 4
+  assert back.height == 3
+  assert back.pixels.len() == 48
+  assert back.pixels[((2 * 4 + 1) * 4)] == 200
+  assert back.pixels[((0 * 4 + 0) * 4)] == 10
+}
+
+test "crop and scale preserve pixel data" {
+  let img = blank_image(6, 6)
+  fill_image(mut img, 50, 50, 50)
+  set_pixel(mut img, 3, 4, 250, 0, 0)
+  let c = crop_image(img, Rect { x: 2, y: 3, width: 3, height: 3 })
+  assert c.width == 3
+  assert c.height == 3
+  assert c.pixels[((1 * 3 + 1) * 4)] == 250
+  let s = scale_image(c, 6, 6)
+  assert s.width == 6
+  assert s.height == 6
+  assert s.pixels[((2 * 6 + 2) * 4)] == 250
+}
+
+test "template matching finds exact location" {
+  let hay = blank_image(10, 8)
+  fill_image(mut hay, 40, 40, 40)
+  let tpl = blank_image(3, 3)
+  fill_image(mut tpl, 220, 220, 220)
+  set_pixel(mut tpl, 1, 1, 0, 0, 0)
+  blit_image(mut hay, tpl, 2, 3)
+  let m = find_best_match(hay, tpl)
+  assert m.rect.x == 2
+  assert m.rect.y == 3
+  assert m.rect.width == 3
+  assert m.score > 0.99
+}
+
+test "template matching reports multiple non-overlapping matches" {
+  let hay = blank_image(12, 8)
+  fill_image(mut hay, 30, 30, 30)
+  let tpl = blank_image(2, 2)
+  fill_image(mut tpl, 200, 200, 200)
+  blit_image(mut hay, tpl, 1, 1)
+  blit_image(mut hay, tpl, 8, 5)
+  let ms = find_all_matches(hay, tpl, 0.99, 5)
+  assert ms.len() == 2
+  assert ms[0].rect.x == 1
+  assert ms[0].rect.y == 1
+  assert ms[1].rect.x == 8
+  assert ms[1].rect.y == 5
+}
+
+test "image similarity is one for identical and lower for different" {
+  let a = checkerboard(6)
+  let b = clone_image(a)
+  let same = get_images_similarity(a, b)
+  assert approx(same, 1.0)
+  let c = blank_image(6, 6)
+  fill_image(mut c, 0, 0, 0)
+  let diff = get_images_similarity(a, c)
+  assert diff < 0.8
+}
+
+test "feature matching counts consistent keypoints" {
+  let a = checkerboard(12)
+  let b = clone_image(a)
+  let same = get_images_matches(a, b)
+  assert same > 0
+  let c = blank_image(12, 12)
+  let diff = get_images_matches(a, c)
+  assert diff == 0
+}
+
+test "image element geometry uses pixel scale" {
+  let tpl = blank_image(4, 4)
+  let mi = blank_image(4, 4)
+  let r = Rect { x: 20, y: 10, width: 16, height: 8 }
+  let cont = Rect { x: 0, y: 0, width: 100, height: 100 }
+  let el = make_image_element(tpl, r, 0.95, mi, cont, 2.0, 2.0, true)
+  let d = element_device_rect(el)
+  assert approx(d.x, 10.0)
+  assert approx(d.y, 5.0)
+  assert approx(d.width, 8.0)
+  assert approx(d.height, 4.0)
+  let reply = element_reply(el, "getSize", "")
+  assert reply.status == 200
+  assert reply.body.contains("\"width\"")
+}
+
+test "image element equality and attributes" {
+  let tpl = blank_image(2, 2)
+  fill_image(mut tpl, 100, 100, 100)
+  let mi = clone_image(tpl)
+  let r1 = Rect { x: 1, y: 2, width: 2, height: 2 }
+  let r2 = Rect { x: 1, y: 2, width: 2, height: 2 }
+  let r3 = Rect { x: 2, y: 2, width: 2, height: 2 }
+  let z = Rect { x: 0, y: 0, width: 0, height: 0 }
+  let el1 = make_image_element(tpl, r1, 0.5, mi, z, 1.0, 1.0, true)
+  let el2 = make_image_element(tpl, r2, 0.5, mi, z, 1.0, 1.0, true)
+  let el3 = make_image_element(tpl, r3, 0.5, mi, z, 1.0, 1.0, true)
+  assert element_equals(el1, el2)
+  assert element_equals(el1, el3) == false
+  let vr = element_reply(el1, "getAttribute", "visual")
+  assert vr.status == 200
+  assert vr.body.starts_with("\"")
+  let sr = element_reply(el1, "getAttribute", "score")
+  assert sr.status == 200
+  let bad = element_reply(el1, "getAttribute", "nope")
+  assert bad.status != 200
+}
+
+test "image element serializes and deserializes" {
+  let tpl = blank_image(3, 3)
+  fill_image(mut tpl, 77, 77, 77)
+  let mi = clone_image(tpl)
+  let r = Rect { x: 5, y: 6, width: 3, height: 3 }
+  let cont = Rect { x: 1, y: 1, width: 20, height: 20 }
+  let el = make_image_element(tpl, r, 0.88, mi, cont, 2.0, 3.0, true)
+  let raw = encode_element(el)
+  let back = decode_element(raw)
+  assert back.id == el.id
+  assert back.rect.x == 5
+  assert back.rect.width == 3
+  assert approx(back.score, 0.88)
+  assert approx(back.pixel_scale_x, 2.0)
+  assert back.rect_in_pixels
+  assert back.template.width == 3
+}
+
+test "visualization draws a red rectangle" {
+  let img = blank_image(5, 5)
+  fill_image(mut img, 5, 5, 5)
+  let vis = render_visualization(img, Rect { x: 1, y: 1, width: 3, height: 3 })
+  let i = (1 * 5 + 1) * 4
+  assert vis.pixels[i] == 255
+  assert vis.pixels[i + 1] == 0
+}
+
+test "image element click returns center coordinates" {
+  let tpl = blank_image(4, 4)
+  let mi = blank_image(4, 4)
+  let r = Rect { x: 20, y: 10, width: 16, height: 8 }
+  let z = Rect { x: 0, y: 0, width: 0, height: 0 }
+  let el = make_image_element(tpl, r, 0.95, mi, z, 2.0, 2.0, true)
+  let reply = element_reply(el, "click", "")
+  assert reply.status == 200
+  let cx = parse_f64(hemium.field(reply.body, "x"))
+  let cy = parse_f64(hemium.field(reply.body, "y"))
+  assert approx(cx, 14.0)
+  assert approx(cy, 7.0)
+}
+
+test "handle compareImages matchTemplate" {
+  let hay = blank_image(8, 8)
+  fill_image(mut hay, 10, 10, 10)
+  let tpl = blank_image(2, 2)
+  fill_image(mut tpl, 200, 200, 200)
+  blit_image(mut hay, tpl, 3, 4)
+  let hb = image_to_base64(hay)
+  let tb = image_to_base64(tpl)
+  let body = "{\"mode\":\"matchTemplate\",\"firstImage\":${hemium.quote(hb)},\"secondImage\":${hemium.quote(tb)}}"
+  let state = Map.new<str, str>()
+  let params = Map.new<str, str>()
+  let reply = handle(mut state, "compareImages", params, body)
+  assert reply.status == 200
+  assert reply.body.contains("\"rect\"")
+  assert reply.body.contains("\"score\"")
+  assert reply.body.contains("\"visualization\"")
+  let xraw = hemium.field(hemium.field(reply.body, "rect"), "x")
+  assert parse_u64(xraw) == 3
+}
+
+test "handle compareImages multiple matchTemplate" {
+  let hay = blank_image(12, 8)
+  fill_image(mut hay, 20, 20, 20)
+  let tpl = blank_image(2, 2)
+  fill_image(mut tpl, 230, 230, 230)
+  blit_image(mut hay, tpl, 1, 1)
+  blit_image(mut hay, tpl, 8, 4)
+  let hb = image_to_base64(hay)
+  let tb = image_to_base64(tpl)
+  let body = "{\"mode\":\"matchTemplate\",\"firstImage\":${hemium.quote(hb)},\"secondImage\":${hemium.quote(tb)},\"options\":{\"multiple\":true,\"threshold\":0.99}}"
+  let state = Map.new<str, str>()
+  let params = Map.new<str, str>()
+  let reply = handle(mut state, "compareImages", params, body)
+  assert reply.status == 200
+  let arr = hemium.array(reply.body)
+  assert arr.len() == 2
+}
+
+test "handle compareImages getSimilarity and matchFeatures" {
+  let a = checkerboard(8)
+  let ab = image_to_base64(a)
+  let state = Map.new<str, str>()
+  let params = Map.new<str, str>()
+  let body1 = "{\"mode\":\"getSimilarity\",\"firstImage\":${hemium.quote(ab)},\"secondImage\":${hemium.quote(ab)}}"
+  let reply1 = handle(mut state, "compareImages", params, body1)
+  assert reply1.status == 200
+  assert hemium.field(reply1.body, "score") != ""
+  let body2 = "{\"mode\":\"matchFeatures\",\"firstImage\":${hemium.quote(ab)},\"secondImage\":${hemium.quote(ab)}}"
+  let reply2 = handle(mut state, "compareImages", params, body2)
+  assert reply2.status == 200
+  assert parse_u64(hemium.field(reply2.body, "count")) > 0
+}
+
+test "handle compareImages rejects unknown mode" {
+  let img = blank_image(2, 2)
+  let b = image_to_base64(img)
+  let body = "{\"mode\":\"nope\",\"firstImage\":${hemium.quote(b)},\"secondImage\":${hemium.quote(b)}}"
+  let state = Map.new<str, str>()
+  let params = Map.new<str, str>()
+  let reply = handle(mut state, "compareImages", params, body)
+  assert reply.status != 200
+  assert reply.body.contains("invalid argument") || reply.body.contains("unknown")
+}
+
+test "handle findElement registers and serves image element" {
+  let hay = blank_image(10, 10)
+  fill_image(mut hay, 20, 20, 20)
+  let tpl = blank_image(3, 3)
+  fill_image(mut tpl, 240, 240, 240)
+  blit_image(mut hay, tpl, 6, 2)
+  let hb = image_to_base64(hay)
+  let tb = image_to_base64(tpl)
+  let body = "{\"strategy\":\"-image\",\"selector\":${hemium.quote(tb)},\"screenshot\":${hemium.quote(hb)}}"
+  let state = Map.new<str, str>()
+  let params = Map.new<str, str>()
+  let reply = handle(mut state, "findElement", params, body)
+  assert reply.status == 200
+  let id = hemium.string(hemium.field(reply.body, "ELEMENT"))
+  assert id.starts_with("appium-image-element-")
+  let ep = Map.new<str, str>()
+  ep.insert("elementId", move id)
+  let disp = handle(mut state, "elementDisplayed", ep, "{}")
+  assert disp.status == 200
+  assert disp.body == "true"
+  let sz = handle(mut state, "getSize", ep, "{}")
+  assert sz.status == 200
+  assert sz.body.contains("\"width\"")
+}
+
+test "handle findElements returns array of elements" {
+  let hay = blank_image(12, 8)
+  fill_image(mut hay, 20, 20, 20)
+  let tpl = blank_image(2, 2)
+  fill_image(mut tpl, 230, 230, 230)
+  blit_image(mut hay, tpl, 1, 1)
+  blit_image(mut hay, tpl, 8, 4)
+  let hb = image_to_base64(hay)
+  let tb = image_to_base64(tpl)
+  let body = "{\"strategy\":\"-image\",\"selector\":${hemium.quote(tb)},\"screenshot\":${hemium.quote(hb)}}"
+  let state = Map.new<str, str>()
+  let params = Map.new<str, str>()
+  let reply = handle(mut state, "findElements", params, body)
+  assert reply.status == 200
+  assert reply.body.starts_with("[")
+  let arr = hemium.array(reply.body)
+  assert arr.len() == 2
+}
+
+test "invalid base64 or raw image yields empty image" {
+  let img = image_from_base64("not-an-image")
+  assert img.width == 0
+  assert img.height == 0
+  let b = base64_encode(image_to_bytes(img))
+  let back = image_from_base64(b)
+  assert back.width == 0
+}

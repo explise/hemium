@@ -1,0 +1,853 @@
+namespace hemium.xml
+
+priv struct Cursor {
+  pub src: str
+  pub pos: u64
+  pub n: u64
+}
+
+priv fn is_ws(c: u8) -> bool {
+  if c == 32 { return true }
+  if c == 9 { return true }
+  if c == 10 { return true }
+  if c == 13 { return true }
+  false
+}
+
+priv fn is_name_start(c: u8) -> bool {
+  if c >= 65 && c <= 90 { return true }
+  if c >= 97 && c <= 122 { return true }
+  if c == 95 { return true }
+  false
+}
+
+priv fn is_name_char(c: u8) -> bool {
+  if is_name_start(c) { return true }
+  if c >= 48 && c <= 57 { return true }
+  if c == 45 { return true }
+  false
+}
+
+priv fn is_tag_name_end(c: u8) -> bool {
+  if is_ws(c) { return true }
+  if c == 47 { return true }
+  if c == 62 { return true }
+  false
+}
+
+priv fn is_attr_name_end(c: u8) -> bool {
+  if is_ws(c) { return true }
+  if c == 61 { return true }
+  if c == 62 { return true }
+  if c == 47 { return true }
+  false
+}
+
+priv fn at(src: str, pos: u64, pat: str) -> bool {
+  let n = src.len()
+  let m = pat.len()
+  if pos + m > n { return false }
+  let i: u64 = 0
+  while i < m {
+    if src.byte(pos + i) != pat.byte(i) { return false }
+    i += 1
+  }
+  true
+}
+
+priv fn find_seq(src: str, pat: str, start: u64) -> u64 {
+  let n = src.len()
+  let m = pat.len()
+  if m == 0 { return start }
+  let i = start
+  while i + m <= n {
+    if at(src, i, pat) { return i }
+    i += 1
+  }
+  n
+}
+
+priv fn find_byte(src: str, b: u8, start: u64) -> u64 {
+  let n = src.len()
+  let i = start
+  while i < n {
+    if src.byte(i) == b { return i }
+    i += 1
+  }
+  n
+}
+
+priv fn indent_str(depth: u64) -> str {
+  let out = ""
+  let count = depth * 2
+  let i: u64 = 0
+  while i < count {
+    out.push(" ")
+    i += 1
+  }
+  out
+}
+
+priv fn entity_str(ent: str) -> str {
+  if ent == "amp" { return "&" }
+  if ent == "lt" { return "<" }
+  if ent == "gt" { return ">" }
+  if ent == "quot" { return "\"" }
+  if ent == "apos" { return "'" }
+  ""
+}
+
+priv fn decode_xml(s: str) -> str {
+  let out = ""
+  let n = s.len()
+  let last: u64 = 0
+  let i: u64 = 0
+  while i < n {
+    if s.byte(i) == 38 {
+      let semi = find_byte(s, 59, i + 1)
+      if semi < n && semi - i <= 12 {
+        let ent = s[i + 1..semi]
+        let rep = entity_str(ent)
+        if rep.len() > 0 {
+          if last < i { out.push(s[last..i]) }
+          out.push(rep.clone())
+          i = semi + 1
+          last = i
+          continue
+        }
+      }
+    }
+    i += 1
+  }
+  if last < n { out.push(s[last..n]) }
+  out
+}
+
+priv fn escape_attr(s: str) -> str {
+  let out = ""
+  let n = s.len()
+  let last: u64 = 0
+  let i: u64 = 0
+  while i < n {
+    let c = s.byte(i)
+    let rep = ""
+    let special = true
+    if c == 38 { rep = "&amp;" }
+    else if c == 60 { rep = "&lt;" }
+    else if c == 62 { rep = "&gt;" }
+    else if c == 34 { rep = "&quot;" }
+    else if c == 39 { rep = "&apos;" }
+    else { special = false }
+    if special {
+      if last < i { out.push(s[last..i]) }
+      out.push(rep.clone())
+      i += 1
+      last = i
+      continue
+    }
+    i += 1
+  }
+  if last < n { out.push(s[last..n]) }
+  out
+}
+
+priv fn escape_text(s: str) -> str {
+  let out = ""
+  let n = s.len()
+  let last: u64 = 0
+  let i: u64 = 0
+  while i < n {
+    let c = s.byte(i)
+    let rep = ""
+    let special = true
+    if c == 38 { rep = "&amp;" }
+    else if c == 60 { rep = "&lt;" }
+    else if c == 62 { rep = "&gt;" }
+    else { special = false }
+    if special {
+      if last < i { out.push(s[last..i]) }
+      out.push(rep.clone())
+      i += 1
+      last = i
+      continue
+    }
+    i += 1
+  }
+  if last < n { out.push(s[last..n]) }
+  out
+}
+
+priv fn push_attrs(mut out: str, attrs: Map<str,str>) {
+  let ks = attrs.keys_view()
+  let i: u64 = 0
+  while i < ks.len() {
+    let k = ks[i].clone()
+    let v = attrs.lookup(k.clone()) ?? ""
+    out.push(" ")
+    out.push(k.clone())
+    out.push("=\"")
+    out.push(escape_attr(v))
+    out.push("\"")
+    i += 1
+  }
+}
+
+priv fn infer_package(source: str) -> str {
+  let i = find_seq(source, "package=\"", 0)
+  if i < source.len() {
+    let s = i + 9
+    let e = find_byte(source, 34, s)
+    if e < source.len() { return source[s..e] }
+  }
+  let j = find_seq(source, "package='", 0)
+  if j < source.len() {
+    let s = j + 9
+    let e = find_byte(source, 39, s)
+    if e < source.len() { return source[s..e] }
+  }
+  ""
+}
+
+priv fn is_removed_attr(name: str) -> bool {
+  if name == "index" { return true }
+  if name == "type" { return true }
+  if name == "package" { return true }
+  if name == "class" { return true }
+  if name == "checkable" { return true }
+  if name == "checked" { return true }
+  if name == "clickable" { return true }
+  if name == "focusable" { return true }
+  if name == "focused" { return true }
+  if name == "long-clickable" { return true }
+  if name == "password" { return true }
+  if name == "scrollable" { return true }
+  if name == "selected" { return true }
+  if name == "bounds" { return true }
+  if name == "rotation" { return true }
+  false
+}
+
+priv fn build_attr_map(platform: str) -> Map<str,str> {
+  let m: Map<str,str> = Map.new()
+  m.insert("x", "x")
+  m.insert("y", "y")
+  m.insert("width", "width")
+  m.insert("height", "height")
+  m.insert("enabled", "enabled")
+  if platform == "ios" {
+    m.insert("name", "axId")
+    m.insert("label", "text")
+    m.insert("visible", "visible")
+    m.insert("value", "value")
+  } else if platform == "android" {
+    m.insert("content-desc", "axId")
+    m.insert("resource-id", "id")
+    m.insert("text", "text")
+    m.insert("displayed", "visible")
+  }
+  m
+}
+
+priv fn build_node_map(platform: str) -> Map<str,str> {
+  let m: Map<str,str> = Map.new()
+  if platform == "ios" {
+    m.insert("XCUIElementTypeAlert", "Alert")
+    m.insert("XCUIElementTypeApplication", "App")
+    m.insert("XCUIElementTypeButton", "Button")
+    m.insert("XCUIElementTypeDecrementArrow", "Button")
+    m.insert("XCUIElementTypeIncrementArrow", "Button")
+    m.insert("XCUIElementTypeDisclosureTriangle", "Button")
+    m.insert("XCUIElementTypeHandle", "Button")
+    m.insert("XCUIElementTypeKey", "Button")
+    m.insert("XCUIElementTypeLink", "Button")
+    m.insert("XCUIElementTypeMenuButton", "Button")
+    m.insert("XCUIElementTypePageIndicator", "Button")
+    m.insert("XCUIElementTypePopUpButton", "Button")
+    m.insert("XCUIElementTypeToolbarButton", "Button")
+    m.insert("XCUIElementTypeRadioButton", "Button")
+    m.insert("XCUIElementTypeTab", "Button")
+    m.insert("XCUIElementTypeCell", "Cell")
+    m.insert("XCUIElementTypeCheckBox", "CheckBox")
+    m.insert("XCUIElementTypeTableColumn", "Column")
+    m.insert("XCUIElementTypeDatePicker", "DateInput")
+    m.insert("XCUIElementTypeOther", "Element")
+    m.insert("XCUIElementTypeAny", "Element")
+    m.insert("XCUIElementTypeMatte", "Element")
+    m.insert("XCUIElementTypeMenuBarItem", "Element")
+    m.insert("XCUIElementTypeMenuItem", "Element")
+    m.insert("XCUIElementTypeRuler", "Element")
+    m.insert("XCUIElementTypeRulerMarker", "Element")
+    m.insert("XCUIElementTypeSplitter", "Element")
+    m.insert("XCUIElementTypeStatusItem", "Element")
+    m.insert("XCUIElementTypeTimeline", "Element")
+    m.insert("XCUIElementTypeGrid", "Grid")
+    m.insert("XCUIElementTypeIcon", "Icon")
+    m.insert("XCUIElementTypeDockItem", "Icon")
+    m.insert("XCUIElementTypeImage", "Image")
+    m.insert("XCUIElementTypeLevelIndicator", "Indicator")
+    m.insert("XCUIElementTypeProgressIndicator", "Indicator")
+    m.insert("XCUIElementTypeRatingIndicator", "Indicator")
+    m.insert("XCUIElementTypeRelevanceIndicator", "Indicator")
+    m.insert("XCUIElementTypeValueIndicator", "Indicator")
+    m.insert("XCUIElementTypeColorWell", "Input")
+    m.insert("XCUIElementTypeCollectionView", "List")
+    m.insert("XCUIElementTypeMap", "Map")
+    m.insert("XCUIElementTypeMenu", "Menu")
+    m.insert("XCUIElementTypeMenuBar", "Menu")
+    m.insert("XCUIElementTypeDrawer", "Modal")
+    m.insert("XCUIElementTypeDialog", "Modal")
+    m.insert("XCUIElementTypePopover", "Modal")
+    m.insert("XCUIElementTypeNavigationBar", "Nav")
+    m.insert("XCUIElementTypePickerWheel", "PickerInput")
+    m.insert("XCUIElementTypeRadioGroup", "RadioInput")
+    m.insert("XCUIElementTypeTableRow", "Row")
+    m.insert("XCUIElementTypeOutlineRow", "Row")
+    m.insert("XCUIElementTypeSegmentedControl", "Row")
+    m.insert("XCUIElementTypeTouchBar", "Row")
+    m.insert("XCUIElementTypeScrollView", "Scrollable")
+    m.insert("XCUIElementTypeSearchField", "SearchInput")
+    m.insert("XCUIElementTypeSlider", "SliderInput")
+    m.insert("XCUIElementTypeStepper", "SliderInput")
+    m.insert("XCUIElementTypeScrollBar", "SliderInput")
+    m.insert("XCUIElementTypeActivityIndicator", "Spinner")
+    m.insert("XCUIElementTypeSwitch", "SwitchInput")
+    m.insert("XCUIElementTypeTable", "Table")
+    m.insert("XCUIElementTypeStaticText", "Text")
+    m.insert("XCUIElementTypeTextView", "Text")
+    m.insert("XCUIElementTypeHelpTag", "Text")
+    m.insert("XCUIElementTypeTextField", "TextInput")
+    m.insert("XCUIElementTypeSecureTextField", "TextInput")
+    m.insert("XCUIElementTypeComboBox", "TextInput")
+    m.insert("XCUIElementTypeToggle", "ToggleInput")
+    m.insert("XCUIElementTypeToolbar", "Toolbar")
+    m.insert("AppiumAUT", "UI")
+    m.insert("XCUIElementTypeBrowser", "View")
+    m.insert("XCUIElementTypeGroup", "View")
+    m.insert("XCUIElementTypeKeyboard", "View")
+    m.insert("XCUIElementTypeLayoutArea", "View")
+    m.insert("XCUIElementTypeLayoutItem", "View")
+    m.insert("XCUIElementTypeOutline", "View")
+    m.insert("XCUIElementTypePicker", "View")
+    m.insert("XCUIElementTypeSheet", "View")
+    m.insert("XCUIElementTypeSplitGroup", "View")
+    m.insert("XCUIElementTypeStatusBar", "View")
+    m.insert("XCUIElementTypeTabBar", "View")
+    m.insert("XCUIElementTypeTabGroup", "View")
+    m.insert("XCUIElementTypeWebView", "WebView")
+    m.insert("XCUIElementTypeWindow", "Window")
+  } else if platform == "android" {
+    m.insert("android.widget.Toast", "Alert")
+    m.insert("android.widget.Button", "Button")
+    m.insert("android.widget.ImageButton", "Button")
+    m.insert("android.widget.RadioButton", "Button")
+    m.insert("android.widget.QuickContactBadge", "Button")
+    m.insert("android.widget.CheckBox", "CheckBox")
+    m.insert("android.widget.DatePicker", "DateInput")
+    m.insert("android.widget.Space", "Element")
+    m.insert("android.widget.TwoLineListItem", "Element")
+    m.insert("android.widget.GridLayout", "Grid")
+    m.insert("android.widget.GridView", "Grid")
+    m.insert("android.widget.ImageView", "Image")
+    m.insert("android.widget.RatingBar", "Indicator")
+    m.insert("android.widget.ProgressBar", "Indicator")
+    m.insert("android.widget.ListView", "List")
+    m.insert("android.widget.ExpandableListView", "List")
+    m.insert("android.widget.Gallery", "List")
+    m.insert("android.widget.ActionMenuView", "Menu")
+    m.insert("android.widget.PopupMenu", "Menu")
+    m.insert("android.widget.ListPopupWindow", "Modal")
+    m.insert("android.widget.PopupWindow", "Modal")
+    m.insert("android.widget.SlidingDrawer", "Modal")
+    m.insert("android.widget.Magnifier", "Modal")
+    m.insert("android.widget.NumberPicker", "PickerInput")
+    m.insert("android.widget.TimePicker", "PickerInput")
+    m.insert("android.widget.CalendarView", "PickerInput")
+    m.insert("android.widget.RadioGroup", "RadioInput")
+    m.insert("android.widget.TableRow", "Row")
+    m.insert("android.widget.ScrollView", "Scrollable")
+    m.insert("android.widget.HorizontalScrollView", "Scrollable")
+    m.insert("android.widget.SearchView", "SearchInput")
+    m.insert("android.widget.SeekBar", "SliderInput")
+    m.insert("android.widget.Spinner", "Spinner")
+    m.insert("android.widget.Switch", "SwitchInput")
+    m.insert("android.widget.TableLayout", "Table")
+    m.insert("android.widget.TextView", "Text")
+    m.insert("android.widget.Chronometer", "Text")
+    m.insert("android.widget.TextClock", "Text")
+    m.insert("android.widget.EditText", "TextInput")
+    m.insert("android.widget.AutoCompleteTextView", "TextInput")
+    m.insert("android.widget.MultiAutoCompleteTextView", "TextInput")
+    m.insert("android.widget.CheckedTextView", "ToggleInput")
+    m.insert("android.widget.ToggleButton", "ToggleInput")
+    m.insert("android.widget.Toolbar", "Toolbar")
+    m.insert("hierarchy", "UI")
+    m.insert("android.widget.VideoView", "Video")
+    m.insert("android.widget.FrameLayout", "View")
+    m.insert("android.widget.LinearLayout", "View")
+    m.insert("android.widget.RelativeLayout", "View")
+    m.insert("android.view.View", "View")
+    m.insert("android.view.ViewGroup", "View")
+    m.insert("android.widget.MediaController", "View")
+    m.insert("android.widget.StackView", "View")
+  }
+  m
+}
+
+priv fn collect_keys_owned(m: Map<str,str>) -> Vec<str> {
+  let out: Vec<str> = Vec.new()
+  let ks = m.keys_view()
+  let i: u64 = 0
+  while i < ks.len() {
+    out.push(ks[i].clone())
+    i += 1
+  }
+  out
+}
+
+priv fn key_in_vec(keys: Vec<str>, name: str) -> bool {
+  let i: u64 = 0
+  while i < keys.len() {
+    let k = keys.get_cloned(i) ?? ""
+    if k == name { return true }
+    i += 1
+  }
+  false
+}
+
+priv fn transform_attrs(attrs: Map<str,str>, orig_keys: Vec<str>, amap: Map<str,str>) -> Map<str,str> {
+  let out: Map<str,str> = Map.new()
+  let rn: Vec<str> = Vec.new()
+  let rv: Vec<str> = Vec.new()
+  let i: u64 = 0
+  while i < orig_keys.len() {
+    let key = orig_keys.get_cloned(i) ?? ""
+    if key.len() > 0 && !is_removed_attr(key) {
+      let val = attrs.lookup(key.clone()) ?? ""
+      let mapped = amap.lookup(key.clone()) ?? ""
+      if mapped.len() == 0 {
+        out.insert(key.clone(), val.clone())
+      } else if mapped == key {
+        out.insert(mapped.clone(), val.clone())
+      } else {
+        rn.push(mapped.clone())
+        rv.push(val.clone())
+      }
+    }
+    i += 1
+  }
+  let ks = attrs.keys_view()
+  let j: u64 = 0
+  while j < ks.len() {
+    let key = ks[j].clone()
+    if !key_in_vec(orig_keys, key) {
+      let val = attrs.lookup(key.clone()) ?? ""
+      let mapped = amap.lookup(key.clone()) ?? key.clone()
+      if !is_removed_attr(mapped) {
+        out.insert(mapped.clone(), val.clone())
+      }
+    }
+    j += 1
+  }
+  let r: u64 = 0
+  while r < rn.len() {
+    let n = rn.get_cloned(r) ?? ""
+    let v = rv.get_cloned(r) ?? ""
+    if n.len() > 0 { out.insert(n.clone(), v.clone()) }
+    r += 1
+  }
+  out
+}
+
+priv fn parse_bounds_values(b: str) -> Vec<u64> {
+  let out: Vec<u64> = Vec.new()
+  let n = b.len()
+  let i: u64 = 0
+  while i < n {
+    let c = b.byte(i)
+    if c >= 48 && c <= 57 {
+      let start = i
+      while i < n && b.byte(i) >= 48 && b.byte(i) <= 57 { i += 1 }
+      let part = b[start..i]
+      let v = std.num.parse_u64(part) ?? 0
+      out.push(v)
+    } else {
+      i += 1
+    }
+  }
+  out
+}
+
+priv fn apply_android(mut attrs: Map<str,str>, pkg: str) {
+  let rid = attrs.lookup("resource-id") ?? ""
+  if rid.len() > 0 {
+    let marker = ":id/"
+    let idx = find_seq(rid, marker, 0)
+    if idx < rid.len() {
+      let start = idx + marker.len()
+      if pkg.len() > 0 {
+        let prefix = "${pkg}:id/"
+        if rid.starts_with(prefix) {
+          start = pkg.len() + marker.len()
+        }
+      }
+      let stripped = rid[start..rid.len()]
+      attrs.insert("resource-id", stripped.clone())
+    }
+  }
+  let bounds = attrs.lookup("bounds") ?? ""
+  if bounds.len() > 0 {
+    let nums = parse_bounds_values(bounds)
+    if nums.len() >= 4 {
+      let x = nums.get_cloned(0) ?? 0
+      let y = nums.get_cloned(1) ?? 0
+      let x2 = nums.get_cloned(2) ?? 0
+      let y2 = nums.get_cloned(3) ?? 0
+      let w = if x2 >= x { x2 - x } else { 0 }
+      let h = if y2 >= y { y2 - y } else { 0 }
+      attrs.insert("x", "${x}")
+      attrs.insert("y", "${y}")
+      attrs.insert("width", "${w}")
+      attrs.insert("height", "${h}")
+    }
+  }
+}
+
+priv fn parse_element(mut p: Cursor, platform: str, nodes: Map<str,str>, attr_map: Map<str,str>, pkg: str, depth: u64) -> str {
+  let src = p.src.clone()
+  let n = p.n
+  if p.pos < n && src.byte(p.pos) == 60 { p.pos += 1 }
+  let name_start = p.pos
+  while p.pos < n && !is_tag_name_end(src.byte(p.pos)) { p.pos += 1 }
+  let orig_name = src[name_start..p.pos]
+  let attrs: Map<str,str> = Map.new()
+  let self_close = false
+  let tag_done = false
+  while p.pos < n && !tag_done {
+    while p.pos < n && is_ws(src.byte(p.pos)) { p.pos += 1 }
+    if p.pos >= n { tag_done = true }
+    else {
+      let c = src.byte(p.pos)
+      if c == 62 {
+        p.pos += 1
+        tag_done = true
+      } else if c == 47 {
+        if p.pos + 1 < n && src.byte(p.pos + 1) == 62 {
+          self_close = true
+          p.pos += 2
+          tag_done = true
+        } else {
+          p.pos += 1
+        }
+      } else {
+        let ns = p.pos
+        while p.pos < n && !is_attr_name_end(src.byte(p.pos)) { p.pos += 1 }
+        let aname = src[ns..p.pos]
+        while p.pos < n && is_ws(src.byte(p.pos)) { p.pos += 1 }
+        let aval = ""
+        if p.pos < n && src.byte(p.pos) == 61 {
+          p.pos += 1
+          while p.pos < n && is_ws(src.byte(p.pos)) { p.pos += 1 }
+          if p.pos < n {
+            let q = src.byte(p.pos)
+            if q == 34 || q == 39 {
+              p.pos += 1
+              let vs = p.pos
+              while p.pos < n && src.byte(p.pos) != q { p.pos += 1 }
+              aval = decode_xml(src[vs..p.pos])
+              if p.pos < n { p.pos += 1 }
+            } else {
+              let vs = p.pos
+              while p.pos < n && !is_ws(src.byte(p.pos)) && src.byte(p.pos) != 62 && src.byte(p.pos) != 47 { p.pos += 1 }
+              aval = decode_xml(src[vs..p.pos])
+            }
+          }
+        }
+        if aname.len() > 0 {
+          attrs.insert(aname.clone(), aval.clone())
+        }
+      }
+    }
+  }
+  let orig_keys = collect_keys_owned(attrs)
+  if platform == "android" {
+    apply_android(mut attrs, pkg)
+  }
+  let final_attrs = transform_attrs(attrs, orig_keys, attr_map)
+  let uname = nodes.lookup(orig_name.clone()) ?? orig_name.clone()
+  let indent = indent_str(depth)
+  let out = ""
+  out.push(indent.clone())
+  out.push("<")
+  out.push(uname.clone())
+  push_attrs(mut out, final_attrs)
+  if self_close {
+    out.push("></")
+    out.push(uname.clone())
+    out.push(">")
+    return out
+  }
+  out.push(">")
+  let items: Vec<str> = Vec.new()
+  let inline = ""
+  let has_complex = false
+  let done = false
+  while p.pos < n && !done {
+    if at(src, p.pos, "<!--") {
+      let e = find_seq(src, "-->", p.pos + 4)
+      if e < n { p.pos = e + 3 } else { p.pos = n }
+      continue
+    }
+    if at(src, p.pos, "<![CDATA[") {
+      let e = find_seq(src, "]]>", p.pos + 9)
+      let cs = p.pos + 9
+      let ce = if e < n { e } else { n }
+      let content = src[cs..ce].trim()
+      if content.len() > 0 {
+        let esc = escape_text(content)
+        inline.push(esc.clone())
+        let line = indent_str(depth + 1)
+        line.push(esc.clone())
+        items.push(line.clone())
+      }
+      if e < n { p.pos = e + 3 } else { p.pos = n }
+      continue
+    }
+    if at(src, p.pos, "<?") {
+      let e = find_seq(src, "?>", p.pos + 2)
+      let pe = if e < n { e + 2 } else { n }
+      let raw = src[p.pos..pe].trim()
+      if raw.len() > 0 {
+        let line = indent_str(depth + 1)
+        line.push(raw.clone())
+        items.push(line.clone())
+        has_complex = true
+      }
+      p.pos = pe
+      continue
+    }
+    if at(src, p.pos, "</") {
+      p.pos += 2
+      while p.pos < n && src.byte(p.pos) != 62 { p.pos += 1 }
+      if p.pos < n { p.pos += 1 }
+      done = true
+      continue
+    }
+    if at(src, p.pos, "<!") {
+      let e = find_byte(src, 62, p.pos + 2)
+      if e < n { p.pos = e + 1 } else { p.pos = n }
+      continue
+    }
+    if p.pos < n && src.byte(p.pos) == 60 {
+      let child = parse_element(mut p, platform, nodes, attr_map, pkg, depth + 1)
+      items.push(child.clone())
+      has_complex = true
+      continue
+    }
+    let ts = p.pos
+    while p.pos < n && src.byte(p.pos) != 60 { p.pos += 1 }
+    let rawt = src[ts..p.pos]
+    let trimmed = rawt.trim()
+    if trimmed.len() > 0 {
+      let dec = decode_xml(trimmed)
+      let esc = escape_text(dec)
+      inline.push(esc.clone())
+      let line = indent_str(depth + 1)
+      line.push(esc.clone())
+      items.push(line.clone())
+    }
+  }
+  if !has_complex {
+    if inline.len() > 0 { out.push(inline.clone()) }
+    out.push("</")
+    out.push(uname.clone())
+    out.push(">")
+    return out
+  }
+  out.push("\n")
+  let body = std.text.join(items, "\n")
+  out.push(body.clone())
+  out.push("\n")
+  out.push(indent.clone())
+  out.push("</")
+  out.push(uname.clone())
+  out.push(">")
+  out
+}
+
+pub fn transform(source: str, platform: str) -> str {
+  let nodes = build_node_map(platform)
+  let amap = build_attr_map(platform)
+  let pkg = infer_package(source)
+  let src = source.clone()
+  let p = Cursor { src: source.clone(), pos: 0, n: source.len() }
+  let roots: Vec<str> = Vec.new()
+  while p.pos < p.n {
+    if is_ws(src.byte(p.pos)) {
+      p.pos += 1
+      continue
+    }
+    if at(src, p.pos, "<!--") {
+      let e = find_seq(src, "-->", p.pos + 4)
+      if e < p.n { p.pos = e + 3 } else { p.pos = p.n }
+      continue
+    }
+    if at(src, p.pos, "<?xml ") || at(src, p.pos, "<?xml?") {
+      let e = find_seq(src, "?>", p.pos + 2)
+      if e < p.n { p.pos = e + 2 } else { p.pos = p.n }
+      continue
+    }
+    if at(src, p.pos, "<?") {
+      let e = find_seq(src, "?>", p.pos + 2)
+      let pe = if e < p.n { e + 2 } else { p.n }
+      let raw = src[p.pos..pe].trim()
+      if raw.len() > 0 { roots.push(raw.clone()) }
+      p.pos = pe
+      continue
+    }
+    if at(src, p.pos, "<![CDATA[") {
+      let e = find_seq(src, "]]>", p.pos + 9)
+      if e < p.n { p.pos = e + 3 } else { p.pos = p.n }
+      continue
+    }
+    if at(src, p.pos, "</") {
+      p.pos += 2
+      while p.pos < p.n && src.byte(p.pos) != 62 { p.pos += 1 }
+      if p.pos < p.n { p.pos += 1 }
+      continue
+    }
+    if at(src, p.pos, "<!") {
+      let e = find_byte(src, 62, p.pos + 2)
+      if e < p.n { p.pos = e + 1 } else { p.pos = p.n }
+      continue
+    }
+    if src.byte(p.pos) == 60 {
+      let el = parse_element(mut p, platform, nodes, amap, pkg, 0)
+      roots.push(el.clone())
+      continue
+    }
+    while p.pos < p.n && src.byte(p.pos) != 60 { p.pos += 1 }
+  }
+  let body = std.text.join(roots, "\n")
+  let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+  out.push(body.clone())
+  out
+}
+
+priv fn reverse_attr(universal: str, platform: str) -> str {
+  if universal == "axId" {
+    if platform == "ios" { return "name" }
+    if platform == "android" { return "content-desc" }
+    return ""
+  }
+  if universal == "id" {
+    if platform == "android" { return "resource-id" }
+    return ""
+  }
+  if universal == "text" {
+    if platform == "ios" { return "label" }
+    if platform == "android" { return "text" }
+    return ""
+  }
+  if universal == "visible" {
+    if platform == "ios" { return "visible" }
+    if platform == "android" { return "displayed" }
+    return ""
+  }
+  if universal == "value" {
+    if platform == "ios" { return "value" }
+    return ""
+  }
+  if universal == "x" { return "x" }
+  if universal == "y" { return "y" }
+  if universal == "width" { return "width" }
+  if universal == "height" { return "height" }
+  if universal == "enabled" { return "enabled" }
+  ""
+}
+
+priv fn platform_nodes(universal: str, nodes: Map<str,str>) -> Vec<str> {
+  let out: Vec<str> = Vec.new()
+  let ks = nodes.keys_view()
+  let i: u64 = 0
+  while i < ks.len() {
+    let k = ks[i].clone()
+    let u = nodes.lookup(k.clone()) ?? ""
+    if u == universal { out.push(k.clone()) }
+    i += 1
+  }
+  out
+}
+
+pub fn xpath(selector: str, platform: str) -> str {
+  let nodes = build_node_map(platform)
+  let out = ""
+  let n = selector.len()
+  let i: u64 = 0
+  let last: u64 = 0
+  let quote: u8 = 0
+  while i < n {
+    let c = selector.byte(i)
+    if quote != 0 {
+      if c == quote { quote = 0 }
+      i += 1
+      continue
+    }
+    if c == 34 || c == 39 {
+      quote = c
+      i += 1
+      continue
+    }
+    if c == 64 {
+      let start = i
+      i += 1
+      let ns = i
+      while i < n && is_name_char(selector.byte(i)) { i += 1 }
+      if i > ns {
+        let aname = selector[ns..i]
+        let mapped = reverse_attr(aname, platform)
+        if mapped.len() > 0 && mapped != aname {
+          if last < start { out.push(selector[last..start]) }
+          out.push("@")
+          out.push(mapped.clone())
+          last = i
+        }
+      }
+      continue
+    }
+    if is_name_start(c) {
+      let start = i
+      i += 1
+      while i < n && is_name_char(selector.byte(i)) { i += 1 }
+      let name = selector[start..i]
+      let j = i
+      while j < n && is_ws(selector.byte(j)) { j += 1 }
+      let is_axis = j + 1 < n && selector.byte(j) == 58 && selector.byte(j + 1) == 58
+      let is_func = j < n && selector.byte(j) == 40
+      if !is_axis && !is_func {
+        let names = platform_nodes(name, nodes)
+        if names.len() > 0 {
+          if last < start { out.push(selector[last..start]) }
+          if names.len() == 1 {
+            let single = names.get_cloned(0) ?? ""
+            out.push(single.clone())
+          } else {
+            out.push("*[self::")
+            let k: u64 = 0
+            while k < names.len() {
+              if k > 0 { out.push(" or self::") }
+              let pn = names.get_cloned(k) ?? ""
+              out.push(pn.clone())
+              k += 1
+            }
+            out.push("]")
+          }
+          last = i
+        }
+      }
+      continue
+    }
+    i += 1
+  }
+  if last < n { out.push(selector[last..n]) }
+  out
+}
