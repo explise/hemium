@@ -17,6 +17,7 @@ priv fn run(raw: str) -> hemium.Reply {
     let name = hemium.text(raw, "name")
     let args = hemium.array(hemium.field(raw, "args"))
     let group = hemium.text(raw, "group")
+    if group == "objects" { return test_objects(name, args) }
     if group == "proxy" { return test_proxy(name, args) }
     let a = args.get(0) ?? "null"
     let b = args.get(1) ?? "{}"

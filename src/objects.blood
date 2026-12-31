@@ -15,10 +15,10 @@ pub fn pick_by<T: std.Clone>(source: Map<str,T>, predicate: (T,str) -> bool) -> 
     result
 }
 
-pub fn map_values<T,U>(source: Map<str,T>, transform: (T,str) -> U from { transform }) -> Map<str,U> {
+pub fn map_values<T: std.Clone,U>(source: Map<str,T>, transform: (T,str) -> U from { transform }) -> Map<str,U> {
     let result = Map.new<str,U>()
     for key in source.keys_view() {
-        let .Some(value) = source.get_view(key) else { continue }
+        let .Some(value) = source.get_cloned(key) else { continue }
         result.insert(key.clone(), transform(value, key))
     }
     result
@@ -33,12 +33,18 @@ pub fn map_keys<T: std.Clone>(source: Map<str,T>, rename: (T,str) -> str) -> Map
     result
 }
 
-pub fn select(raw: str, names: Vec<str>, include: bool) -> str {
-    if (!include && names.is_empty()) || hemium.kind(raw) != "object" { return raw.clone() }
+/// None means the caller should retain the original reference. A requested
+/// copy is distinct even when none of the named keys exist on the object.
+pub fn select_copy(raw: str, names: Vec<str>, include: bool) -> Option<str> {
+    if (!include && names.is_empty()) || hemium.kind(raw) != "object" { return .None }
     let keys = Set.new<str>()
     for name in names { let _ = keys.insert(name.clone()) }
     let selected = pick_by(hemium.obj(raw)) { _, key => keys.contains(key) == include }
-    hemium.pack(selected)
+    .Some(hemium.pack(selected))
+}
+
+pub fn select(raw: str, names: Vec<str>, include: bool) -> str {
+    select_copy(raw, names, include) ?? raw.clone()
 }
 
 pub fn omit(raw: str, key: str) -> str { select(raw, [key.clone()], false) }
@@ -103,9 +109,11 @@ pub fn Dictionary.from_json(raw: str) -> Option<Dictionary> {
 
 pub fn Dictionary.to_json(obj: Dictionary) -> str { hemium.pack(obj.fields) }
 
-pub fn Dictionary.set_method(mut obj: Dictionary, name: str, callback: fn(str) -> str) {
+/// A callback can already have a receiver when it is added to a dictionary.
+/// Subsequent bind_all calls preserve that original binding.
+pub fn Dictionary.set_method(mut obj: Dictionary, name: str, callback: fn(str) -> str, receiver: Option<str> = .None) {
     let _ = obj.fields.shift_remove(name)
-    obj.methods.insert(name.clone(), Method { callback })
+    obj.methods.insert(name.clone(), Method { callback, receiver: receiver.clone() })
 }
 
 pub fn Dictionary.method(obj: Dictionary, name: str) -> Option<Method> {

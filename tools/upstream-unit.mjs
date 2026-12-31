@@ -118,7 +118,7 @@ if (!selected || selected === 'core') {
     errors,
   });
 }
-const groups = ['proxy'];
+const groups = ['objects', 'proxy'];
 if (selected && selected !== 'core' && !groups.includes(selected)) throw new Error(`Unknown group ${selected}`);
 for (const group of groups) {
   if (selected && selected !== group) continue;

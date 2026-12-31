@@ -1,0 +1,122 @@
+// Native calls for packages/appium/test/unit/utils/object.spec.ts.
+namespace hemium.unit_api
+
+priv fn objects_names(raw: str) -> Vec<str> { std.json.decode<Vec<str>>(raw) ?? [] }
+
+// The first traversal exports callback arguments. The second receives a reply
+// for each invocation, leaving filtering, renaming and ordering to the library.
+priv fn objects_callback(mut calls: Vec<str>, answers: Vec<str>, value: str, key: str) -> str {
+    let index = calls.len()
+    calls.push("[$value,${hemium.quote(key)}]")
+    answers.get(index) ?? "null"
+}
+
+priv fn objects_transform(name: str, source: str, replies: str) -> hemium.Reply {
+    let input = hemium.obj(source)
+    let calls = Vec.new<str>()
+    let answers = hemium.array(replies)
+    let result = match name {
+        "pickBy" => hemium.objects.pick_by(input) { value, key =>
+            objects_callback(mut calls, answers, value, key) == "true"
+        },
+        "mapKeys" => hemium.objects.map_keys(input) { value, key =>
+            hemium.string(objects_callback(mut calls, answers, value, key))
+        },
+        "mapValues" => hemium.objects.map_values(input) { value, key =>
+            objects_callback(mut calls, answers, value, key)
+        },
+        _ => { return hemium.err("unknown command", name) },
+    }
+    if replies.is_empty() { return hemium.ok(hemium.list(calls)) }
+    if calls.len() != answers.len() { return hemium.err("invalid argument", "Callback count changed") }
+    hemium.ok(hemium.pack(result))
+}
+
+priv fn objects_receiver(receiver: str) -> str { receiver.clone() }
+
+priv fn objects_bind(source: str, names: str, methods: str) -> hemium.Reply {
+    let .Some(target) = hemium.objects.Dictionary.from_json(source) else {
+        return hemium.err("invalid argument", "Expected an object")
+    }
+    let functions = objects_names(methods)
+    for key in functions { target.set_method(key, objects_receiver) }
+    hemium.objects.bind_all(mut target, objects_names(names))
+    let receivers = Map.new<str,str>()
+    for key in functions {
+        if target.method(key) is .Some(method) {
+            let receiver = method.call("").clone()
+            if !receiver.is_empty() { receivers.insert(key.clone(), move receiver) }
+        }
+    }
+    hemium.ok(hemium.pack(receivers))
+}
+
+priv fn objects_defaults(raw: str, handles: str) -> hemium.Reply {
+    let sources = hemium.array(raw)
+    let references = hemium.array(handles)
+    let dictionaries = Vec.new<hemium.objects.Dictionary>()
+    let names = Set.new<str>()
+    for i in 0..sources.len() {
+        let .Some(source) = hemium.objects.Dictionary.from_json(sources[i]) else { continue }
+        let methods = hemium.obj(references.get(i) ?? "{}")
+        for key in methods.keys_view() {
+            let _ = names.insert(key.clone())
+            source.set_method(key, objects_receiver, .Some(hemium.read(methods, key)))
+        }
+        dictionaries.push(move source)
+    }
+    if names.is_empty() {
+        let fields = hemium.objects.defaults_deep("{}", sources)
+        return hemium.ok("[$fields,{}]")
+    }
+    let merged = hemium.objects.dictionary_defaults(dictionaries)
+    let retained = Map.new<str,str>()
+    for key in names.items_view() {
+        if merged.method(key) is .Some(method) { retained.insert(key.clone(), method.call().clone()) }
+    }
+    hemium.ok("[${merged.to_json()},${hemium.pack(retained)}]")
+}
+
+priv fn objects_zip(left: str, right: str) -> hemium.Reply {
+    let rows = Vec.new<str>()
+    for pair in hemium.objects.zip_optional(hemium.array(left), hemium.array(right)) {
+        let (first, second) = pair
+        if second is .Some(value) { rows.push("[$first,$value]") }
+        else { rows.push("[$first]") }
+    }
+    hemium.ok(hemium.list(rows))
+}
+
+pub fn test_objects(name: str, args: Vec<str>) -> hemium.Reply {
+    let a = args.get(0) ?? "null"
+    let b = args.get(1) ?? ""
+    let c = args.get(2) ?? ""
+    match name {
+        "kebabCase" => hemium.ok(hemium.quote(hemium.objects.kebab_case(hemium.string(a)))),
+        "camelCase" => hemium.ok(hemium.quote(hemium.objects.camel_case(hemium.string(a)))),
+        "capitalize" => hemium.ok(hemium.quote(hemium.objects.capitalize(hemium.string(a)))),
+        "omitKeys" => {
+            if hemium.objects.select_copy(a, objects_names(b), false) is .Some(copy) {
+                return hemium.ok("[$copy]")
+            }
+            hemium.ok("[]")
+        },
+        "pickBy" | "mapKeys" | "mapValues" => objects_transform(name, a, b),
+        "getPath" => {
+            let value = hemium.objects.get_path(a, hemium.string(b), c)
+            hemium.ok("[$value]")
+        },
+        "setPath" => hemium.ok(hemium.objects.set_path(a, hemium.string(b), c)),
+        "bindAll" => objects_bind(a, b, c),
+        "compact" => hemium.ok(hemium.objects.compact(a)),
+        "pull" => {
+            let items = hemium.array(a)
+            hemium.objects.pull(mut items, hemium.array(b))
+            hemium.ok(hemium.list(items))
+        },
+        "zip" => objects_zip(a, b),
+        "difference" => hemium.ok(hemium.objects.difference(a, b)),
+        "defaultsDeep" => objects_defaults(a, b),
+        _ => hemium.err("unknown command", name),
+    }
+}

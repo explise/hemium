@@ -249,3 +249,32 @@ test "objectport missing merge sources leave the original JSON unchanged" {
     assert merge_plain_objects(original, ["", "null"]) == original
     assert merge_plain_objects(original, []) == original
 }
+
+test "objectbridge omission distinguishes unchanged identity from an equal shallow copy" {
+    let input = "{\"a\":1}"
+    assert select_copy(input, [], false).is_none()
+    assert select_copy("null", ["a"], false).is_none()
+    assert (select_copy(input, ["missing"], false) ?? "") == input
+    assert (select_copy(input, ["a"], false) ?? "") == "{}"
+    assert (select_copy(input, [], true) ?? "") == "{}"
+}
+
+test "objectbridge previously bound methods keep their own receivers across defaults and rebinding" {
+    let .Some(source) = Dictionary.from_json("{\"value\":9}") else { assert false; return }
+    source.set_method("read", read_receiver_value, .Some("{\"value\":7}"))
+    source.set_method("alternate", read_receiver_value, .Some("{\"value\":8}"))
+    let other = Dictionary {}
+    other.set_method("read", read_receiver_value, .Some("{\"value\":4}"))
+    let result = dictionary_defaults([source.clone(), other.clone()])
+    bind_all(mut result, ["alternate", "read"])
+    assert (result.call("read") ?? "") == "7"
+    assert (result.call("alternate") ?? "") == "8"
+    assert result.to_json() == "{\"value\":9}"
+}
+
+test "objectbridge mapValues returns owned strings for string inputs" {
+    let input = hemium.obj("{\"a\":1,\"b\":2}")
+    let results = map_values(input) { value, key => "$key=$value" }
+    assert hemium.read(results, "a") == "a=1" && hemium.read(results, "b") == "b=2"
+    assert hemium.pack(input) == "{\"a\":1,\"b\":2}"
+}
