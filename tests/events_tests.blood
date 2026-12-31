@@ -422,3 +422,38 @@ test "queueport rejected IPC payloads leave latest message and listener queues u
   assert ipc_next_message(mut state, "a/b", "subscriber").body == "null"
   assert ipc_get_message(state, "a/b").body == last.body
 }
+
+// Appium packages/base-driver/test/unit/basedriver/commands/find.spec.ts
+test "eventport source diagnostics preserve the original find error on success and failure" {
+  assert validate_locator_strategy("xpath", ["xpath"]).status == 200
+  let unsupported = validate_locator_strategy("id", ["xpath"])
+  assert hemium.text(unsupported.body, "error") == "invalid selector"
+  let missing = hemium.err("no such element", "Element Foo not found")
+  let request = process_find_result(missing, false, true)
+  assert request.request_source
+  assert !process_find_result(missing, true, false).request_source
+  assert !process_find_result(hemium.ok("[]"), true, true).request_source
+  let source = hemium.ok(hemium.quote("<hierarchy />"))
+  let success = process_find_result(missing, false, true, .Some(source))
+  assert !success.request_source
+  assert success.result.status == missing.status && success.result.body == missing.body
+  assert success.debug[0] == "Error finding element: Element Foo not found"
+  assert success.debug[2] == "<hierarchy />"
+  assert success.warning.is_empty()
+  let failure = process_find_result(missing, true, true, .Some(hemium.err("unknown method", "Unavailable")))
+  assert !failure.request_source
+  assert failure.result.status == missing.status && failure.result.body == missing.body
+  assert failure.debug[0] == "Error finding elements: Element Foo not found"
+  assert failure.warning.contains("Unavailable")
+}
+
+test "eventport raw driver event names validate their JSON type and protect commands" {
+  let state = Map.new<str,str>()
+  for name in ["1", "null", "{}", "[]", "true", "\"commands\""] {
+    assert log_event_value(mut state, name).status == 400
+    assert get_log_events(state, Vec.new<str>()) == r#"{"commands":[]}"#
+  }
+  state.insert("now", "123")
+  assert log_event_value(mut state, "\"ready\"").status == 200
+  assert get_log_events(state, Vec.new<str>()) == r#"{"commands":[],"ready":[123]}"#
+}

@@ -197,3 +197,28 @@ test "queueport unexpected shutdown ends all waits including running and exempt 
     assert hemium.text(error.body, "message") == "The driver was unexpectedly shut down!"
   }
 }
+
+test "eventport shutdown preserves its cause across asynchronous deletion and rejects new commands" {
+  let state = queued_driver()
+  let active = schedule_command(mut state, "getStatus", 10)
+  assert claim_command(mut state, active)
+  let .Ok(ticket) = try std.json.decode<CommandTicket>(std.json.encode(active)) else { assert false; return }
+  assert begin_unexpected_shutdown(mut state, "We crashed") == 1
+  assert hemium.timeouts.shutdown_unexpectedly(state)
+  assert hemium.read(state, "sessionId") == "test"
+  let interrupted = poll_command(state, ticket) ?? hemium.ok("null")
+  assert hemium.text(interrupted.body, "message") == "We crashed"
+  let blocked = schedule_command(mut state, "getStatus", 11)
+  assert !claim_command(mut state, blocked)
+  let rejected = poll_command(state, blocked) ?? hemium.ok("null")
+  assert hemium.text(rejected.body, "message").contains("shut down")
+  assert queue_delete_outside(mut state) == 0
+  finish_unexpected_shutdown(mut state)
+  assert !hemium.timeouts.shutdown_unexpectedly(state)
+  assert !settle_command(mut state, ticket, hemium.ok("true"), 12)
+  let fresh = schedule_command(mut state, "createSession", 13)
+  assert claim_command(mut state, fresh)
+  state.insert("sessionId", "next")
+  assert settle_command(mut state, fresh, hemium.ok("null"), 14)
+  assert !hemium.timeouts.has_running_commands(state)
+}

@@ -2,6 +2,7 @@
 namespace hemium.events
 
 /// Tickets can cross a worker boundary. Executable callbacks never enter session state.
+@derive(std.Json)
 pub struct CommandTicket {
   pub id: u64
   pub generation: u64
@@ -194,9 +195,10 @@ pub fn queue_delete_outside(mut state: Map<str,str>) -> u64 {
   return queue_cancel_waiting(mut state, "session was deleted")
 }
 
-/// A driver shutdown interrupts in-flight work too. Late completions cannot
-/// overwrite the rejection or restart the idle timeout after the shutdown.
-pub fn queue_unexpected_shutdown(mut state: Map<str,str>) -> u64 {
+/// Interrupt queued and running work before the driver's delete handler runs.
+/// The session ID stays available to the handler while new commands are blocked.
+pub fn begin_unexpected_shutdown(mut state: Map<str,str>, reason: str) -> u64 {
+  state.insert("shutdownUnexpectedly", "true")
   let entries = entries_of(state)
   let interrupted: u64 = 0
   for i in 0..entries.len() {
@@ -205,13 +207,24 @@ pub fn queue_unexpected_shutdown(mut state: Map<str,str>) -> u64 {
       let _ = hemium.timeouts.decrement_active_command_count(mut state)
     }
     entries[i].status = "cancelled"
-    entries[i].error = "The driver was unexpectedly shut down!"
+    entries[i].error = if reason.is_empty() { "The driver was unexpectedly shut down!" } else { reason.clone() }
     interrupted += 1
   }
   save_entries(mut state, entries)
   hemium.timeouts.clear_new_command_timeout(mut state)
-  let _ = state.remove("sessionId")
   return interrupted
+}
+
+pub fn finish_unexpected_shutdown(mut state: Map<str,str>) {
+  state.insert("shutdownUnexpectedly", "false")
+}
+
+/// A synchronous shutdown performs session cleanup before accepting new work.
+pub fn queue_unexpected_shutdown(mut state: Map<str,str>) -> u64 {
+  let count = begin_unexpected_shutdown(mut state, "")
+  let _ = queue_delete_outside(mut state)
+  finish_unexpected_shutdown(mut state)
+  return count
 }
 
 pub fn queue_cancel_behind_delete(mut state: Map<str,str>) -> u64 {

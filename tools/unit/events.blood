@@ -1,0 +1,307 @@
+// Appium packages/base-driver/test/unit/basedriver/{commands,queue-cancellation,ipc}.
+namespace hemium.unit_api
+
+// Session identifiers are strings in driver state, while history and queue
+// entries are already JSON. Translate just the two identifier fields.
+priv fn events_state(snapshot: str) -> Map<str,str> {
+    let state = hemium.obj(snapshot)
+    for key in ["sessionId", "queueSessionId"] {
+        if state.remove(key) is .Some(value) {
+            if value != "null" { state.insert(key.clone(), hemium.string(value)) }
+        }
+    }
+    state
+}
+
+priv fn events_snapshot(state: Map<str,str>) -> str {
+    let snapshot = state.clone()
+    for key in ["sessionId", "queueSessionId"] {
+        if state.lookup(key) is .Some(value) {
+            snapshot.insert(key.clone(), hemium.quote(value))
+        }
+    }
+    hemium.pack(snapshot)
+}
+
+priv fn events_queue(mut state: Map<str,str>, step: str, raw_tickets: str) -> hemium.Reply {
+    let action = hemium.text(step, "action")
+    let now = std.num.parse_u64(hemium.field(step, "now")) ?? 0
+    let tickets = std.json.decode<Vec<hemium.events.CommandTicket>>(raw_tickets) ?? []
+    let issued = "null"
+    let deleting = false
+    match action {
+        "schedule" => {
+            let ticket = hemium.events.schedule_command(mut state, hemium.text(step, "cmd"), now)
+            issued = std.json.encode(ticket)
+            tickets.push(move ticket)
+        },
+        "settle" => {
+            let id = std.num.parse_u64(hemium.field(step, "id")) ?? 0
+            let failure = hemium.field(step, "error")
+            let reply = if failure.is_empty() {
+                hemium.ok(hemium.field(step, "value"))
+            } else {
+                hemium.err(hemium.text(failure, "error"), hemium.text(failure, "message"))
+            }
+            for ticket in tickets {
+                if ticket.id == id {
+                    let _ = hemium.events.settle_command(mut state, ticket, reply, now)
+                    break
+                }
+            }
+        },
+        "delete" => { let _ = hemium.events.queue_delete_outside(mut state) },
+        "shutdown" => {
+            let _ = hemium.events.begin_unexpected_shutdown(mut state, hemium.text(step, "reason"))
+            deleting = hemium.timeouts.session_is_active(state)
+        },
+        "resume" => hemium.events.finish_unexpected_shutdown(mut state),
+        _ => return hemium.err("unknown command", action),
+    }
+
+    // Each callback lives in the test process. Blood decides which ones may
+    // start, which are suspended and which can return a terminal result.
+    let actions = Vec.new<str>()
+    for ticket in tickets {
+        let id = ticket.id
+        if hemium.events.claim_command(mut state, ticket) {
+            actions.push("{\"id\":$id,\"run\":true}")
+        } else if hemium.events.poll_command(state, ticket) is .Some(result) {
+            actions.push("{\"id\":$id,\"status\":${result.status},\"value\":${result.body}}")
+            let _ = hemium.events.queue_forget(mut state, id)
+        }
+    }
+    hemium.ok("{\"state\":${events_snapshot(state)},\"ticket\":$issued,\"deleting\":$deleting,\"actions\":${hemium.list(actions)}}")
+}
+
+priv fn events_log_types(supported: str, name: str, key: str) -> hemium.Reply {
+    let state = Map.new<str,str>()
+    state.insert("logTypes", supported.clone())
+    if name == "getLogTypes" { return hemium.events.get_log_types(state) }
+    let descriptions = Map.new<str,str>()
+    let types = hemium.obj(supported)
+    for item in types.keys_view() {
+        let description = hemium.field(hemium.read(types, item), "description")
+        if !description.is_empty() { descriptions.insert(item.clone(), description) }
+    }
+    state.insert("logDescriptions", hemium.pack(descriptions))
+    hemium.events.get_log_with(state, hemium.string(key)) { _, selected =>
+        hemium.ok(hemium.quote(selected))
+    }
+}
+
+priv fn events_find_reply(raw: str) -> hemium.Reply {
+    let status = std.num.parse_u64(hemium.field(raw, "status")) ?? 500
+    hemium.Reply { status, body: hemium.field(raw, "value") }
+}
+
+priv fn events_find(raw: str, flags: str, source: str) -> hemium.Reply {
+    let fetched: Option<hemium.Reply> = if hemium.kind(source) == "object" {
+        .Some(events_find_reply(source))
+    } else { .None }
+    let out = hemium.events.process_find_result(events_find_reply(raw),
+        hemium.field(flags, "multiple") == "true", hemium.field(flags, "printSource") == "true", fetched)
+    let logs = std.json.encode(out.debug)
+    let warning = hemium.quote(out.warning)
+    hemium.ok("{\"requestSource\":${out.request_source},\"debug\":$logs,\"warning\":$warning,\"status\":${out.result.status},\"value\":${out.result.body}}")
+}
+
+// Replay only the hook outcomes already supplied by the caller. At an
+// unanswered hook, expose its in-flight state and discard this trial's cleanup.
+// Each JS callback runs once, outside the native invocation.
+priv fn events_activity(state: Map<str,str>, answers: str) -> hemium.Reply needs { std.sys.Clock } {
+    let session = hemium.Session {
+        id: hemium.read(state, "sessionId"), created: 0, last: 0, state: state.clone()
+    }
+    let clearing = ""
+    let running = ""
+    let result = try hemium.timeouts.run_with_command_hooks(mut session,
+        { current =>
+            let clear = hemium.field(answers, "clear")
+            if clear.is_empty() { clearing = events_snapshot(current.state) }
+            if clear != "true" { fail std.NotFound {} }
+        },
+        { _ => true },
+        { current =>
+            let handler = hemium.field(answers, "command")
+            if handler.is_empty() { running = events_snapshot(current.state) }
+            if handler != "true" { fail std.NotFound {} }
+            true
+        })
+    if !clearing.is_empty() { return hemium.ok("{\"state\":$clearing,\"next\":\"clear\"}") }
+    if !running.is_empty() { return hemium.ok("{\"state\":$running,\"next\":\"command\"}") }
+    let restart = hemium.timeouts.command_deadline_ms(session.state).is_some()
+    hemium.ok("{\"state\":${events_snapshot(session.state)},\"restart\":$restart,\"failed\":${result.is_err()}}")
+}
+
+pub fn test_events(name: str, args: Vec<str>) -> hemium.Reply needs { std.sys.Clock } {
+    let a = args.get(0) ?? "{}"
+    let b = args.get(1) ?? "{}"
+    let c = args.get(2) ?? "0"
+    if name == "ipc" {
+        let result = try events_ipc(a, b, c)
+        return match result {
+            .Ok(reply) => reply,
+            .Err(error) => hemium.err(error.code, error.message),
+        }
+    }
+    if name == "getLogTypes" || name == "getLog" { return events_log_types(a, name, b) }
+    if name == "validateLocatorStrategy" {
+        return hemium.events.validate_locator_strategy(hemium.string(a), std.json.decode<Vec<str>>(b) ?? [])
+    }
+    if name == "findResult" { return events_find(a, b, c) }
+    let state = events_state(a)
+    match name {
+        "commandHooks" => events_activity(state, b),
+        "hasRunningCommands" => hemium.ok(std.json.encode(hemium.timeouts.has_running_commands(state))),
+        "queue" => events_queue(mut state, b, c),
+        "clearNewCommandTimeout" => {
+            hemium.timeouts.clear_new_command_timeout(mut state)
+            hemium.ok(events_snapshot(state))
+        },
+        "startNewCommandTimeout" => {
+            hemium.timeouts.start_new_command_timeout(mut state, std.num.parse_u64(b) ?? 0)
+            hemium.ok(events_snapshot(state))
+        },
+        "commandTimeoutExpired" => {
+            let expired = hemium.timeouts.command_timeout_expired(state, std.num.parse_u64(b) ?? 0)
+            hemium.ok(std.json.encode(expired))
+        },
+        "getLogEvents" => hemium.events.handle(mut state, name, Map.new<str,str>(), b),
+        "logCustomEvent" | "logEvent" => {
+            state.insert("now", c)
+            let result = if name == "logEvent" {
+                hemium.events.log_event_value(mut state, b)
+            } else {
+                hemium.events.handle(mut state, name, Map.new<str,str>(), b)
+            }
+            if result.status != 200 { return result }
+            hemium.ok(events_snapshot(state))
+        },
+        _ => hemium.err("unknown command", name),
+    }
+}
+
+// The public IPC bus deliberately keeps its private handle registry opaque.
+// Restore the live handles from their names alongside the native message store.
+@derive(std.Json)
+priv struct EventsSubscription {
+    id: u64
+    topic: str
+    subscriber: str
+}
+
+@derive(std.Json)
+priv struct EventsBus {
+    store: Map<str,str> = Map.new()
+    subscriptions: Vec<EventsSubscription> = []
+    graphs: Map<str,bool> = Map.new()
+    next_id: u64 = 1
+}
+
+priv struct EventsReceiver {
+    sub: u64
+    token: u64
+    waiter: hemium.plugins.IpcWait
+}
+
+priv fn events_message(message: hemium.plugins.IpcMessage, snapshot: EventsBus) -> str {
+    let data_name = if snapshot.graphs.contains(message.topic) { "graph" } else { "data" }
+    let topic = hemium.quote(message.topic)
+    let publisher = hemium.quote(message.publisher)
+    "{\"topic\":$topic,\"publisher\":$publisher,\"timestampMs\":${message.timestamp_ms},\"$data_name\":${message.data}}"
+}
+
+priv fn events_ipc(saved: str, request: str, waits: str) -> hemium.Reply fails { hemium.plugins.HookError } {
+    let action = hemium.text(request, "action")
+    let snapshot = EventsBus {}
+    let bus = hemium.plugins.new_ipc_bus()
+    if action == "new" {
+        let limit = hemium.field(request, "maxTopics")
+        let bytes = hemium.field(request, "maxObjSize")
+        if !limit.is_empty() { bus.state.insert("ipcMaxTopics", limit) }
+        if !bytes.is_empty() { bus.state.insert("ipcMaxObjSize", bytes) }
+    } else {
+        let .Ok(decoded) = try std.json.decode<EventsBus>(saved) else {
+            return hemium.err("invalid argument", "Invalid IPC snapshot")
+        }
+        snapshot = move decoded
+        bus.state = snapshot.store.clone()
+        let _ = bus.state.remove("ipcSubs")
+    }
+    let subscriptions = Map.new<u64,hemium.plugins.IpcSubscription>()
+    for registration in snapshot.subscriptions {
+        let active = bus.subscribe(registration.topic, registration.subscriber)?
+        subscriptions.insert(registration.id, move active)
+    }
+    let receivers = Vec.new<EventsReceiver>()
+    // An independent native wait backs every pending iterator.next(). Finish
+    // these before sending public notifications, whose listeners can throw.
+    for pending in hemium.array(waits) {
+        let id = std.num.parse_u64(hemium.field(pending, "id")) ?? 0
+        let token = std.num.parse_u64(hemium.field(pending, "token")) ?? 0
+        let sub = subscriptions.get(id) ?? hemium.plugins.empty_subscription()
+        receivers.push(EventsReceiver { sub: id, token, waiter: sub.wait(mut bus) })
+    }
+    for id in subscriptions.keys_view() {
+        let sub = subscriptions.get(id) ?? hemium.plugins.empty_subscription()
+        receivers.push(EventsReceiver { sub: id, token: 0, waiter: sub.wait(mut bus) })
+    }
+    let id = std.num.parse_u64(hemium.field(request, "id")) ?? 0
+    let sub = subscriptions.get(id) ?? hemium.plugins.empty_subscription()
+    let topic = hemium.text(request, "topic")
+    let subscriber = hemium.text(request, "subscriber")
+    let now = std.num.parse_u64(hemium.field(request, "now")) ?? 0
+    let value = "null"
+    match action {
+        "new" | "wait" => (),
+        "subscribe" => {
+            let registration = bus.subscribe(topic, subscriber)?
+            value = std.text.show(snapshot.next_id)
+            snapshot.subscriptions.push(EventsSubscription {
+                id: snapshot.next_id, topic: registration.topic.clone(), subscriber: registration.subscriber.clone()
+            })
+            snapshot.next_id += 1
+        },
+        "exists" => value = std.json.encode(bus.subscription_exists(topic, subscriber)),
+        "active" => value = std.json.encode(sub.is_active(bus)),
+        "unsubscribe" => {
+            let removed = if id == 0 { bus.unsubscribe(topic, subscriber)? } else { sub.unsubscribe(mut bus)? }
+            value = std.json.encode(removed)
+        },
+        "get" => {
+            let current = if id == 0 { hemium.plugins.ipc_latest(bus, topic) } else { sub.get_message(bus)? }
+            if current is .Some(message) { value = events_message(message, snapshot) }
+        },
+        "publish" => {
+            let graph = hemium.field(request, "graph")
+            let payload = hemium.field(request, "data")
+            let target = if id == 0 { topic.clone() } else { sub.topic.clone() }
+            if !graph.is_empty() {
+                let .Some(array) = hemium.events.ipc_decode_array(graph) else {
+                    return hemium.err("invalid argument", "Malformed IPC array graph")
+                }
+                payload = std.json.encode(array)
+                snapshot.graphs.insert(target.clone(), true)
+            } else { let _ = snapshot.graphs.remove(target) }
+            if id == 0 { bus.publish(topic, hemium.text(request, "publisher"), payload, now)? }
+            else { sub.publish(mut bus, payload, now)? }
+        },
+        _ => return hemium.err("unknown command", action),
+    }
+    let deliveries = Vec.new<str>()
+    for receiver in receivers {
+        let body = match receiver.waiter.poll(mut bus) {
+            .Pending => continue,
+            .Done => "null",
+            .Message(message) => events_message(message, snapshot),
+        }
+        deliveries.push("{\"id\":${receiver.sub},\"token\":${receiver.token},\"message\":$body}")
+    }
+    snapshot.subscriptions.retain { registration =>
+        let active = subscriptions.get(registration.id) ?? hemium.plugins.empty_subscription()
+        !subscriptions.contains(registration.id) || active.is_active(bus)
+    }
+    snapshot.store = bus.state.clone()
+    hemium.ok("{\"snapshot\":${std.json.encode(snapshot)},\"value\":$value,\"deliveries\":${hemium.list(deliveries)}}")
+}

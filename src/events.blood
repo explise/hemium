@@ -109,6 +109,13 @@ pub fn try_log_event(mut state: Map<str,str>, event: str) -> hemium.Reply {
   return hemium.ok("null")
 }
 
+pub fn log_event_value(mut state: Map<str,str>, name: str) -> hemium.Reply {
+  if hemium.kind(name) != "string" {
+    return hemium.err("invalid argument", "Invalid eventName $name")
+  }
+  return try_log_event(mut state, hemium.string(name))
+}
+
 pub fn log_event(mut state: Map<str,str>, event: str) {
   let _ = try_log_event(mut state, event)
 }
@@ -263,6 +270,41 @@ pub fn get_log(state: Map<str,str>, log_type: str) -> hemium.Reply {
   return get_log_with(state, log_type) { driver, name =>
     hemium.ok(hemium.field(hemium.read(driver, "logTypes"), name))
   }
+}
+
+// Appium packages/base-driver/lib/basedriver/commands/find.ts
+pub fn validate_locator_strategy(strategy: str, supported: Vec<str>) -> hemium.Reply {
+  if supported.contains(strategy) { return hemium.ok("null") }
+  return hemium.err("invalid selector", "Locator Strategy '$strategy' is not supported for this session")
+}
+
+pub struct FindDiagnostics {
+  pub result: hemium.Reply
+  pub request_source: bool = false
+  pub debug: Vec<str> = []
+  pub warning: str = ""
+}
+
+/// Only a failed lookup may request page source. The optional diagnostic
+/// operation can add a warning but cannot replace the original lookup error.
+pub fn process_find_result(lookup: hemium.Reply, multiple: bool, print_source: bool,
+                           page_source: Option<hemium.Reply> = .None) -> FindDiagnostics {
+  let out = FindDiagnostics { result: lookup.clone() }
+  if lookup.status == 200 || !print_source { return out }
+  let .Some(source) = page_source else {
+    out.request_source = true
+    return out
+  }
+  let subject = if multiple { "elements" } else { "element" }
+  out.debug.push("Error finding $subject: ${hemium.text(lookup.body, "message")}")
+  if source.status == 200 {
+    out.debug.push("Page source requested through 'printPageSourceOnFindFailure':")
+    out.debug.push(hemium.string(source.body))
+  } else {
+    let message = hemium.text(source.body, "message")
+    out.warning = "Could not retrieve the page source requested through 'printPageSourceOnFindFailure': $message"
+  }
+  return out
 }
 
 priv fn pick_text(params: Map<str,str>, body: str, key: str) -> str {
