@@ -15,6 +15,14 @@ import android.widget.TextView;
 public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        if (getIntent().getData() != null && "receipt".equals(getIntent().getData().getHost())) {
+            TextView receipt = new TextView(this);
+            receipt.setPadding(dp(16), dp(48), dp(16), dp(16));
+            receipt.setContentDescription("Receipt");
+            receipt.setText(getIntent().getData().getQueryParameter("order"));
+            setContentView(receipt);
+            return;
+        }
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
         form.setPadding(32, 144, 32, 32);

@@ -39,6 +39,114 @@ class AndroidClient(webdriver.Remote):
         return result
 
 
+def exercise_device_status(driver):
+    package = "org.hemium.fixture"
+    def mobile(name, **kwargs):
+        return driver.execute_script("mobile: " + name, kwargs)
+
+    assert mobile("isLocked") is False
+    assert isinstance(mobile("isGpsEnabled"), bool)
+    radio = mobile("getConnectivity")
+    assert set(radio) == {"wifi", "data", "airplaneMode"} and all(isinstance(v, bool) for v in radio.values())
+    assert mobile("getConnectivity", services="wifi") == {"wifi": radio["wifi"]}
+    assert isinstance(mobile("statusBar", command="getStatusIcons"), str)
+    # Use a disposable emulator with a stock on/off/auto night setting.
+    original = mobile("getUiMode", mode="night")
+    assert original in {"no", "yes", "auto"}, original
+    other = "no" if original == "yes" else "yes"
+    try:
+        mobile("setUiMode", mode="night", value=other)
+        assert mobile("getUiMode", mode="night") == other
+    finally:
+        mobile("setUiMode", mode="night", value=original)
+    assert mobile("getUiMode", mode="night") == original
+    print("Lock, location and radio state, status icons and night mode round trip verified", flush=True)
+
+    images = mobile("screenshots")
+    primary = next(info for info in images.values() if info["isDefault"])
+    assert primary["id"] in images
+    selected = mobile("screenshots", displayId=primary["id"])
+    assert set(selected) == {primary["id"]}
+    for frame in (primary, selected[primary["id"]]):
+        image = base64.b64decode(frame["payload"], validate=True)
+        assert image.startswith(b"\x89PNG\r\n\x1a\n")
+        assert struct.unpack(">II", image[16:24]) == struct.unpack(">II", driver.get_screenshot_as_png()[16:24])
+    print("Display enumeration and display-specific screenshot dimensions verified", flush=True)
+
+    strings = mobile("getAppStrings")
+    assert strings["submit"] == "Submit", strings
+    assert mobile("getAppStrings", language="fr")["submit"] == "Envoyer"
+    assert mobile("getAppStrings", language="it") == {}
+    print("Default, French and absent language resources verified", flush=True)
+
+    kinds = mobile("getPerformanceDataTypes")
+    assert set(kinds) == {"cpuinfo", "batteryinfo", "memoryinfo", "networkinfo"}
+    memory = mobile("getPerformanceData", packageName=package, dataType="memoryinfo")
+    assert int(memory[1][memory[0].index("totalPss")]) > 0
+    battery = mobile("getPerformanceData", packageName=package, dataType="batteryinfo")
+    assert battery[0] == ["power"] and 0 <= int(battery[1][0]) <= 100
+    # A newly launched app can be absent from Android's most recent CPU
+    # accounting interval. Check the continuously running Android service.
+    cpu = mobile("getPerformanceData", packageName="system_server", dataType="cpuinfo")
+    assert cpu[0] == ["user", "kernel"] and len(cpu[1]) == 2 and all(float(n) >= 0 for n in cpu[1])
+    network = mobile("getPerformanceData", packageName=package, dataType="networkinfo")
+    # An unused emulator may not have any completed network buckets.
+    assert network == [] or (network[0][-1] == "bucketDuration" and all(len(row) == 8 for row in network))
+    print("App memory, system_server CPU, battery and aggregate network tables verified", flush=True)
+
+
+def exercise_activities(driver):
+    package = "org.hemium.fixture"
+    wait = WebDriverWait(driver, 5, poll_frequency=.2)
+    driver.execute_script("mobile: deepLink", {
+        "package": package, "url": "hemium://receipt?source=check&order=Hemium%2042", "waitForLaunch": True,
+    })
+    receipt = wait.until(lambda current: current.find_element(AppiumBy.ACCESSIBILITY_ID, "Receipt"))
+    assert receipt.text == "Hemium 42", receipt.text
+    response = driver.execute_script("mobile: startActivity", {
+        "component": package + "/.MainActivity", "wait": True, "stop": True,
+    })
+    assert "Status: ok" in response, response
+    wait.until(lambda current: current.find_element(AppiumBy.ACCESSIBILITY_ID, "Input").is_displayed())
+    print("Deep link receipt and explicit native activity start verified", flush=True)
+
+
+def exercise_reset(driver):
+    package = "org.hemium.fixture"
+    for method in ["clearApp", "removeApp"]:
+        try:
+            driver.execute_script("mobile: " + method, {"appId": "org.hemium.unmapped"})
+        except InvalidArgumentException:
+            pass
+        else:
+            raise AssertionError("Expected refusal outside the selected test package")
+    driver.execute_script("mobile: clearApp", {"appId": package})
+    assert driver.query_app_state(package) == 1
+    assert driver.execute_script("mobile: isAppInstalled", {"appId": package, "user": "current"})
+    driver.remove_app(package, timeout=30000)
+    assert not driver.is_app_installed(package) and driver.query_app_state(package) == 0
+    driver.install_app("form", timeout=30000, noIncremental=True, allowTestPackages=True, replace=True)
+    assert driver.is_app_installed(package)
+    driver.activate_app(package)
+    assert driver.current_package == package
+    print("Catalog-scoped clear, uninstall, reinstall and relaunch verified", flush=True)
+
+
+def exercise_full_reset(port, args):
+    package = "org.hemium.fixture"
+    options = UiAutomator2Options().load_capabilities({
+        "platformName": "Android", "appium:automationName": "UiAutomator2",
+        "appium:udid": args.serial, "appium:app": "form", "appium:fullReset": True,
+    })
+    with AndroidClient(f"http://127.0.0.1:{port}", options=options) as driver:
+        assert driver.current_package == package and driver.is_app_installed(package)
+    assert_released(args)
+    rows = subprocess.check_output(["adb", "-P", str(args.adb_port), "-s", args.serial, "shell",
+                                    "pm", "list", "packages", package], text=True, timeout=5)
+    assert "package:" + package not in rows.splitlines(), rows
+    print("Full reset launched the named APK and uninstalled it at quit", flush=True)
+
+
 def exercise_legacy(port, driver):
     """Exercise the extra HTTP routes still advertised for older clients."""
     base = f"/session/{driver.session_id}"
@@ -84,6 +192,14 @@ def exercise_legacy(port, driver):
     wait.until(lambda current: current.find_element(AppiumBy.ACCESSIBILITY_ID, "Input").is_displayed())
     assert check("/appium/app/background", {"seconds": .25}) is True
     wait.until(lambda current: current.current_package == "org.hemium.fixture")
+    assert check("/appium/device/is_locked", {}) is False
+    assert check("/appium/app/strings", {"language": "fr"})["submit"] == "Envoyer"
+    assert "batteryinfo" in check("/appium/performanceData/types", {})
+    assert check("/appium/getPerformanceData", {
+        "packageName":"org.hemium.fixture", "dataType":"batteryinfo", "dataReadTimeout":1,
+    })[0] == ["power"]
+    check("/appium/device/start_activity", {"appPackage":"org.hemium.fixture", "appActivity":".MainActivity"})
+    wait.until(lambda current: current.find_element(AppiumBy.ACCESSIBILITY_ID, "Input").is_displayed())
     expected = {(path, method) for path, methods in advertised.items() for method in methods}
     assert seen == expected, (expected - seen, seen - expected)
     print(f"All {len(seen)} advertised additional Android HTTP routes verified", flush=True)
@@ -401,7 +517,10 @@ def exercise_fixture(port, args):
         driver.activate_app(package)
         assert driver.current_package == package
         print("APK selection, exclusive session, typing, gesture and app lifecycle verified", flush=True)
+        exercise_device_status(driver)
+        exercise_activities(driver)
         exercise_legacy(port, driver)
+        exercise_reset(driver)
         assert datetime.fromisoformat(call(port, "GET", f"/session/{driver.session_id}/appium/device/system_time")).tzinfo is not None
         year = call(port, "POST", f"/session/{driver.session_id}/appium/device/system_time", {"format": "YYYY"})
         assert year == driver.get_device_time("YYYY")
@@ -458,6 +577,7 @@ def main():
         if args.fixture_apk:
             exercise_fixture(port, args)
             assert_released(args)
+            exercise_full_reset(port, args)
             exercise_teardown(port, args)
     if args.native:
         assert_released(args)

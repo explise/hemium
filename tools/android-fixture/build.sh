@@ -11,7 +11,8 @@ temp="$(mktemp -d)"
 trap 'rm -rf -- "$temp"' EXIT
 javac --release 8 -classpath "$sdk" -d "$temp" "$src/MainActivity.java"
 "$tools/d8" --lib "$sdk" --min-api 26 --output "$temp" "$temp"/org/hemium/fixture/*.class
-"$tools/aapt2" link -I "$sdk" --manifest "$src/AndroidManifest.xml" -o "$temp/base.apk"
+"$tools/aapt2" compile --dir "$src/res" -o "$temp/resources.zip"
+"$tools/aapt2" link -I "$sdk" --manifest "$src/AndroidManifest.xml" "$temp/resources.zip" -o "$temp/base.apk"
 (cd "$temp" && zip -q base.apk classes.dex)
 "$tools/zipalign" -f 4 "$temp/base.apk" "$temp/aligned.apk"
 keytool -genkeypair -keystore "$temp/key.p12" -keyalg RSA -keysize 2048 -alias disposable \
