@@ -11,52 +11,52 @@ The [compatibility notes](compatibility.md) distinguish server features, library
 | Appium suite | Related Blood tests |
 | --- | --- |
 | [`appiumdriver`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/appiumdriver.spec.ts) | [engine](../tests/engine_tests.blood), [sessions](../tests/sessions_tests.blood), [backend](../tests/backend_tests.blood) |
-| [`bidi/commands`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bidi/commands.spec.ts) | [bidi](../tests/bidi_tests.blood), [plugins](../tests/plugins_tests.blood) |
+| [`bidi/commands`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bidi/commands.spec.ts) | [bidi](../tests/bidi_tests.blood), [plugins](../tests/plugins_tests.blood), [plugin_hooks](../tests/plugin_hooks_tests.blood) |
 | [`bidi/event-delivery`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bidi/event-delivery.spec.ts) | [websocket](../tests/websocket_tests.blood), [bidi](../tests/bidi_tests.blood), [subscriptions](../tests/subscriptions_tests.blood) |
 | [`bidi/event-routing`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bidi/event-routing.spec.ts) | [websocket](../tests/websocket_tests.blood), [bidi](../tests/bidi_tests.blood), [subscriptions](../tests/subscriptions_tests.blood) |
 | [`bidi/events`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bidi/events.spec.ts) | [websocket](../tests/websocket_tests.blood), [bidi](../tests/bidi_tests.blood), [subscriptions](../tests/subscriptions_tests.blood) |
-| [`bidi/flow-control`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bidi/flow-control.spec.ts) | [subscriptions](../tests/subscriptions_tests.blood), [websocket](../tests/websocket_tests.blood) |
-| [`bidi/forwarded-subscriptions`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bidi/forwarded-subscriptions.spec.ts) | [subscriptions](../tests/subscriptions_tests.blood) |
+| [`bidi/flow-control`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bidi/flow-control.spec.ts) | [subscriptions](../tests/subscriptions_tests.blood), [subscription_groups](../tests/subscription_groups_tests.blood), [websocket](../tests/websocket_tests.blood) |
+| [`bidi/forwarded-subscriptions`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bidi/forwarded-subscriptions.spec.ts) | [subscriptions](../tests/subscriptions_tests.blood), [subscription_groups](../tests/subscription_groups_tests.blood) |
 | [`bidi/upstream`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bidi/upstream.spec.ts) | [upstream](../tests/upstream_tests.blood) |
 | [`bootstrap/appium-initializer`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bootstrap/appium-initializer.spec.ts) | [startup](../tests/startup_tests.blood), [schema](../tests/schema_tests.blood), [config](../tests/config_tests.blood) |
 | [`bootstrap/config-file-fixtures`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bootstrap/config-file-fixtures.spec.ts) | [config](../tests/config_tests.blood), [yml](../tests/yml_tests.blood) |
-| [`bootstrap/config-file`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bootstrap/config-file.spec.ts) | [config](../tests/config_tests.blood) |
+| [`bootstrap/config-file`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bootstrap/config-file.spec.ts) | [config](../tests/config_tests.blood), [startup](../tests/startup_tests.blood), [yml](../tests/yml_tests.blood) |
 | [`bootstrap/main-helpers`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bootstrap/main-helpers.spec.ts) | [startup](../tests/startup_tests.blood) |
 | [`bootstrap/node-helpers`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bootstrap/node-helpers.spec.ts) | [environment](../tests/environment_tests.blood) |
-| [`bootstrap/startup-config`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bootstrap/startup-config.spec.ts) | [config](../tests/config_tests.blood) |
-| [`cli/cli`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/cli/cli.spec.ts) | [extensions](../tests/extensions_tests.blood) |
-| [`cli/extension`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/cli/extension.spec.ts) | [extensions](../tests/extensions_tests.blood) |
-| [`cli/schema-args`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/cli/schema-args.spec.ts) | [schema](../tests/schema_tests.blood) |
+| [`bootstrap/startup-config`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/bootstrap/startup-config.spec.ts) | [config](../tests/config_tests.blood), [startup](../tests/startup_tests.blood), [yml](../tests/yml_tests.blood) |
+| [`cli/cli`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/cli/cli.spec.ts) | [extensions](../tests/extensions_tests.blood), [manifest](../tests/manifest_tests.blood), [extension_cli](../tests/extension_cli_tests.blood) |
+| [`cli/extension`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/cli/extension.spec.ts) | [extensions](../tests/extensions_tests.blood), [manifest](../tests/manifest_tests.blood), [extension_cli](../tests/extension_cli_tests.blood) |
+| [`cli/schema-args`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/cli/schema-args.spec.ts) | [schema](../tests/schema_tests.blood), [schema_args](../tests/schema_args_tests.blood) |
 | [`cli/setup-command`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/cli/setup-command.spec.ts) | [packages](../tests/packages_tests.blood), [extension_cli](../tests/extension_cli_tests.blood) |
-| [`doctor`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/doctor.spec.ts) | [extensions](../tests/extensions_tests.blood) |
-| [`extension/driver-config`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/extension/driver-config.spec.ts) | [extensions](../tests/extensions_tests.blood) |
-| [`extension/extension-command`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/extension/extension-command.spec.ts) | [extensions](../tests/extensions_tests.blood) |
-| [`extension/extension-config`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/extension/extension-config.spec.ts) | [extensions](../tests/extensions_tests.blood) |
+| [`doctor`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/doctor.spec.ts) | [extensions](../tests/extensions_tests.blood), [manifest](../tests/manifest_tests.blood), [extension_cli](../tests/extension_cli_tests.blood) |
+| [`extension/driver-config`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/extension/driver-config.spec.ts) | [extensions](../tests/extensions_tests.blood), [manifest](../tests/manifest_tests.blood), [extension_cli](../tests/extension_cli_tests.blood) |
+| [`extension/extension-command`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/extension/extension-command.spec.ts) | [extensions](../tests/extensions_tests.blood), [manifest](../tests/manifest_tests.blood), [extension_cli](../tests/extension_cli_tests.blood) |
+| [`extension/extension-config`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/extension/extension-config.spec.ts) | [extensions](../tests/extensions_tests.blood), [manifest](../tests/manifest_tests.blood), [extension_cli](../tests/extension_cli_tests.blood) |
 | [`extension/import-paths`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/extension/import-paths.spec.ts) | [packages](../tests/packages_tests.blood) |
-| [`extension/manifest-migrations`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/extension/manifest-migrations.spec.ts) | [extensions](../tests/extensions_tests.blood) |
-| [`extension/manifest-validator`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/extension/manifest-validator.spec.ts) | [extensions](../tests/extensions_tests.blood) |
-| [`extension/manifest`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/extension/manifest.spec.ts) | [extensions](../tests/extensions_tests.blood) |
+| [`extension/manifest-migrations`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/extension/manifest-migrations.spec.ts) | [extensions](../tests/extensions_tests.blood), [manifest](../tests/manifest_tests.blood), [extension_cli](../tests/extension_cli_tests.blood) |
+| [`extension/manifest-validator`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/extension/manifest-validator.spec.ts) | [extensions](../tests/extensions_tests.blood), [manifest](../tests/manifest_tests.blood), [extension_cli](../tests/extension_cli_tests.blood) |
+| [`extension/manifest`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/extension/manifest.spec.ts) | [extensions](../tests/extensions_tests.blood), [manifest](../tests/manifest_tests.blood), [extension_cli](../tests/extension_cli_tests.blood) |
 | [`extension/package-changed`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/extension/package-changed.spec.ts) | [packages](../tests/packages_tests.blood) |
-| [`extension/plugin-config`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/extension/plugin-config.spec.ts) | [extensions](../tests/extensions_tests.blood) |
+| [`extension/plugin-config`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/extension/plugin-config.spec.ts) | [extensions](../tests/extensions_tests.blood), [manifest](../tests/manifest_tests.blood), [extension_cli](../tests/extension_cli_tests.blood) |
 | [`helpers/build`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/helpers/build.spec.ts) | [startup](../tests/startup_tests.blood) |
-| [`helpers/capability`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/helpers/capability.spec.ts) | [caps](../tests/caps_tests.blood) |
+| [`helpers/capability`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/helpers/capability.spec.ts) | [caps](../tests/caps_tests.blood), [cap_validation](../tests/cap_validation_tests.blood) |
 | [`insecure-features`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/insecure-features.spec.ts) | [policy](../tests/policy_tests.blood) |
 | [`inspector-commands`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/inspector-commands.spec.ts) | [inspector](../tests/inspector_tests.blood) |
-| [`logger`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/logger.spec.ts) | [logging](../tests/logging_tests.blood) |
-| [`logsink`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/logsink.spec.ts) | [logging](../tests/logging_tests.blood) |
-| [`parser`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/parser.spec.ts) | [config](../tests/config_tests.blood) |
-| [`schema/arg-spec`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/schema/arg-spec.spec.ts) | [schema](../tests/schema_tests.blood) |
-| [`schema/cli-args`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/schema/cli-args.spec.ts) | [schema](../tests/schema_tests.blood) |
-| [`schema/cli-transformers`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/schema/cli-transformers.spec.ts) | [config](../tests/config_tests.blood) |
-| [`schema/format-errors`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/schema/format-errors.spec.ts) | [schema](../tests/schema_tests.blood) |
-| [`schema/schema`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/schema/schema.spec.ts) | [schema](../tests/schema_tests.blood) |
+| [`logger`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/logger.spec.ts) | [logging](../tests/logging_tests.blood), [file_log](../tests/file_log_tests.blood), [server](../tests/server_tests.blood) |
+| [`logsink`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/logsink.spec.ts) | [logging](../tests/logging_tests.blood), [file_log](../tests/file_log_tests.blood), [server](../tests/server_tests.blood) |
+| [`parser`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/parser.spec.ts) | [config](../tests/config_tests.blood), [startup](../tests/startup_tests.blood), [yml](../tests/yml_tests.blood) |
+| [`schema/arg-spec`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/schema/arg-spec.spec.ts) | [schema](../tests/schema_tests.blood), [schema_args](../tests/schema_args_tests.blood) |
+| [`schema/cli-args`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/schema/cli-args.spec.ts) | [schema](../tests/schema_tests.blood), [schema_args](../tests/schema_args_tests.blood) |
+| [`schema/cli-transformers`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/schema/cli-transformers.spec.ts) | [schema](../tests/schema_tests.blood), [schema_args](../tests/schema_args_tests.blood) |
+| [`schema/format-errors`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/schema/format-errors.spec.ts) | [schema](../tests/schema_tests.blood), [schema_args](../tests/schema_args_tests.blood) |
+| [`schema/schema`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/schema/schema.spec.ts) | [schema](../tests/schema_tests.blood), [schema_args](../tests/schema_args_tests.blood) |
 | [`utils/env-resolution`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/utils/env-resolution.spec.ts) | [environment](../tests/environment_tests.blood) |
 | [`utils/env`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/utils/env.spec.ts) | [environment](../tests/environment_tests.blood) |
 | [`utils/hash`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/utils/hash.spec.ts) | [logging](../tests/logging_tests.blood) |
 | [`utils/manifest-lock`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/utils/manifest-lock.spec.ts) | [packages](../tests/packages_tests.blood) |
 | [`utils/npm-registry`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/utils/npm-registry.spec.ts) | [registry](../tests/registry_tests.blood) |
 | [`utils/npm`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/utils/npm.spec.ts) | [registry](../tests/registry_tests.blood) |
-| [`utils/object`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/utils/object.spec.ts) | [objects](../tests/objects_tests.blood) |
+| [`utils/object`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/utils/object.spec.ts) | [objects](../tests/objects_tests.blood), [object_paths](../tests/object_paths_tests.blood) |
 | [`utils/package-json`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/utils/package-json.spec.ts) | [packages](../tests/packages_tests.blood) |
 | [`utils/read-package`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/appium/test/unit/utils/read-package.spec.ts) | [packages](../tests/packages_tests.blood) |
 
@@ -82,25 +82,25 @@ The [compatibility notes](compatibility.md) distinguish server features, library
 | --- | --- |
 | [`basedriver/app-cache`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/app-cache.spec.ts) | [policy](../tests/policy_tests.blood) |
 | [`basedriver/app-url-rules`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/app-url-rules.spec.ts) | [policy](../tests/policy_tests.blood) |
-| [`basedriver/capabilities`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/capabilities.spec.ts) | [caps](../tests/caps_tests.blood) |
-| [`basedriver/capability-timeouts`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/capability-timeouts.spec.ts) | [timeouts](../tests/timeouts_tests.blood) |
-| [`basedriver/capability`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/capability.spec.ts) | [caps](../tests/caps_tests.blood) |
-| [`basedriver/command-timeout`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/command-timeout.spec.ts) | [timeouts](../tests/timeouts_tests.blood), [sessions](../tests/sessions_tests.blood), [plugins](../tests/plugins_tests.blood) |
+| [`basedriver/capabilities`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/capabilities.spec.ts) | [caps](../tests/caps_tests.blood), [cap_validation](../tests/cap_validation_tests.blood) |
+| [`basedriver/capability-timeouts`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/capability-timeouts.spec.ts) | [timeouts](../tests/timeouts_tests.blood), [settings](../tests/settings_tests.blood), [cap_validation](../tests/cap_validation_tests.blood) |
+| [`basedriver/capability`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/capability.spec.ts) | [caps](../tests/caps_tests.blood), [cap_validation](../tests/cap_validation_tests.blood) |
+| [`basedriver/command-timeout`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/command-timeout.spec.ts) | [timeouts](../tests/timeouts_tests.blood), [sessions](../tests/sessions_tests.blood), [plugins](../tests/plugins_tests.blood), [plugin_hooks](../tests/plugin_hooks_tests.blood) |
 | [`basedriver/commands/bidi-user-contexts`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/commands/bidi-user-contexts.spec.ts) | [bidi](../tests/bidi_tests.blood), [contexts](../tests/contexts_tests.blood) |
 | [`basedriver/commands/bidi`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/commands/bidi.spec.ts) | [bidi](../tests/bidi_tests.blood), [contexts](../tests/contexts_tests.blood) |
 | [`basedriver/commands/event`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/commands/event.spec.ts) | [events](../tests/events_tests.blood) |
 | [`basedriver/commands/find`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/commands/find.spec.ts) | [elements](../tests/elements_tests.blood) |
 | [`basedriver/commands/log`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/commands/log.spec.ts) | [events](../tests/events_tests.blood) |
 | [`basedriver/configure-app`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/configure-app.spec.ts) | [archive](../tests/archive_tests.blood), [startup](../tests/startup_tests.blood) |
-| [`basedriver/device-settings`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/device-settings.spec.ts) | [timeouts](../tests/timeouts_tests.blood) |
+| [`basedriver/device-settings`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/device-settings.spec.ts) | [timeouts](../tests/timeouts_tests.blood), [settings](../tests/settings_tests.blood), [cap_validation](../tests/cap_validation_tests.blood) |
 | [`basedriver/download-auth`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/download-auth.spec.ts) | [transfer](../tests/transfer_tests.blood) |
 | [`basedriver/driver`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/driver.spec.ts) | [sessions](../tests/sessions_tests.blood), [engine](../tests/engine_tests.blood) |
 | [`basedriver/env-proxy`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/env-proxy.spec.ts) | [policy](../tests/policy_tests.blood) |
-| [`basedriver/extension-core`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/extension-core.spec.ts) | [events](../tests/events_tests.blood), [plugins](../tests/plugins_tests.blood) |
+| [`basedriver/extension-core`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/extension-core.spec.ts) | [events](../tests/events_tests.blood), [plugins](../tests/plugins_tests.blood), [plugin_hooks](../tests/plugin_hooks_tests.blood) |
 | [`basedriver/helpers`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/helpers.spec.ts) | [helpers](../tests/helpers_tests.blood) |
-| [`basedriver/ipc`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/ipc.spec.ts) | [events](../tests/events_tests.blood), [plugins](../tests/plugins_tests.blood) |
+| [`basedriver/ipc`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/ipc.spec.ts) | [events](../tests/events_tests.blood), [plugins](../tests/plugins_tests.blood), [plugin_hooks](../tests/plugin_hooks_tests.blood) |
 | [`basedriver/queue-cancellation`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/queue-cancellation.spec.ts) | [events](../tests/events_tests.blood) |
-| [`basedriver/timeout`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/timeout.spec.ts) | [timeouts](../tests/timeouts_tests.blood) |
+| [`basedriver/timeout`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/basedriver/timeout.spec.ts) | [timeouts](../tests/timeouts_tests.blood), [settings](../tests/settings_tests.blood), [cap_validation](../tests/cap_validation_tests.blood) |
 | [`protocol/bidi-commands`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/protocol/bidi-commands.spec.ts) | [inspector](../tests/inspector_tests.blood), [bidi](../tests/bidi_tests.blood) |
 | [`protocol/errors`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/protocol/errors.spec.ts) | [errors](../tests/errors_tests.blood) |
 | [`protocol/helpers`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/protocol/helpers.spec.ts) | [payload](../tests/payload_tests.blood) |
@@ -111,7 +111,7 @@ The [compatibility notes](compatibility.md) distinguish server features, library
 | [`protocol/routes`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/protocol/routes.spec.ts) | [routes](../tests/routes_tests.blood) |
 | [`protocol/session`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/protocol/session.spec.ts) | [sessions](../tests/sessions_tests.blood), [engine](../tests/engine_tests.blood) |
 | [`protocol/validators`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/protocol/validators.spec.ts) | [payload](../tests/payload_tests.blood) |
-| [`utils`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/utils.spec.ts) | [objects](../tests/objects_tests.blood) |
+| [`utils`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/utils.spec.ts) | [objects](../tests/objects_tests.blood), [object_paths](../tests/object_paths_tests.blood) |
 | [`wd-proxy/proxy`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/wd-proxy/proxy.spec.ts) | [proxy](../tests/proxy_tests.blood), [backend](../tests/backend_tests.blood) |
 | [`wd-proxy/url`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-driver/test/unit/wd-proxy/url.spec.ts) | [proxy](../tests/proxy_tests.blood), [backend](../tests/backend_tests.blood) |
 
@@ -119,7 +119,7 @@ The [compatibility notes](compatibility.md) distinguish server features, library
 
 | Appium suite | Related Blood tests |
 | --- | --- |
-| [`plugin`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-plugin/test/unit/plugin.spec.ts) | [plugins](../tests/plugins_tests.blood) |
+| [`plugin`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/base-plugin/test/unit/plugin.spec.ts) | [plugins](../tests/plugins_tests.blood), [plugin_hooks](../tests/plugin_hooks_tests.blood) |
 
 ## docutils
 
@@ -163,27 +163,27 @@ The [compatibility notes](compatibility.md) distinguish server features, library
 
 | Appium suite | Related Blood tests |
 | --- | --- |
-| [`command-timeout`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/fake-plugin/test/unit/command-timeout.spec.ts) | [plugins](../tests/plugins_tests.blood), [engine](../tests/engine_tests.blood) |
-| [`plugin`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/fake-plugin/test/unit/plugin.spec.ts) | [plugins](../tests/plugins_tests.blood), [engine](../tests/engine_tests.blood) |
+| [`command-timeout`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/fake-plugin/test/unit/command-timeout.spec.ts) | [plugins](../tests/plugins_tests.blood), [plugin_hooks](../tests/plugin_hooks_tests.blood), [engine](../tests/engine_tests.blood) |
+| [`plugin`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/fake-plugin/test/unit/plugin.spec.ts) | [plugins](../tests/plugins_tests.blood), [plugin_hooks](../tests/plugin_hooks_tests.blood), [engine](../tests/engine_tests.blood) |
 
 ## http-server
 
 | Appium suite | Related Blood tests |
 | --- | --- |
-| [`express/middleware`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/http-server/test/unit/express/middleware.spec.ts) | [middleware](../tests/middleware_tests.blood) |
-| [`express/reject-foreign-host`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/http-server/test/unit/express/reject-foreign-host.spec.ts) | [middleware](../tests/middleware_tests.blood) |
+| [`express/middleware`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/http-server/test/unit/express/middleware.spec.ts) | [middleware](../tests/middleware_tests.blood), [server](../tests/server_tests.blood) |
+| [`express/reject-foreign-host`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/http-server/test/unit/express/reject-foreign-host.spec.ts) | [middleware](../tests/middleware_tests.blood), [server](../tests/server_tests.blood) |
 | [`express/server`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/http-server/test/unit/express/server.spec.ts) | [server](../tests/server_tests.blood) |
-| [`express/websocket-upgrade`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/http-server/test/unit/express/websocket-upgrade.spec.ts) | [websocket](../tests/websocket_tests.blood) |
-| [`host-upgrade`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/http-server/test/unit/host-upgrade.spec.ts) | [middleware](../tests/middleware_tests.blood) |
+| [`express/websocket-upgrade`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/http-server/test/unit/express/websocket-upgrade.spec.ts) | [websocket](../tests/websocket_tests.blood), [middleware](../tests/middleware_tests.blood) |
+| [`host-upgrade`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/http-server/test/unit/host-upgrade.spec.ts) | [middleware](../tests/middleware_tests.blood), [server](../tests/server_tests.blood) |
 | [`network`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/http-server/test/unit/network.spec.ts) | [network](../tests/network_tests.blood) |
 
 ## images-plugin
 
 | Appium suite | Related Blood tests |
 | --- | --- |
-| [`finder`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/images-plugin/test/unit/finder.spec.ts) | [images](../tests/images_tests.blood) |
-| [`image-element`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/images-plugin/test/unit/image-element.spec.ts) | [images](../tests/images_tests.blood) |
-| [`plugin`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/images-plugin/test/unit/plugin.spec.ts) | [images](../tests/images_tests.blood) |
+| [`finder`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/images-plugin/test/unit/finder.spec.ts) | [images](../tests/images_tests.blood), [image_finder](../tests/image_finder_tests.blood), [driver_images](../tests/driver_images_tests.blood) |
+| [`image-element`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/images-plugin/test/unit/image-element.spec.ts) | [images](../tests/images_tests.blood), [image_finder](../tests/image_finder_tests.blood), [driver_images](../tests/driver_images_tests.blood) |
+| [`plugin`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/images-plugin/test/unit/plugin.spec.ts) | [images](../tests/images_tests.blood), [image_finder](../tests/image_finder_tests.blood), [driver_images](../tests/driver_images_tests.blood) |
 
 ## logger
 
@@ -204,7 +204,7 @@ The [compatibility notes](compatibility.md) distinguish server features, library
 
 | Appium suite | Related Blood tests |
 | --- | --- |
-| [`plugin`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/relaxed-caps-plugin/test/unit/plugin.spec.ts) | [caps](../tests/caps_tests.blood) |
+| [`plugin`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/relaxed-caps-plugin/test/unit/plugin.spec.ts) | [caps](../tests/caps_tests.blood), [cap_validation](../tests/cap_validation_tests.blood) |
 
 ## storage-plugin
 
@@ -254,7 +254,7 @@ The [compatibility notes](compatibility.md) distinguish server features, library
 | [`tempdir`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/support/test/unit/tempdir.spec.ts) | [system](../tests/system_tests.blood) |
 | [`timing`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/support/test/unit/timing.spec.ts) | [support](../tests/support_tests.blood) |
 | [`util-lock-guard`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/support/test/unit/util-lock-guard.spec.ts) | [file_queue](../tests/file_queue_tests.blood) |
-| [`util`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/support/test/unit/util.spec.ts) | [support](../tests/support_tests.blood) |
+| [`util`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/support/test/unit/util.spec.ts) | [support](../tests/support_tests.blood), [support_util](../tests/support_util_tests.blood) |
 
 ## universal-xml-plugin
 
