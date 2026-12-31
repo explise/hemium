@@ -73,6 +73,15 @@ pub struct RemoveOptions {
     pub retry_delay_ms: u32 = 100
 }
 
+/// Options passed to an asynchronous recursive-removal provider. Force and
+/// recursion are part of rimraf's contract even when a caller supplies false.
+pub fn removal_options(raw: str) -> str {
+    let options = hemium.obj(raw)
+    options.insert("recursive", "true")
+    options.insert("force", "true")
+    hemium.pack(options)
+}
+
 priv fn transient_removal(kind: std.sys.IoKind) -> bool {
     if kind is .Other { code } {
         return code == std.os.EBUSY || code == std.os.EMFILE || code == std.os.ENFILE
@@ -115,6 +124,7 @@ pub fn hash(path: str, algorithm: str = "sha1", max_bytes: u64 = MAX_FILE_BYTES)
 
 pub fn md5(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { hash(path, "md5")? }
 
+@derive(std.Json)
 pub struct WalkOptions {
     pub depth_limit: u64 = std.u64.MAX
     pub pop: bool = false
@@ -128,31 +138,32 @@ pub struct WalkItem {
     pub stats: std.sys.Stat
 }
 
-@derive(Default)
-priv struct Pending {
-    path: str
-    depth: u64
+@derive(Default, std.Json)
+pub struct WalkPath {
+    pub path: str
+    pub depth: u64
 }
 
+@derive(std.Json)
 pub struct Walker {
-    priv queue: Vec<Pending>
+    priv queue: Vec<WalkPath>
     priv head: u64 = 0
     priv options: WalkOptions
     priv scheduled: u64 = 1
-    priv visited: std.Set<str>
+    priv visited: Map<str,bool>
 }
 
 pub fn walk(root: str, opts: WalkOptions = WalkOptions {}) -> Walker {
     Walker {
-        queue: [Pending { path: root.clone(), depth: 0 }],
+        queue: [WalkPath { path: root.clone(), depth: 0 }],
         options: opts.clone(),
-        visited: std.Set.new<str>(),
+        visited: Map.new<str,bool>(),
     }
 }
 
-// The first level below the root is included even for depth_limit = 0.
-// Sorting before enqueue makes the two traversal orders deterministic.
-pub fn Walker.next_filtered(mut walker: Walker, include: str -> bool) -> Option<WalkItem> needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Expose the work list separately for callback-based filesystem providers.
+/// Failed entries are already consumed, so the caller can continue with siblings.
+pub fn Walker.next_path(mut walker: Walker) -> Option<WalkPath> fails { std.sys.IoError } {
     if walker.head >= walker.queue.len() { return .None }
     let selected = if walker.options.pop {
         try walker.queue.pop()
@@ -161,45 +172,78 @@ pub fn Walker.next_filtered(mut walker: Walker, include: str -> bool) -> Option<
         try walker.queue.take(walker.head - 1)
     }
     let .Ok(pending) = selected else { return .None }
-    let path = pending.path
-    if walker.scheduled > walker.options.max_entries { fail std.sys.io(.Invalid, path) }
-    let info = metadata(path, walker.options.preserve_symlinks)?
-    if info.kind is .Dir && pending.depth <= walker.options.depth_limit {
-        if walker.options.preserve_symlinks || walker.visited.insert(std.sys.Fs.resolve(path)?) {
-            let names: Vec<str> = []
-            for entry in std.sys.Fs.list(path)? {
-                let child = std.path.join(path, entry.name)
-                if !include(child) { continue }
-                if walker.scheduled >= walker.options.max_entries { fail std.sys.io(.Invalid, path) }
-                walker.scheduled += 1
-                names.push(child)
-            }
-            names.sort()
-            for name in names {
-                walker.queue.push(Pending { path: name.clone(), depth: pending.depth + 1 })
-            }
-        }
+    if walker.scheduled > walker.options.max_entries { fail std.sys.io(.Invalid, pending.path) }
+    .Some(move pending)
+}
+
+pub fn Walker.preserve_links(walker: Walker) -> bool { walker.options.preserve_symlinks }
+
+// The first level below the root is included even for depth_limit = 0.
+pub fn Walker.enter(mut walker: Walker, item: WalkPath) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if item.depth > walker.options.depth_limit { return false }
+    if walker.options.preserve_symlinks { return true }
+    let real = std.sys.Fs.resolve(item.path)?
+    if walker.visited.contains(real) { return false }
+    walker.visited.insert(move real, true)
+    true
+}
+
+pub fn walk_children(parent: WalkPath, names: Vec<str>) -> Vec<str> {
+    let children = Vec.new<str>()
+    for name in names { children.push(std.path.join(parent.path, name)) }
+    children
+}
+
+pub fn Walker.enqueue(mut walker: Walker, parent: WalkPath, paths: Vec<str>, include: str -> bool,
+                      order: (str,str) -> Ordering) fails { std.sys.IoError } {
+    let filtered = Vec.new<str>()
+    for path in paths {
+        if !include(path) { continue }
+        if walker.scheduled >= walker.options.max_entries { fail std.sys.io(.Invalid, parent.path) }
+        walker.scheduled += 1
+        filtered.push(path.clone())
     }
-    .Some(WalkItem { path, depth: pending.depth, stats: info })
+    filtered.sort_by(order)
+    for name in filtered {
+        walker.queue.push(WalkPath { path: name.clone(), depth: parent.depth + 1 })
+    }
+}
+
+pub fn Walker.next_filtered(mut walker: Walker, include: str -> bool) -> Option<WalkItem> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(item) = walker.next_path()? else { return .None }
+    let info = metadata(item.path, walker.options.preserve_symlinks)?
+    if info.kind is .Dir && walker.enter(item)? {
+        let names = Vec.new<str>()
+        for entry in std.sys.Fs.list(item.path)? { names.push(entry.name.clone()) }
+        walker.enqueue(item, walk_children(item, names), include, { a, b => a.cmp(b) })?
+    }
+    .Some(WalkItem { path: item.path, depth: item.depth, stats: info })
 }
 
 pub fn Walker.next(mut walker: Walker) -> Option<WalkItem> needs { std.sys.Fs } fails { std.sys.IoError } {
     walker.next_filtered({ _ => true })?
 }
 
-pub fn walk_dir(root: str, recursive: bool, visit: (str, bool) -> bool fails E) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, E } {
+pub fn walk_directory(root: str, recursive: bool) -> Walker needs { std.sys.Fs } fails { std.sys.IoError } {
     if !(metadata(root, false)?.kind is .Dir) { fail std.sys.io(.NotDir, root) }
     let limit: u64 = if recursive { std.u64.MAX } else { 0 }
-    let walker = walk(root, WalkOptions { depth_limit: limit })
+    walk(root, WalkOptions { depth_limit: limit })
+}
+
+pub fn skip_walk_error(err: std.sys.IoError) -> bool needs { std.sys.Fs } {
+    if err.kind is .Denied || err.kind is .NotPermitted || err.kind is .Other { .. } { return true }
+    if err.kind is .Invalid {
+        if (try std.sys.Fs.lstat(err.path)) is .Ok(info) { return info.kind is .Symlink }
+    }
+    false
+}
+
+pub fn walk_dir(root: str, recursive: bool, visit: (str, bool) -> bool fails E) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, E } {
+    let walker = walk_directory(root, recursive)?
     loop {
         let result = try walker.next()
         if result is .Err(err) {
-            if err.kind is .Denied || err.kind is .NotPermitted || err.kind is .Other { .. } { continue }
-            if err.kind is .Invalid {
-                if (try std.sys.Fs.lstat(err.path)) is .Ok(info) {
-                    if info.kind is .Symlink { continue }
-                }
-            }
+            if skip_walk_error(err) { continue }
             fail err.clone()
         }
         if result is .Ok(next) {
@@ -221,10 +265,25 @@ pub struct CopyOptions {
     pub max_entries: u64 = MAX_ENTRIES
 }
 
-priv struct Transfer {
-    source: str
-    target: str
-    kind: std.sys.FileKind
+pub struct Transfer {
+    pub source: str
+    pub target: str
+    pub kind: std.sys.FileKind
+}
+
+// Alternate providers may have cached destination metadata, for example on
+// volumes that preserve case while matching both spellings of the same entry.
+pub struct Destination {
+    pub entry: Option<std.sys.Stat>
+    pub followed: Option<std.sys.Stat>
+}
+
+pub enum TransferStep {
+    MakeDirectory { path: str },
+    Spell { from: str, to: str },
+    Rename { item: Transfer },
+    Copy { item: Transfer },
+    RemoveDirectory { path: str },
 }
 
 priv fn same_entry(a: std.sys.Stat, b: std.sys.Stat) -> bool {
@@ -276,39 +335,48 @@ priv fn copy_leaf(item: Transfer, clobber: bool) needs { std.sys.Fs } fails { st
     }
 }
 
+pub fn needs_copy_after_rename(kind: std.sys.IoKind) -> bool {
+    if kind is .Other { code } { return code == std.os.EXDEV }
+    false
+}
+
 priv fn finish_rename(item: Transfer, clobber: bool, result: Result<(), std.sys.IoError>) needs { std.sys.Fs } fails { std.sys.IoError } {
     if result is .Err(err) {
-        if err.kind is .Other { code } {
-            if code == std.os.EXDEV {
-                copy_leaf(item, clobber)?
-                std.sys.Fs.remove(item.source)?
-                return
-            }
-        }
-        fail err.clone()
+        if !needs_copy_after_rename(err.kind) { fail err.clone() }
+        copy_leaf(item, clobber)?
+        std.sys.Fs.remove(item.source)?
     }
 }
 
 // Plan before modifying the tree, so a nested clobber conflict cannot leave half a move.
-priv fn transfer(source: str, target: str, moving: bool, create_dirs: bool, opts: CopyOptions, include: str -> bool)
-    needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn plan_transfer(source: str, target: str, moving: bool, create_dirs: bool, opts: CopyOptions,
+                      include: str -> bool, destination: Option<Destination>)
+    -> Vec<TransferStep> needs { std.sys.Fs } fails { std.sys.IoError } {
     check_leaf(target)?
     if moving { check_leaf(source)? }
     let info = metadata(source, !opts.dereference)?
-    if !include(source) { return }
+    if !include(source) { return [] }
     let directory = info.kind is .Dir
-    let dest = lookup(target, !directory)?
+    let dest = match destination {
+        .Some(snapshot) => if directory { snapshot.followed.clone() } else { snapshot.entry.clone() },
+        .None => lookup(target, !directory)?,
+    }
     if dest is .Some(current) {
         if source == target || same_entry(info, current) {
             if !moving { fail std.sys.io(.Invalid, target) }
             let from_name = std.path.file_name(source) ?? ""
             let to_name = std.path.file_name(target) ?? ""
             if from_name != to_name && hemium.lower(from_name) == hemium.lower(to_name) &&
-                std.sys.Fs.resolve(parent(source))? == std.sys.Fs.resolve(parent(target))? &&
-                same_entry(info, metadata(target, true)?) {
-                std.sys.Fs.rename(source, target)?
+                std.sys.Fs.resolve(parent(source))? == std.sys.Fs.resolve(parent(target))? {
+                let link = match destination {
+                    .Some(snapshot) => snapshot.entry.clone(),
+                    .None => lookup(target, true)?,
+                }
+                if link is .Some(entry) {
+                    if same_entry(info, entry) { return [.Spell { from: source.clone(), to: target.clone() }] }
+                }
             }
-            return
+            return []
         }
     }
     if directory {
@@ -336,28 +404,50 @@ priv fn transfer(source: str, target: str, moving: bool, create_dirs: bool, opts
         plan.push(Transfer { source: from, target: to, kind: item.stats.kind })
     }
 
-    if create_dirs && !directory { mkdirp(parent(target))? }
+    let steps = Vec.new<TransferStep>()
+    if create_dirs && !directory { steps.push(.MakeDirectory { path: parent(target) }) }
     for item in plan {
-        if item.kind is .Dir { mkdirp(item.target)? }
-        else if moving { finish_rename(item, opts.clobber, try std.sys.Fs.rename(item.source, item.target))? }
-        else { copy_leaf(item, opts.clobber)? }
+        if item.kind is .Dir { steps.push(.MakeDirectory { path: item.target.clone() }) }
+        else if moving { steps.push(.Rename { item: item.clone() }) }
+        else { steps.push(.Copy { item: item.clone() }) }
     }
     if moving && directory {
         // Only remove emptied directories. A file created during the move must survive.
         let i = plan.len()
         while i > 0 {
             i -= 1
-            if plan[i].kind is .Dir { std.sys.Fs.remove(plan[i].source)? }
+            if plan[i].kind is .Dir { steps.push(.RemoveDirectory { path: plan[i].source.clone() }) }
+        }
+    }
+    steps
+}
+
+priv fn execute(steps: Vec<TransferStep>, clobber: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for step in steps {
+        match step {
+            .MakeDirectory { path } => mkdirp(path)?,
+            .Spell { from, to } => std.sys.Fs.rename(from, to)?,
+            .Rename { item } => finish_rename(item, clobber, try std.sys.Fs.rename(item.source, item.target))?,
+            .Copy { item } => copy_leaf(item, clobber)?,
+            .RemoveDirectory { path } => std.sys.Fs.remove(path)?,
         }
     }
 }
 
+/// Ordered operations for asynchronous providers. Stop on the first error so
+/// failed copies cannot run the cleanup steps for their ancestors.
+pub fn plan_move(source: str, target: str, opts: MoveOptions, destination: Option<Destination> = .None)
+    -> Vec<TransferStep> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let copy = CopyOptions { clobber: opts.clobber, max_entries: opts.max_entries }
+    plan_transfer(source, target, true, opts.mkdirp, copy, { _ => true }, destination)?
+}
+
 pub fn mv(source: str, target: str, opts: MoveOptions = MoveOptions {}) needs { std.sys.Fs } fails { std.sys.IoError } {
-    transfer(source, target, true, opts.mkdirp, CopyOptions { clobber: opts.clobber, max_entries: opts.max_entries }, { _ => true })?
+    execute(plan_move(source, target, opts)?, opts.clobber)?
 }
 
 pub fn copy_filtered(source: str, target: str, opts: CopyOptions, include: str -> bool) needs { std.sys.Fs } fails { std.sys.IoError } {
-    transfer(source, target, false, true, opts, include)?
+    execute(plan_transfer(source, target, false, true, opts, include, .None)?, opts.clobber)?
 }
 
 pub fn copy_file(source: str, target: str, opts: CopyOptions = CopyOptions {}) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -501,4 +591,29 @@ pub fn glob(cwd: str, pattern: str, absolute: bool = false) -> Vec<str> needs { 
         paths.push(item.path)
     }
     paths
+}
+
+/// Own one reusable directory for a caller-controlled process lifetime. The
+/// caller removes it on teardown along with the other retained directories.
+pub fn static_temp_dir(mut cached: str, override_dir: str, fallback: str)
+    -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if cached.is_empty() {
+        let dir = hemium.system.open_temp_dir(override_dir, fallback)?
+        cached = std.r#test.TempDir.keep(move dir)
+    }
+    cached.clone()
+}
+
+pub fn move_error_message(source: str, target: str, issue: std.sys.IoError) -> str {
+    let operation = "Cannot move '$source' to '$target' because"
+    match issue.kind {
+        .NotFound => {
+            if issue.path == source { return "The source path '$source' does not exist or is not accessible" }
+            "$operation the destination does not exist"
+        },
+        .NotDir => "$operation the destination is not a directory",
+        .Invalid => "$operation the destination is inside the source",
+        .Exists => "The destination path '${issue.path}' already exists",
+        _ => "${issue.kind.message()}: ${issue.path}",
+    }
 }

@@ -109,3 +109,59 @@ test "supportfs lock cleanup never removes a replacement owned by another caller
         assert std.sys.Fs.read_text("/a.lock")? == "other"
     }
 }
+
+test "supportfs asynchronous write reservations release individual keys and remember the first failure" {
+    let budget = WriteBudget.new(3, 10)
+    assert budget.reserve("a", 5)
+    assert budget.reserve("b", 5)
+    assert !budget.reserve("a", 0) && !budget.reserve("c", 1)
+    budget.complete("a")
+    assert budget.reserve("c", 5)
+    budget.complete("c", "first")
+    assert !budget.settled() && !budget.reserve("d", 1)
+    budget.complete("b", "later")
+    assert budget.settled() && budget.failure == "first"
+    let solo = WriteBudget.new(0, 0)
+    assert solo.reserve("a", std.u64.MAX)
+    assert !solo.reserve("b", 1)
+    solo.complete("a")
+    assert solo.reserve("b", 1)
+}
+
+test "supportfs Windows lock retries cannot extend an expired deadline" {
+    let wait = LockWait.new(1000, LockOptions { timeout_ms: 25 }, true)
+    let step = wait.failed(.NotPermitted, 1000)
+    let .Sleep { ms } = step else { assert false; return }
+    assert ms == 25
+    assert wait.wake(1025) is .Failed
+    assert !wait.failure_message("/file.lock", 1025, "EPERM", "denied").contains("persisted")
+    let foreign = LockWait.new(1000, LockOptions {}, false)
+    assert foreign.failed(.NotPermitted, 1000) is .Failed
+}
+
+test "supportfs lock recovery starts one fresh window and resets consecutive errors" {
+    let wait = LockWait.new(0, LockOptions { timeout_ms: 200, try_recovery: true }, true)
+    assert wait.failed(.NotPermitted, 0) is .Sleep { .. }
+    assert wait.wake(100) is .Open { .. }
+    assert wait.retries == 1
+    assert wait.failed(.Exists, 100) is .Sleep { .. }
+    assert wait.retries == 0
+    assert wait.wake(200) is .Recover
+    assert wait.failed(.Exists, 201) is .Sleep { .. }
+    assert wait.wake(301) is .Open { .. }
+    assert wait.failed(.Exists, 301) is .Sleep { .. }
+    assert wait.wake(400) is .Failed
+}
+
+test "supportfs lock diagnostics account for the entire wait and persistent EPERM" {
+    let wait = LockWait.new(500, LockOptions {}, true)
+    for index in 0..LOCK_EPERM_RETRIES {
+        let now = 500 + 100 * index
+        assert wait.failed(.NotPermitted, now) is .Sleep { .. }
+        assert wait.wake(now + 100) is .Open { .. }
+    }
+    assert wait.failed(.NotPermitted, 1500) is .Failed
+    let message = wait.failure_message("/file.lock", 1500, "EPERM", "access denied")
+    assert message.contains("after 1.0s (EPERM persisted through 10 retries)")
+    assert message.ends_with("access denied")
+}

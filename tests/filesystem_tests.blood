@@ -383,3 +383,41 @@ test "supportfs limits are checked before changing an existing tree" {
         assert std.sys.Fs.read_text("/root/d1/a.txt")? == "a"
     }
 }
+
+test "supportfs retains a static process directory when the override changes" {
+    provide { std.sys.MemFs } {
+        let cache = ""
+        let first = static_temp_dir(mut cache, "", "/tmp")?
+        let second = static_temp_dir(mut cache, "/elsewhere", "/unused")?
+        assert first == second && exists(first)
+        rimraf(first)?
+    }
+}
+
+test "supportfs planned moves compare devices and preserve case-only identity" {
+    provide { std.sys.MemFs } {
+        mkdir("/Example")?
+        std.sys.Fs.write("/Example/file", b"payload")?
+        let info = std.sys.Fs.lstat("/Example")?
+        let matching = Destination { entry: .Some(info.clone()), followed: .Some(info.clone()) }
+        let plan = plan_move("/Example", "/example", MoveOptions {}, .Some(matching))?
+        assert plan.len() == 1
+        assert plan[0] is .Spell { .. }
+        info.dev += 1
+        let external = Destination { entry: .Some(info.clone()), followed: .Some(info.clone()) }
+        let moves = plan_move("/Example", "/example", MoveOptions { mkdirp: true }, .Some(external))?
+        assert moves.len() == 3
+        assert moves[0] is .MakeDirectory { .. }
+        assert moves[1] is .Rename { .. }
+        assert moves[2] is .RemoveDirectory { .. }
+        assert !exists("/example") && exists("/Example/file")
+    }
+}
+
+test "supportfs forwarded recursive removal options preserve caller retry policy" {
+    let options = removal_options("{\"recursive\":false,\"force\":false,\"maxRetries\":3,\"retryDelay\":50}")
+    assert hemium.field(options, "recursive") == "true"
+    assert hemium.field(options, "force") == "true"
+    assert hemium.field(options, "maxRetries") == "3"
+    assert hemium.field(options, "retryDelay") == "50"
+}

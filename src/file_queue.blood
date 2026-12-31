@@ -60,13 +60,48 @@ pub fn WriteQueue.wait_for_key(mut q: WriteQueue, key: str) needs { std.sys.Fs, 
 
 pub fn WriteQueue.submit(mut q: WriteQueue, path: str, move bytes: Vec<u8>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     q.throw_if_failed()?
-    if !q.jobs.is_empty() && (q.jobs.len() >= q.max_jobs || q.bytes > q.max_bytes ||
-        bytes.len() > q.max_bytes - q.bytes || q.has_key(path)) {
+    if !fits(q.jobs.len(), q.bytes, q.max_jobs, q.max_bytes, bytes.len(), q.has_key(path)) {
         q.drain()?
     }
     q.bytes += bytes.len()
     q.jobs.push(Write { path: path.clone(), bytes: move bytes })
 }
+
+priv fn fits(running: u64, held: u64, jobs: u64, limit: u64, bytes: u64, conflict: bool) -> bool {
+    if running == 0 { return true }
+    !conflict && running < jobs && held <= limit && bytes <= limit - held
+}
+
+/// For asynchronous producers, reserve memory and a key until that producer
+/// reports completion. Unlike a batch, one completed job frees its own slot.
+@derive(std.Json)
+pub struct WriteBudget {
+    max_jobs: u64
+    max_bytes: u64
+    running: Map<str,u64> = Map.new()
+    bytes: u64 = 0
+    pub failure: str = ""
+}
+
+pub fn WriteBudget.new(jobs: u64, bytes: u64) -> WriteBudget {
+    WriteBudget { max_jobs: std.num.max(jobs, 1), max_bytes: bytes }
+}
+
+pub fn WriteBudget.reserve(mut budget: WriteBudget, key: str, bytes: u64) -> bool {
+    if !budget.failure.is_empty() || !fits(budget.running.len(), budget.bytes, budget.max_jobs, budget.max_bytes,
+                                         bytes, budget.running.contains(key)) { return false }
+    budget.running.insert(key.clone(), bytes)
+    budget.bytes += bytes
+    true
+}
+
+pub fn WriteBudget.complete(mut budget: WriteBudget, key: str, failure: str = "") {
+    let .Some(bytes) = budget.running.remove(key) else { return }
+    budget.bytes -= bytes
+    if budget.failure.is_empty() { budget.failure = failure.clone() }
+}
+
+pub fn WriteBudget.settled(budget: WriteBudget) -> bool { budget.running.is_empty() }
 
 pub const LOCK_EPERM_RETRIES: u64 = 10
 pub const LOCK_RETRY_NS: u64 = 100_000_000
@@ -93,45 +128,106 @@ priv fn retryable(kind: std.sys.IoKind, windows: bool, mut retries: u64) -> bool
     false
 }
 
-priv fn create_lock(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn create_lock(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .CreateNew)?
     errdefer { let _ = try std.sys.Fs.remove(path) }
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.stat_fd(fd)?
 }
 
+// A callback-based provider can suspend between attempts. The monotonic clock
+// and exclusive-create operations are supplied by the caller in either model.
+@derive(std.Json)
+pub struct LockWait {
+    priv started: u64
+    priv window: u64
+    priv timeout: u64
+    priv windows: bool
+    priv retries: u64 = 0
+    priv polling: bool = false
+    priv recover: bool
+}
+
+pub enum LockStep {
+    Sleep { ms: u64 },
+    Open { synchronous: bool },
+    Recover,
+    Failed,
+}
+
+pub fn LockWait.new(now_ms: u64, opts: LockOptions, windows: bool) -> LockWait {
+    LockWait { started: now_ms, window: now_ms, timeout: opts.timeout_ms, windows, recover: opts.try_recovery }
+}
+
+priv fn elapsed(now: u64, start: u64) -> u64 {
+    if now < start { return 0 }
+    now - start
+}
+
+pub fn LockWait.wake(mut wait: LockWait, now_ms: u64) -> LockStep {
+    if elapsed(now_ms, wait.window) < wait.timeout {
+        // A retry is counted only when the next attempt can actually start.
+        if !wait.polling { wait.retries += 1 }
+        return .Open { synchronous: !wait.polling }
+    }
+    if wait.polling && wait.recover {
+        wait.recover = false
+        wait.window = now_ms
+        wait.polling = false
+        return .Recover
+    }
+    .Failed
+}
+
+pub fn LockWait.failed(mut wait: LockWait, kind: std.sys.IoKind, now_ms: u64) -> LockStep {
+    let retries = wait.retries
+    if !retryable(kind, wait.windows, mut retries) { return .Failed }
+    wait.polling = kind is .Exists
+    if wait.polling { wait.retries = 0 }
+    let spent = elapsed(now_ms, wait.window)
+    if spent >= wait.timeout { return wait.wake(now_ms) }
+    .Sleep { ms: std.num.min(LOCK_RETRY_NS / 1_000_000, wait.timeout - spent) }
+}
+
+pub fn LockWait.failure_message(wait: LockWait, path: str, now_ms: u64, code: str, message: str) -> str {
+    let seconds = std.text.fmt_f64_fixed(elapsed(now_ms, wait.started).to_f64() / 1000.0, 1)
+    let retry_note = if code == "EPERM" && wait.retries > 0 {
+        " (EPERM persisted through ${wait.retries} retries)"
+    } else { "" }
+    "Could not acquire lock on '$path' after ${seconds}s$retry_note. Original error: $message"
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
 priv fn acquire(path: str, opts: LockOptions) -> std.sys.Stat needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let timeout = std.num.min(opts.timeout_ms, std.u64.MAX / 1_000_000) * 1_000_000
-    let started = std.sys.Clock.now()
-    let recover = opts.try_recovery
+    let wait = LockWait.new(now_ms(), opts, std.path.host_flavor() is .Windows)
     let observed: Option<std.sys.Stat> = .None
-    let retries: u64 = 0
     loop {
         let result = try create_lock(path)
         if result is .Ok(owner) { return owner }
         if result is .Err(err) {
-            if !retryable(err.kind, std.path.host_flavor() is .Windows, mut retries) { fail err }
-            if recover && err.kind is .Exists && observed.is_none() {
+            if wait.recover && err.kind is .Exists && observed.is_none() {
                 observed = .Some(std.sys.Fs.lstat(path)?)
             }
-            let elapsed = std.sys.Clock.now() - started
-            if elapsed < timeout {
-                std.sys.Clock.sleep(std.time.nanos(std.num.min(LOCK_RETRY_NS, timeout - elapsed)))
-                if std.sys.Clock.now() - started < timeout { continue }
+            let step = wait.failed(err.kind, now_ms())
+            if step is .Sleep { ms } {
+                std.sys.Clock.sleep(std.time.nanos(ms * 1_000_000))
+                step = wait.wake(now_ms())
             }
-            if !(err.kind is .Exists) { fail err }
-            if !recover { fail std.sys.io(.TimedOut, path) }
-            recover = false
+            if step is .Open { .. } { continue }
+            if !(step is .Recover) {
+                if err.kind is .Exists { fail std.sys.io(.TimedOut, path) }
+                fail err
+            }
             // A different owner may have taken the lock while this caller slept.
             let .Some(stale) = observed else { fail std.sys.io(.TimedOut, path) }
             if !(stale.kind is .File) { fail std.sys.io(.Invalid, path) }
             release(path, stale)?
-            started = std.sys.Clock.now()
         }
     }
 }
 
-priv fn release(path: str, owner: std.sys.Stat) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn release(path: str, owner: std.sys.Stat) needs { std.sys.Fs } fails { std.sys.IoError } {
     let current = std.sys.Fs.lstat(path)?
     if current.inode != owner.inode || current.inode_hi != owner.inode_hi || current.dev != owner.dev {
         fail std.sys.io(.Invalid, path)
