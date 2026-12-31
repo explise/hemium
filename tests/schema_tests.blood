@@ -1,0 +1,86 @@
+// Derived from appium/test/unit/schema and cli/schema-args.spec.ts.
+namespace hemium.schema
+
+test "schema constructs argument keys, references and extension destinations" {
+    let spec = argument("foo", "{\"type\":\"string\"}")
+    assert spec.reference == "appium.json#/properties/server/properties/foo"
+    assert spec.arg == "foo" && spec.dest == "foo"
+    let ext = argument("no-oats", "{\"type\":\"string\"}", "driver", "bad-donkey")
+    assert ext.arg == "driver-bad-donkey-no-oats"
+    assert ext.dest == "driver.bad-donkey.noOats"
+    assert ext.reference == "driver-bad-donkey.json#/properties/no-oats"
+    assert extension_info("appium.json") == "{}"
+    assert extension_info("driver-.json") == "{}"
+    let names = extension_info("driver-bad-donkey.json")
+    assert hemium.text(names, "extType") == "driver"
+    assert hemium.text(names, "normalizedExtName") == "bad-donkey"
+}
+
+test "schema rejects writes after finalization and keeps startup registries isolated" {
+    let active = Schema {}
+    assert active.register("", "", SERVER)
+    assert active.resolve("--port").is_empty()
+    assert active.defaults().is_empty()
+    let other = server_schema()
+    assert other.resolve("--port") == "port"
+    assert !other.register("plugin", "x", PLUGIN)
+    assert !other.finalize()
+    assert !active.register("driver", "bad", "{\"good\":{\"type\":\"string\"},\"bad\":{}}")
+    assert !active.args.contains("driver-bad-good")
+    assert active.register("driver", "x", DRIVER)
+    assert active.finalize()
+    assert active.resolve("--driver-x-silly-web-server-port") == "driver-x-silly-web-server-port"
+    assert other.resolve("--driver-x-silly-web-server-port").is_empty()
+}
+
+test "schema maps aliases and uppercase metavars and picks CLI transformers" {
+    let schema = server_schema()
+    assert schema.args.len() == 42
+    assert schema.resolve("-p") == "port" && schema.resolve("-dc") == "default-capabilities"
+    assert schema.resolve("-pa") == "base-path" && schema.resolve("-ka") == "keep-alive-timeout"
+    assert schema.resolve("--driver").is_empty() && schema.resolve("--unknown").is_empty()
+    for key in schema.args.keys_view() {
+        let .Some(spec) = schema.args.get_view(key) else { assert false; return }
+        if spec.field_type == "boolean" {
+            assert spec.action == "store_const" && spec.metavar.is_empty()
+        } else {
+            assert !spec.metavar.is_empty() && !spec.metavar.contains("-")
+            assert spec.metavar == std.text.ascii_upper_str(spec.metavar)
+        }
+        if key == "allow-insecure" || key == "use-plugins" { assert spec.transformer == "csv" }
+        if key == "log-filters" || key == "default-capabilities" { assert spec.transformer == "json" }
+    }
+}
+
+test "schema defaults omit absent values and nest extension keys" {
+    let schema = server_schema()
+    let defaults = schema.defaults()
+    assert hemium.field(defaults, "port") == "4723"
+    assert hemium.field(defaults, "relaxedSecurityEnabled") == "false"
+    assert hemium.field(defaults, "tmpDir").is_empty()
+    assert hemium.objects.get_path(defaults, "driver.fake.sillyWebServerHost", "") == "\"sillyhost\""
+    assert hemium.objects.get_path(defaults, "driver.fake.sillyWebServerPort", "").is_empty()
+}
+
+test "schema validates primitive types, constraints, enumerations and unique lists" {
+    let schema = server_schema()
+    let .Some(port) = schema.args.get_view("port") else { assert false; return }
+    assert validate(port, "65535").is_empty()
+    for bad in ["0", "65536", "true", "1.5", "\"12\""] { assert !validate(port, bad).is_empty() }
+    let .Some(format) = schema.args.get_view("log-format") else { assert false; return }
+    assert validate(format, "\"json\"").is_empty()
+    assert !validate(format, "\"xml\"").is_empty()
+    let .Some(list) = schema.args.get_view("use-drivers") else { assert false; return }
+    assert validate(list, "[\"fake\"]").is_empty()
+    assert !validate(list, "[\"fake\",\"fake\"]").is_empty()
+    assert !validate(list, "[true]").is_empty()
+}
+
+test "schema formats option errors with the field path in JSON or plain text" {
+    let spec = argument("base-path", "{\"type\":\"string\"}")
+    let message = format_error(spec, "Expected a string", false)
+    assert message.contains("--base-path") && message.contains("basePath")
+    let raw = format_error(spec, "Expected a string", true)
+    assert hemium.text(raw, "message") == message
+    assert hemium.text(raw, "path") == spec.reference
+}

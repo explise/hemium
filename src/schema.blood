@@ -1,0 +1,160 @@
+// Argument metadata, extension namespaces and validation from appium/lib/schema.
+namespace hemium.schema
+
+pub struct ArgSpec {
+    pub name: str
+    pub arg: str
+    pub dest: str
+    pub raw_dest: str
+    pub reference: str
+    pub field_type: str
+    pub definition: str
+    pub default_value: str
+    pub metavar: str
+    pub transformer: str
+    pub action: str
+    pub group: str
+}
+
+pub fn schema_base(group: str, extension: str) -> str {
+    if group.is_empty() || extension.is_empty() { return "appium.json" }
+    "$group-${hemium.objects.kebab_case(extension)}.json"
+}
+
+pub fn extension_info(id: str) -> str {
+    let .Ok(dash) = try id.find("-") else { return "{}" }
+    if !id.ends_with(".json") || dash == 0 || dash + 6 >= id.len() { return "{}" }
+    let group = id[0..dash].clone()
+    let name = id[dash+1..id.len()-5].clone()
+    "{\"extType\":${hemium.quote(group)},\"normalizedExtName\":${hemium.quote(name)}}"
+}
+
+pub fn argument(name: str, definition: str, group: str = "", extension: str = "") -> ArgSpec {
+    let root = schema_base(group, extension)
+    let path = if root == "appium.json" { "" } else { "$group.$extension" }
+    let key = hemium.objects.kebab_case(name)
+    let arg = if path.is_empty() { key.clone() } else { "$group-${hemium.objects.kebab_case(extension)}-$key" }
+    let reference = if path.is_empty() { "$root#/properties/server/properties/$name" } else { "$root#/properties/$name" }
+    let alias = hemium.text(definition, "appiumCliDest")
+    let raw = if alias.is_empty() { hemium.objects.camel_case(name) } else { hemium.objects.camel_case(alias) }
+    let dest = if path.is_empty() { raw.clone() } else { "$path.$raw" }
+    let kind = hemium.text(definition, "type")
+    let transformer = hemium.text(definition, "appiumCliTransformer")
+    if transformer.is_empty() {
+        if kind == "object" { transformer = "json" }
+        else if kind == "array" { transformer = "csv" }
+        else if kind != "boolean" { transformer = kind.clone() }
+    }
+    let metavar = if kind == "boolean" { "" } else { std.text.ascii_upper_str(key.replace("-", "_")) }
+    ArgSpec {
+        name: name.clone(), arg: move arg, dest: move dest, raw_dest: move raw, reference: move reference,
+        field_type: kind.clone(), definition: definition.clone(), default_value: hemium.field(definition, "default"),
+        metavar: move metavar, action: if kind == "boolean" { "store_const" } else { "store" },
+        transformer: move transformer, group: move path,
+    }
+}
+
+pub struct Schema {
+    pub ready: bool = false
+    pub args: Map<str,ArgSpec> = Map.new()
+    pub aliases: Map<str,str> = Map.new()
+    pub sections: Map<str,str> = Map.new()
+}
+
+/// Each startup owns a registry. A failed extension cannot partially populate it.
+pub fn Schema.register(mut schema: Schema, group: str, extension: str, properties: str) -> bool {
+    if schema.ready || hemium.kind(properties) != "object" { return false }
+    if group != "" && group != "driver" && group != "plugin" { return false }
+    if group.is_empty() != extension.is_empty() || extension.contains(".") { return false }
+    let root = schema_base(group, extension)
+    if schema.sections.contains(root) { return false }
+    let fields = hemium.obj(properties)
+    let additions = Map.new<str,ArgSpec>()
+    let aliases = Map.new<str,str>()
+    for key in fields.keys_view() {
+        let spec = argument(key, hemium.read(fields, key), group, extension)
+        if spec.arg.is_empty() || schema.args.contains(spec.arg) || additions.contains(spec.arg) { return false }
+        let kind = spec.field_type.clone()
+        if kind != "boolean" && kind != "string" && kind != "integer" && kind != "number" &&
+           kind != "object" && kind != "array" { return false }
+        for name in hemium.array(hemium.field(spec.definition, "appiumCliAliases")) {
+            let alias = hemium.string(name)
+            if alias.is_empty() || aliases.contains(alias) || schema.aliases.contains(alias) { return false }
+            aliases.insert(move alias, spec.arg.clone())
+        }
+        let arg = spec.arg.clone()
+        additions.insert(move arg, move spec)
+    }
+    for name in additions.keys() {
+        if additions.remove(name) is .Some(spec) { schema.args.insert(name.clone(), move spec) }
+    }
+    for alias in aliases.keys_view() { schema.aliases.insert(alias.clone(), hemium.read(aliases, alias)) }
+    schema.sections.insert(move root, properties.clone())
+    true
+}
+
+pub fn Schema.finalize(mut schema: Schema) -> bool {
+    if schema.ready || !schema.sections.contains("appium.json") { return false }
+    schema.ready = true
+    true
+}
+
+pub fn Schema.defaults(schema: Schema) -> str {
+    if !schema.ready { return "" }
+    let values = "{}"
+    for key in schema.args.keys_view() {
+        if schema.args.get_view(key) is .Some(spec) {
+            if !spec.default_value.is_empty() {
+                values = hemium.objects.set_path(values, spec.dest, spec.default_value)
+            }
+        }
+    }
+    values
+}
+
+pub fn Schema.resolve(schema: Schema, flag: str) -> str {
+    if !schema.ready || !flag.starts_with("-") || flag.len() < 2 { return "" }
+    if !flag.starts_with("--") { return hemium.read(schema.aliases, flag[1..flag.len()].clone()) }
+    let name = flag[2..flag.len()].clone()
+    if schema.args.contains(name) && name != "driver" && name != "plugin" { return name }
+    ""
+}
+
+pub fn server_schema() -> Schema {
+    let result = Schema {}
+    assert result.register("", "", SERVER)
+    assert result.register("driver", "fake", DRIVER)
+    assert result.register("plugin", "fake", PLUGIN)
+    assert result.finalize()
+    result
+}
+
+pub fn format_error(spec: ArgSpec, reason: str, as_json: bool) -> str {
+    let message = "Invalid value for '--${spec.arg}' (${spec.dest}). $reason"
+    if !as_json { return message }
+    "{\"path\":${hemium.quote(spec.reference)},\"message\":${hemium.quote(message)}}"
+}
+
+pub fn validate(spec: ArgSpec, raw: str) -> str {
+    let kind = hemium.kind(raw)
+    if spec.field_type == "integer" {
+        let parsed: Option<u64> = try std.num.parse_u64(raw)
+        let .Some(n) = parsed else { return "Expected a nonnegative integer" }
+        if kind != "number" { return "Expected an integer" }
+        let min = std.num.parse_u64(hemium.field(spec.definition, "minimum")) ?? 0
+        let max = std.num.parse_u64(hemium.field(spec.definition, "maximum")) ?? 9007199254740991
+        if n < min || n > max { return "Expected an integer between $min and $max" }
+    } else if kind != spec.field_type { return "Expected a ${spec.field_type} value" }
+    let choices = hemium.array(hemium.field(spec.definition, "enum"))
+    if !choices.is_empty() && !choices.contains(raw) { return "Expected one of ${hemium.list(choices)}" }
+    if kind == "array" && hemium.field(spec.definition, "uniqueItems") == "true" {
+        let seen = Map.new<str,bool>()
+        for item in hemium.array(raw) {
+            let name = hemium.string(item)
+            if name.trim().is_empty() { return "Expected nonempty string items" }
+            if seen.contains(name) { return "Expected unique items" }
+            seen.insert(move name, true)
+        }
+    }
+    ""
+}
