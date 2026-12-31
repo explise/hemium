@@ -1,0 +1,32 @@
+// A separately managed WebDriver endpoint can supply the platform driver.
+// Only the operator can choose the destination, a port on IPv4 loopback.
+namespace hemium.backend
+
+pub fn request(port: u16, method: str, path: str, body: str) -> hemium.Reply needs { http.Client } {
+    let verb: http.Method = match method {
+        "POST" => .Post,
+        "GET" => .Get,
+        "DELETE" => .Delete,
+        _ => return hemium.err("unknown method", method),
+    }
+    let url = "http://127.0.0.1:$port$path"
+    let req = http.ClientRequest.new(verb, url).with_max_response_bytes(33554432)
+    if method == "POST" { req = req.with_json_body(body) }
+    let result = try http.Client.execute(req)
+    let .Ok(response) = result else {
+        return hemium.err("unknown error", "Could not reach the configured WebDriver backend")
+    }
+    let raw = response.text() ?? ""
+    if !response.is_ok() { return hemium.errors.downstream(raw) }
+    if response.status == 204 { return hemium.ok("null") }
+    let value = hemium.field(raw, "value")
+    if value.is_empty() { return hemium.err("unknown error", "Missing value in WebDriver response") }
+    hemium.ok(value)
+}
+
+/// Encode one opaque remote session ID. Never pass a client-supplied URL.
+pub fn session_path(remote: str, tail: str) -> str {
+    let id = ""
+    std.url.encode_component(mut id, remote)
+    "/session/$id$tail"
+}

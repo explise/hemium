@@ -1,0 +1,23 @@
+// Transport equivalents of base-driver/test/unit/wd-proxy/{url,proxy}.spec.ts.
+namespace hemium.backend
+
+test "proxy preserves JSON values and W3C errors and releases response handles" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        http.ClientStubCtrl.on_get("/session/abc/title", 200, "{\"value\":\"Hello\"}")
+        http.ClientStubCtrl.on_post("/session/abc/element", 404,
+            "{\"value\":{\"error\":\"no such element\",\"message\":\"missing\"}}")
+        http.ClientStubCtrl.on_delete("/session/abc", 204, "")
+        let title = request(8080, "GET", session_path("abc", "/title"), "{}")
+        assert title.body == "\"Hello\""
+        let missing = request(8080, "POST", session_path("abc", "/element"), "{}")
+        assert missing.status == 404
+        assert hemium.text(missing.body, "message") == "missing"
+        assert request(8080, "DELETE", session_path("abc", ""), "{}").body == "null"
+        assert http.ClientStubCtrl.request_count() == 3
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "remote session ID is a single path component" {
+    assert session_path("abc/def", "/url") == "/session/abc%2Fdef/url"
+}
