@@ -1,0 +1,9 @@
+Hemium
+Copyright 2026 Hemium contributors
+
+This independent project contains modifications and translations of Appium
+code, protocol definitions, and tests under the Apache License, Version 2.0.
+Upstream authors: https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/AUTHORS
+Source: https://github.com/appium/appium/tree/2d6de5e09b2faf968e8ff7f733388845f205b5c7
+Changes include a native Blood runtime, new interfaces, and Blood test cases.
+Hemium is not affiliated with or endorsed by the Appium project.
