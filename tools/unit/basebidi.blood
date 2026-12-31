@@ -1,0 +1,38 @@
+// packages/base-driver/lib/basedriver/commands/bidi.ts
+namespace hemium.unit_api
+
+pub fn test_basebidi(name: str, args: Vec<str>) -> hemium.Reply needs { std.sys.Random } {
+  let a = args.get(0) ?? "{}"
+  let params = hemium.obj(args.get(1) ?? "{}")
+  let state = hemium.obj(a)
+  match name {
+    "limits" => {
+      let limits = Map.new<str,str>()
+      limits.insert("MAX_BIDI_NAME_LENGTH", std.json.encode(hemium.bidi.MAX_BIDI_NAME_LENGTH))
+      limits.insert("MAX_BIDI_SUBSCRIPTIONS", std.json.encode(hemium.bidi.MAX_BIDI_SUBSCRIPTIONS))
+      limits.insert("MAX_BIDI_SUBSCRIPTION_ENTRIES", std.json.encode(hemium.bidi.MAX_BIDI_SUBSCRIPTION_ENTRIES))
+      hemium.ok(hemium.pack(limits))
+    },
+    "subscriptionCall" => {
+      let call = hemium.bidi.subscription_call(hemium.string(a), params)
+      if !call.error.is_empty() { return hemium.err("invalid argument", call.error) }
+      let command = hemium.quote(call.command)
+      let keys = std.json.encode(call.keys)
+      hemium.ok("{\"command\":$command,\"keys\":$keys,\"params\":${hemium.pack(call.params)}}")
+    },
+    "eventSubscriptions" => hemium.ok(std.json.encode(hemium.bidi.event_subscriptions(state))),
+    "clearSubscriptions" => {
+      hemium.bidi.clear_subscriptions(mut state)
+      hemium.ok(hemium.pack(state))
+    },
+    "bidiSubscribe" | "bidiUnsubscribe" => {
+      let response = if name == "bidiSubscribe" {
+        hemium.bidi.bidi_subscribe(mut state, "0", params, hemium.bidi.new_subscription_id())
+      } else {
+        hemium.bidi.bidi_unsubscribe(mut state, "0", params)
+      }
+      hemium.ok("{\"state\":${hemium.pack(state)},\"response\":$response}")
+    },
+    _ => hemium.err("unknown command", name),
+  }
+}

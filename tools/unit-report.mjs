@@ -22,7 +22,7 @@ let skipped = 0;
 
 for (const group of groups) {
   const result = spawnSync(process.execPath, ['--test-reporter=tap', runner, checkout, binary, group, '--sources'], {
-    encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 16 * 1024 * 1024, timeout: 120000,
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 16 * 1024 * 1024, timeout: group === 'bidi' ? 600000 : 120000,
   });
   if (result.error) throw result.error;
   if (result.status !== 0) {

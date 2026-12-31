@@ -1,0 +1,66 @@
+// Native decisions and value conversion for the original ExtensionCommand assertions.
+namespace hemium.unit_api
+
+priv fn extension_update(kind: str, key: str, data: str, allow_major: bool) -> hemium.Reply {
+    let incompatible = hemium.field(data, "incompatibleUpdate")
+    let available = hemium.registry.Updates {
+        current: hemium.text(data, "current"),
+        safe_update: hemium.text(data, "safeUpdate"),
+        unsafe_update: hemium.text(data, "unsafeUpdate"),
+        incompatible_version: hemium.text(incompatible, "version"),
+        server_range: hemium.text(incompatible, "serverRange"),
+    }
+    let result = hemium.startup.choose_update(kind, key, available, hemium.UPSTREAM_VERSION, allow_major)
+    let fields = Map.new<str,str>()
+    if !result.error.is_empty() { fields.insert("error", hemium.quote(result.error)) }
+    if !result.warning.is_empty() { fields.insert("warning", hemium.quote(result.warning)) }
+    if !result.target.is_empty() {
+        fields.insert("update", "{\"from\":${hemium.quote(available.current)},\"to\":${hemium.quote(result.target)}}")
+    }
+    hemium.ok(hemium.pack(fields))
+}
+
+pub fn test_extension(name: str, args: Vec<str>) -> hemium.Reply {
+    let a = args.get(0) ?? "null"
+    let b = args.get(1) ?? "null"
+    let c = args.get(2) ?? "null"
+    let d = args.get(3) ?? "null"
+    match name {
+        "select" => match hemium.extension_commands.select(hemium.string(a), hemium.obj(b), hemium.string(c), hemium.string(d)) {
+            .Ok(selection) => hemium.ok(std.json.encode(selection)),
+            .Err(message) => hemium.err("invalid argument", message),
+        },
+        "update" => extension_update(hemium.string(a), hemium.string(b), c, d == "true"),
+        "scripts" => match hemium.extension_commands.scripts(hemium.string(a), hemium.string(b), c, hemium.string(d)) {
+            .Ok(entries) => hemium.ok(std.json.encode(entries)),
+            .Err(message) => hemium.err("invalid argument", message),
+        },
+        "scriptList" => {
+            let found = std.json.decode<Map<str,bool>>(a) ?? Map.new()
+            hemium.ok(std.json.encode(hemium.extension_commands.available_scripts(found)))
+        },
+        "doctorFile" => hemium.ok(hemium.quote(std.path.join(hemium.string(a), "package.json"))),
+        "doctor" => match hemium.extension_commands.doctor_status(hemium.string(a), hemium.string(b)) {
+            .Ok(status) => hemium.ok("$status"),
+            .Err(message) => hemium.err("invalid argument", message),
+        },
+        "stableMajors" => hemium.ok(std.json.encode(hemium.extension_commands.stable_majors(a))),
+        "compatible" => match hemium.extension_commands.compatible(hemium.text(a, "pkgName"), hemium.text(a, "pkgVer"),
+                hemium.UPSTREAM_VERSION, hemium.obj(b)) {
+            .Ok(result) => hemium.ok(std.json.encode(result)),
+            .Err(message) => hemium.err("invalid argument", message),
+        },
+        "warning" => hemium.ok(hemium.quote(hemium.extension_commands.server_warning(
+            hemium.string(a), hemium.string(b), c, hemium.UPSTREAM_VERSION))),
+        "moduleLinks" => hemium.ok(std.json.encode(hemium.extension_commands.module_links(a, b, hemium.string(c), d == "true"))),
+        "requireLink" | "linkFailure" => {
+            let .Ok(link) = try std.json.decode<hemium.extension_commands.Link>(a)
+                else { return hemium.err("invalid argument", "Missing module link") }
+            if name == "linkFailure" { return hemium.ok(hemium.quote(link.failure(hemium.string(b)))) }
+            let existing = Set.new<str>()
+            for path in hemium.array(b) { existing.insert(hemium.string(path)) }
+            hemium.ok(std.json.encode(link.required(existing)))
+        },
+        _ => hemium.err("unknown command", name),
+    }
+}

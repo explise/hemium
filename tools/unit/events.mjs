@@ -1,3 +1,4 @@
+import {AsyncLocalStorage} from 'node:async_hooks';
 import {EventEmitter} from 'node:events';
 import {setImmediate as nextTurn} from 'node:timers/promises';
 import {loadSuite} from '../suites.mjs';
@@ -8,7 +9,7 @@ import {createSandbox, timeoutDriver} from './timeouts.mjs';
 export function eventDriver(invoke, Parent) {
   return class BaseDriver extends Parent {
     #pending = new Map();
-    #notifications = new EventEmitter();
+    eventEmitter = new EventEmitter();
 
     get sessionId() { return this.state.sessionId ?? null; }
     set sessionId(id) { this.state.sessionId = id; }
@@ -56,18 +57,21 @@ export function eventDriver(invoke, Parent) {
     async clearNewCommandTimeout() { this.state = invoke('clearNewCommandTimeout', this.state); }
     async startNewCommandTimeout() { this.state = invoke('startNewCommandTimeout', this.state, Date.now()); }
     commandTimeoutExpired() { return invoke('commandTimeoutExpired', this.state, Date.now()); }
-    onUnexpectedShutdown(callback) { this.#notifications.on('shutdown', callback); }
+    onUnexpectedShutdown(callback) { this.eventEmitter.on('onUnexpectedShutdown', callback); }
     async startUnexpectedShutdown(error) {
       const deleting = this.#advance({action: 'shutdown', reason: error?.message});
       try {
-        this.#notifications.emit('shutdown', error);
+        this.eventEmitter.emit('onUnexpectedShutdown', error);
         if (deleting) await this.deleteSession();
       } finally { this.#advance({action: 'resume'}); }
     }
     async deleteSession() { this.#advance({action: 'delete'}); }
     executeCommand(cmd, ...args) {
       return new Promise((resolve, reject) => {
-        this.#advance({action: 'schedule', cmd}, {cmd, args, resolve, reject});
+        // A suspended callback belongs to its originating request, even if
+        // another request's completion is what allows Blood to schedule it.
+        const context = AsyncLocalStorage.snapshot();
+        this.#advance({action: 'schedule', cmd}, {cmd, args, resolve, reject, context});
       });
     }
     #advance(step, scheduled) {
@@ -78,10 +82,11 @@ export function eventDriver(invoke, Parent) {
       for (const outcome of result.actions) {
         const task = this.#pending.get(outcome.id);
         if (outcome.run) {
-          this.#invoke(outcome.id, task).catch(task.reject);
+          task.context(() => this.#invoke(outcome.id, task)).catch(task.reject);
           continue;
         }
         this.#pending.delete(outcome.id);
+        if (task.interrupt) this.eventEmitter.off('onUnexpectedShutdown', task.interrupt);
         if (outcome.status === 200) {
           task.resolve(task.value);
         } else {
@@ -92,11 +97,21 @@ export function eventDriver(invoke, Parent) {
       return result.deleting;
     }
     async #invoke(id, task) {
+      // Only active callbacks observe an in-command shutdown event. Each
+      // completion is reported to the native scheduler with its original ID.
+      task.interrupt = error => {
+        task.error = error;
+        this.#complete(id, task, true);
+      };
+      this.eventEmitter.once('onUnexpectedShutdown', task.interrupt);
       try { task.value = await this[task.cmd](...task.args); }
       catch (error) { task.error = error; }
+      this.#complete(id, task, false);
+    }
+    #complete(id, task, interrupted) {
       if (!this.#pending.has(id)) return;
       const error = task.error && {error: task.error.error ?? 'unknown error', message: task.error.message};
-      this.#advance({action: 'settle', id, value: task.value ?? null, error});
+      this.#advance({action: 'settle', id, value: task.value ?? null, error, interrupted});
     }
   };
 }

@@ -1,0 +1,56 @@
+// Pure data paths from packages/execute-driver-plugin/test/unit.
+namespace hemium.unit_api
+
+priv fn executor_connect(host: str, bound: str) -> hemium.Reply {
+    let requested = false
+    let result = hemium.execute.connect_host_with(host, { =>
+        requested = bound.is_empty()
+        hemium.text(bound, "address")
+    })
+    if requested { return hemium.ok("{\"requestAddress\":true}") }
+    hemium.ok("{\"host\":${hemium.quote(result)}}")
+}
+
+priv fn executor_options(host: str, entries: str, flags: str, platform: str) -> hemium.Reply {
+    let .Ok(values) = try std.json.decode<Map<str,str>>(entries) else {
+        return hemium.err("invalid argument", "Expected a synthetic map of string values")
+    }
+    let .Ok(argv) = try std.json.decode<Vec<str>>(flags) else {
+        return hemium.err("invalid argument", "Expected a list of option strings")
+    }
+    match hemium.execute.child_options(host, values, argv, platform == "win32") {
+        .Err(message) => hemium.err("invalid argument", message),
+        .Ok(options) => hemium.ok("{\"env\":${std.json.encode(options.env)},\"execArgv\":${std.json.encode(options.args)}}"),
+    }
+}
+
+pub fn test_executor(name: str, args: Vec<str>) -> hemium.Reply {
+    let a = args.get(0) ?? ""
+    let b = args.get(1) ?? ""
+    match name {
+        "isLocalServerHost" => hemium.ok(std.json.encode(hemium.execute.is_local_server_host(hemium.string(a)))),
+        "connectHost" => executor_connect(hemium.string(a), b),
+        "listenerOptions" => {
+            let .Some(port) = hemium.support.parse_u64_strict(b) else {
+                return hemium.err("invalid argument", "Expected a port number")
+            }
+            if port > 65535 { return hemium.err("invalid argument", "Invalid port number") }
+            let path = hemium.string(args.get(2) ?? "")
+            let secure = (args.get(3) ?? "false") == "true"
+            hemium.ok(std.json.encode(hemium.execute.listener_options(hemium.string(a), port.to_u16(), path, secure)))
+        },
+        "childForkOptions" => executor_options(hemium.string(a), b, args.get(2) ?? "[]", hemium.string(args.get(3) ?? "")),
+        "coerceScriptResult" => {
+            let .Ok(nodes) = try std.json.decode<Vec<hemium.system.ObjectNode>>(a) else {
+                return hemium.err("invalid argument", "Expected an object graph")
+            }
+            hemium.ok(hemium.execute.coerce_result_graph(nodes))
+        },
+        "exitWithoutResult" => {
+            let code: Option<i64> = try std.num.parse_i64(a)
+            let signal: Option<str> = if hemium.kind(b) == "string" { .Some(hemium.string(b)) } else { .None }
+            hemium.execute.exit_without_result(code, signal)
+        },
+        _ => hemium.err("unknown command", name),
+    }
+}

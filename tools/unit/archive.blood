@@ -1,0 +1,145 @@
+// Native bridge for support's internal ZIP suites and local configureApp().
+namespace hemium.unit_api
+
+priv fn archive_bytes(raw: str) -> Vec<u8> {
+    std.enc.base64_decode_vec(hemium.string(raw), .Standard) ?? []
+}
+
+priv fn archive_count(raw: str) -> hemium.Reply {
+    let text = hemium.string(raw)
+    let value: Option<f64> = match text {
+        "Infinity" => .Some(std.f64.INFINITY),
+        "-Infinity" => .Some(std.f64.NEG_INFINITY),
+        "NaN" => .Some(std.f64.NAN),
+        _ => {
+            if (try std.num.parse_f64(text)) is .Ok(n) { .Some(n) } else { .None }
+        },
+    }
+    hemium.ok(std.json.encode(hemium.archive.normalize_concurrency(value)))
+}
+
+priv fn archive_mode(raw: str) -> u32 {
+    let value = if hemium.kind(raw) == "string" { hemium.string(raw) } else { raw.clone() }
+    std.json.decode<u32>(value) ?? 0
+}
+
+priv fn archive_writer(options: str, snapshot: str, op: str) -> hemium.Reply {
+    let writer = hemium.archive.Writer {
+        default_file_mode: archive_mode(hemium.field(options, "defaultFileMode")),
+        default_dir_mode: archive_mode(hemium.field(options, "defaultDirMode")),
+    }
+    let fields = hemium.obj(snapshot)
+    for key in fields.keys_view() {
+        let file = hemium.read(fields, key)
+        writer.nodes.insert(key.clone(), hemium.archive.Node {
+            directory: hemium.field(file, "directory") == "true",
+            link: hemium.field(file, "link") == "true",
+            data: archive_bytes(hemium.field(file, "data")),
+            mode: archive_mode(hemium.field(file, "mode")),
+        })
+    }
+    let kind = hemium.text(op, "kind")
+    let name = hemium.text(op, "fileName")
+    let mode = archive_mode(hemium.field(op, "mode"))
+    let body = archive_bytes(hemium.field(op, "data"))
+    let value = "null"
+    if kind == "prepareFile" {
+        match writer.prepare_file(name, mode) {
+            .Err(issue) => return hemium.err("invalid argument", issue),
+            .Ok(prepared) => {
+                value = "{\"fileName\":${hemium.quote(prepared.name)},\"mode\":${prepared.mode}}"
+            },
+        }
+    } else {
+        let result = match kind {
+            "write" => writer.write(name, body, mode, hemium.field(op, "isDir") == "true", hemium.field(op, "isSymlink") == "true"),
+            "openPrepared" => writer.open_prepared(hemium.archive.PreparedFile { name: name.clone(), mode }, body),
+            "applyMode" => writer.apply_mode(name, mode),
+            "convertToLink" => writer.convert_to_link(name),
+            _ => return hemium.err("unknown command", kind),
+        }
+        match result {
+            .Err(issue) => return hemium.err("invalid argument", issue),
+            .Ok(created) => { value = std.json.encode(created) },
+        }
+    }
+    let updated = Map.new<str,str>()
+    for key in writer.nodes.keys_view() {
+        let .Some(node) = writer.nodes.get_view(key) else { continue }
+        let data = std.enc.base64_str(node.data, .Standard)
+        updated.insert(key.clone(), "{\"directory\":${node.directory},\"link\":${node.link},\"mode\":${node.mode},\"data\":\"$data\"}")
+    }
+    hemium.ok("{\"nodes\":${hemium.pack(updated)},\"value\":$value}")
+}
+
+priv fn archive_output(result: Result<hemium.archive.Extraction,str>) -> hemium.Reply {
+    let .Ok(tree) = result else {
+        if result is .Err(issue) { return hemium.err("invalid argument", issue) }
+        return hemium.err("unknown error", "Missing archive")
+    }
+    let files = Map.new<str,str>()
+    for name in tree.files.keys_view() {
+        let bytes = tree.files.get(name) ?? []
+        files.insert(name.clone(), hemium.quote(std.enc.base64_str(bytes, .Standard)))
+    }
+    let metadata = Map.new<str,str>()
+    for name in tree.attributes.keys_view() {
+        metadata.insert(name.clone(), std.json.encode(tree.attributes.get(name) ?? 0))
+    }
+    hemium.ok("{\"archiveSize\":${tree.archive_size},\"files\":${hemium.pack(files)},\"modes\":${hemium.pack(metadata)}}")
+}
+
+// Each synchronous invocation replays the binary views seen to date. Only
+// return reservations on feed, and validated content on finish.
+priv fn archive_stream(kind: str, raw: str, extra: str) -> hemium.Reply {
+    let stream = hemium.archive.Stream.new()
+    let chunks = Vec.new<Vec<u8>>()
+    for part in hemium.array(raw) {
+        if kind == "extract" {
+            chunks.push(archive_bytes(part))
+            continue
+        }
+        let chunk: Option<Vec<u8>> = if part == "null" { .None } else { .Some(archive_bytes(part)) }
+        if !stream.feed_chunk(chunk) { return hemium.err("invalid argument", stream.error()) }
+    }
+    if kind == "extract" { return archive_output(hemium.archive.extract_chunks(chunks)) }
+    if kind == "finish" { return archive_output(hemium.archive.Stream.finish(move stream)) }
+    if kind == "abort" {
+        stream.abort(hemium.string(extra))
+        return hemium.ok(hemium.quote(stream.error()))
+    }
+    let pending = stream.pending_entries()
+    let start = hemium.support.parse_u64_strict(extra) ?? 0
+    let events = Vec.new<str>()
+    for i in start..pending.len() {
+        let item = pending[i]
+        events.push("{\"fileName\":${hemium.quote(item.name)},\"mode\":${item.mode},\"isDir\":${item.directory}}")
+    }
+    hemium.ok(hemium.list(events))
+}
+
+pub fn test_archive(name: str, args: Vec<str>) -> hemium.Reply {
+    let a = args.get(0) ?? "null"
+    let b = args.get(1) ?? "null"
+    let c = args.get(2) ?? "null"
+    match name {
+        "normalizeConcurrency" => archive_count(a),
+        "writer" => archive_writer(a, b, c),
+        "key" => match hemium.archive.entry_key(hemium.string(a)) {
+            .Err(issue) => hemium.err("invalid argument", issue),
+            .Ok(key) => hemium.ok(hemium.quote(key)),
+        },
+        "extract" | "feed" | "abort" | "finish" => archive_stream(name, a, b),
+        "configureApp" => {
+            let files = hemium.obj(c)
+            let path = hemium.string(a)
+            let extensions = std.json.decode<Vec<str>>(b) ?? []
+            let contents = archive_bytes(hemium.read(files, path))
+            match hemium.archive.configure_local_app(path, "/", extensions, files.keys(), .Some(move contents)) {
+                .Ok(full) => hemium.ok(hemium.quote(full)),
+                .Err(issue) => hemium.err("invalid argument", issue),
+            }
+        },
+        _ => hemium.err("unknown command", name),
+    }
+}

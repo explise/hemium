@@ -1,0 +1,47 @@
+// Request and handler snapshots. This bridge has no socket capability.
+namespace hemium.unit_api
+
+pub fn test_httpserver(name: str, args: Vec<str>) -> hemium.Reply {
+    let a = args.get(0) ?? "null"
+    let b = args.get(1) ?? "null"
+    match name {
+        "normalizeBasePath" => {
+            match hemium.http_server.normalize_base_path(a) {
+                .Err(message) => hemium.err("invalid argument", message),
+                .Ok(path) => hemium.ok(hemium.quote(path)),
+            }
+        },
+        "allowedHosts" => {
+            let cli = hemium.field(a, "cliArgs")
+            if hemium.field(cli, "denyForeignHosts") != "true" { return hemium.ok("null") }
+            let hostname: Option<str> = try std.json.decode<str>(hemium.field(a, "hostname"))
+            let address: Option<str> = try std.json.decode<str>(hemium.field(cli, "address"))
+            let names = hemium.http_server.allowed_hostnames(hostname, address, hemium.string(b))
+            hemium.ok(std.json.encode(names))
+        },
+        "configureServer" => {
+            let path = hemium.field(a, "basePath")
+            if path.is_empty() { path = "\"\"" }
+            let foreign_hosts = hemium.field(a, "checkHost") == "true"
+            let cors = hemium.field(a, "allowCors") == "true"
+            let legacy = hemium.field(a, "useLegacyUpgradeHandler") != "false"
+            match hemium.http_server.configure(path, hemium.field(a, "extraMethodMap"), foreign_hosts, cors, legacy) {
+                .Err(message) => hemium.err("invalid argument", message),
+                .Ok(plan) => hemium.ok(std.json.encode(plan)),
+            }
+        },
+        "prepare" => {
+            let encoding = hemium.text(hemium.field(a, "headers"), "content-encoding")
+            let plan = hemium.http_server.prepare(hemium.text(a, "method"), hemium.text(a, "originalUrl"),
+                hemium.text(a, "body"), b, encoding)
+            hemium.ok(std.json.encode(plan))
+        },
+        "finish" => {
+            let .Ok(response) = try std.json.decode<hemium.http_server.Response>(b) else {
+                return hemium.err("unknown command", "Expected a response snapshot")
+            }
+            hemium.ok(std.json.encode(hemium.http_server.finish(hemium.string(a), move response)))
+        },
+        _ => hemium.err("unknown command", name),
+    }
+}

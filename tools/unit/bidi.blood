@@ -1,0 +1,104 @@
+namespace hemium.unit_api
+
+priv fn bidi_number(raw: str, key: str) -> u64 {
+    std.num.parse_u64(hemium.field(raw, key)) ?? 0
+}
+
+priv fn bidi_plan(snapshot: str, input: str) -> hemium.Reply {
+    let state = hemium.subscriptions.new_state()
+    if snapshot != "null" {
+        let .Ok(previous) = try std.json.decode<hemium.subscriptions.State>(snapshot) else {
+            return hemium.err("invalid argument", "Cannot decode transferred subscription state")
+        }
+        state = move previous
+    } else {
+        state.declared = hemium.subscriptions.declared_events(hemium.field(input, "modules"))
+        state.channel_key = hemium.text(input, "key")
+    }
+    let actions = Vec.new<hemium.subscriptions.Action>()
+    match hemium.text(input, "op") {
+        "plan" => actions = hemium.subscriptions.plan(mut state, hemium.text(input, "raw")),
+        "complete" => actions = hemium.subscriptions.complete(mut state, bidi_number(input, "seq"),
+            hemium.field(input, "success") == "true", hemium.field(input, "body")),
+        "event" => {
+            let frame = hemium.subscriptions.event_frame(hemium.field(input, "event"))
+            actions = hemium.subscriptions.deliver(mut state, frame)
+            let _ = hemium.subscriptions.ack_delivery(mut state, actions.len())
+        },
+        "close" => actions = hemium.subscriptions.close(mut state, hemium.field(input, "ended") == "true"),
+        _ => {},
+    }
+    hemium.ok("{\"state\":${std.json.encode(state)},\"actions\":${std.json.encode(actions)}}")
+}
+
+priv fn bidi_invoke(method: str, handlers: str) -> hemium.Reply {
+    // BaseDriver resolves the full positional signature for these calls,
+    // including an instance-level override of the subscription handler.
+    if method == "session.subscribe" || method == "session.unsubscribe" { return hemium.ok("null") }
+    let parts = method.split(".")
+    if parts.len() != 2 { return hemium.ok("null") }
+    let command = hemium.text(hemium.field(hemium.field(hemium.inspector.BIDI, parts[0]), parts[1]), "command")
+    let methods = hemium.array(handlers)
+    for i in 0..methods.len() {
+        if hemium.array(methods[i]).contains(hemium.quote(command)) {
+            return hemium.ok("{\"index\":$i,\"name\":${hemium.quote(command)}}")
+        }
+    }
+    hemium.ok("null")
+}
+
+pub fn test_bidi(name: str, args: Vec<str>) -> hemium.Reply {
+    let a = args.get(0) ?? "null"
+    let b = args.get(1) ?? "null"
+    let c = args.get(2) ?? "null"
+    match name {
+        "declared" => hemium.ok(std.json.encode(hemium.subscriptions.declared_events(a))),
+        "classify" => {
+            let declared: Vec<str> = std.json.decode<Vec<str>>(b) ?? []
+            hemium.ok(hemium.quote(hemium.bidi.classify_event_route(hemium.string(a), declared)))
+        },
+        "key" => hemium.ok(hemium.quote(hemium.relay.channel_key(a))),
+        "channelOf" => hemium.ok(hemium.relay.channel_of(hemium.string(a), b)),
+        "tag" => hemium.ok(hemium.relay.tag(hemium.string(a), b, c)),
+        "channel" => {
+            let channel = std.json.decode<hemium.relay.Channel>(a) ?? hemium.relay.Channel { key: hemium.text(b, "key") }
+            let effects = channel.step(hemium.text(b, "op"), bidi_number(b, "token"), hemium.text(b, "raw"),
+                hemium.field(b, "observe") == "true", hemium.field(b, "channel"))
+            hemium.ok("{\"state\":${std.json.encode(channel)},\"effects\":${std.json.encode(effects)}}")
+        },
+        "subscriptions" => bidi_plan(a, b),
+        "guard" => {
+            let guard = std.json.decode<hemium.subscriptions.ConnectionGuard>(a) ??
+                hemium.subscriptions.guard_from_options(hemium.field(b, "options"))
+            let action = guard.advance(hemium.text(b, "op"), bidi_number(b, "now"), bidi_number(b, "buffered"), bidi_number(b, "ready"))
+            hemium.ok("{\"state\":${std.json.encode(guard)},\"action\":${std.json.encode(action)}}")
+        },
+        "publish" => {
+            let gate = std.json.decode<hemium.subscriptions.FlowState>(a) ?? hemium.subscriptions.resolve_flow_options(0, 0)
+            gate.consumer = hemium.text(c, "consumer")
+            let source = std.json.decode<hemium.subscriptions.EventSource>(b) ?? hemium.subscriptions.EventSource {}
+            let out = hemium.subscriptions.publish(mut gate, mut source, hemium.field(c, "event"),
+                hemium.field(c, "subscriptions"), hemium.field(c, "channels"), hemium.field(c, "wanted") == "true",
+                bidi_number(c, "ready"), bidi_number(c, "buffered"), bidi_number(c, "limit"))
+            hemium.ok("{\"gate\":${std.json.encode(gate)},\"source\":${std.json.encode(source)},\"out\":${std.json.encode(out)}}")
+        },
+        "idle" => {
+            let clock = std.json.decode<hemium.plugins.CommandTimeout>(a) ??
+                hemium.plugins.new_command_timeout(bidi_number(b, "timeout"), hemium.text(b, "session"))
+            match hemium.text(b, "op") {
+                "suspend" => hemium.plugins.timeout_suspend(mut clock),
+                "resume" => hemium.plugins.timeout_resume(mut clock),
+                "activity" => hemium.plugins.timeout_activity(mut clock),
+                "start" => hemium.plugins.timeout_start_new_command(mut clock),
+                "tick" => { let _ = hemium.plugins.timeout_tick(mut clock, bidi_number(b, "elapsed")) },
+                _ => {},
+            }
+            let delay = clock.next_delay() ?? 0
+            hemium.ok("{\"state\":${std.json.encode(clock)},\"delay\":$delay}")
+        },
+        "handler" => bidi_invoke(hemium.string(a), b),
+        "success" => hemium.ok(hemium.bidi.success_response(a, b)),
+        "failure" => hemium.ok(hemium.bidi.error_response(a, hemium.string(b), hemium.string(c))),
+        _ => hemium.err("unknown command", name),
+    }
+}

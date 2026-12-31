@@ -1,0 +1,233 @@
+// Adapt npm's captured command, file and registry snapshots to Appium's JS value shapes.
+namespace hemium.unit_api
+
+priv fn packages_nullable(value: str) -> str {
+    if value.is_empty() { return "null" }
+    hemium.quote(value)
+}
+
+priv fn packages_resolution(pkg: hemium.registry.ResolvedPackage) -> str {
+    "{\"version\":${hemium.quote(pkg.version)},\"allowScripts\":${pkg.allow_scripts}}"
+}
+
+priv fn packages_registry(input: str) -> hemium.Reply {
+    let result = hemium.registry.release_settings(hemium.text(input, "settings"), hemium.text(input, "now"))
+    if result is .Err(message) { return hemium.err("invalid argument", message) }
+    let .Ok(settings) = result else { return hemium.err("invalid argument", "Invalid release settings") }
+    let method = hemium.text(input, "method")
+    let doc = hemium.field(input, "document")
+    if method == "minReleaseAge" { return hemium.ok("${settings.min_release_age_days}") }
+    if method == "updates" {
+        let plan = hemium.registry.plan_update(hemium.field(input, "record"), doc, hemium.UPSTREAM_VERSION, false, settings)
+        if plan is .Err(message) { return hemium.err("invalid argument", message) }
+        let .Ok(update) = plan else { return hemium.err("invalid argument", "Invalid update") }
+        let info = update.available
+        let fields = Map.new<str,str>()
+        fields.insert("current", hemium.quote(info.current))
+        fields.insert("safeUpdate", packages_nullable(info.safe_update))
+        fields.insert("unsafeUpdate", packages_nullable(info.unsafe_update))
+        if !info.incompatible_version.is_empty() {
+            let incompatible = Map.new<str,str>()
+            incompatible.insert("version", hemium.quote(info.incompatible_version))
+            incompatible.insert("serverRange", hemium.quote(info.server_range))
+            fields.insert("incompatibleUpdate", hemium.pack(incompatible))
+        }
+        return hemium.ok(hemium.pack(fields))
+    }
+    if method == "policy" {
+        let .Ok(spec) = hemium.npm_plan.install_spec("", hemium.text(input, "spec"), hemium.text(input, "name"), "npm")
+            else { return hemium.err("invalid argument", "Invalid registry package") }
+        let .Ok(pkg) = hemium.registry.resolve_install_release(spec, doc, hemium.UPSTREAM_VERSION, settings)
+            else { return hemium.ok("null") }
+        return hemium.ok(packages_resolution(pkg))
+    }
+    let releases = hemium.registry.select_releases(doc, settings)
+    if method == "latest" { return hemium.ok(packages_nullable(releases.latest)) }
+    if method == "safe" {
+        return match hemium.registry.latest_safe_upgrade(releases, hemium.text(input, "current")) {
+            .Ok(version) => hemium.ok(packages_nullable(version)),
+            .Err(message) => hemium.err("invalid argument", message),
+        }
+    }
+    hemium.err("unknown command", method)
+}
+
+priv fn packages_capture(raw: str) -> hemium.npm_plan.Capture {
+    let data = hemium.field(raw, "output")
+    let json = hemium.field(data, "json")
+    let code = hemium.field(data, "code")
+    let output = hemium.npm_plan.Output {
+        stdout: if json.is_empty() { hemium.text(data, "stdout") } else { json.clone() },
+        stderr: hemium.text(data, "stderr"),
+        failure: hemium.text(raw, "failure"),
+    }
+    if !code.is_empty() { output.code = try std.num.parse_i64(code) }
+    hemium.npm_plan.Capture { argv: std.json.decode<Vec<str>>(hemium.field(raw, "argv")) ?? [], output: move output }
+}
+
+priv fn packages_request(command: hemium.registry.Command) -> hemium.Reply {
+    hemium.ok("{\"argv\":${std.json.encode(command.argv)},\"lock\":${hemium.quote(command.lock_path)}}")
+}
+
+priv fn packages_value(json: str) -> hemium.Reply {
+    hemium.ok("{\"value\":$json}")
+}
+
+priv fn packages_project(cwd: str, raw: str) -> hemium.npm_plan.Project {
+    let project = hemium.npm_plan.Project.new(cwd)
+    let files = hemium.obj(raw)
+    let root = std.path.join(cwd, "package.json")
+    if files.contains(root) { project.package_json = .Some(hemium.string(hemium.read(files, root))) }
+    project.journal = hemium.string(hemium.read(files, project.journal_path()))
+    let prefix = "$cwd/node_modules/"
+    for file in files.keys_view() {
+        if !file.starts_with(prefix) || !file.ends_with("/package.json") { continue }
+        let dir = file[cwd.len() + 1..file.len() - 13].clone()
+        project.packages.insert(move dir, hemium.string(hemium.read(files, file)))
+    }
+    project
+}
+
+// Only changed files are returned to the in-memory file adapter.
+priv fn packages_status(state: hemium.npm_plan.Project, files: str, command: hemium.registry.Command) -> Map<str,str> {
+    let reply = Map.new<str,str>()
+    let writes = Map.new<str,str>()
+    let root = std.path.join(state.cwd, "package.json")
+    if state.package_json is .Some(pkg) {
+        if hemium.text(files, root) != pkg { writes.insert(root.clone(), hemium.quote(pkg)) }
+    }
+    let journal = state.journal_path()
+    if hemium.text(files, journal) != state.journal { writes.insert(move journal, packages_nullable(state.journal)) }
+    if state.is_locked() {
+        reply.insert("argv", std.json.encode(command.argv))
+        reply.insert("lock", hemium.quote(command.lock_path))
+    }
+    reply.insert("files", hemium.pack(writes))
+    reply.insert("warnings", std.json.encode(state.warnings))
+    reply
+}
+
+priv fn packages_change(input: str, captures: Vec<hemium.npm_plan.Capture>) -> hemium.Reply {
+    let cwd = hemium.text(input, "cwd")
+    let spec = hemium.text(input, "spec")
+    let before = hemium.field(input, "before")
+    let state = packages_project(cwd, before)
+    let action = hemium.registry.Command { argv: [], lock_path: "" }
+    let cursor: u64 = 0
+    if hemium.text(input, "method") == "uninstall" {
+        let result = state.begin_uninstall(spec)
+        if result is .Err(message) { return hemium.err("invalid argument", message) }
+        let .Ok(command) = result else { return hemium.err("invalid argument", "Invalid uninstall") }
+        action = move command
+    } else {
+        let options = hemium.field(input, "options")
+        let name = hemium.text(options, "pkgName")
+        let source = hemium.text(options, "installType")
+        let .Ok(target) = hemium.npm_plan.install_spec(cwd, spec, name, source)
+            else { return hemium.err("invalid argument", "Invalid package specification") }
+        let lookup = hemium.npm_plan.lookup_requests(target, captures)
+        cursor = lookup.commands.len()
+        if captures.len() < cursor { return packages_request(lookup.commands[captures.len()]) }
+        let selected = hemium.npm_plan.InstallOptions {
+            has_appium: hemium.field(options, "hasAppiumDependency") == "true",
+            installed_name: name.clone(),
+        }
+        if captures.len() > cursor && !captures[cursor].argv.is_empty() && captures[cursor].argv[0] == "config" {
+            selected.approvals = captures[cursor].output.stdout.clone()
+        }
+        let result = state.begin_install(target, lookup, selected)
+        if result is .Err(message) { return hemium.err("invalid argument", message) }
+        let .Ok(plan) = result else { return hemium.err("invalid argument", "Invalid install") }
+        cursor = plan.lookups.len()
+        if captures.len() < cursor { return packages_request(plan.lookups[captures.len()]) }
+        action = plan.action.clone()
+    }
+    if captures.len() == cursor { return hemium.ok(hemium.pack(packages_status(state, before, action))) }
+    if captures[cursor].argv != action.argv { return hemium.err("invalid argument", "Unexpected npm action") }
+    let files = hemium.field(input, "files")
+    let current = packages_project(cwd, files)
+    state.package_json = current.package_json.clone()
+    state.packages = current.packages.clone()
+    let receipt = state.finish(captures[cursor].output, hemium.text(input, "cleanupError"))
+    let result = packages_status(state, files, action)
+    if receipt is .Err(message) { result.insert("error", hemium.quote(message)) }
+    if receipt is .Ok(value) {
+        if value is .Some(installed) {
+            result.insert("value", "{\"installPath\":${hemium.quote(installed.install_path)},\"pkg\":${installed.pkg}}")
+        }
+    }
+    hemium.ok(hemium.pack(result))
+}
+
+priv fn packages_npm(input: str) -> hemium.Reply {
+    let method = hemium.text(input, "method")
+    let spec = hemium.text(input, "spec")
+    let extra = hemium.field(input, "options")
+    let captures = Vec.new<hemium.npm_plan.Capture>()
+    for raw in hemium.array(hemium.field(input, "captures")) { captures.push(packages_capture(raw)) }
+    if method == "install" || method == "uninstall" { return packages_change(input, captures) }
+    if method == "info" {
+        let fields = std.json.decode<Vec<str>>(extra) ?? []
+        let .Ok(query) = hemium.npm_plan.plan_info(spec, fields) else { return hemium.err("invalid argument", "Invalid fields") }
+        if captures.is_empty() { return packages_request(query) }
+        return match hemium.npm_plan.read_info(query, captures[0].output) {
+            .Ok(json) => packages_value(json),
+            .Err(message) => hemium.err("unknown error", message),
+        }
+    }
+    if method == "policy" {
+        let .Ok(target) = hemium.npm_plan.install_spec("", spec, hemium.string(extra), "npm")
+            else { return hemium.err("invalid argument", "Invalid registry package") }
+        let lookup = hemium.npm_plan.lookup_requests(target, captures)
+        if captures.len() < lookup.commands.len() { return packages_request(lookup.commands[captures.len()]) }
+        if lookup.resolved is .Some(pkg) { return packages_value(packages_resolution(pkg)) }
+        return packages_value("null")
+    }
+    let query = match method {
+        "latest" => hemium.npm_plan.plan_version(spec),
+        "safe" => hemium.npm_plan.plan_safe_upgrade(spec, hemium.string(extra)),
+        "version" => {
+            let .Ok(target) = hemium.registry.resolve_install_spec("driver", spec, "npm", "", "")
+                else { return hemium.err("invalid argument", "Invalid npm specification") }
+            hemium.npm_plan.plan_version(target.name, target.version)
+        },
+        _ => return hemium.err("unknown command", method),
+    }
+    if query is .Err(message) { return hemium.err("invalid argument", message) }
+    let .Ok(request) = query else { return hemium.err("invalid argument", "Invalid version query") }
+    if captures.is_empty() { return packages_request(request.command) }
+    match hemium.npm_plan.resolve_version(request, captures[0].output) {
+        .Ok(version) => packages_value(std.json.encode(version)),
+        .Err(message) => hemium.err("unknown error", message),
+    }
+}
+
+pub fn test_packages(name: str, args: Vec<str>) -> hemium.Reply {
+    let a = args.get(0) ?? "null"
+    match name {
+        "hashProbe" => {
+            if hemium.kind(a) != "string" { return hemium.err("invalid argument", "Expected appiumHome to be a string") }
+            let probe = hemium.packages.hash_probe(hemium.string(a))
+            let options = "{\"cwd\":${hemium.quote(probe.cwd)},\"hashFilename\":${hemium.quote(probe.hash_filename)}}"
+            hemium.ok("{\"directory\":${hemium.quote(probe.directory)},\"options\":$options}")
+        },
+        "packageDidChange" => {
+            let probe = hemium.packages.hash_probe(hemium.string(a))
+            let result = args.get(1) ?? "{}"
+            let changed: Option<bool> = try std.json.decode<bool>(hemium.field(result, "isChanged"))
+            match hemium.packages.package_did_change(probe, changed, hemium.text(result, "mkdirError"), hemium.text(result, "writeError")) {
+                .Ok(plan) => hemium.ok("{\"changed\":${plan.changed},\"writeHash\":${plan.write_hash}}"),
+                .Err(message) => hemium.err("unknown error", message),
+            }
+        },
+        "readPackage" => {
+            let raw = hemium.packages.parse_package_json(hemium.string(a), true)
+            if raw.is_empty() { return hemium.err("invalid argument", "Missing or malformed package.json") }
+            hemium.ok(raw)
+        },
+        "registry" => packages_registry(a),
+        "initialData" => hemium.ok(hemium.manifest.initial_data()),
+        "npm" => packages_npm(a),
+        _ => hemium.err("unknown command", name),
+    }
+}

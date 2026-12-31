@@ -138,7 +138,15 @@ if (!selected || selected === 'core') {
     errors,
   });
 }
-const groups = ['archward', 'caps', 'docutils', 'errors', 'events', 'fake', 'images', 'logger', 'manifest', 'network', 'objects', 'parser', 'plugins', 'proxy', 'routes', 'schema', 'storage', 'timeouts', 'util', 'xml'];
+const groups = [
+  'appcache', 'archive', 'archward', 'base', 'basebidi', 'bidi',
+  'caps', 'console', 'docutils', 'environment', 'errors', 'events',
+  'executor', 'extension', 'fake', 'fs', 'httpserver', 'images',
+  'locks', 'logger', 'manifest', 'middleware', 'network', 'objects',
+  'packages', 'parser', 'plist', 'plugins', 'protocols', 'proxy',
+  'routes', 'schema', 'startup', 'storage', 'streams', 'strongbox',
+  'timeouts', 'umbrella', 'util', 'xml',
+];
 if (selected && selected !== 'core' && !groups.includes(selected)) throw new Error(`Unknown group ${selected}`);
 for (const group of groups) {
   if (selected && selected !== group) continue;

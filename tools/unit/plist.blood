@@ -1,0 +1,118 @@
+// Property list test ABI. The typed node table keeps shared values and payload
+// types intact without assigning any special meaning to a user's dictionary keys.
+namespace hemium.unit_api
+
+priv fn plist_invalid() -> hemium.plist.Error { hemium.plist.Error { message: "Invalid plist argument" } }
+
+priv fn plist_bytes(raw: str) -> Vec<u8> fails { hemium.plist.Error } {
+    let .Ok(bytes) = try std.enc.base64_decode_vec(hemium.string(raw), .Standard) else { fail plist_invalid() }
+    bytes
+}
+
+priv fn plist_number(raw: str) -> u64 fails { hemium.plist.Error } {
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    let .Some(value) = parsed else { fail plist_invalid() }
+    value
+}
+
+priv fn plist_input(raw: str) -> hemium.plist.Document fails { hemium.plist.Error } {
+    let doc = hemium.plist.Document { root: plist_number(hemium.field(raw, "root"))? }
+    for entry in hemium.array(hemium.field(raw, "nodes")) {
+        let kind = hemium.text(entry, "kind")
+        let value = hemium.field(entry, "value")
+        let node: hemium.plist.Node = match kind {
+            "null" => hemium.plist.Node { kind: .Null },
+            "bool" => hemium.plist.Node { kind: if value == "true" { .True } else { .False } },
+            "string" => hemium.plist.Node { kind: .Text, text: hemium.string(value) },
+            "data" => hemium.plist.Node { kind: .Data, bytes: plist_bytes(value)? },
+            "number" | "date" => {
+                let parsed: Option<i64> = try std.num.parse_i64(value)
+                if parsed is .Some(integer) {
+                    hemium.plist.Node { kind: if kind == "date" { .Date } else { .Integer }, integer }
+                } else {
+                    let .Ok(real) = try std.num.parse_f64(value) else { fail plist_invalid() }
+                    hemium.plist.Node { kind: .Real, real }
+                }
+            },
+            "array" | "dict" => {
+                let item = hemium.plist.Node { kind: if kind == "dict" { .Dictionary } else { .Array } }
+                for child in hemium.array(value) { item.children.push(plist_number(child)?) }
+                for key in hemium.array(hemium.field(entry, "keys")) { item.keys.push(hemium.string(key)) }
+                item
+            },
+            _ => fail plist_invalid(),
+        }
+        let _ = doc.add(move node)?
+    }
+    doc
+}
+
+priv fn plist_output(doc: hemium.plist.Document) -> str {
+    let nodes = Vec.new<str>()
+    for node in doc.nodes {
+        let row = Map.new<str,str>()
+        let kind = match node.kind {
+            .Null => "null", .True | .False => "bool", .Text => "string", .Data => "data", .Date => "date",
+            .Integer | .Real => "number", .Dictionary => "dict", .Array => "array",
+        }
+        row.insert("kind", hemium.quote(kind))
+        let value = match node.kind {
+            .Null => "null", .True => "true", .False => "false", .Text => hemium.quote(node.text),
+            .Integer | .Date => std.json.encode(node.integer), .Real => std.json.encode(node.real),
+            .Data => hemium.quote(std.enc.base64_str(node.bytes, .Standard)),
+            .Array | .Dictionary => std.json.encode(node.children),
+        }
+        row.insert("value", value)
+        if node.kind == .Dictionary { row.insert("keys", std.json.encode(node.keys)) }
+        nodes.push(hemium.pack(row))
+    }
+    "{\"root\":${doc.root},\"nodes\":${hemium.list(nodes)}}"
+}
+
+priv fn plist_file(method: str, input: str, patch: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, hemium.plist.Error } {
+    let path = "/snapshot.plist"
+    let data = hemium.field(input, "data")
+    if !data.is_empty() { std.sys.Fs.write(path, plist_bytes(data)?)? }
+    let required = hemium.field(input, "mustExist") != "false"
+    if method == "parsePlistFile" { return plist_output(hemium.plist.parse_plist_file(path, required)?) }
+    let binary = hemium.field(input, "binary") != "false"
+    hemium.plist.update_plist_file(path, plist_input(patch)?, binary, required)?
+    hemium.quote(std.enc.base64_str(std.sys.Fs.read(path)?, .Standard))
+}
+
+priv fn plist_step(method: str, input: str, other: str) -> hemium.Reply
+    fails { hemium.plist.Error, std.sys.IoError } {
+    match method {
+        "parsePlist" => hemium.ok(plist_output(hemium.plist.parse_plist(plist_bytes(input)?)?)),
+        "parseBinary" => hemium.ok(plist_output(hemium.plist.parse_binary(plist_bytes(input)?)?)),
+        "parseBinaryPlist" => {
+            let docs = Vec.new<str>()
+            for doc in hemium.plist.parse_binary_plist(plist_bytes(input)?)? { docs.push(plist_output(doc)) }
+            hemium.ok(hemium.list(docs))
+        },
+        "createPlist" | "createBinaryPlist" => {
+            let doc = plist_input(input)?
+            let bytes = if method == "createBinaryPlist" {
+                hemium.plist.create_binary_plist(doc)?
+            } else { hemium.plist.create_plist(doc, other == "true")? }
+            hemium.ok(hemium.quote(std.enc.base64_str(bytes, .Standard)))
+        },
+        "parsePlistFile" | "updatePlistFile" => {
+            provide { std.sys.MemFs } { return hemium.ok(plist_file(method, input, other)?) }
+        },
+        "fromCfUidDeep" | "toCfUidDeep" => {
+            let doc = plist_input(input)?
+            let changed = doc.convert_uids(method == "toCfUidDeep")?
+            hemium.ok("{\"changed\":${std.json.encode(changed)},\"doc\":${plist_output(doc)}}")
+        },
+        _ => hemium.err("unknown command", method),
+    }
+}
+
+pub fn test_plist(name: str, args: Vec<str>) -> hemium.Reply {
+    plist_step(name, args.get(0) ?? "null", args.get(1) ?? "null") catch {
+        hemium.plist.Error { message } => hemium.err("invalid argument", message),
+        std.sys.IoError { path, .. } => hemium.err("unknown error", path),
+    }
+}

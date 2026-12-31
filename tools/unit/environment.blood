@@ -1,0 +1,143 @@
+// Adapter for appium/utils/{env,env-resolution} and support/{node,system,timing}.
+// A new MemFs replays the suite's fixture operations before every lookup.
+namespace hemium.unit_api
+
+priv fn environment_mount(state: str, cwd: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = hemium.obj(hemium.field(state, "files"))
+    for path in files.keys_view() {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        std.sys.write_text(path, hemium.string(hemium.read(files, path)))?
+    }
+    for op in hemium.array(hemium.field(state, "operations")) {
+        let path = hemium.text(op, "path")
+        match hemium.text(op, "method") {
+            "mkdirp" => hemium.filesystem.mkdirp(path)?,
+            "rimraf" => hemium.filesystem.rimraf(path)?,
+            "unlink" => std.sys.Fs.remove(path)?,
+            "copyFile" => hemium.filesystem.copy_file(path, hemium.text(op, "target"))?,
+            _ => fail std.sys.io(.Invalid, path),
+        }
+    }
+    if !std.path.is_abs(cwd) { return }
+    let package = hemium.field(state, "package")
+    let error = hemium.text(state, "readError")
+    let path = std.path.join(cwd, "package.json")
+    if !package.is_empty() {
+        std.sys.Fs.make_dir_all(cwd)?
+        std.sys.write_text(path, package)?
+    } else if !error.is_empty() && error != "ENOENT" {
+        // Simulate a package read failure distinct from a missing file.
+        std.sys.Fs.make_dir_all(path)?
+    }
+}
+
+priv fn environment_paths(name: str, state: str, a: str, b: str) -> hemium.Reply needs { std.sys.Fs } {
+    let home = hemium.text(state, "home")
+    let cwd = if name == "resolveManifestPath" { hemium.text(state, "cwd") }
+        else { std.json.decode<str>(a) ?? hemium.text(state, "cwd") }
+    if (try environment_mount(state, cwd)).is_err() {
+        return hemium.err("unknown error", "Unable to apply in-memory package fixture")
+    }
+    match name {
+        "files" => hemium.ok("null"),
+        "constants" => {
+            let default_home = hemium.quote(hemium.environment.default_appium_home(home))
+            let relative = hemium.quote(hemium.environment.MANIFEST_RELATIVE_PATH)
+            hemium.ok("{\"DEFAULT_APPIUM_HOME\":$default_home,\"MANIFEST_RELATIVE_PATH\":$relative}")
+        },
+        "getModuleRootSync" => hemium.ok(std.json.encode(hemium.environment.get_module_root(hemium.string(a), hemium.string(b)))),
+        "readPackageInDir" => {
+            let package = hemium.packages.read_package(cwd, true)
+            hemium.ok(if package.is_empty() { "null" } else { package.clone() })
+        },
+        "findAppiumDependencyPackage" => {
+            let acceptable = std.json.decode<str>(b) ?? hemium.environment.APPIUM_RANGE
+            hemium.ok(std.json.encode(hemium.environment.find_appium_dependency_package(cwd, acceptable)))
+        },
+        "hasAppiumDependency" => hemium.ok(std.json.encode(hemium.environment.has_appium_dependency(cwd))),
+        "resolveAppiumHome" | "resolveManifestPath" => {
+            if name == "resolveManifestPath" && hemium.kind(a) == "string" {
+                return hemium.ok(hemium.quote(hemium.environment.resolve_manifest_path(hemium.string(a))))
+            }
+            match hemium.environment.resolve_appium_home(cwd, home, hemium.text(state, "appiumHome")) {
+                .Ok(root) => {
+                    let path = if name == "resolveAppiumHome" { root.clone() } else { hemium.environment.resolve_manifest_path(root) }
+                    hemium.ok(hemium.quote(path))
+                },
+                .Err(error) => hemium.err("invalid argument", error),
+            }
+        },
+        _ => hemium.err("unknown command", name),
+    }
+}
+
+// Ask the embedding for the next OS observation only when the native
+// architecture helper requests one. No process or host query runs here.
+priv fn environment_platform(name: str, state: str) -> hemium.Reply {
+    let types = std.json.decode<Vec<str>>(hemium.field(state, "types")) ?? []
+    let count: u64 = 0
+    let machine = false
+    let win64 = false
+    let result = if name == "isLinux" {
+        std.json.encode(hemium.system.is_linux_from({ =>
+            count += 1
+            types.get(count - 1) ?? ""
+        }))
+    } else {
+        let arch = hemium.system.arch_from(
+            { => count += 1; types.get(count - 1) ?? "" },
+            { => machine = true; hemium.text(state, "machine") },
+            { => win64 = true; hemium.field(state, "win64") == "true" })
+        hemium.quote(arch)
+    }
+    if count > types.len() { return hemium.ok("{\"call\":\"type\"}") }
+    if machine && hemium.field(state, "machine").is_empty() { return hemium.ok("{\"call\":\"machine\"}") }
+    if win64 && hemium.field(state, "win64").is_empty() { return hemium.ok("{\"call\":\"win64\"}") }
+    hemium.ok("{\"value\":$result}")
+}
+
+priv fn environment_duration(start: str, end: str) -> hemium.Reply {
+    let timer = match hemium.support.Timer.from_hrtime(start) {
+        .Ok(timer) => timer,
+        .Err(error) => return hemium.err("invalid argument", error),
+    }
+    if timer.is_started() && end.is_empty() { return hemium.ok("{\"readClock\":true}") }
+    let now = std.num.parse_u64(hemium.string(end)) ?? 0
+    match timer.duration_at(now) {
+        .Err(error) => hemium.err("invalid argument", error),
+        .Ok(d) => {
+            let seconds = std.json.encode(d.as_seconds())
+            let ms = std.json.encode(d.as_milliseconds())
+            hemium.ok("{\"nanos\":${d.nanos},\"asNanoSeconds\":${d.as_nanoseconds()},\"asMilliSeconds\":$ms,\"asSeconds\":$seconds}")
+        },
+    }
+}
+
+pub fn test_environment(name: str, args: Vec<str>) -> hemium.Reply needs { std.sys.Random } {
+    let a = args.get(0) ?? "null"
+    let b = args.get(1) ?? ""
+    match name {
+        "isWindows" => hemium.ok(std.json.encode(hemium.system.is_windows(hemium.string(a)))),
+        "isMac" => hemium.ok(std.json.encode(hemium.system.is_mac(hemium.string(a)))),
+        "isOSWin64" => hemium.ok(std.json.encode(hemium.system.is_os_win64(hemium.string(a), b == "true"))),
+        "isLinux" | "arch" => environment_platform(name, a),
+        "getDuration" => environment_duration(a, b),
+        "getObjectSize" | "deepFreeze" => {
+            let .Ok(nodes) = try std.json.decode<Vec<hemium.system.ObjectNode>>(a) else {
+                return hemium.err("invalid argument", "Invalid object graph")
+            }
+            if name == "deepFreeze" { return hemium.ok(std.json.encode(hemium.system.deep_freeze_order(nodes))) }
+            hemium.ok(std.json.encode(hemium.system.object_graph_size(nodes)))
+        },
+        "getObjectId" => {
+            let .Ok(ids) = try std.json.decode<Map<str,str>>(a) else {
+                return hemium.err("invalid argument", "Invalid object identifier table")
+            }
+            let .Ok(id) = try hemium.system.get_object_id(mut ids, hemium.string(b)) else {
+                return hemium.err("unknown error", "Could not allocate object identifier")
+            }
+            hemium.ok("{\"id\":${hemium.quote(id)},\"ids\":${std.json.encode(ids)}}")
+        },
+        _ => provide { std.sys.MemFs } { environment_paths(name, a, b, args.get(2) ?? "") },
+    }
+}

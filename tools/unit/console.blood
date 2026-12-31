@@ -1,0 +1,116 @@
+// Pinned support console, support logger and Appium log sink fixtures. Every
+// write is captured inside Blood. No host environment or terminal is used.
+namespace hemium.unit_api
+
+priv fn console_options(raw: str) -> Map<str,str> {
+    let values = hemium.obj(raw)
+    let options = Map.new<str,str>()
+    for key in values.keys_view() {
+        let value = hemium.read(values, key)
+        options.insert(key.clone(), if hemium.kind(value) == "string" { hemium.string(value) } else { value.clone() })
+    }
+    options
+}
+
+priv fn console_environment(raw: str) needs { std.sys.Env.TestControl } {
+    let env = console_options(raw)
+    for key in env.keys_view() { std.sys.Env.Test.set(key, hemium.read(env, key)) }
+}
+
+priv fn console_writes() -> str needs { std.sys.Stdio.CaptureControl } {
+    let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+    let err = std.sys.Stdio.Capture.stderr_text() ?? ""
+    let writes = Vec.new<hemium.logging.LogWrite>()
+    if !out.is_empty() { writes.push(hemium.logging.LogWrite { stream: "stdout", text: move out }) }
+    if !err.is_empty() { writes.push(hemium.logging.LogWrite { stream: "stderr", text: move err }) }
+    std.json.encode(writes)
+}
+
+priv fn console_cli(name: str, state: str, value: str, symbol: str) -> hemium.Reply
+    needs { std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    let .Ok(cli) = try std.json.decode<hemium.console.CliConsole>(state) else {
+        return hemium.err("invalid argument", "Invalid console state")
+    }
+    let message = hemium.string(value)
+    match name {
+        "decorate" => {
+            let input = std.json.decode<Option<str>>(value) ?? .None
+            return hemium.ok(std.json.encode(cli.decorate_optional(input, symbol)))
+        },
+        "log" => cli.log(message),
+        "ok" => cli.ok(message),
+        "debug" => cli.debug(message),
+        "info" => cli.info(message),
+        "warn" => cli.warn(message),
+        "error" => cli.error(message),
+        "json" => {
+            let .Ok(data) = try std.json.Value.parse(value) else { return hemium.err("invalid argument", "Invalid JSON") }
+            cli.json(data)
+        },
+        _ => return hemium.err("unknown command", name),
+    }
+    hemium.ok(console_writes())
+}
+
+priv fn console_logger(name: str, env: str, state: str, request: str) -> hemium.Reply
+    needs { std.sys.Env, std.sys.Env.TestControl, std.sys.Clock, std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    console_environment(env)
+    let logger = hemium.logging.get_logger(hemium.text(request, "prefix"))
+    if name == "getLogger" {
+        let sink = std.json.encode(logger.unwrap())
+        let levels = std.json.encode(logger.levels)
+        return hemium.ok("{\"sink\":$sink,\"levels\":$levels}")
+    }
+    let .Ok(saved) = try std.json.decode<hemium.logging.LogSink>(state) else {
+        return hemium.err("invalid argument", "Invalid logger state")
+    }
+    logger.sink = move saved
+    let level = hemium.text(request, "level")
+    let message = hemium.text(request, "message")
+    let stack = hemium.text(request, "stack")
+    let exception = "null"
+    match name {
+        "setLevel" => logger.set_level(level),
+        "writeLog" => logger.log(level, message, stack),
+        "errorWithException" => { exception = std.json.encode(logger.error_with_exception(message, stack)) },
+        "unwrap" => return hemium.ok(std.json.encode(logger.unwrap())),
+        _ => return hemium.err("unknown command", name),
+    }
+    let sink = std.json.encode(logger.unwrap())
+    hemium.ok("{\"sink\":$sink,\"writes\":${console_writes()},\"exception\":$exception}")
+}
+
+pub fn test_console(name: str, args: Vec<str>) -> hemium.Reply {
+    let a = args.get(0) ?? "null"
+    let b = args.get(1) ?? "null"
+    let c = args.get(2) ?? "null"
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
+        match name {
+            "styleText" => hemium.ok(hemium.quote(hemium.console.style_text(hemium.string(a), hemium.string(b)))),
+            "stripColors" => hemium.ok(hemium.quote(hemium.console.strip_colors(hemium.string(a)))),
+            "symbolToColor" => hemium.ok(std.json.encode(hemium.console.symbol_colors())),
+            "newConsole" => {
+                console_environment(b)
+                let color = std.json.decode<Option<bool>>(hemium.field(a, "useColor")) ?? .None
+                let cli = hemium.console.CliConsole.new(hemium.field(a, "jsonMode") == "true",
+                    hemium.field(a, "useSymbols") != "false", color)
+                hemium.ok(std.json.encode(cli))
+            },
+            "decorate" | "log" | "ok" | "debug" | "info" | "warn" | "error" | "json" =>
+                console_cli(name, a, b, hemium.string(c)),
+            "getLogger" | "setLevel" | "writeLog" | "errorWithException" | "unwrap" => console_logger(name, a, b, c),
+            "logsinkInit" => hemium.ok(std.json.encode(hemium.logging.init(console_options(a)))),
+            "logsinkClear" => hemium.ok(std.json.encode(hemium.logging.clear())),
+            "adler32" => {
+                let checksum = if b == "null" { hemium.logging.adler32(hemium.string(a)) }
+                    else { hemium.logging.adler32(hemium.string(a), std.num.parse_u32(b) ?? 0) }
+                hemium.ok(std.json.encode(checksum))
+            },
+            "parseWebhookUri" => match hemium.logging.webhook_target(hemium.string(a)) {
+                .Ok(target) => hemium.ok(std.json.encode(target)),
+                .Err(message) => hemium.err("invalid argument", message),
+            },
+            _ => hemium.err("unknown command", name),
+        }
+    }
+}

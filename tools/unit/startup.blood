@@ -1,0 +1,210 @@
+// Boundary to the pinned bootstrap, CLI and doctor suites. All filesystem
+// fixtures are synthetic and all external callbacks come from the test host.
+namespace hemium.unit_api
+
+priv fn startup_result(result: Result<(),str>) -> hemium.Reply {
+    match result {
+        .Ok(_) => hemium.ok("null"),
+        .Err(message) => hemium.err("invalid argument", message),
+    }
+}
+
+priv fn startup_directory(path: str, mode: str) -> hemium.Reply needs { std.sys.Fs } {
+    // MemFs has no user IDs or permissions. A non-traversable ancestor
+    // exercises the failed recursive creation path in require_dir.
+    if (try std.sys.write_text("/private", "")).is_err() { return hemium.err("unknown command", "Fixture setup failed") }
+    if mode != "null" && (try std.sys.Fs.make_dir_all(path)).is_err() {
+        return hemium.err("unknown command", "Fixture creation failed")
+    }
+    let writable = ((std.num.parse_u64(mode) ?? 0) & 128) != 0
+    startup_result(hemium.environment.require_dir(path, "appium", writable))
+}
+
+priv fn startup_build(args: Vec<str>) -> hemium.Reply {
+    let replies = hemium.obj(args.get(0) ?? "{}")
+    let lookup = hemium.lookup_build(replies, (args.get(1) ?? "") == "true", (args.get(2) ?? "") == "true")
+    let result = hemium.obj(std.json.encode(lookup))
+    result.insert("info", lookup.info())
+    result.insert("output", hemium.quote(lookup.info()))
+    hemium.ok(hemium.pack(result))
+}
+
+pub fn test_startup(name: str, args: Vec<str>) -> hemium.Reply {
+    let a = args.get(0) ?? ""
+    let b = args.get(1) ?? ""
+    match name {
+        "checkNode" => startup_result(hemium.environment.check_node_ok(hemium.string(a))),
+        "requireDir" => {
+            provide { std.sys.MemFs } { startup_directory(hemium.string(a), b) }
+        },
+        "adjustNodePath" => {
+            let env = std.json.decode<Map<str,str>>(a) ?? Map.new<str,str>()
+            hemium.environment.adjust_node_path(mut env, hemium.string(b), true, .Posix)
+            hemium.ok(std.json.encode(env))
+        },
+        "getPresetDrivers" => {
+            let platform = if b == "true" { "darwin" } else if (args.get(2) ?? "") == "true" { "win32" } else { "linux" }
+            hemium.ok(std.json.encode(hemium.packages.get_preset_drivers(hemium.string(a), platform)))
+        },
+        "doctorLoggers" => {
+            let assigned = std.json.decode<Vec<bool>>(a) ?? []
+            hemium.ok(std.json.encode(hemium.doctor.missing_loggers(assigned)))
+        },
+        "diagnose" => {
+            let .Ok(checks) = try std.json.decode<Vec<hemium.doctor.Check>>(a) else {
+                return hemium.err("unknown command", "Invalid diagnostic descriptors")
+            }
+            if checks.len() > 256 { return hemium.err("invalid argument", "Too many diagnostic checks") }
+            hemium.ok(std.json.encode(hemium.doctor.run(checks, hemium.obj(b))))
+        },
+        "build" => startup_build(args),
+        "manifest" => { provide { std.sys.MemFs } { startup_manifest(a, b) } },
+        "manifestPath" => hemium.ok(hemium.quote(hemium.environment.resolve_manifest_path(hemium.string(a)))),
+        "initialize" => { provide { std.sys.MemFs } { startup_initialize(args) } },
+        "installed" => hemium.ok(std.json.encode(hemium.extensions.is_installed(a, hemium.string(b), hemium.string(args.get(2) ?? "")))),
+        "extensionArgs" => {
+            let kind = hemium.string(args.get(2) ?? "")
+            let key = hemium.string(args.get(3) ?? "")
+            hemium.ok(hemium.startup.extension_args(a, b, kind, key) ?? "null")
+        },
+        "mask" => hemium.ok(std.json.encode(hemium.logging.mask_secure_values(a, [hemium.string(b)]).texts)),
+        "checkUpdates" => startup_check_updates(a, b),
+        "update" => startup_update(a, b),
+        "major" => {
+            let .Some(version) = hemium.support.coerce_version(hemium.string(a)) else { return hemium.err("invalid argument", "Bad version") }
+            hemium.ok("${version.major}")
+        },
+        "rcompare" => {
+            let left = hemium.string(a)
+            let right = hemium.string(b)
+            if hemium.support.compare_versions(left, ">", right) { return hemium.ok("-1") }
+            if hemium.support.compare_versions(left, "<", right) { return hemium.ok("1") }
+            hemium.ok("0")
+        },
+        "metadata" => hemium.ok(std.json.encode(hemium.BuildLookup {
+            sha: hemium.UPSTREAM_REVISION, timestamp: hemium.UPSTREAM_TIMESTAMP,
+        })),
+        "inspect" => hemium.ok(hemium.quote(hemium.inspect_startup(a))),
+        _ => hemium.err("unknown command", name),
+    }
+}
+
+priv fn startup_nullable(value: str) -> str {
+    if value.is_empty() { return "null" }
+    hemium.quote(value)
+}
+
+priv fn startup_check_updates(request: str, replies: str) -> hemium.Reply {
+    let home = hemium.text(request, "home")
+    let record = hemium.field(request, "record")
+    let step = match hemium.startup.check_update(home, record, hemium.obj(replies), hemium.UPSTREAM_VERSION) {
+        .Err(message) => { return hemium.err("invalid argument", message) },
+        .Ok(value) => value,
+    }
+    if !step.key.is_empty() {
+        return hemium.ok("{\"key\":${hemium.quote(step.key)},\"operation\":${hemium.quote(step.operation)},\"args\":${step.args}}")
+    }
+    let result = Map.new<str,str>()
+    let available = step.available.clone()
+    result.insert("current", hemium.quote(available.current))
+    result.insert("safeUpdate", startup_nullable(available.safe_update))
+    result.insert("unsafeUpdate", startup_nullable(available.unsafe_update))
+    let excluded = "null"
+    if !available.incompatible_version.is_empty() {
+        excluded = "{\"version\":${hemium.quote(available.incompatible_version)},\"serverRange\":${hemium.quote(available.server_range)}}"
+    }
+    result.insert("incompatibleUpdate", move excluded)
+    hemium.ok("{\"result\":${hemium.pack(result)}}")
+}
+
+priv fn startup_update(request: str, snapshot: str) -> hemium.Reply {
+    let excluded = hemium.field(snapshot, "incompatibleUpdate")
+    let update = hemium.registry.Updates {
+        current: hemium.text(snapshot, "current"), safe_update: hemium.text(snapshot, "safeUpdate"),
+        unsafe_update: hemium.text(snapshot, "unsafeUpdate"), incompatible_version: hemium.text(excluded, "version"),
+        server_range: hemium.text(excluded, "serverRange"),
+    }
+    let name = hemium.text(request, "installSpec")
+    let permit_major = hemium.field(request, "unsafe") == "true"
+    hemium.ok(std.json.encode(hemium.startup.choose_update("driver", name, update, hemium.UPSTREAM_VERSION, permit_major)))
+}
+
+priv fn startup_initialize(args: Vec<str>) -> hemium.Reply needs { std.sys.Fs } {
+    let scopes = hemium.schema.SchemaScopes.new()
+    for event in hemium.array(args.get(0) ?? "[]") {
+        let row = hemium.array(event)
+        let reply = schema_update(mut scopes, hemium.string(row.get(0) ?? ""), row)
+        if reply.status != 200 { return reply }
+    }
+    let options = args.get(1) ?? "{}"
+    let argv = std.json.decode<Vec<str>>(args.get(2) ?? "[]") ?? []
+    let raw = args.get(3) ?? "{}"
+    if parser_snapshot(raw, "[]") is .Err(message) { return hemium.err("unknown command", message) }
+    let files = std.json.decode<Map<str,str>>(raw) ?? Map.new<str,str>()
+    let result = hemium.startup.initialize(mut scopes, hemium.text(options, "appiumHome"), files, options, argv)
+    // Replay only the surviving standalone schema on subsequent API calls.
+    // In particular, a failed config validation must retain that registry.
+    let history = Vec.new<str>()
+    for id in scopes.current.documents.keys_view() {
+        let entry = hemium.schema.extension_info(id)
+        let kind = hemium.field(entry, "extType")
+        let key = hemium.field(entry, "normalizedExtName")
+        let document = hemium.read(scopes.current.documents, id)
+        history.push("[\"registerSchema\",$kind,$key,$document]")
+    }
+    if scopes.current.ready { history.push("[\"finalizeSchema\"]") }
+    let output = Map.new<str,str>()
+    output.insert("history", hemium.list(history))
+    match result {
+        .Err(message) => { output.insert("failure", hemium.quote(message)) },
+        .Ok(data) => {
+            output.insert("manifest", data.manifest.clone())
+            output.insert("args", data.args.clone())
+            output.insert("defaults", data.defaults.clone())
+            output.insert("warnings", std.json.encode(data.warnings))
+            if !data.filters.is_empty() { output.insert("filters", data.filters.clone()) }
+            let events = Vec.new<str>()
+            for event in data.output {
+                let raw = if event.method == "dir" { event.value.clone() } else { hemium.quote(event.value) }
+                events.push("[${hemium.quote(event.method)},$raw]")
+            }
+            output.insert("output", hemium.list(events))
+        },
+    }
+    hemium.ok(hemium.pack(output))
+}
+
+// Rehydrate the simulated filesystem between calls. The native task performs
+// the exclusive create, owner verification, release and timeout decisions.
+priv fn startup_manifest(request: str, state: str) -> hemium.Reply needs { std.sys.Fs } {
+    let locks = std.json.decode<Map<str,str>>(hemium.field(state, "locks")) ?? Map.new<str,str>()
+    let files = std.json.decode<Map<str,str>>(hemium.field(state, "files")) ?? Map.new<str,str>()
+    let modes = hemium.obj(hemium.field(state, "modes"))
+    if parser_snapshot(std.json.encode(locks), std.json.encode(modes.keys_view().to_vec())) is .Err(message) {
+        return hemium.err("unknown command", message)
+    }
+    let aliases = hemium.obj(hemium.field(state, "aliases"))
+    for alias in aliases.keys_view() {
+        if (try std.sys.Fs.symlink(hemium.string(hemium.read(aliases, alias)), alias)).is_err() {
+            return hemium.err("unknown command", "Cannot stage symlink")
+        }
+    }
+    let home = hemium.text(request, "home")
+    let path = hemium.environment.resolve_manifest_lockfile_path(home, hemium.text(request, "user"))
+    let kind = hemium.text(request, "operation")
+    if kind == "lockPath" { return hemium.ok(hemium.quote(path)) }
+    let task = hemium.startup.ManifestTask {
+        home: home.clone(), lock: path.clone(), operation: kind.clone(),
+        owner: hemium.text(request, "owner"), args: hemium.field(request, "args"),
+    }
+    let event = task.advance(mut locks, files, hemium.option_number(request, "elapsed", 0),
+                             hemium.field(request, "completed") == "true", hemium.text(request, "failure"))
+    for dir in modes.keys_view() {
+        let mode = std.num.parse_u64(hemium.read(modes, dir)) ?? 0
+        if (mode & 128) != 0 { continue }
+        if (path.starts_with("$dir/") && locks.contains(path)) || event.write.len() > 0 && event.path.starts_with("$dir/") {
+            return hemium.err("invalid argument", "Read-only fixture location $dir")
+        }
+    }
+    hemium.ok("{\"locks\":${std.json.encode(locks)},\"event\":${std.json.encode(event)}}")
+}

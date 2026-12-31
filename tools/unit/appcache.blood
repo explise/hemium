@@ -1,0 +1,130 @@
+// app-cache, app-url-rules, env-proxy and download-auth. No host networking.
+namespace hemium.unit_api
+
+priv fn appcache_env(raw: str) -> Map<str,str> {
+    let env = Map.new<str,str>()
+    let fields = hemium.obj(raw)
+    for key in fields.keys_view() { env.insert(key.clone(), hemium.string(hemium.read(fields, key))) }
+    env
+}
+
+priv fn appcache_config(raw: str) -> hemium.Reply {
+    let rules = hemium.policy.AppUrlRules {}
+    if rules.configure(raw) is .Some(issue) {
+        return hemium.ok("{\"error\":${hemium.quote(issue.message)},\"cause\":${hemium.quote(issue.cause)}}")
+    }
+    if rules.config.is_empty() { return hemium.ok("{}") }
+    hemium.ok("{\"config\":${rules.config}}")
+}
+
+priv fn appcache_guard(name: str, state: str, operation: str) -> hemium.Reply {
+    let queue = hemium.policy.AppQueue.new()
+    if state != "null" {
+        let .Ok(saved) = try std.json.decode<hemium.policy.AppQueue>(state) else {
+            return hemium.err("unknown error", "Invalid application queue state")
+        }
+        queue = move saved
+    }
+    let value = ""
+    if name == "release" {
+        let .Ok(ticket) = try std.json.decode<hemium.policy.AppTicket>(operation) else {
+            return hemium.err("unknown error", "Missing application ticket")
+        }
+        match queue.release(ticket) {
+            .Err(error) => return hemium.err("invalid argument", error),
+            .Ok(id) => { value = std.json.encode(id) },
+        }
+    } else {
+        let extensions = std.json.decode<Vec<str>>(hemium.field(operation, "extensions")) ?? []
+        let files = std.json.decode<Vec<str>>(hemium.field(operation, "files")) ?? []
+        match queue.acquire(hemium.text(operation, "path"), extensions, files, "/") {
+            .Err(error) => return hemium.err("invalid argument", error),
+            .Ok(ticket) => { value = std.json.encode(ticket) },
+        }
+    }
+    hemium.ok("{\"state\":${std.json.encode(queue)},\"value\":$value}")
+}
+
+// Cross the test callback boundary twice. Capture the request produced by the
+// real transfer client, then replay with the fixture's reply. Both runs are
+// bound to http.Client.Stub. Only the pinned synthetic loopback inputs apply.
+priv fn appcache_transfer(url: str, extensions: str, response: str) -> hemium.Reply {
+    let parts = hemium.policy.parse_url(url)
+    if hemium.read(parts, "host") != "127.0.0.1" {
+        return hemium.err("invalid argument", "Expected a synthetic loopback fixture")
+    }
+    let target = hemium.read(parts, "tail")
+    let status = std.json.decode<u16>(hemium.field(response, "status")) ?? 503
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        http.ClientStubCtrl.on_get(target, status, hemium.text(response, "body"))
+        let result = hemium.transfer.download(url)
+        let requests = http.ClientStubCtrl.requests()
+        if requests.len() != 1 || http.ClientStubCtrl.open_body_count() != 0 {
+            return hemium.err("unknown error", "Expected one completed stub request")
+        }
+        if response == "null" {
+            let auth = requests[0].headers.get("Authorization") ?? ""
+            return hemium.ok("{\"url\":${hemium.quote(requests[0].url)},\"headers\":{\"authorization\":${hemium.quote(auth)}}}")
+        }
+        let suffixes = std.json.decode<Vec<str>>(extensions) ?? []
+        let file = hemium.archive.download_name(requests[0].url, "", suffixes)
+        match result {
+            .Err(issue) => hemium.err("invalid argument", issue),
+            .Ok(data) => {
+                let bytes = std.enc.base64_str(data, .Standard)
+                hemium.ok("{\"file\":${hemium.quote(file)},\"data\":\"$bytes\"}")
+            },
+        }
+    }
+}
+
+pub fn test_appcache(name: str, args: Vec<str>) -> hemium.Reply {
+    let a = args.get(0) ?? "null"
+    let b = args.get(1) ?? "null"
+    let c = args.get(2) ?? "null"
+    let d = args.get(3) ?? "null"
+    let rules = hemium.policy.AppUrlRules { config: if a == "null" { "" } else { a.clone() } }
+    match name {
+        "configure" => appcache_config(a),
+        "proxy" => hemium.ok(hemium.quote(hemium.policy.get_proxy_for_url(hemium.string(a), appcache_env(b)))),
+        "validate" | "request" | "redirect" => {
+            let error = match name {
+                "validate" => rules.url_error(hemium.string(b)),
+                "request" => rules.request_error(b, appcache_env(c)),
+                _ => rules.request_error(b, appcache_env(c), d),
+            }
+            if error.is_empty() { return hemium.ok("null") }
+            hemium.err("invalid argument", error)
+        },
+        "hooks" => {
+            let hooks = rules.apply_to_request(b)
+            hemium.ok("{\"options\":${hooks.options},\"redirect\":${hooks.redirect},\"lookup\":${hooks.lookup}}")
+        },
+        "lookup" => {
+            let addresses = std.json.decode<Vec<str>>(c) ?? []
+            let family = std.json.decode<u64>(d) ?? 0
+            match rules.lookup(hemium.string(b), addresses, family) {
+                .Ok(allowed) => hemium.ok(std.json.encode(allowed)),
+                .Err(issue) => hemium.err("invalid argument", issue),
+            }
+        },
+        "acquire" | "release" => appcache_guard(name, a, b),
+        "remote" => match hemium.policy.application_is_remote(hemium.string(a)) {
+            .Ok(remote) => hemium.ok(std.json.encode(remote)),
+            .Err(issue) => hemium.err("invalid argument", issue),
+        },
+        "downloadStep" => {
+            let extensions = std.json.decode<Vec<str>>(hemium.field(b, "extensions")) ?? []
+            let hosts = std.json.decode<Map<str,Vec<str>>>(hemium.field(b, "hosts")) ?? Map.new()
+            let count = std.json.decode<u64>(hemium.field(b, "redirects")) ?? 0
+            let reply: Option<hemium.policy.AppResponse> = try std.json.decode<hemium.policy.AppResponse>(d)
+            if d != "null" && reply.is_none() { return hemium.err("unknown error", "Invalid synthetic response") }
+            match rules.download_step(hemium.text(b, "url"), extensions, appcache_env(c), hosts, count, reply) {
+                .Ok(step) => hemium.ok(std.json.encode(step)),
+                .Err(issue) => hemium.err("invalid argument", issue),
+            }
+        },
+        "transfer" => appcache_transfer(hemium.string(a), b, c),
+        _ => hemium.err("unknown command", name),
+    }
+}

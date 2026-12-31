@@ -1,0 +1,115 @@
+// Native transport for packages/base-driver/test/unit/protocol/.
+namespace hemium.unit_api
+
+priv fn protocols_client(raw: str) -> hemium.middleware.ResponseState {
+  hemium.middleware.ResponseState {
+    has_socket: hemium.field(raw, "hasSocket") == "true",
+    writable: hemium.field(raw, "writable") == "true",
+    destroyed: hemium.field(raw, "destroyed") == "true",
+  }
+}
+
+priv fn protocols_replay(snapshot: str, event: str, clients: str) -> hemium.Reply {
+  let store = hemium.middleware.ReplayController {}
+  if snapshot != "null" {
+    let .Ok(saved) = try std.json.decode<hemium.middleware.ReplayController>(snapshot) else {
+      return hemium.err("unknown error", "Invalid replay snapshot")
+    }
+    store = move saved
+  }
+  let id = std.num.parse_u64(hemium.field(event, "id")) ?? 0
+  let now = std.num.parse_u64(hemium.field(event, "now")) ?? 0
+  let client = protocols_client(hemium.field(clients, "$id"))
+  let connected = Vec.new<u64>()
+  let peers = hemium.obj(clients)
+  for key in peers.keys_view() {
+    if protocols_client(hemium.read(peers, key)).active() { connected.push(std.num.parse_u64(key) ?? 0) }
+  }
+  let actions = match hemium.text(event, "kind") {
+    "begin" => {
+      let req = hemium.field(event, "req")
+      let raw = hemium.field(hemium.field(req, "headers"), "x-idempotency-key")
+      if hemium.kind(raw) == "array" { raw = hemium.array(raw).get(0) ?? "" }
+      store.begin(id, hemium.text(req, "method"), hemium.text(req, "path"), hemium.string(raw), now, client)
+    },
+    "write" => {
+      let .Ok(chunk) = try std.enc.base64_decode_vec(hemium.text(event, "chunk"), .Standard) else {
+        return hemium.err("unknown error", "Invalid response chunk")
+      }
+      store.write(id, chunk)
+      hemium.middleware.ReplayActions {}
+    },
+    "preserve" => store.preserve(id),
+    "abandon" => store.abandon(id, now, { peer => connected.contains(peer) }),
+    "finish" => store.finish(id, now, { peer => connected.contains(peer) }),
+    "close" | "error" => store.disconnect(id, now, { peer => connected.contains(peer) }),
+    "send" => {
+      let session = hemium.middleware.CapturedResponse {
+        body: hemium.text(event, "body"), headers: hemium.field(event, "headers"),
+        status: std.num.parse_u64(hemium.field(event, "status")) ?? 200,
+      }
+      store.finish(id, now, { peer => connected.contains(peer) }, .Some(move session))
+    },
+    _ => return hemium.err("unknown command", "Unknown replay event"),
+  }
+  hemium.ok("{\"state\":${std.json.encode(store)},\"actions\":${std.json.encode(actions)}}")
+}
+
+priv fn protocols_proxy(raw: str) -> hemium.protocol.ProxyOptions {
+  hemium.protocol.ProxyOptions {
+    active: hemium.field(raw, "active") == "true", avoided: hemium.field(raw, "avoided") == "true",
+    can_proxy: hemium.field(raw, "canProxy") == "true", plugin: hemium.field(raw, "plugin") == "true",
+  }
+}
+
+priv fn protocols_prepare(raw: str, req: str, context: str) -> hemium.Reply {
+  let .Ok(route) = try std.json.decode<hemium.protocol.Handler>(raw) else {
+    return hemium.err("unknown error", "Invalid command handler")
+  }
+  let header = hemium.field(hemium.field(req, "headers"), "content-length")
+  if hemium.kind(header) == "array" { header = hemium.array(header).get(0) ?? "" }
+  let request = hemium.protocol.Request {
+    method: hemium.text(req, "method"), params: hemium.field(req, "params"), body: hemium.field(req, "body"),
+    content_length: hemium.string(header), parse_error: hemium.text(context, "parseError"),
+    session_exists: hemium.field(context, "exists") == "true",
+    proxy: protocols_proxy(hemium.field(context, "proxy")),
+  }
+  let warned = Set.new<str>()
+  for value in hemium.array(hemium.field(context, "warned")) { warned.insert(hemium.string(value)) }
+  let plan = hemium.protocol.prepare(route, request, mut warned)
+  let logged = std.json.encode(warned.items_view().to_vec())
+  hemium.ok("{\"plan\":${std.json.encode(plan)},\"warned\":$logged}")
+}
+
+pub fn test_protocols(name: str, args: Vec<str>) -> hemium.Reply {
+  let a = args.get(0) ?? "null"
+  let b = args.get(1) ?? "null"
+  let c = args.get(2) ?? "null"
+  match name {
+    "replay" => protocols_replay(a, b, c),
+    "validateDriver" => hemium.protocol.validate_driver(a == "true", b == "true", c == "true"),
+    "configure" => {
+      let base = hemium.text(a, "basePath")
+      let handlers = hemium.protocol.handlers(base, hemium.field(a, "extraMethodMap"))
+      hemium.ok("{\"basePath\":${hemium.quote(base)},\"handlers\":${std.json.encode(handlers)}}")
+    },
+    "prepare" => protocols_prepare(a, b, c),
+    "finish" => hemium.ok(std.json.encode(hemium.protocol.finish(hemium.string(a), b, c == "true"))),
+    "responseClosed" => hemium.ok(std.json.encode(hemium.protocol.response_closed(protocols_client(a),
+      hemium.field(a, "socketDestroyed") == "true", hemium.field(a, "closed") == "true",
+      hemium.field(a, "finished") == "true"))),
+    "abandoned" => {
+      let disconnected: Option<bool> = if c == "null" { .None } else { .Some(c == "true") }
+      hemium.ok(std.json.encode(hemium.protocol.abandoned_session(hemium.string(a), b == "true", disconnected)))
+    },
+    "cleanupWarning" => hemium.ok(hemium.quote(hemium.protocol.cleanup_warning(hemium.string(a), b, c == "true"))),
+    "shouldProxy" => hemium.ok(std.json.encode(hemium.protocol.driver_should_proxy(hemium.string(a), protocols_proxy(b)))),
+    "tryProxy" => {
+      let route = hemium.protocol.handler("", "", a)
+      route.session = b == "true"
+      hemium.protocol.proxy_outcome(route, protocols_proxy(c))
+    },
+    "proxyFailure" => hemium.protocol.proxy_failure(a),
+    _ => hemium.err("unknown command", name),
+  }
+}

@@ -1,23 +1,9 @@
 import {resolve} from 'node:path';
-import {mock} from 'node:test';
 import {loadSuite} from '../suites.mjs';
-import {eventDriver} from './events.mjs';
-import {createSandbox, timeoutDriver} from './timeouts.mjs';
+import {baseDriver} from './base.mjs';
+import {createSandbox, useFakeTimers} from './timeouts.mjs';
 
-// Blood records absolute deadlines. Advance the timestamp and Node's timer
-// callbacks together, including the Promise jobs triggered by each callback.
-function useFakeTimers() {
-  mock.timers.enable({apis: ['Date', 'setTimeout'], now: Date.now()});
-  return {
-    async tickAsync(ms) {
-      mock.timers.tick(ms);
-      await new Promise(resolve => setImmediate(resolve));
-    },
-    restore() { mock.timers.reset(); },
-  };
-}
-
-export default async function register({pinned, invoke, invokeFor, packages}) {
+export default async function register({pinned, invoke, invokeFor, packages, errors}) {
   const driver = await pinned('fake-driver/test/unit/driver.spec.ts',
     'a4e70b0b76c09dc12221dbb565d79de739427f20cd6f02dc1c92bf4fd776aaa5');
   const timeout = await pinned('fake-driver/test/unit/command-timeout.spec.ts',
@@ -27,8 +13,7 @@ export default async function register({pinned, invoke, invokeFor, packages}) {
   const constants = await pinned('base-driver/lib/constants.ts',
     'af441b9fe4afaa7aeba14c904c6b98ce9af91aafb2ebc99e64c129729ab768ec');
 
-  const BaseDriver = eventDriver(invokeFor.bind(null, 'events'), timeoutDriver(invokeFor.bind(null, 'timeouts')));
-  class FakeDriver extends BaseDriver {
+  class FakeDriver extends baseDriver(invokeFor, errors) {
     static baseVersion = invoke('baseVersion');
     get protocol() { return this.state.protocol; }
     async createSession(caps) {
@@ -43,7 +28,6 @@ export default async function register({pinned, invoke, invokeFor, packages}) {
       return this;
     }
     async getAppiumSessionCapabilities() { return invoke('getAppiumSessionCapabilities', this.state); }
-    async getStatus() { return invoke('getStatus', this.state); }
     async getWindowHandle() { return invoke('getWindowHandle', this.state); }
     proxyActive(id) { return invoke('proxyActive', this.state, id); }
     canProxy(id) { return invoke('canProxy', this.state, id); }
@@ -64,46 +48,17 @@ export default async function register({pinned, invoke, invokeFor, packages}) {
       }, name);
     }
 
-    // Only register the host wakeup here. The native timer and queue decide
-    // whether the deadline is active, expired or superseded by another call.
-    #wake;
-    #listen() {
-      clearTimeout(this.#wake);
-      const deadline = this.state.commandDeadline;
-      if (deadline == null) return;
-      this.#wake = setTimeout(() => {
-        if (this.commandTimeoutExpired()) void this.startUnexpectedShutdown();
-      }, deadline - Date.now());
-      this.#wake.unref?.();
-    }
-    async startNewCommandTimeout() {
-      await super.startNewCommandTimeout();
-      this.#listen();
-    }
-    async clearNewCommandTimeout() {
-      clearTimeout(this.#wake);
-      await super.clearNewCommandTimeout();
-    }
-    async deleteSession() {
-      clearTimeout(this.#wake);
-      await super.deleteSession();
-    }
-    executeCommand(...args) {
-      const command = super.executeCommand(...args);
-      this.#listen();
-      return command.finally(() => this.#listen());
-    }
     async getWindowHandleWithPostProcessing(postProcess) {
       const pending = invoke('beginWindowPostProcessing', this.state);
       this.state = pending.state;
-      this.#listen();
+      this.listenForDeadline();
       try {
         const handle = await this.executeCommand(pending.command);
         await postProcess(handle);
         return handle;
       } finally {
         this.state = invoke('finishWindowPostProcessing', this.state, Date.now());
-        this.#listen();
+        this.listenForDeadline();
       }
     }
   }

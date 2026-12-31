@@ -1,0 +1,117 @@
+namespace hemium.unit_api
+
+priv fn feature_flags(raw: str) -> hemium.features.Decision {
+    hemium.features.Decision {
+        allowed: hemium.extensions.decoded_array(raw, "allowInsecure"),
+        denied: hemium.extensions.decoded_array(raw, "denyInsecure"),
+        relaxed: hemium.field(raw, "relaxedSecurityEnabled") == "true"
+    }
+}
+
+priv fn feature_update(policy: hemium.features.Decision, global: bool) -> hemium.Reply {
+    let fields = Map.new<str,str>()
+    if global || policy.relaxed {
+        fields.insert("relaxedSecurityEnabled", std.json.encode(policy.relaxed))
+    }
+    if global || !policy.allowed.is_empty() { fields.insert("allowInsecure", std.json.encode(policy.allowed)) }
+    if global || !policy.denied.is_empty() { fields.insert("denyInsecure", std.json.encode(policy.denied)) }
+    hemium.ok("{\"values\":${hemium.pack(fields)},\"info\":${std.json.encode(policy.info)},\"warnings\":${std.json.encode(policy.warnings)}}")
+}
+
+// Obtain the driver's actual setup and rollback requests from the same
+// HTTP client stub used in the native session lifecycle tests.
+priv fn setting_calls(id: str, settings: str, failure: bool) -> hemium.Reply {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let session = hemium.Session { id: id.clone(), remote: id.clone(), driver_port: 8100, created: 0, last: 0 }
+        if failure {
+            http.ClientStubCtrl.on_post("/session/$id/appium/settings", 400,
+                r#"{"value":{"error":"invalid argument","message":"Rejected settings"}}"#)
+        } else { http.ClientStubCtrl.on_post("/session/$id/appium/settings", 200, "{\"value\":null}") }
+        http.ClientStubCtrl.on_delete("/session/$id", 204, "")
+        let result = hemium.driver_lifecycle.apply_driver_settings(session, settings)
+        let commands = Vec.new<str>()
+        for call in http.ClientStubCtrl.requests() {
+            if call.url.ends_with("/appium/settings") && call.body is .Json { data } {
+                commands.push("[\"updateSettings\",${hemium.field(data, "settings")}]")
+            } else if call.url.ends_with("/session/$id") {
+                commands.push("[\"deleteSession\",${hemium.quote(id)}]")
+            }
+        }
+        hemium.ok("{\"commands\":${hemium.list(commands)},\"ok\":${std.json.encode(result.status == 200)}}")
+    }
+}
+
+priv fn umbrella_select(raw: str, args: str) -> hemium.Reply {
+    let defaults = hemium.field(args, "defaultCapabilities")
+    let caps = hemium.caps.negotiate("{\"capabilities\":$raw}", if defaults.is_empty() { "{}" } else { defaults }, false)
+    if caps.status != 200 { return caps }
+    let input = match hemium.driver_lifecycle.session_input(caps.body) {
+        .Ok(item) => item,
+        .Err(reply) => return reply,
+    }
+    let w3c = hemium.field(hemium.caps.downstream_request(input.caps), "capabilities")
+    let replace = hemium.field(args, "sessionOverride") == "true"
+    hemium.ok("{\"caps\":${input.caps},\"settings\":${input.settings},\"forward\":$w3c,\"override\":${std.json.encode(replace)}}")
+}
+
+priv fn umbrella_sessions(raw: str, policy: hemium.features.Decision) -> hemium.Reply {
+    let permissions = hemium.server_features(policy.allowed, policy.denied, policy.relaxed, false)
+    let server = hemium.Server.new(hemium.Options { discover: permissions.discovery })
+    let entries = hemium.array(raw)
+    for i in 0..entries.len() {
+        let id = hemium.text(entries[i], "id")
+        let session = hemium.Session { id: id.clone(), created: i, creation_order: i, last: 0 }
+        session.state.insert("caps", hemium.field(entries[i], "caps"))
+        server.sessions.insert(id.clone(), move session)
+    }
+    server.discover()
+}
+
+pub fn test_umbrella(name: str, args: Vec<str>) -> hemium.Reply needs { std.sys.Clock, std.sys.Random } {
+    let a = args.get(0) ?? "{}"
+    let b = args.get(1) ?? "{}"
+    let c = args.get(2) ?? "null"
+    match name {
+        "global" => {
+            let f = feature_flags(a)
+            match hemium.features.configure(f.allowed, f.denied, f.relaxed) {
+                .Ok(decision) => feature_update(decision, true),
+                .Err(msg) => hemium.err("invalid argument", msg),
+            }
+        },
+        "driver" => feature_update(feature_flags(a).driver(b, hemium.string(c)), false),
+        "enabled" => hemium.ok(std.json.encode(feature_flags(a).enabled(hemium.string(b), hemium.string(c)))),
+        "manifest" => hemium.ok(hemium.manifest.initial_data()),
+        "put" => {
+            let entry = hemium.manifest.Entry { kind: hemium.text(b, "kind"), name: hemium.text(b, "name"), record: c.clone() }
+            match hemium.manifest.set_extension(a, entry) {
+                .Ok(change) => hemium.ok(change.data),
+                .Err(message) => hemium.err("invalid argument", message),
+            }
+        },
+        "match" => hemium.ok(hemium.extensions.match_driver(a, hemium.text(b, "automationName"), hemium.text(b, "platformName"))),
+        "shape" => hemium.ok(std.json.encode(hemium.caps.is_w3c_caps(a))),
+        "select" => umbrella_select(a, b),
+        "args" => hemium.ok(hemium.obj(hemium.field(a, "driver")).get(hemium.string(b)) ?? "{}"),
+        "base" => hemium.ok(hemium.quote(hemium.routes.normalize_base(hemium.string(a)))),
+        "advertise" => {
+            let payload = hemium.obj(a)
+            if hemium.field(a, "webSocketUrl") == "true" {
+                let port = std.num.parse_u64(hemium.field(b, "port")) ?? 4723
+                let url = hemium.driver_lifecycle.websocket_url(hemium.text(b, "address"), port.to_u16(),
+                    hemium.text(b, "base"), hemium.field(b, "secure") == "true", hemium.string(c))
+                payload.insert("webSocketUrl", hemium.quote(url))
+            }
+            hemium.ok(hemium.pack(payload))
+        },
+        "settings" => setting_calls(hemium.string(a), b, c == "true"),
+        "list" => umbrella_sessions(a, feature_flags(b)),
+        "status" => {
+            provide { http.Client.Stub(http.ClientStubConfig {}) } {
+                let server = hemium.Server.new(hemium.Options {})
+                server.dispatch("GET", "/status", "{}", 0, 0)
+            }
+        },
+        _ => hemium.err("unknown command", name),
+    }
+}

@@ -15,6 +15,7 @@ function recorded(fn) {
     called: {get: () => calls().length > 0},
     calledOnce: {get: () => calls().length === 1},
     callCount: {get: () => calls().length},
+    args: {get: () => calls().map(call => call.arguments)},
     firstCall: {get: () => ({args: calls()[0].arguments})},
     calledWith: {
       value: (...args) => calls().some(call => isDeepStrictEqual(call.arguments.slice(0, args.length), args)),
@@ -30,8 +31,23 @@ function recorded(fn) {
   });
 }
 
+// Blood records absolute deadlines. Advance the timestamp and Node's timer
+// callbacks together, including the Promise jobs triggered by each callback.
+export function useFakeTimers({toFake = ['setTimeout']} = {}) {
+  const apis = [...new Set(['Date', ...toFake.filter(api => !api.startsWith('clear'))])];
+  mock.timers.enable({apis, now: Date.now()});
+  return {
+    async tickAsync(ms) {
+      mock.timers.tick(ms);
+      await new Promise(resolve => setImmediate(resolve));
+    },
+    restore() { mock.timers.reset(); },
+  };
+}
+
 export function createSandbox() {
   const methods = [];
+  let clock;
   function track(wrapped) {
     methods.push(wrapped);
     return recorded(wrapped);
@@ -39,7 +55,12 @@ export function createSandbox() {
   return {
     spy: (target, method) => track(mock.method(target, method)),
     stub: (target, method) => target ? track(mock.method(target, method, () => {})) : recorded(mock.fn()),
-    restore() { for (const method of methods) method.mock.restore(); },
+    useFakeTimers(options) { return clock = useFakeTimers(options); },
+    restore() {
+      clock?.restore();
+      clock = undefined;
+      for (const method of methods.splice(0)) method.mock.restore();
+    },
   };
 }
 

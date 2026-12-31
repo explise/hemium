@@ -1,0 +1,86 @@
+// Pure request snapshots for http-server's Express and upgrade middleware.
+// Responses cross the test boundary as data, never as live connections.
+namespace hemium.unit_api
+
+priv fn middleware_header(headers: str, key: str) -> Option<str> {
+    let value = hemium.field(headers, key)
+    if hemium.kind(value) == "array" { value = hemium.array(value).get_cloned(0) ?? "" }
+    if hemium.kind(value) != "string" { return .None }
+    .Some(hemium.string(value))
+}
+
+priv fn middleware_reply(reply: Option<hemium.Reply>) -> str {
+    let .Some(res) = reply else { return "null" }
+    "{\"status\":${res.status},\"body\":{\"value\":${res.body}}}"
+}
+
+priv fn middleware_validate(name: str, state: str, snapshot: str, clock: str) -> hemium.Reply {
+    let .Ok(validator) = try std.json.decode<hemium.middleware.HostValidator>(state) else {
+        return hemium.err("invalid argument", "Invalid host validator state")
+    }
+    let headers = hemium.field(snapshot, "headers")
+    let host = middleware_header(headers, "host")
+    let now = std.num.parse_u64(clock) ?? 0
+    if name == "rejectForeignHosts" {
+        let (reply, warning) = validator.check(host, now)
+        let saved = std.json.encode(validator)
+        return hemium.ok("{\"validator\":$saved,\"warning\":${hemium.quote(warning)},\"reply\":${middleware_reply(reply)}}")
+    }
+    let routes = std.json.decode<Vec<str>>(hemium.field(snapshot, "routes")) ?? []
+    let upgrade = middleware_header(headers, "upgrade") ?? ""
+    let origin = middleware_header(headers, "origin")
+    let plan = validator.prepare_upgrade(upgrade, hemium.text(snapshot, "url"), routes, host, origin,
+        hemium.field(snapshot, "allowCors") == "true", now)
+    hemium.ok("{\"validator\":${std.json.encode(validator)},\"plan\":${std.json.encode(plan)}}")
+}
+
+priv fn middleware_parse(raw: str, encoding: str) -> hemium.Reply {
+    let .Ok(data) = try std.json.decode<Vec<u8>>(raw) else { return hemium.err("invalid argument", "Expected body bytes") }
+    let parsed = hemium.middleware.parse_request_body(data, encoding)
+    let deferred = if parsed.invalid_argument is .Some(error) { error.body.clone() } else { "null" }
+    let error = if parsed.error_type.is_empty() { "null" } else {
+        "{\"type\":${hemium.quote(parsed.error_type)},\"message\":${hemium.quote(parsed.message)}}"
+    }
+    hemium.ok("{\"body\":${parsed.body},\"deferred\":$deferred,\"error\":$error}")
+}
+
+pub fn test_middleware(name: str, args: Vec<str>) -> hemium.Reply needs { std.sys.Random } {
+    let a = args.get(0) ?? "null"
+    let b = args.get(1) ?? "null"
+    let c = args.get(2) ?? "null"
+    match name {
+        "createHostValidator" => {
+            let names = std.json.decode<Vec<str>>(a) ?? []
+            hemium.ok(std.json.encode(hemium.middleware.HostValidator.new(names)))
+        },
+        "rejectForeignHosts" | "prepareUpgrade" => middleware_validate(name, a, b, c),
+        "completeUpgrade" => {
+            let result: Result<(),hemium.middleware.UpgradeError> = if a == "null" { .Ok(()) }
+                else { .Err(hemium.middleware.UpgradeError { message: hemium.string(a) }) }
+            let action = hemium.middleware.complete_upgrade(result)
+            hemium.ok(std.json.encode(action is .Close))
+        },
+        "rejectBrowserOrigin" => {
+            let reply = hemium.middleware.browser_rejection(hemium.string(a), middleware_header(b, "origin"))
+            hemium.ok(middleware_reply(reply))
+        },
+        "match" => hemium.ok(std.json.encode(hemium.middleware.route_match(hemium.string(a), hemium.string(b)))),
+        "handleLogContext" => {
+            let request_id = middleware_header(b, "x-request-id") ?? ""
+            let sensitive = middleware_header(b, "x-appium-is-sensitive") ?? ""
+            hemium.ok(hemium.middleware.log_context(hemium.string(a), request_id, sensitive))
+        },
+        "allowCrossDomain" => {
+            let headers = std.json.encode(hemium.middleware.cors_headers("", true))
+            let reply = hemium.middleware.preflight_response(hemium.string(a), "", true)
+            hemium.ok("{\"headers\":$headers,\"preflight\":${middleware_reply(reply)}}")
+        },
+        "defaultToJSONContentType" => hemium.ok(hemium.quote(hemium.middleware.default_content_type(hemium.string(a)))),
+        "catchAllHandler" => {
+            let reply = hemium.middleware.catch_handler(hemium.string(a), hemium.string(b), c == "true")
+            hemium.ok(middleware_reply(reply))
+        },
+        "parseJsonBody" => middleware_parse(a, hemium.string(b)),
+        _ => hemium.err("unknown command", name),
+    }
+}

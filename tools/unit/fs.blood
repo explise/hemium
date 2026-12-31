@@ -1,0 +1,378 @@
+// In-memory transport for packages/support/test/unit/{fs*,tempdir,internal/*}.
+// Every operation gets a fresh MemFs. Only a bounded snapshot crosses the process boundary.
+namespace hemium.unit_api
+
+@derive(std.Json)
+priv struct FsEntry {
+    path: str
+    kind: str
+    data: str = ""
+}
+
+@derive(std.Json)
+priv struct FsState {
+    files: Vec<FsEntry> = []
+    shared: str = ""
+    accessed: Map<str,u64> = Map.new()
+    versions: Map<str,u64> = Map.new()
+    clock: u64 = 0
+}
+
+priv fn fs_code(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "ENOENT",
+        .Denied => "EACCES",
+        .NotPermitted => "EPERM",
+        .Exists => "EEXIST",
+        .NotDir => "ENOTDIR",
+        .IsDir => "EISDIR",
+        .NotEmpty => "ENOTEMPTY",
+        .Invalid => "EINVAL",
+        .Other { code } => {
+            if code == std.os.EXDEV { return "EXDEV" }
+            if code == std.os.ELOOP { return "ELOOP" }
+            "EIO"
+        },
+        _ => "EIO",
+    }
+}
+
+priv fn fs_restore(files: Vec<FsEntry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if files.len() > 4096 { fail std.sys.io(.Invalid, "/") }
+    for file in files {
+        match file.kind {
+            "dir" => std.sys.Fs.make_dir_all(file.path)?,
+            "link" => std.sys.Fs.symlink(file.data, file.path)?,
+            "file" => {
+                let .Ok(bytes) = try std.enc.base64_decode_vec(file.data, .Standard) else {
+                    fail std.sys.io(.Invalid, file.path)
+                }
+                std.sys.Fs.write(file.path, bytes)?
+            },
+            _ => fail std.sys.io(.Invalid, file.path),
+        }
+    }
+    // MemFs allocates an inode lazily on first stat. Prime them in stable
+    // snapshot order so provider observations agree across invocations.
+    for file in files { let _ = std.sys.Fs.lstat(file.path)? }
+}
+
+priv fn fs_capture() -> Vec<FsEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let walker = hemium.filesystem.walk("/", hemium.filesystem.WalkOptions { preserve_symlinks: true, max_entries: 4096 })
+    let entries = Vec.new<FsEntry>()
+    loop {
+        let .Some(item) = walker.next()? else { break }
+        if item.depth == 0 { continue }
+        let path = item.path.clone()
+        match item.stats.kind {
+            .Dir => entries.push(FsEntry { path: path.clone(), kind: "dir" }),
+            .File => entries.push(FsEntry {
+                path: path.clone(), kind: "file", data: hemium.filesystem.to_in_memory_base64(path, 1048576)?,
+            }),
+            .Symlink => entries.push(FsEntry {
+                path: path.clone(), kind: "link", data: std.sys.Fs.read_link(path)?,
+            }),
+            _ => fail std.sys.io(.Invalid, path),
+        }
+    }
+    entries
+}
+
+priv fn fs_info(info: std.sys.Stat, accessed: u64) -> str {
+    let kind = match info.kind { .File => "file", .Dir => "dir", .Symlink => "link", _ => "other" }
+    "{\"kind\":\"$kind\",\"atime\":$accessed,\"ino\":\"${info.inode}\",\"inoHi\":\"${info.inode_hi}\",\"dev\":\"${info.dev}\",\"size\":${info.len},\"mode\":${info.mode},\"mtimeNs\":\"${info.modified.ns}\"}"
+}
+
+priv fn fs_temp(name: str, request: str, mut state: FsState) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = hemium.text(request, "root")
+    let prefix = hemium.text(request, "prefix")
+    let suffix = hemium.text(request, "suffix")
+    if name == "staticDir" {
+        return hemium.quote(hemium.filesystem.static_temp_dir(mut state.shared, root, "/tmp")?)
+    }
+    let dir = hemium.system.open_temp_dir(root, "/tmp")?
+    if name == "openDir" { return hemium.quote(std.r#test.TempDir.keep(move dir)) }
+    defer { let _ = std.r#test.TempDir.keep(move dir) }
+    let path = hemium.system.temp_path(dir, prefix, suffix)?
+    if name == "tempPath" { return hemium.quote(path) }
+    let fd = hemium.system.open_temp_file(dir, prefix, suffix)?
+    let raw = fd.borrow().raw_fd()
+    std.sys.Fs.close(move fd)?
+    "{\"path\":${hemium.quote(path)},\"fd\":$raw}"
+}
+
+priv fn fs_cursor(name: str, request: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = hemium.text(request, "path")
+    if name == "walk" {
+        if hemium.field(request, "directory") == "true" {
+            let walker = hemium.filesystem.walk_directory(path, hemium.field(request, "recursive") == "true")?
+            return hemium.quote(std.json.encode(walker))
+        }
+        let opts = hemium.filesystem.WalkOptions {
+            depth_limit: std.num.parse_u64(hemium.field(request, "depthLimit")) ?? std.u64.MAX,
+            preserve_symlinks: hemium.field(request, "preserveSymlinks") == "true",
+            pop: hemium.text(request, "queueMethod") == "pop",
+        }
+        return hemium.quote(std.json.encode(hemium.filesystem.walk(path, opts)))
+    }
+    let .Ok(cursor) = try std.json.decode<hemium.filesystem.Walker>(hemium.text(request, "cursor")) else {
+        fail std.sys.io(.Invalid, "cursor")
+    }
+    let op = "item"
+    let item = hemium.field(request, "item")
+    if name == "walk.next" {
+        if cursor.next_path()? is .Some(next) {
+            item = std.json.encode(next)
+            op = if cursor.preserve_links() { "lstat" } else { "stat" }
+        } else { return "{\"op\":\"end\"}" }
+    } else {
+        let .Ok(parent) = try std.json.decode<hemium.filesystem.WalkPath>(item) else {
+            fail std.sys.io(.Invalid, "walk item")
+        }
+        if name == "walk.info" {
+            let error = hemium.text(request, "error")
+            if !error.is_empty() {
+                op = "error"
+                if hemium.field(request, "directory") == "true" {
+                    let kind: std.sys.IoKind = match error {
+                        "ENOENT" => .NotFound,
+                        "EPERM" => .NotPermitted,
+                        "EACCES" => .Denied,
+                        "EINVAL" => .Invalid,
+                        _ => .Other { code: std.os.EIO },
+                    }
+                    if hemium.filesystem.skip_walk_error(std.sys.io(kind, parent.path)) { op = "skip" }
+                }
+            }
+            else if hemium.text(request, "kind") == "dir" && cursor.enter(parent)? { op = "readdir" }
+        } else if name == "walk.children" {
+            let names = std.json.decode<Vec<str>>(hemium.field(request, "names")) ?? []
+            return std.json.encode(hemium.filesystem.walk_children(parent, names))
+        } else if name == "walk.enqueue" {
+            if hemium.field(request, "error") == "true" { op = "itemError" }
+            else {
+                let children = std.json.decode<Vec<str>>(hemium.field(request, "children")) ?? []
+                let include = hemium.obj(hemium.field(request, "include"))
+                let order = hemium.obj(hemium.field(request, "order"))
+                cursor.enqueue(parent, children, { child => hemium.read(include, child) != "false" }, { a, b =>
+                    let result = hemium.field(hemium.read(order, a), b)
+                    if result.is_empty() { a.cmp(b) }
+                    else { (std.num.parse_i64(result) ?? 0).cmp(0) }
+                })?
+            }
+        }
+    }
+    "{\"cursor\":${hemium.quote(std.json.encode(cursor))},\"op\":\"$op\",\"item\":$item}"
+}
+
+priv fn fs_queue(name: str, request: str) -> hemium.Reply {
+    let key = hemium.text(request, "key")
+    let bytes = std.num.parse_u64(hemium.field(request, "bytes")) ?? 0
+    if name == "queue.new" {
+        let jobs = std.num.parse_u64(hemium.field(request, "jobs")) ?? 1
+        return hemium.ok(std.json.encode(hemium.file_queue.WriteBudget.new(jobs, bytes)))
+    }
+    let .Ok(q) = try std.json.decode<hemium.file_queue.WriteBudget>(hemium.field(request, "state")) else {
+        return hemium.err("invalid argument", "Invalid queue state")
+    }
+    let op = "done"
+    match name {
+        "queue.complete" => q.complete(key, hemium.text(request, "failure")),
+        "queue.submit" => {
+            if !q.failure.is_empty() { op = "throw" }
+            else if q.reserve(key, bytes) { op = "start" }
+            else { op = "wait" }
+        },
+        "queue.drain" | "queue.settle" => {
+            if !q.settled() { op = "wait" }
+            else if name == "queue.drain" && !q.failure.is_empty() { op = "throw" }
+        },
+        "queue.throwIfFailed" => { if !q.failure.is_empty() { op = "throw" } },
+        _ => return hemium.err("unknown command", name),
+    }
+    hemium.ok("{\"state\":${std.json.encode(q)},\"op\":\"$op\"}")
+}
+
+priv fn fs_snapshot(raw: str) -> Option<std.sys.Stat> {
+    let kind: std.sys.FileKind = match hemium.text(raw, "kind") {
+        "dir" => .Dir,
+        "file" => .File,
+        "link" => .Symlink,
+        _ => return .None,
+    }
+    .Some(std.sys.Stat {
+        kind, len: 0, modified: std.time.Timestamp { ns: 0 },
+        inode: std.num.parse_u64(hemium.text(raw, "ino")) ?? 0,
+        inode_hi: std.num.parse_u64(hemium.text(raw, "inoHi")) ?? 0,
+        dev: std.num.parse_u64(hemium.text(raw, "dev")) ?? 0,
+    })
+}
+
+priv fn fs_move(request: str, path: str, dest: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let opts = hemium.filesystem.MoveOptions {
+        mkdirp: hemium.field(request, "mkdirp") == "true",
+        clobber: hemium.field(request, "clobber") != "false",
+    }
+    let snapshot = hemium.filesystem.Destination {
+        entry: fs_snapshot(hemium.field(request, "entry")),
+        followed: fs_snapshot(hemium.field(request, "followed")),
+    }
+    let steps = Vec.new<str>()
+    for step in hemium.filesystem.plan_move(path, dest, opts, .Some(snapshot))? {
+        match step {
+            .MakeDirectory { path } => steps.push("[\"mkdir\",${hemium.quote(path)},{\"recursive\":true}]"),
+            .Spell { from, to } => steps.push("[\"rename\",${hemium.quote(from)},${hemium.quote(to)}]"),
+            .Rename { item } => steps.push("[\"rename\",${hemium.quote(item.source)},${hemium.quote(item.target)}]"),
+            .Copy { item } => steps.push("[\"cp\",${hemium.quote(item.source)},${hemium.quote(item.target)}]"),
+            .RemoveDirectory { path } => steps.push("[\"remove\",${hemium.quote(path)}]"),
+        }
+    }
+    hemium.list(steps)
+}
+
+priv fn fs_recovery(request: str) -> str {
+    let method = hemium.text(request, "method")
+    if method != "rename" { return "null" }
+    let code = hemium.text(request, "code")
+    let issue: std.sys.IoKind = match code {
+        "EXDEV" => .Other { code: std.os.EXDEV },
+        "EACCES" => .Denied,
+        _ => .Invalid,
+    }
+    if !hemium.filesystem.needs_copy_after_rename(issue) { return "null" }
+    let path = hemium.field(request, "path")
+    let dest = hemium.field(request, "dest")
+    "[[\"cp\",$path,$dest,{\"verbatimSymlinks\":true}],[\"remove\",$path]]"
+}
+
+priv fn fs_action(name: str, request: str, mut state: FsState) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let path = hemium.text(request, "path")
+    let dest = hemium.text(request, "dest")
+    if name.starts_with("walk.") || name == "walk" { return fs_cursor(name, request)? }
+    match name {
+        "staticDir" | "openDir" | "tempPath" | "tempOpen" => return fs_temp(name, request, mut state)?,
+        "exists" => return std.json.encode(hemium.filesystem.exists(path)),
+        "hasAccess" => return std.json.encode(hemium.filesystem.has_access(path)),
+        "isExecutable" => return std.json.encode(hemium.filesystem.is_executable(path)),
+        "mkdirp" => hemium.filesystem.mkdirp(path)?,
+        "mkdir" => hemium.filesystem.mkdir(path)?,
+        "writeFile" | "appendFile" => {
+            let data = std.enc.base64_decode_vec(hemium.text(request, "data"), .Standard) ?? []
+            if name == "appendFile" {
+                let fd = std.sys.Fs.open(path, .Append)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, data)?
+            } else { std.sys.Fs.write(path, data)? }
+            state.clock += 1
+            state.versions.insert(path.clone(), state.clock)
+        },
+        "lockOpen" => {
+            let _ = hemium.file_queue.create_lock(path)?
+            state.clock += 1
+            state.versions.insert(path.clone(), state.clock)
+            return std.json.encode(state.clock)
+        },
+        "lockRelease" => {
+            let id = std.num.parse_u64(hemium.field(request, "version")) ?? 0
+            if (state.versions.get(path) ?? 0) != id { fail std.sys.io(.Invalid, path) }
+            let current = std.sys.Fs.lstat(path)?
+            if !(current.kind is .File) { fail std.sys.io(.Invalid, path) }
+            hemium.file_queue.release(path, current)?
+            let _ = state.versions.remove(path)
+        },
+        "lockCheck" => return std.json.encode(hemium.file_queue.is_locked(path)),
+        "manifestPath" => {
+            let file = hemium.environment.resolve_manifest_lockfile_path(path, hemium.text(request, "home"))
+            if hemium.field(request, "prepare") == "true" {
+                hemium.filesystem.mkdirp(std.path.parent(file) ?? ".")?
+            }
+            return hemium.quote(file)
+        },
+        "readFile" => {
+            let bytes = hemium.filesystem.to_in_memory_base64(path)?
+            state.clock += 1
+            state.accessed.insert(path.clone(), state.clock)
+            return hemium.quote(bytes)
+        },
+        "symlink" => std.sys.Fs.symlink(hemium.text(request, "target"), path)?,
+        "readlink" => return hemium.quote(std.sys.Fs.read_link(path)?),
+        "lstat" => return fs_info(std.sys.Fs.lstat(path)?, state.accessed.get(path) ?? 0),
+        "stat" => return fs_info(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?, state.accessed.get(path) ?? 0),
+        "readdir" => {
+            let names = Vec.new<str>()
+            for entry in std.sys.Fs.list(path)? { names.push(entry.name.clone()) }
+            names.sort()
+            return std.json.encode(names)
+        },
+        "hash" => return hemium.quote(hemium.filesystem.hash(path, hemium.text(request, "algorithm"))?),
+        "md5" => return hemium.quote(hemium.filesystem.md5(path)?),
+        "which" => {
+            let .Some(found) = hemium.filesystem.which(path) else { fail std.sys.io(.NotFound, path) }
+            return hemium.quote(found)
+        },
+        "glob" => {
+            let pattern = hemium.text(request, "pattern")
+            let absolute = hemium.field(request, "absolute") == "true"
+            return std.json.encode(hemium.filesystem.glob(path, pattern, absolute)?)
+        },
+        "copyFile" => {
+            let opts = hemium.filesystem.CopyOptions {
+                clobber: hemium.field(request, "clobber") != "false",
+                dereference: hemium.field(request, "dereference") == "true",
+            }
+            let include = hemium.obj(hemium.field(request, "include"))
+            hemium.filesystem.copy_filtered(path, dest, opts, { child => hemium.read(include, child) != "false" })?
+        },
+        "mv" => return fs_move(request, path, dest)?,
+        "rename" => std.sys.Fs.rename(path, dest)?,
+        "remove" => std.sys.Fs.remove(path)?,
+        "rimraf" => {
+            let options = hemium.filesystem.RemoveOptions {
+                max_retries: std.num.parse_u32(hemium.field(request, "maxRetries")) ?? 0,
+                retry_delay_ms: std.num.parse_u32(hemium.field(request, "retryDelay")) ?? 100,
+            }
+            hemium.filesystem.rimraf_with_retry(path, options)?
+        },
+        _ => fail std.sys.io(.Invalid, "unknown command"),
+    }
+    "null"
+}
+
+priv fn fs_dispatch(name: str, request: str, raw: str) -> hemium.Reply
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let .Ok(state) = try std.json.decode<FsState>(raw) else { return hemium.err("invalid argument", "Invalid FS state") }
+    if (try fs_restore(state.files)) is .Err(err) { return hemium.err("unknown error", "Cannot restore ${err.path}: ${err.kind}") }
+    let action = try fs_action(name, request, mut state)
+    let result = "null"
+    let error = "null"
+    match action {
+        .Ok(value) => { result = move value },
+        .Err(issue) => {
+            if issue.path == "unknown command" { return hemium.err("unknown command", name) }
+            let code = fs_code(issue.kind)
+            let message = if name == "mv" {
+                hemium.filesystem.move_error_message(hemium.text(request, "path"), hemium.text(request, "dest"), issue)
+            } else { "$code: ${issue.kind.message()}, '${issue.path}'" }
+            let version = state.versions.get(issue.path) ?? 0
+            error = "{\"code\":\"$code\",\"message\":${hemium.quote(message)},\"version\":$version}"
+        },
+    }
+    let .Ok(files) = try fs_capture() else { return hemium.err("unknown error", "Cannot capture FS state") }
+    state.files = move files
+    hemium.ok("{\"state\":${std.json.encode(state)},\"result\":$result,\"error\":$error}")
+}
+
+pub fn test_fs(name: str, args: Vec<str>) -> hemium.Reply {
+    let request = args.get(0) ?? "{}"
+    if name.starts_with("queue.") { return fs_queue(name, request) }
+    if name == "moveRecovery" { return hemium.ok(fs_recovery(request)) }
+    if name == "removeOptions" { return hemium.ok(hemium.filesystem.removal_options(request)) }
+    if name == "sanitizeName" {
+        let clean = hemium.filesystem.sanitize_name(hemium.text(request, "path"), hemium.text(request, "replacement"))
+        return hemium.ok(hemium.quote(clean))
+    }
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed } {
+        fs_dispatch(name, request, args.get(1) ?? "{}")
+    }
+}

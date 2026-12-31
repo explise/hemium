@@ -1,0 +1,74 @@
+// packages/base-driver/test/unit/{basedriver/{driver,extension-core,helpers},utils}.
+namespace hemium.unit_api
+
+// JSON cannot encode an omitted positional argument or a JS function. Use
+// a tagged slot for each supplied value and empty slots for missing values.
+priv fn base_slot_args(call: hemium.plugins.BidiCall, leading: Vec<str>) -> hemium.Reply {
+    let slots = leading.clone()
+    for value in call.args {
+        if value is .Some(raw) { slots.push("{\"value\":$raw}") }
+        else { slots.push("{}") }
+    }
+    hemium.ok("{\"command\":${hemium.quote(call.command)},\"slots\":${hemium.list(slots)}}")
+}
+
+// The continuation and driver themselves remain in the JS process. Return
+// their argument bindings to the host that invokes the selected callback.
+priv fn base_next_binding(mut driver: hemium.plugins.DriverRuntime) -> hemium.Reply {
+    hemium.ok("{\"ref\":\"next\"}")
+}
+
+priv fn base_bidi(updates: str, method: str, params: str, plugin: bool) -> hemium.Reply {
+    let core = hemium.plugins.new_extension_core("BaseDriver")
+    let _ = hemium.driver_lifecycle.update_bidi_commands(mut core, hemium.inspector.BIDI)
+    for modules in hemium.array(updates) {
+        let _ = hemium.driver_lifecycle.update_bidi_commands(mut core, modules)
+    }
+    let result = if plugin {
+        let driver = hemium.plugins.new_driver_runtime("", 0)
+        hemium.plugins.execute_bidi_plugin(core, method, hemium.obj(params), mut driver, base_next_binding) {
+            next, current, call =>
+            let next_slot = next(mut current)
+            base_slot_args(call, [next_slot.body.clone(), "{\"ref\":\"driver\"}"])
+        }
+    } else {
+        hemium.plugins.execute_bidi_hook(core, method, hemium.obj(params)) { call => base_slot_args(call, []) }
+    }
+    // Unknown BiDi methods are legitimate protocol results. An unknown unit
+    // API method is still an error in the surrounding transport.
+    hemium.ok("{\"status\":${result.status},\"value\":${result.body}}")
+}
+
+pub fn test_base(name: str, args: Vec<str>) -> hemium.Reply {
+    let a = args.get(0) ?? ""
+    let b = args.get(1) ?? "null"
+    let c = args.get(2) ?? "null"
+    match name {
+        "configureDriver" => {
+            let state = events_state(a)
+            hemium.driver_lifecycle.configure_driver(mut state, b)
+            hemium.ok(events_snapshot(state))
+        },
+        "missingCommand" => {
+            let state = events_state(a)
+            let error = hemium.driver_lifecycle.missing_driver_command(mut state, hemium.string(b), std.num.parse_u64(c) ?? 0)
+            hemium.ok("{\"state\":${events_snapshot(state)},\"error\":${error.body},\"status\":${error.status}}")
+        },
+        "commandTimeoutWarning" => hemium.ok(std.json.encode(hemium.timeouts.command_timeout_warning(events_state(a)))),
+        "idleTimeoutReason" => hemium.ok(std.json.encode(hemium.driver_lifecycle.idle_timeout_reason(
+            events_state(a), std.num.parse_u64(b) ?? 0))),
+        "cleanupWarning" => hemium.ok(hemium.quote(hemium.driver_lifecycle.cleanup_warning(a))),
+        "executeBidiCommand" => base_bidi(a, hemium.string(b), c, (args.get(3) ?? "false") == "true"),
+        "isPackageOrBundle" => hemium.ok(std.json.encode(hemium.helpers.is_package_or_bundle(hemium.string(a)))),
+        "duplicateKeys" => {
+            let value = hemium.helpers.duplicate_keys(a, hemium.string(b), hemium.string(c))
+            hemium.ok("[$value]")
+        },
+        "parseCapsArray" => hemium.helpers.parse_caps_array(a),
+        "filenameFromContentDisposition" => hemium.ok(std.json.encode(hemium.policy.filename_from_content_disposition(hemium.string(a)))),
+        "mergePlainObjects" => hemium.ok(hemium.objects.merge_plain_objects(a, hemium.array(b))),
+        "omit" => hemium.ok(hemium.objects.omit(a, hemium.string(b))),
+        "pick" => hemium.ok(hemium.objects.pick(a, std.json.decode<Vec<str>>(b) ?? [])),
+        _ => hemium.err("unknown command", name),
+    }
+}

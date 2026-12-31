@@ -1,0 +1,63 @@
+// Callback transport for support/util-lock-guard and appium/utils/manifest-lock.
+namespace hemium.unit_api
+
+priv fn locks_step(wait: hemium.file_queue.LockWait, step: hemium.file_queue.LockStep,
+                   request: str, now: u64) -> hemium.Reply {
+    let state = std.json.encode(wait)
+    let op = match step {
+        .Open { synchronous } => if synchronous { "openSync" } else { "open" },
+        .Sleep { ms } => return hemium.ok("{\"state\":$state,\"op\":\"wait\",\"ms\":$ms}"),
+        .Recover => "recover",
+        .Failed => {
+            let error = wait.failure_message(hemium.text(request, "path"), now,
+                                             hemium.text(request, "code"), hemium.text(request, "message"))
+            return hemium.ok("{\"op\":\"fail\",\"message\":${hemium.quote(error)}}")
+        },
+    }
+    hemium.ok("{\"state\":$state,\"op\":\"$op\"}")
+}
+
+pub fn test_locks(name: str, args: Vec<str>) -> hemium.Reply {
+    let request = args.get(0) ?? "{}"
+    let now = std.num.parse_u64(hemium.field(request, "now")) ?? 0
+    let code = hemium.text(request, "code")
+    if name == "constants" {
+        let retries = hemium.file_queue.LOCK_EPERM_RETRIES
+        let ms = hemium.file_queue.LOCK_RETRY_NS / 1_000_000
+        return hemium.ok("{\"LOCK_EPERM_RETRIES\":$retries,\"LOCK_EPERM_RETRY_DELAY_MS\":$ms}")
+    }
+    if name == "manifestError" {
+        let original = hemium.text(request, "message")
+        let message = hemium.packages.lock_error(hemium.text(request, "home"), hemium.text(request, "path"),
+                                               code, original, hemium.field(request, "acquired") == "true")
+        if message == original { return hemium.ok("null") }
+        return hemium.ok(hemium.quote(message))
+    }
+    if name == "start" {
+        let opts = hemium.file_queue.LockOptions { try_recovery: hemium.field(request, "tryRecovery") == "true" }
+        if (try std.num.parse_f64(hemium.field(request, "timeout"))) is .Ok(seconds) {
+            if seconds < 0.0 || seconds > 9_007_199_254_740.0 || !std.f64.is_finite(seconds) {
+                return hemium.err("invalid argument", "Invalid lock timeout")
+            }
+            opts.timeout_ms = (seconds * 1000.0).to_u64()
+        }
+        let wait = hemium.file_queue.LockWait.new(now, opts, hemium.text(request, "platform") == "Windows_NT")
+        return locks_step(wait, .Open { synchronous: true }, request, now)
+    }
+    let .Ok(wait) = try std.json.decode<hemium.file_queue.LockWait>(hemium.field(request, "state")) else {
+        return hemium.err("invalid argument", "Invalid lock state")
+    }
+    let kind: std.sys.IoKind = match code {
+        "EPERM" => .NotPermitted,
+        "EEXIST" => .Exists,
+        "EACCES" => .Denied,
+        _ => .Invalid,
+    }
+    let step: hemium.file_queue.LockStep = match name {
+        "failed" => wait.failed(kind, now),
+        "wake" => wait.wake(now),
+        "recovered" => .Open { synchronous: true },
+        _ => return hemium.err("unknown command", name),
+    }
+    locks_step(wait, step, request, now)
+}

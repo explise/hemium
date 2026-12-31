@@ -1,0 +1,112 @@
+// In-memory adapter for support/test/unit/internal/{base64-encode-stream,http-upload}.spec.ts.
+namespace hemium.unit_api
+
+priv fn streams_encode(prefix: str, chunk: str, flush: bool) -> hemium.Reply {
+    let .Ok(tail) = try std.json.decode<Vec<u8>>(prefix) else {
+        return hemium.err("invalid argument", "Invalid stream state")
+    }
+    if tail.len() > 2 { return hemium.err("invalid argument", "Invalid stream remainder") }
+    let .Ok(bytes) = try std.json.decode<Vec<u8>>(chunk) else {
+        return hemium.err("invalid argument", "Invalid input chunk")
+    }
+    let encoder = hemium.base64_stream.Encoder {}
+    encoder.push(tail)
+    encoder.push(bytes)
+    if flush {
+        let text = hemium.quote(hemium.base64_stream.Encoder.finish(move encoder))
+        return hemium.ok("{\"text\":$text,\"tail\":[]}")
+    }
+    let text = hemium.quote(encoder.drain())
+    let pending = Vec.new<u8>()
+    for i in 0..encoder.used { pending.push(encoder.tail[i]) }
+    hemium.ok("{\"text\":$text,\"tail\":${std.json.encode(pending)}}")
+}
+
+priv fn streams_request(req: http.ClientRequest) -> str {
+    let headers = Map.new<str,str>()
+    for entry in req.headers.entries() {
+        let value = std.text.from_utf8_slice(entry.value) ?? ""
+        headers.insert(hemium.lower(entry.name), hemium.quote(value))
+    }
+    let body = match req.body {
+        .Bytes { data } => std.json.encode(data),
+        _ => "null",
+    }
+    let method = hemium.quote(http.method_name(req.method))
+    "{\"method\":$method,\"headers\":${hemium.pack(headers)},\"body\":$body}"
+}
+
+priv fn streams_upload(fixture: str, options: str, binary: str) -> hemium.Reply {
+    let .Ok(bytes) = try std.json.decode<Vec<u8>>(hemium.field(fixture, "body")) else {
+        return hemium.err("invalid argument", "Missing in-memory upload file")
+    }
+    let url = hemium.text(fixture, "url")
+    let path = hemium.text(fixture, "path")
+    let config = hemium.obj(options)
+    let opts = hemium.transfer.Upload {}
+    if config.contains("method") { opts.method = hemium.text(options, "method") }
+    if config.contains("fileFieldName") { opts.field = hemium.text(options, "fileFieldName") }
+    if config.contains("timeout") { opts.timeout_ms = std.num.parse_u64(hemium.field(options, "timeout")) ?? 0 }
+    if config.contains("headers") { opts.headers = hemium.field(options, "headers") }
+    opts.auth = hemium.field(options, "auth")
+    opts.form_fields = hemium.field(options, "formFields")
+    for item in hemium.array(binary) {
+        let index = std.num.parse_u64(hemium.field(item, "index")) ?? 0
+        let .Ok(data) = try std.json.decode<Vec<u8>>(hemium.field(item, "bytes")) else {
+            return hemium.err("invalid argument", "Invalid binary field")
+        }
+        if hemium.text(item, "kind") == "buffer" {
+            opts.binary_fields.insert(index, .Buffer(move data))
+        } else {
+            opts.binary_fields.insert(index, .Blob { mime: hemium.text(item, "mime"), data: move data })
+        }
+    }
+    let status = std.json.decode<u16>(hemium.field(fixture, "status")) ?? 0
+    let reply: http.StubReply = if hemium.field(fixture, "respond") == "false" {
+        .Err { kind: .Timeout { phase: .Header } }
+    } else {
+        .Ok { status }
+    }
+    let route = http.StubRoute.any(.Url { url: url.clone() }, move reply)
+    provide { std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig { routes: [move route] }) } {
+        let logs = Vec.new<Vec<str>>()
+        let result = hemium.transfer.upload_observed(url, path, bytes, opts) { level, message =>
+            logs.push([level.clone(), message.clone()])
+        }
+        if http.ClientStubCtrl.open_body_count() != 0 {
+            return hemium.err("unknown error", "Upload did not close its HTTP response")
+        }
+        let requests = Vec.new<str>()
+        for req in http.ClientStubCtrl.requests() { requests.push(streams_request(req)) }
+        let failure = "null"
+        if result is .Err(error) {
+            failure = match error {
+                .Invalid { message } => "{\"name\":\"TypeError\",\"message\":${hemium.quote(message)}}",
+                .Response { status } => "{\"response\":{\"status\":$status}}",
+                .Timeout => "{\"code\":\"ECONNABORTED\"}",
+                _ => return hemium.err("unknown error", "In-memory upload failed"),
+            }
+        }
+        hemium.ok("{\"logs\":${std.json.encode(logs)},\"requests\":${hemium.list(requests)},\"failure\":$failure}")
+    }
+}
+
+pub fn test_streams(name: str, args: Vec<str>) -> hemium.Reply {
+    let a = args.get(0) ?? "null"
+    let b = args.get(1) ?? ""
+    let c = args.get(2) ?? ""
+    match name {
+        "encode" => streams_encode(a, b, c == "true"),
+        "DEFAULT_TIMEOUT_MS" => hemium.ok(std.json.encode(hemium.transfer.DEFAULT_TIMEOUT_MS)),
+        "toAxiosAuth" => hemium.ok(std.json.encode(hemium.transfer.to_axios_auth(a, hemium.string(b) != "custom"))),
+        "closeStream" => {
+            let steps = Vec.new<str>()
+            hemium.transfer.close_stream(a == "true") { step =>
+                steps.push(match step { .WatchClose => "watch", .Destroy => "destroy" })
+            }
+            hemium.ok(std.json.encode(steps))
+        },
+        "uploadFileToHttp" => streams_upload(a, b, c),
+        _ => hemium.err("unknown command", name),
+    }
+}

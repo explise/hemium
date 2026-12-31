@@ -1,0 +1,166 @@
+// Replay one native operation against an isolated cache and the filesystem
+// replies already observed in the Node test. No host filesystem is supplied.
+namespace hemium.unit_api
+
+priv fn strongbox_io(replies: str, method: str, path: str, extra: str = "") -> str fails { std.sys.IoError } {
+    let key = "$method:$path"
+    let reply = hemium.field(replies, key)
+    if reply.is_empty() {
+        let args = "[${hemium.quote(path)}$extra]"
+        fail std.sys.io(.WouldBlock, "{\"call\":\"${method}\",\"key\":${hemium.quote(key)},\"args\":$args}")
+    }
+    if hemium.text(reply, "code") == "ENOENT" { fail std.sys.io(.NotFound, path) }
+    if !hemium.field(reply, "error").is_empty() { fail std.sys.io(.Invalid, hemium.text(reply, "error")) }
+    hemium.field(reply, "value")
+}
+
+// Only methods that actually reach the injected Fs generate a mock call. In
+// particular a rejected name, duplicate item or cached write needs no callback.
+priv layer StrongboxFs(replies: str, encoding: str): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        let data = strongbox_io(replies, "readFile", path, ",{\"encoding\":$encoding}")?
+        if data.is_empty() { fail std.sys.io(.NotFound, path) }
+        std.enc.hex_decode_vec(hemium.string(data)) ?? []
+    }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        let _ = strongbox_io(replies, "writeFile", path, ",\"${std.enc.hex_str(bytes)}\",$encoding")?
+    }
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        let _ = strongbox_io(replies, "mkdir", path, ",{\"recursive\":true}")?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        let _ = strongbox_io(replies, "unlink", path)?
+    }
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        let _ = strongbox_io(replies, "rm", path, ",{\"recursive\":true}")?
+    }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        let entries = Vec.new<std.sys.DirEntry>()
+        for item in hemium.array(strongbox_io(replies, "opendir", dir)?) {
+            let file = hemium.field(item, "file") == "true"
+            entries.push(std.sys.DirEntry { name: hemium.text(item, "name"), kind: if file { .File } else { .Dir } })
+        }
+        entries
+    }
+    ..
+}
+
+priv fn strongbox_encoding(record: str) -> hemium.strongbox.Encoding fails { hemium.strongbox.Error } {
+    let raw = hemium.field(record, "encoding")
+    if raw.is_empty() { return .Utf8 }
+    if raw == "null" { return .Buffer }
+    hemium.strongbox.parse_encoding(.Some(hemium.string(raw)))?
+}
+
+priv fn strongbox_label(encoding: hemium.strongbox.Encoding) -> str {
+    match encoding {
+        .Utf8 => "\"utf8\"", .Utf16Le => "\"utf16le\"", .Latin1 => "\"latin1\"", .Ascii => "\"ascii\"",
+        .Base64 => "\"base64\"", .Base64Url => "\"base64url\"", .Hex => "\"hex\"", .Buffer => "null",
+    }
+}
+
+priv fn strongbox_item(owner: hemium.strongbox.Strongbox, item: hemium.strongbox.BaseItem) -> str {
+    let fields = Map.new<str,str>()
+    fields.insert("id", hemium.quote(item.id))
+    fields.insert("name", hemium.quote(item.name))
+    fields.insert("container", hemium.quote(item.container))
+    fields.insert("encoding", strongbox_label(item.encoding))
+    if item.value(owner) is .Some(value) {
+        match value {
+            .Text(text) => fields.insert("value", hemium.quote(text)),
+            .Buffer(data) => fields.insert("bytes", hemium.quote(std.enc.hex_str(data))),
+        }
+    }
+    hemium.pack(fields)
+}
+
+priv fn strongbox_dispatch(mut owner: hemium.strongbox.Strongbox, method: str, request: str, encoding: hemium.strongbox.Encoding)
+    -> hemium.Reply needs { std.sys.Fs } fails { std.sys.IoError, hemium.strongbox.Error } {
+    let name = hemium.text(request, "name")
+    let id = hemium.text(request, "id")
+    match method {
+        "box" => {
+            let result = Map.new<str,str>()
+            result.insert("id", hemium.quote(owner.id))
+            result.insert("name", hemium.quote(owner.name))
+            result.insert("container", hemium.quote(owner.container))
+            result.insert("suffix", hemium.quote(owner.suffix))
+            hemium.ok(hemium.pack(result))
+        },
+        "new" => hemium.ok(strongbox_item(owner, hemium.strongbox.BaseItem.new(name, owner, encoding)?)),
+        "create" | "createWithValue" => {
+            let item = if method == "create" {
+                owner.create_item(name, encoding)?
+            } else {
+                owner.create_item_with_value(name, .Text(hemium.text(request, "value")), encoding)?
+            }
+            hemium.ok(strongbox_item(owner, item))
+        },
+        "get" => {
+            let .Some(item) = owner.get_item(id) else { return hemium.ok("null") }
+            hemium.ok(hemium.quote(item.id))
+        },
+        "clear" | "read" | "write" => {
+            let .Some(item) = owner.get_item(id) else { return hemium.err("invalid argument", "Unknown item") }
+            if method == "clear" { item.clear(mut owner)? }
+            else if method == "read" { let _ = item.read(mut owner)? }
+            else { item.write(mut owner, .Text(hemium.text(request, "value")))? }
+            hemium.ok(strongbox_item(owner, item))
+        },
+        "clearAll" => {
+            owner.clear_all(hemium.field(request, "force") == "true")?
+            hemium.ok("null")
+        },
+        "list" | "iterate" => {
+            let result = Vec.new<str>()
+            if method == "list" {
+                for item in owner.list_items()? { result.push(strongbox_item(owner, item)) }
+            } else {
+                let cursor = owner.iterate()?
+                while cursor.next(mut owner) is .Some(item) { result.push(strongbox_item(owner, item)) }
+            }
+            hemium.ok(hemium.list(result))
+        },
+        _ => hemium.err("unknown command", method),
+    }
+}
+
+priv fn strongbox_step(method: str, config: str, request: str, replies: str) -> hemium.Reply
+    needs { std.sys.Fs } fails { std.sys.IoError, hemium.strongbox.Error } {
+    let suffix = hemium.field(config, "suffix")
+    let owner = hemium.strongbox.create(hemium.text(config, "name"), hemium.strongbox.Options {
+        container: hemium.text(config, "container"),
+        data_dir: hemium.text(config, "data"),
+        suffix: if suffix.is_empty() { hemium.strongbox.DEFAULT_SUFFIX } else { hemium.string(suffix) },
+        flavor: if hemium.field(config, "windows") == "true" { .Windows } else { .Posix },
+    })?
+    // Preload only the known handles. Their virtual files allow stat() before
+    // unlink() while the test supplies the actual read and unlink outcomes.
+    for record in hemium.array(hemium.field(request, "items")) {
+        let item = owner.create_item(hemium.text(record, "name"), strongbox_encoding(record)?)?
+        let value = hemium.field(record, "value")
+        if !value.is_empty() {
+            item.write(mut owner, .Text(hemium.string(value)))?
+        } else {
+            std.sys.Fs.make_dir_all(item.container)?
+            std.sys.Fs.write(item.id, [])?
+        }
+    }
+    let encoding = strongbox_encoding(request)?
+    provide { StrongboxFs(replies, strongbox_label(encoding)) } {
+        return strongbox_dispatch(mut owner, method, request, encoding)?
+    }
+}
+
+pub fn test_strongbox(name: str, args: Vec<str>) -> hemium.Reply {
+    let config = args.get(0) ?? "{}"
+    if name == "suffix" { return hemium.ok(hemium.quote(hemium.strongbox.DEFAULT_SUFFIX)) }
+    if name == "slug" { return hemium.ok(hemium.quote(hemium.strongbox.slugify(hemium.string(config)))) }
+    provide { std.sys.MemFs } {
+        return strongbox_step(name, config, args.get(1) ?? "{}", args.get(2) ?? "{}") catch {
+            std.sys.IoError { kind: .WouldBlock, path } => hemium.ok(path),
+            std.sys.IoError { path, .. } => hemium.err("unknown error", path),
+            hemium.strongbox.Error { message } => hemium.err("invalid argument", message),
+        }
+    }
+}

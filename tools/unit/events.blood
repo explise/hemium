@@ -45,7 +45,8 @@ priv fn events_queue(mut state: Map<str,str>, step: str, raw_tickets: str) -> he
             }
             for ticket in tickets {
                 if ticket.id == id {
-                    let _ = hemium.events.settle_command(mut state, ticket, reply, now)
+                    let interrupted = hemium.field(step, "interrupted") == "true"
+                    let _ = hemium.events.settle_command(mut state, ticket, reply, now, interrupted)
                     break
                 }
             }
