@@ -137,7 +137,7 @@ priv fn RequestLane.finish_driver(mut lane: RequestLane, mut server: Server, res
 }
 
 pub fn RequestLane.advance_drivers(mut lane: RequestLane, mut server: Server)
-        needs { DriverWorkers, std.sys.Clock, std.sys.Random, http.Client, std.sys.Stdio, std.sys.Fs } {
+        needs { DriverWorkers, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client, std.sys.Stdio, std.sys.Fs } {
     if lane.drivers.limit == 0 { return }
     loop {
         let .Some(result) = DriverWorkers.take() else { break }

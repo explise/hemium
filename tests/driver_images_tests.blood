@@ -8,7 +8,7 @@ priv fn image_server() -> Server needs { http.ClientStubCtrl } {
     Server.new(Options { plugins: ["images"], backend: 8200 })
 }
 
-priv fn image_base(mut server: Server) -> str needs { std.sys.Random, std.sys.Clock, http.Client } {
+priv fn image_base(mut server: Server) -> str needs { std.sys.Random, std.sys.Clock, std.sys.Process, http.Client } {
     let caps = r#"{"capabilities":{"alwaysMatch":{"platformName":"Android","appium:automationName":"UiAutomator2"}}}"#
     let session = server.dispatch("POST", "/session", caps, 1, 1)
     let id = text(session.body, "sessionId")
@@ -16,7 +16,7 @@ priv fn image_base(mut server: Server) -> str needs { std.sys.Random, std.sys.Cl
 }
 
 test "driver_images uses the driver's screenshot and never forwards virtual elements" {
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = image_server()
         let base = image_base(mut server)
         let png = quote(hemium.fixture.PNG)
@@ -53,7 +53,7 @@ test "driver_images uses the driver's screenshot and never forwards virtual elem
 }
 
 test "driver_images uses current native parent bounds and reports downstream action failures" {
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = image_server()
         let base = image_base(mut server)
         let png = quote(hemium.fixture.PNG)
@@ -76,7 +76,7 @@ test "driver_images uses current native parent bounds and reports downstream act
 }
 
 test "driver_images compares locally and preserves a failed screenshot response" {
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = image_server()
         let base = image_base(mut server)
         let png = quote(hemium.fixture.PNG)

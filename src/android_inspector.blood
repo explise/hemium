@@ -1,0 +1,110 @@
+// Inspector metadata for the subset implemented by hemium.android.translate.
+// Adapted from lib/{execute-method-map,method-map}.ts in appium-android-driver
+// 17.0.24 and appium-uiautomator2-driver 10.13.4 (Apache-2.0).
+namespace hemium.inspector
+
+// Keep the upstream command spellings and argument order. The native path
+// uses the current Android user and has no per-call termination timeout.
+// Do not expose private servlet actions as additional Appium extensions.
+pub const ANDROID_EXECUTE: str = """
+{
+  "mobile: isAppInstalled": {"command":"mobileIsAppInstalled","params":{"required":["appId"]}},
+  "mobile: installApp": {"command":"mobileInstallApp","params":{"required":["appPath"]}},
+  "mobile: queryAppState": {"command":"queryAppState","params":{"required":["appId"]}},
+  "mobile: activateApp": {"command":"activateApp","params":{"required":["appId"]}},
+  "mobile: terminateApp": {"command":"mobileTerminateApp","params":{"required":["appId"]}},
+  "mobile: hideKeyboard": {"command":"hideKeyboard"},
+  "mobile: isKeyboardShown": {"command":"isKeyboardShown"},
+  "mobile: getDisplayDensity": {"command":"getDisplayDensity"},
+  "mobile: getSystemBars": {"command":"getSystemBars"},
+  "mobile: getCurrentActivity": {"command":"getCurrentActivity"},
+  "mobile: getCurrentPackage": {"command":"getCurrentPackage"},
+
+  "mobile: dragGesture": {
+    "command":"mobileDragGesture",
+    "params":{"optional":["elementId","startX","startY","endX","endY","speed"]}
+  },
+  "mobile: flingGesture": {
+    "command":"mobileFlingGesture",
+    "params":{"required":["direction"],"optional":["elementId","left","top","width","height","speed"]}
+  },
+  "mobile: doubleClickGesture": {"command":"mobileDoubleClickGesture","params":{"optional":["elementId","x","y"]}},
+  "mobile: clickGesture": {"command":"mobileClickGesture","params":{"optional":["elementId","x","y"]}},
+  "mobile: longClickGesture": {"command":"mobileLongClickGesture","params":{"optional":["elementId","x","y","duration"]}},
+  "mobile: pinchCloseGesture": {
+    "command":"mobilePinchCloseGesture",
+    "params":{"required":["percent"],"optional":["elementId","left","top","width","height","speed"]}
+  },
+  "mobile: pinchOpenGesture": {
+    "command":"mobilePinchOpenGesture",
+    "params":{"required":["percent"],"optional":["elementId","left","top","width","height","speed"]}
+  },
+  "mobile: swipeGesture": {
+    "command":"mobileSwipeGesture",
+    "params":{"required":["direction","percent"],"optional":["elementId","left","top","width","height","speed"]}
+  },
+  "mobile: scrollGesture": {
+    "command":"mobileScrollGesture",
+    "params":{"required":["direction","percent"],"optional":["elementId","left","top","width","height","speed"]}
+  },
+  "mobile: scrollBackTo": {"command":"mobileScrollBackTo","params":{"required":["elementId","elementToId"]}},
+  "mobile: scroll": {
+    "command":"mobileScroll",
+    "params":{"required":["strategy","selector"],"optional":["elementId","maxSwipes","direction","fromStart"]}
+  },
+  "mobile: viewportScreenshot": {"command":"mobileViewportScreenshot"},
+  "mobile: viewportRect": {"command":"mobileViewPortRect"},
+  "mobile: acceptAlert": {"command":"mobileAcceptAlert","params":{"optional":["buttonLabel"]}},
+  "mobile: dismissAlert": {"command":"mobileDismissAlert","params":{"optional":["buttonLabel"]}},
+  "mobile: batteryInfo": {"command":"mobileGetBatteryInfo"},
+  "mobile: deviceInfo": {"command":"mobileGetDeviceInfo"},
+  "mobile: getDeclaredOrientation": {"command":"mobileGetDeclaredOrientation"},
+  "mobile: openNotifications": {"command":"openNotifications"},
+  "mobile: type": {"command":"mobileType","params":{"required":["text"]}},
+  "mobile: replaceElementValue": {"command":"mobileReplaceElementValue","params":{"required":["elementId","text"]}},
+  "mobile: pressKey": {
+    "command":"mobilePressKey",
+    "params":{"required":["keycode"],"optional":["metastate","flags","isLongPress","source"]}
+  },
+  "mobile: scheduleAction": {
+    "command":"mobileScheduleAction",
+    "params":{"required":["name","steps"],"optional":["maxPass","maxFail","times","intervalMs","maxHistoryItems"]}
+  },
+  "mobile: getActionHistory": {"command":"mobileGetActionHistory","params":{"required":["name"]}},
+  "mobile: unscheduleAction": {"command":"mobileUnscheduleAction","params":{"required":["name"]}},
+  "mobile: resetAccessibilityCache": {"command":"mobileResetAccessibilityCache"},
+  "mobile: listWindows": {"command":"mobileListWindows","params":{"optional":["filters","skipScreenshots"]}},
+  "mobile: listDisplays": {"command":"mobileListDisplays"}
+}
+"""
+
+// Paths already present in the base method map stay in rest.base.
+pub const ANDROID_METHODS: str = """
+{
+  "/session/:sessionId/window/:windowhandle/size": {"GET":{"command":"getWindowSize","deprecated":true}},
+  "/session/:sessionId/keys": {"POST":{"command":"keys","payloadParams":{"required":["value"]},"deprecated":true}},
+  "/session/:sessionId/element/:elementId/location": {"GET":{"command":"getLocation","deprecated":true}},
+  "/session/:sessionId/element/:elementId/location_in_view": {"GET":{"command":"getLocationInView","deprecated":true}},
+  "/session/:sessionId/element/:elementId/size": {"GET":{"command":"getSize","deprecated":true}},
+  "/session/:sessionId/appium/device/press_keycode": {
+    "POST":{"command":"pressKeyCode","payloadParams":{"required":["keycode"],"optional":["metastate","flags"]},"deprecated":true}
+  },
+  "/session/:sessionId/appium/device/long_press_keycode": {
+    "POST":{"command":"longPressKeyCode","payloadParams":{"required":["keycode"],"optional":["metastate","flags"]},"deprecated":true}
+  },
+  "/session/:sessionId/appium/device/current_activity": {"GET":{"command":"getCurrentActivity","deprecated":true}},
+  "/session/:sessionId/appium/device/current_package": {"GET":{"command":"getCurrentPackage","deprecated":true}},
+  "/session/:sessionId/appium/device/open_notifications": {"POST":{"command":"openNotifications","deprecated":true}},
+  "/session/:sessionId/appium/device/system_bars": {"GET":{"command":"getSystemBars","deprecated":true}},
+  "/session/:sessionId/appium/device/display_density": {"GET":{"command":"getDisplayDensity","deprecated":true}},
+  "/session/:sessionId/appium/element/:elementId/value": {
+    "POST":{"command":"setValueImmediate","payloadParams":{"required":["text"]},"deprecated":true}
+  },
+  "/session/:sessionId/appium/element/:elementId/replace_value": {
+    "POST":{"command":"replaceValue","payloadParams":{"required":["text"]},"deprecated":true}
+  },
+  "/session/:sessionId/appium/device/keyevent": {
+    "POST":{"command":"keyevent","payloadParams":{"required":["keycode"],"optional":["metastate"]},"deprecated":true}
+  }
+}
+"""

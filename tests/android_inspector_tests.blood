@@ -1,0 +1,143 @@
+// Validate discoverability with the pure translator. No device command,
+// script, instrumentation request or external process runs in these tests.
+namespace hemium.inspector
+
+priv fn android_sample_args(spec: str) -> str {
+    let examples = hemium.obj("""
+    {
+      "appId":"org.example.demo","appPath":"demo","elementId":"start","elementToId":"end",
+      "x":5,"y":6,"startX":1,"startY":2,"endX":8,"endY":9,"duration":300,
+      "speed":200,"direction":"down","percent":0.5,"left":0,"top":0,"width":30,"height":40,
+      "strategy":"id","selector":"row","maxSwipes":1,"fromStart":true,
+      "buttonLabel":"OK","text":"hello","value":["a","b"],
+      "keycode":62,"metastate":0,"flags":0,"isLongPress":false,"source":0,
+      "name":"poll","steps":[],"maxPass":1,"maxFail":1,"times":1,"intervalMs":50,"maxHistoryItems":5,
+      "filters":[],"skipScreenshots":true
+    }
+    """)
+    let args = Map.new<str,str>()
+    let optional = false
+    for row in hemium.array(hemium.field(spec, "params")) {
+        let name = hemium.text(row, "name")
+        let required = hemium.field(row, "required")
+        assert required == "true" || required == "false"
+        if required == "false" { optional = true } else { assert !optional }
+        assert examples.contains(name) && !args.contains(name)
+        args.insert(name.clone(), hemium.read(examples, name))
+    }
+    hemium.pack(args)
+}
+
+priv fn check_android_translation(method: str, path: str, body: str) {
+    let .Ok(plan) = hemium.android.translate(method, path, body) else { assert false; return }
+    assert plan.local != "unsupported" && plan.local != "invalidSelector"
+    assert !plan.route.is_empty() || !plan.local.is_empty()
+}
+
+test "android_inspector every advertised mobile method translates with the parameters reported to clients" {
+    let server = hemium.Server.new(hemium.Options {})
+    let result = inspect(server, true, false, true)
+    let rest = hemium.field(result, "rest")
+    assert hemium.field(result, "bidi").is_empty() && hemium.field(rest, "base").is_empty()
+    let scripts = hemium.obj(hemium.field(rest, "driver"))
+    assert scripts.len() == 39
+    for name in scripts.keys_view() {
+        assert name.starts_with("mobile: ")
+        let spec = hemium.read(scripts, name)
+        assert !hemium.text(spec, "command").is_empty()
+        let args = android_sample_args(spec)
+        let body = "{\"script\":${hemium.quote(name)},\"args\":[$args]}"
+        check_android_translation("POST", "/execute/sync", body)
+    }
+    for name in ["shell", "deepLink", "installMultipleApks", "setClipboard", "viewportElementRect", "getPixelRatio"] {
+        assert !scripts.contains("mobile: $name")
+    }
+}
+
+test "android_inspector keeps upstream handler names and ordered optional parameters" {
+    let server = hemium.Server.new(hemium.Options {})
+    let scripts = hemium.obj(hemium.field(hemium.field(inspect(server, true, false, true), "rest"), "driver"))
+    assert hemium.read(scripts, "mobile: viewportRect") == r#"{"command":"mobileViewPortRect"}"#
+    assert hemium.read(scripts, "mobile: batteryInfo") == r#"{"command":"mobileGetBatteryInfo"}"#
+    let swipe = hemium.read(scripts, "mobile: swipeGesture")
+    assert hemium.text(swipe, "command") == "mobileSwipeGesture"
+    assert hemium.support.is_equal(hemium.field(swipe, "params"), """
+    [
+      {"name":"direction","required":true},{"name":"percent","required":true},
+      {"name":"elementId","required":false},{"name":"left","required":false},
+      {"name":"top","required":false},{"name":"width","required":false},
+      {"name":"height","required":false},{"name":"speed","required":false}
+    ]
+    """)
+    for name in ["activateApp", "terminateApp", "isAppInstalled", "queryAppState"] {
+        let app = hemium.read(scripts, "mobile: $name")
+        assert hemium.field(app, "params") == r#"[{"name":"appId","required":true}]"#
+    }
+}
+
+test "android_inspector lists only translated non-base HTTP routes with their deprecation flags" {
+    let server = hemium.Server.new(hemium.Options {})
+    let result = inspect(server, false, false, true)
+    let rest = hemium.field(result, "rest")
+    let base = hemium.obj(hemium.field(rest, "base"))
+    let driver = hemium.obj(hemium.field(rest, "driver"))
+    assert base.contains("/session/:sessionId/orientation") && driver.len() == 15
+    assert hemium.field(hemium.field(result, "bidi"), "driver") == "{}"
+    for path in driver.keys_view() {
+        assert path.starts_with("/session/:sessionId/") && !base.contains(path)
+        let tail = path.replace("/session/:sessionId", "").replace(":windowhandle", "current").replace(":elementId", "item")
+        let verbs = hemium.obj(hemium.read(driver, path))
+        assert verbs.len() == 1
+        for verb in verbs.keys_view() {
+            let spec = hemium.read(verbs, verb)
+            assert hemium.field(spec, "deprecated") == "true"
+            check_android_translation(verb, tail, android_sample_args(spec))
+        }
+    }
+    let press = hemium.field(hemium.read(driver, "/session/:sessionId/appium/device/press_keycode"), "POST")
+    assert hemium.text(press, "command") == "pressKeyCode"
+    assert hemium.field(press, "params") == r#"[{"name":"keycode","required":true},{"name":"metastate","required":false},{"name":"flags","required":false}]"#
+}
+
+test "android_inspector selects by session and keeps plugin metadata separate" {
+    let server = hemium.Server.new(hemium.Options { plugins: ["fake", "universal-xml"] })
+    let android = hemium.field(inspect(server, true, false, true), "rest")
+    let fake = hemium.field(inspect(server, true, true), "rest")
+    let remote = hemium.field(inspect(server, true, false), "rest")
+    assert hemium.field(hemium.field(android, "driver"), "fake: addition").is_empty()
+    assert !hemium.field(hemium.field(fake, "driver"), "fake: addition").is_empty()
+    assert hemium.field(hemium.field(fake, "driver"), "mobile: clickGesture").is_empty()
+    assert hemium.field(remote, "driver") == "{}"
+    let plugins = hemium.field(android, "plugins")
+    assert !hemium.field(plugins, "UniversalXMLPlugin").is_empty()
+    assert hemium.field(fake, "plugins") == plugins && hemium.field(remote, "plugins") == plugins
+}
+
+test "android_inspector engine answers discovery locally for the selected native or external session" {
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let device = hemium.android.Device { serial: "demo-device" }
+        let server = hemium.Server.new(hemium.Options { android: device.clone() })
+        server.sessions.insert("native", hemium.Session {
+            id: "native", remote: "instrumentation", created: 1, last: 1, android: move device,
+        })
+        server.sessions.insert("external", hemium.Session { id: "external", remote: "other", created: 1, last: 1 })
+
+        let mobile = server.dispatch("GET", "/session/native/appium/extensions", "{}", 2, 102)
+        assert mobile.status == 200
+        let scripts = hemium.field(hemium.field(mobile.body, "rest"), "driver")
+        assert hemium.text(hemium.field(scripts, "mobile: pressKey"), "command") == "mobilePressKey"
+        let commands = server.dispatch("GET", "/session/native/appium/commands", "{}", 3, 103)
+        assert commands.status == 200
+        let paths = hemium.field(hemium.field(commands.body, "rest"), "driver")
+        let current = hemium.field(paths, "/session/:sessionId/appium/device/current_package")
+        assert hemium.text(hemium.field(current, "GET"), "command") == "getCurrentPackage"
+
+        for name in ["extensions", "commands"] {
+            let other = server.dispatch("GET", "/session/external/appium/$name", "{}", 4, 104)
+            assert other.status == 200 && hemium.field(hemium.field(other.body, "rest"), "driver") == "{}"
+            let missing = server.dispatch("GET", "/session/missing/appium/$name", "{}", 5, 105)
+            assert missing.status == 404
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}

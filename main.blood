@@ -20,6 +20,12 @@ Hemium • local WebDriver automation
   --screenshot FILE              Use a PNG for the Fake driver screenshot
   --ssl-cert-path FILE           PEM chain for local tests (experimental TLS 1.3)
   --ssl-key-path FILE            Matching unencrypted PEM private key
+  --android-device SERIAL        Start native UiAutomator2 sessions on one connected test device
+  --android-adb-port N           Local ADB server port (default 5037)
+  --android-system-port N        Local Android forwarding port (default 8200)
+  --android-server-apk FILE      Install the UiAutomator2 server at startup
+  --android-test-apk FILE        Install its paired Android instrumentation APK
+  --android-apps JSON            Map Android app names to trusted local APKs (uses aapt2)
   --driver-port N                Default local WebDriver for non-Fake sessions
   --driver-ports JSON            Map automation names to local WebDriver ports
   --use-plugins LIST             Comma-separated fake, images, storage, relaxed-caps, universal-xml
@@ -99,6 +105,16 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     let .Ok(backends) = hemium.backend.driver_ports(field(raw, "driverPorts"), port.to_u16()) else {
         return diagnostic("Invalid driver port mapping")
     }
+    let android = match hemium.android.configured(raw, port.to_u16(), backends) {
+        .Ok(device) => move device,
+        .Err(message) => return diagnostic(message),
+    }
+    if !android.serial.is_empty() {
+        if backend == android.system_port.to_u64() || backend == android.adb_port.to_u64() {
+            return diagnostic("An Android port overlaps the default driver port")
+        }
+        backends.insert("uiautomator2", android.system_port)
+    }
     let base = hemium.routes.normalize_base(text(raw, "basePath"))
     let plugins = configured_plugins(string_list(raw, "usePlugins"))
     for name in plugins {
@@ -124,6 +140,7 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
         file_level = pair[1].clone()
     }
     let options = Options {
+        android: move android,
         ssl_certificate: cert.clone(), ssl_key: move key,
         port: port.to_u16(), backend: backend.to_u16(), backends: move backends, base: base.clone(), discover: permissions.discovery,
         cors: permissions.cors, relaxed: plugins.contains("relaxed-caps"),
@@ -167,6 +184,9 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
             return diagnostic("Cannot load PNG screenshot")
         }
         options.screenshot = std.enc.base64_str(data, .Standard)
+    }
+    if !options.android.serial.is_empty() {
+        if hemium.android.prepare(mut options.android, raw) is .Err(message) { return diagnostic(message) }
     }
     let host = if cert.is_empty() { hemium.network.TEST_HOST } else { "https://127.0.0.1" }
     let hint = hemium.network.connection_hint(host, options.port, base, true)

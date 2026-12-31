@@ -2,7 +2,7 @@
 namespace hemium
 
 test "command_history reports session startup and registered methods without raw execute source" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = Server.new(Options { plugins: ["fake"] })
         let payload = r#"{"capabilities":{"alwaysMatch":{"platformName":"Fake","appium:automationName":"Fake"}}}"#
         let created = server.dispatch("POST", "/session", payload, 0, 100)
@@ -30,7 +30,7 @@ test "command_history reports session startup and registered methods without raw
 }
 
 test "command_history custom event filtering and idle timers survive a failed command" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = Server.new(Options {})
         let payload = r#"{"capabilities":{"alwaysMatch":{"platformName":"Fake","appium:automationName":"Fake","appium:newCommandTimeout":2}}}"#
         let result = server.dispatch("POST", "/session", payload, 0, 200)

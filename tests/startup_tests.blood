@@ -3,7 +3,7 @@
 namespace hemium
 
 test "startup build info is stable without a git checkout and matches status" {
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let info = build_info()
         assert text(info, "version") == VERSION
         assert text(field(info, "appium"), "gitSha") == UPSTREAM_REVISION
@@ -16,7 +16,7 @@ test "startup build info is stable without a git checkout and matches status" {
 }
 
 test "startup initializes independent Fake extension argument maps" {
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let a = Server.new(Options { plugins: ["fake"], fake_driver_args: "{\"sillyWebServerPort\":1234}", fake_plugin_args: "{\"host\":\"alpha\"}" })
         let b = Server.new(Options { plugins: ["fake"], fake_plugin_args: "{\"host\":\"beta\"}" })
         let caps = "{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"Fake\",\"appium:automationName\":\"Fake\"}}}"
@@ -33,7 +33,7 @@ test "startup initializes independent Fake extension argument maps" {
 }
 
 test "startup rejects disallowed app URLs before overriding sessions or making a request" {
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let rules = "{\"allow\":[\"apps.example.org\"],\"httpsOnly\":true}"
         let server = Server.new(Options { backend: 9100, override_sessions: true, app_rules: rules.clone() })
         server.sessions.insert("active", Session { id: "active", created: 0, last: 0 })

@@ -63,7 +63,7 @@ test "upstream bounds outstanding driver requests and releases them on disconnec
 }
 
 test "upstream session new cleans up a driver missing a local BiDi endpoint" {
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         http.ClientStubCtrl.on_post("/session", 200, "{\"value\":{\"sessionId\":\"other\",\"capabilities\":{}}}")
         http.ClientStubCtrl.on_delete("/session/other", 200, "{\"value\":null}")
         let ws = SocketState { session: "" }

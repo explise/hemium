@@ -28,7 +28,7 @@ priv fn cors_headers(move res: http.Response, cors: bool) -> http.Response {
 
 priv fn Server.accept_request(mut server: Server, req: http.Request, mut lane: RequestLane,
                               client: Option<http.ConnId>) -> Option<http.Response>
-    needs { std.sys.Clock, std.sys.Random, http.Client, std.sys.Stdio, std.sys.Fs } {
+    needs { std.sys.Clock, std.sys.Random, std.sys.Process, http.Client, std.sys.Stdio, std.sys.Fs } {
     let cors = server.options.cors
     let host = req.header("Host") ?? ""
     let method = method_name(req.method())
@@ -115,7 +115,7 @@ priv fn Server.accept_request(mut server: Server, req: http.Request, mut lane: R
 }
 
 pub fn Server.serve_request(mut server: Server, req: http.Request) -> http.Response
-    needs { std.sys.Clock, std.sys.Random, http.Client, std.sys.Stdio, std.sys.Fs } {
+    needs { std.sys.Clock, std.sys.Random, std.sys.Process, http.Client, std.sys.Stdio, std.sys.Fs } {
     let lane = RequestLane {}
     server.accept_request(req, mut lane, .None) ?? http.Response.empty(500)
 }
@@ -165,14 +165,14 @@ priv fn make_server(move options: Options) -> Mutex<Server> {
 
 // Close the detached sockets before deleting the sessions they belong to.
 // This also runs if the HTTP reactor returns an I/O error during drain.
-priv fn shutdown_sessions(move store: Mutex<Server>) needs { http.Client } {
+priv fn shutdown_sessions(move store: Mutex<Server>) needs { std.sys.Process, http.Client } {
     let server = std.sync.Mutex.into_inner(move store)
     let ids = server.sessions.keys()
     server.release_sessions(ids)
 }
 
 pub layer WebDriver(move options: Options): http.Exchange, http.Ticker, http.WorkerLane
-    needs { std.sys.Clock, std.sys.Random, http.Client, std.sys.Net, std.sys.Stdio, std.sys.Fs, Ingress, DriverWorkers } {
+    needs { std.sys.Clock, std.sys.Random, std.sys.Process, http.Client, std.sys.Net, std.sys.Stdio, std.sys.Fs, Ingress, DriverWorkers } {
     let server: Mutex<Server> = make_server(move options)
     defer shutdown_sessions(move server)
     let peers: Mutex<Vec<Peer>> = Mutex.new(Vec.new<Peer>())

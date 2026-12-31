@@ -601,7 +601,7 @@ test "xmlport a streaming mapper keeps per-document unknowns in traversal order"
 }
 
 test "xmlport remote source uses native XML while non XPath requests bypass context lookup" {
-  provide { http.Client.Stub(http.ClientStubConfig {}) } {
+  provide { std.sys.Clock.Fixed, std.sys.Process.Test, http.Client.Stub(http.ClientStubConfig {}) } {
     http.ClientStubCtrl.on_get("/session/remote/appium/context", 200, "{\"value\":\"NATIVE_APP\"}")
     http.ClientStubCtrl.on_get("/session/remote/source", 200, "{\"value\":\"<hierarchy index='0'><android.widget.Button resource-id='app:id/share'/></hierarchy>\"}")
     http.ClientStubCtrl.on_post("/session/remote/element", 200, "{\"value\":{\"ELEMENT\":\"target\"}}")

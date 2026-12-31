@@ -1,0 +1,309 @@
+// Native command translation only. No Android device, shell or listener is needed.
+namespace hemium.android
+
+priv fn translated(method: str, route: str, input: str = "{}") -> Command {
+    let .Ok(cmd) = translate(method, route, input) else { assert false; return Command {} }
+    assert cmd.local.is_empty()
+    cmd
+}
+
+priv fn mobile_command(name: str, args: str = "{}") -> Command {
+    translated("POST", "/execute/sync", "{\"script\":\"mobile: $name\",\"args\":[$args]}")
+}
+
+priv fn android_call(method: str, path: str, input: str = "{}", wait: u64 = 0) -> hemium.Reply
+    needs { std.sys.Process, std.sys.Clock, http.Client } {
+    request(Device { system_port: 8314 }, method, "/session/android$path", input, wait)
+}
+
+test "android_cmd servlet allows native reads, writes and action release for their own verbs" {
+    for path in ["", "/screenshot", "/source", "/orientation", "/rotation", "/appium/settings", "/alert/text",
+        "/element/active", "/element/item/text", "/element/item/rect", "/element/item/attribute/resource-id",
+        "/element/item/name", "/element/item/size", "/element/item/location", "/element/item/screenshot",
+        "/appium/device/system_bars", "/appium/device/display_density", "/appium/device/declared_orientation",
+        "/appium/device/pixel_ratio", "/appium/device/info", "/appium/device/battery_info"] {
+        let cmd = translated("GET", path)
+        assert cmd.method == "GET" && cmd.route == path
+    }
+    for path in ["/element/item/click", "/element/item/clear", "/back", "/appium/device/open_notifications",
+        "/appium/reset_ax_cache", "/appium/list_displays", "/alert/accept", "/alert/dismiss"] {
+        let cmd = translated("POST", path)
+        assert cmd.method == "POST" && cmd.route == path
+    }
+    let settings = r#"{"settings":{"waitForIdleTimeout":400}}"#
+    assert translated("POST", "/appium/settings", settings).body == settings
+    let release = translated("DELETE", "/actions")
+    assert release.method == "DELETE" && release.route == "/actions"
+    assert translated("GET", "/screenshot/item").route == "/element/item/screenshot"
+    assert translated("GET", "/element/item/location_in_view").route == "/element/item/location"
+    assert translated("GET", "/window/current/size").route == "/window/current/size"
+    assert translated("GET", "/window/rect").conversion == "rect"
+    assert translated("GET", "/alert_text").route == "/alert/text"
+    assert translated("POST", "/accept_alert").route == "/alert/accept"
+    assert translated("POST", "/dismiss_alert").route == "/alert/dismiss"
+}
+
+test "android_cmd unknown routes, wrong methods and nonmobile scripts never hit the HTTP client" {
+    provide { std.sys.Process.Test, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig {}) } {
+        for path in ["/unknown", "/element", "/element/item/click", "/element/item/other",
+            "/appium/device/open_notifications", "/actions", "/appium/device/exec"] {
+            let reply = android_call("GET", path)
+            assert hemium.text(reply.body, "error") == "unknown method"
+        }
+        assert android_call("POST", "/appium/device/install_app", r#"{"appPath":"unknown"}"#).status == 400
+        for path in ["/appium/device/info", "/appium/device/remove_app", "/network_connection", "/screenshot",
+            "/element/item/name", "/element/item/attribute/text", "/appium/gestures/unknown", "/source"] {
+            assert android_call("POST", path).status == 405
+        }
+        for script in ["return 1", "mobile: shell", "mobile: pushFile", "mobile: unsupported"] {
+            assert android_call("POST", "/execute/sync", "{\"script\":\"$script\",\"args\":[]}").status == 405
+        }
+        assert android_call("POST", "/execute/sync", r#"{"script":"mobile: clickGesture","args":[1]}"#).status == 400
+        assert android_call("POST", "/execute/sync", r#"{"script":"mobile: clickGesture","args":[{},{}]}"#).status == 400
+        assert android_call("DELETE", "/element/item").status == 405
+        assert android_call("PUT", "/appium/device/rotation").status == 405
+        assert android_call("GET", "/element/%2E%2E/rect").status == 400
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "android_cmd child lookup retains decoded context, scrollable predicate and first visible shortcut" {
+    let cmd = translated("POST", "/element/card%20A/elements", r#"{"using":"accessibility id","value":"Save"}"#)
+    assert cmd.route == "/elements" && cmd.method == "POST"
+    assert hemium.support.is_equal(cmd.body, r#"{"strategy":"accessibility id","selector":"Save","context":"card A"}"#)
+    for strategy in ["id", "class name", "accessibility id", "-android uiautomator", "-android predicate string", "-android class chain"] {
+        let found = translated("POST", "/element", "{\"using\":\"$strategy\",\"value\":\"label\"}")
+        assert hemium.text(found.body, "strategy") == strategy && hemium.text(found.body, "selector") == "label"
+        assert hemium.field(found.body, "context").is_empty()
+    }
+    let special = translated("POST", "/elements", r#"{"using":"xpath","value":"//*[@scrollable = 'true']"}"#)
+    assert hemium.text(special.body, "strategy") == "-android predicate string"
+    assert hemium.text(special.body, "selector") == "scrollable == true"
+    let child = translated("POST", "/element/parent%20id/element", r#"{"using":"xpath","value":"./*[@firstVisible='true']"}"#)
+    assert child.method == "GET" && child.route == "/appium/element/parent%20id/first_visible"
+    assert translate("POST", "/element", r#"{"using":"id","value":1}"#).is_err()
+}
+
+test "android_cmd value aliases append or replace and preserve unicode, whitespace and empty input" {
+    let text = r#"{"value":["a"," β","\\n"]}"#
+    for route in ["/element/item/value", "/appium/element/item/value", "/keys"] {
+        let keys = translated("POST", route, text)
+        assert hemium.support.is_equal(keys.body, r#"{"text":"a β\\n","replace":false}"#)
+        assert keys.route == (if route == "/keys" { "/keys" } else { "/element/item/value" })
+    }
+    let replaced = translated("POST", "/appium/element/item/replace_value", r#"{"text":""}"#)
+    assert replaced.route == "/element/item/value"
+    assert hemium.support.is_equal(replaced.body, r#"{"text":"","replace":true}"#)
+    let immediate = mobile_command("replaceElementValue", r#"{"elementId":{"ELEMENT":"id 2"},"text":"new"}"#)
+    assert immediate.route == "/element/id%202/value" && hemium.field(immediate.body, "replace") == "true"
+    let typed = mobile_command("type", r#"{"text":false}"#)
+    assert typed.route == "/keys" && hemium.text(typed.body, "text") == "false"
+    assert translate("POST", "/element/id/value", r#"{"value":["a",4]}"#).is_err()
+}
+
+test "android_cmd gesture points use either reference spelling and discard unrelated parameters" {
+    for name in ["clickGesture", "doubleClickGesture", "longClickGesture"] {
+        let click = mobile_command(name, r#"{"elementId":{"ELEMENT":"id"},"x":0,"y":12,"speed":42,"duration":50}"#)
+        assert click.route.starts_with("/appium/gestures/") && click.route.ends_with("click")
+        assert hemium.payload.element_id(hemium.field(click.body, "origin")) == "id"
+        assert hemium.support.is_equal(hemium.field(click.body, "offset"), r#"{"x":0,"y":12}"#)
+        assert hemium.field(click.body, "speed").is_empty()
+        assert (hemium.field(click.body, "duration") == "50") == (name == "longClickGesture")
+    }
+    let drag = mobile_command("dragGesture",
+        r#"{"elementId":{"element-6066-11e4-a52e-4f735466cecf":"drag"},"startX":2,"startY":4,"endX":12,"endY":20,"speed":300}"#)
+    assert drag.route == "/appium/gestures/drag"
+    assert hemium.support.is_equal(hemium.field(drag.body, "start"), r#"{"x":2,"y":4}"#)
+    assert hemium.support.is_equal(hemium.field(drag.body, "end"), r#"{"x":12,"y":20}"#)
+    assert hemium.field(drag.body, "speed") == "300"
+    assert mobile("clickGesture", "{}").is_err() && mobile("dragGesture", r#"{"endX":1,"endY":2}"#).is_err()
+}
+
+test "android_cmd area gesture conversion and scroll commands match native payloads" {
+    let args = r#"{"left":0,"top":1,"width":20,"height":30,"percent":0.75,"direction":"UP","speed":500}"#
+    for name in ["swipeGesture", "scrollGesture", "flingGesture", "pinchOpenGesture", "pinchCloseGesture"] {
+        let cmd = mobile_command(name, args)
+        assert hemium.support.is_equal(hemium.field(cmd.body, "area"), r#"{"left":0,"top":1,"width":20,"height":30}"#)
+        assert (hemium.field(cmd.body, "percent") == "0.75") == (name != "flingGesture")
+        assert (hemium.text(cmd.body, "direction") == "up") == !name.starts_with("pinch")
+        assert hemium.field(cmd.body, "speed") == "500"
+    }
+    let scrolled = mobile_command("scroll",
+        r#"{"strategy":"id","selector":"footer","elementId":"view","direction":"down","maxSwipes":6,"fromStart":false,"extra":1}"#)
+    assert scrolled.route == "/gestures/scroll_to"
+    assert hemium.support.is_equal(hemium.field(scrolled.body, "params"),
+        r#"{"strategy":"id","selector":"footer","direction":"down","maxSwipes":6,"fromStart":false}"#)
+    let back = mobile_command("scrollBackTo", r#"{"elementId":{"ELEMENT":"list A"},"elementToId":"item B"}"#)
+    assert back.route == "/appium/element/list%20A/scroll_to/item%20B" && back.body == "{}"
+    assert mobile("scrollBackTo", r#"{"elementId":"list"}"#).is_err()
+    assert mobile("scrollGesture", r#"{"percent":0.5,"direction":"down","left":0}"#).is_err()
+    assert mobile("flingGesture", r#"{"elementId":"e","direction":"across"}"#).is_err()
+}
+
+test "android_cmd W3C actions use touch sources and preserve input ordering" {
+    let body = r#"{"actions":[{"id":"mouse","type":"pointer","parameters":{"pointerType":"mouse"},"actions":[{"type":"pointerDown","button":0}]},{"id":"keyboard","type":"key","actions":[]},{"id":"other","type":"pointer","actions":[]}]}"#
+    let cmd = translated("POST", "/actions", body)
+    let sources = hemium.array(hemium.field(cmd.body, "actions"))
+    assert sources.len() == 3 && cmd.route == "/actions"
+    assert hemium.text(sources[0], "id") == "mouse" && hemium.text(sources[2], "id") == "other"
+    assert hemium.support.is_equal(hemium.field(sources[0], "actions"), r#"[{"type":"pointerDown","button":0}]"#)
+    assert hemium.support.is_equal(sources[1], r#"{"id":"keyboard","type":"key","actions":[]}"#)
+    for i in [0u64, 2] {
+        assert hemium.text(hemium.field(sources[i], "parameters"), "pointerType") == "touch"
+    }
+    assert translate("POST", "/actions", r#"{"actions":42}"#).is_err()
+}
+
+test "android_cmd mobile pressKey, alerts, window lists and named action routes use published fields" {
+    let key = mobile_command("pressKey", r#"{"keycode":"66","metastate":1,"flags":"2","isLongPress":true,"source":257}"#)
+    assert key.route == "/appium/device/long_press_keycode"
+    assert hemium.support.is_equal(key.body, r#"{"keycode":66,"metastate":1,"flags":2,"source":257}"#)
+    assert mobile_command("pressKey", r#"{"keycode":67}"#).route == "/appium/device/press_keycode"
+    assert mobile("pressKey", r#"{"keycode":"bad"}"#).is_err()
+    let accept = mobile_command("acceptAlert", r#"{"buttonLabel":"YES","unknown":42}"#)
+    assert accept.route == "/alert/accept" && accept.body == r#"{"buttonLabel":"YES"}"#
+    assert mobile_command("dismissAlert").route == "/alert/dismiss"
+    let windows = mobile_command("listWindows", r#"{"filters":{"isActive":true},"skipScreenshots":true}"#)
+    assert windows.route == "/appium/list_windows" && hemium.field(windows.body, "skipScreenshots") == "true"
+    assert mobile_command("listDisplays").route == "/appium/list_displays"
+    assert mobile_command("resetAccessibilityCache").route == "/appium/reset_ax_cache"
+    let schedule = mobile_command("scheduleAction", r#"{"name":"ready","steps":[],"times":2,"other":true}"#)
+    assert schedule.route == "/appium/schedule_action"
+    assert hemium.support.is_equal(schedule.body, r#"{"name":"ready","steps":[],"times":2}"#)
+    assert mobile_command("unscheduleAction", r#"{"name":"ready"}"#).route == "/appium/unschedule_action"
+    assert mobile_command("getActionHistory", r#"{"name":"ready"}"#).route == "/appium/action_history"
+    assert mobile("scheduleAction", r#"{"name":"broken"}"#).is_err()
+}
+
+test "android_cmd native responses convert battery status, string attributes, flags and first-visible lists" {
+    provide { std.sys.Process.Test, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig {}) } {
+        http.ClientStubCtrl.on_get("/session/android/appium/device/battery_info", 200, r#"{"value":{"status":2,"level":0.9}}"#)
+        http.ClientStubCtrl.on_get("/session/android/element/e/attribute/enabled", 200, r#"{"value":"TRUE"}"#)
+        http.ClientStubCtrl.on_get("/session/android/element/e/attribute/checked", 200, r#"{"value":false}"#)
+        http.ClientStubCtrl.on_get("/session/android/element/e/attribute/selected", 200, r#"{"value":"false"}"#)
+        http.ClientStubCtrl.on_get("/session/android/appium/element/p/first_visible", 200, r#"{"value":{"ELEMENT":"child"}}"#)
+        let battery = android_call("POST", "/execute/sync", r#"{"script":"mobile: batteryInfo","args":[]}"#)
+        assert hemium.support.is_equal(battery.body, r#"{"state":2,"level":0.9}"#)
+        assert android_call("GET", "/element/e/enabled").body == "true"
+        assert android_call("GET", "/element/e/selected").body == "false"
+        assert android_call("GET", "/element/e/attribute/checked").body == "\"false\""
+        let children = android_call("POST", "/element/p/elements", r#"{"using":"xpath","value":"./*[@firstVisible = 'true']"}"#)
+        assert hemium.support.is_equal(children.body, r#"[{"ELEMENT":"child"}]"#)
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "android_cmd wire method, target, pressed key text and normalized orientation" {
+    provide { std.sys.Process.Test, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig {}) } {
+        http.ClientStubCtrl.on_post("/session/android/keys", 200, r#"{"value":null}"#)
+        http.ClientStubCtrl.on_post("/session/android/orientation", 200, r#"{"value":"LANDSCAPE"}"#)
+        http.ClientStubCtrl.on_post("/session/android/rotation", 200, r#"{"value":"ROTATION_90"}"#)
+        http.ClientStubCtrl.on_get("/session/android/orientation", 200, r#"{"value":"LANDSCAPE"}"#)
+        http.ClientStubCtrl.on_delete("/session/android/actions", 200, r#"{"value":null}"#)
+        assert android_call("POST", "/execute", r#"{"script":"mobile: type","args":[{"text":42}]}"#).body == "true"
+        assert android_call("POST", "/appium/device/orientation", r#"{"orientation":"landscape"}"#).body == "null"
+        assert android_call("POST", "/rotation", r#"{"x":0,"y":0,"z":90}"#).body == "null"
+        assert android_call("GET", "/orientation").body == "\"LANDSCAPE\""
+        assert android_call("DELETE", "/actions").status == 200
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 5 && calls[4].method is .Delete
+        assert calls[0].url == "http://127.0.0.1:8314/session/android/keys"
+        let .Json { data } = calls[0].body else { assert false; return }
+        assert hemium.support.is_equal(data, r#"{"text":"42","replace":false}"#)
+        let .Json { data: orientation } = calls[1].body else { assert false; return }
+        assert hemium.text(orientation, "orientation") == "LANDSCAPE"
+    }
+}
+
+test "android_cmd viewport combines native window and bars and crops the opaque screenshot" {
+    provide { std.sys.Process.Test, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig {}) } {
+        let picture = hemium.images.blank_image(2, 3)
+        hemium.images.set_pixel(mut picture, 0, 0, 255, 0, 0)
+        hemium.images.set_pixel(mut picture, 0, 1, 0, 255, 0)
+        let png = hemium.images.image_to_base64(picture)
+        http.ClientStubCtrl.on_get("/session/android/screenshot", 200, "{\"value\":\"$png\"}")
+        http.ClientStubCtrl.on_get("/session/android/window/current/size", 200, r#"{"value":{"width":2,"height":3}}"#)
+        http.ClientStubCtrl.on_get("/session/android/appium/device/system_bars", 200, r#"{"value":{"statusBar":1}}"#)
+        let window = android_call("GET", "/window/rect")
+        assert hemium.support.is_equal(window.body, r#"{"x":0,"y":0,"width":2,"height":3}"#)
+        let rect = android_call("POST", "/execute/sync", r#"{"script":"mobile: viewportRect","args":[]}"#)
+        assert hemium.support.is_equal(rect.body, r#"{"left":0,"top":1,"width":2,"height":2}"#)
+        let shot = android_call("POST", "/execute/sync", r#"{"script":"mobile: viewportScreenshot","args":[]}"#)
+        assert shot.status == 200
+        let cropped = hemium.images.image_from_base64(hemium.string(shot.body))
+        assert cropped.width == 2 && cropped.height == 2 && cropped.pixels[0] == 0 && cropped.pixels[1] == 255
+        assert http.ClientStubCtrl.request_count() == 6 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "android_cmd implicit lookup retries only missing elements and shares one HTTP budget" {
+    provide { std.sys.Process.Test, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig {}) } {
+        let locator = r#"{"using":"id","value":"field"}"#
+        http.ClientStubCtrl.on_post("/session/android/elements", 200, r#"{"value":[]}"#)
+        http.ClientStubCtrl.on_post("/session/android/element", 404, r#"{"value":{"error":"no such element","message":"absent"}}"#)
+        let matches = android_call("POST", "/elements", locator, 300)
+        assert matches.status == 200 && matches.body == "[]"
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 3
+        assert calls[0].timeout.total_ms == 240000 && calls[1].timeout.total_ms == 239750
+        assert calls[2].timeout.total_ms == 239700
+        let one = android_call("POST", "/element", locator, 1)
+        assert one.status == 404 && hemium.text(one.body, "error") == "no such element"
+        assert http.ClientStubCtrl.request_count() == 5
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/session/android/element", 400, r#"{"value":{"error":"invalid selector","message":"bad query"}}"#)
+        assert android_call("POST", "/element", locator, 1000).status == 400
+        assert http.ClientStubCtrl.request_count() == 6
+    }
+}
+
+test "android_cmd an extreme implicit wait cannot renew the four minute deadline" {
+    provide { std.sys.Process.Test, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig {}) } {
+        std.sys.Clock.Test.set_step(std.time.millis(90000))
+        http.ClientStubCtrl.on_post("/session/android/elements", 200, r#"{"value":[]}"#)
+        let result = android_call("POST", "/elements", r#"{"using":"id","value":"absent"}"#, std.u64.MAX)
+        assert result.status == 200 && result.body == "[]"
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 2 && requests[1].timeout.total_ms <= 60000
+    }
+}
+
+test "android_cmd common CSS classes, resource ids and typed attribute filters become native locators" {
+    let id = translated("POST", "/element", r##"{"using":"css selector","value":"#send"}"##)
+    assert hemium.text(id.body, "strategy") == "id" && hemium.text(id.body, "selector") == "send"
+    let tag = translated("POST", "/element", r#"{"using":"css selector","value":"android.widget.Button"}"#)
+    assert hemium.text(tag.body, "strategy") == "class name"
+    let compound = translated("POST", "/element/card/elements",
+        r#"{"using":"css selector","value":"Button[text^='Go']:enabled[index=2]"}"#)
+    assert hemium.text(compound.body, "strategy") == "-android predicate string"
+    assert hemium.text(compound.body, "context") == "card"
+    assert hemium.text(compound.body, "selector") ==
+        "(class == 'Button' OR class ENDSWITH '.Button') AND text BEGINSWITH[c] 'Go' AND enabled == true AND index == 2"
+    let alias = translated("POST", "/element", r#"{"using":"css selector","value":"[accessibility-id='Save']"}"#)
+    assert hemium.text(alias.body, "selector") == "content-desc == 'Save'"
+    let item = translated("POST", "/element", r#"{"using":"css selector","value":"TextView[instance=2]"}"#)
+    assert hemium.text(item.body, "strategy") == "-android class chain"
+    assert hemium.text(item.body, "selector").ends_with("[3]")
+    let hierarchy = translated("POST", "/elements", r#"{"using":"css selector","value":"LinearLayout > Button[text='Pay > now'] TextView:enabled"}"#)
+    let chain = hemium.text(hierarchy.body, "selector")
+    assert hemium.text(hierarchy.body, "strategy") == "-android class chain"
+    assert chain.starts_with("**/*[") && chain.contains("]/*[") && chain.contains("]/**/*[")
+    assert chain.contains("text == 'Pay > now'") && chain.contains("enabled == true")
+    for invalid in ["[unknown='foo']", "Button + TextView", "TextView >", "[instance=-1]", "[enabled=maybe]", "TextView["] {
+        assert css_locator(invalid).is_none()
+    }
+}
+
+
+test "android_cmd native contexts reset on null and reject unsupported webviews without a request" {
+    provide { std.sys.Process.Test, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig {}) } {
+        assert android_call("GET", "/appium/context").body == r#""NATIVE_APP""#
+        assert android_call("GET", "/contexts").body == r#"["NATIVE_APP"]"#
+        assert android_call("POST", "/appium/context", r#"{"name":null}"#).status == 200
+        assert android_call("POST", "/context", r#"{"name":"NATIVE_APP"}"#).status == 200
+        let failed = android_call("POST", "/context", r#"{"name":"WEBVIEW"}"#)
+        assert failed.status == 500 && hemium.text(failed.body, "error") == "unknown error"
+        assert hemium.text(failed.body, "message") == "No such context found."
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}

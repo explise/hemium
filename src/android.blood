@@ -1,0 +1,357 @@
+// Direct bridge to the upstream Android UiAutomator2 instrumentation server.
+// All device selection, local file names and host ports belong to the operator.
+namespace hemium.android
+
+pub struct Device {
+    pub serial: str = ""
+    pub adb: str = ""
+    pub adb_port: u16 = 5037
+    pub system_port: u16 = 8200
+    pub terminate: str = ""
+    pub apps: Map<str,App> = Map.new()
+}
+
+priv const SERVER: str = "io.appium.uiautomator2.server"
+priv const RUNNER: str = "io.appium.uiautomator2.server.test/androidx.test.runner.AndroidJUnitRunner"
+
+priv fn identifier(name: str, serial: bool) -> bool {
+    if name.is_empty() || name.len() > 255 || name.starts_with("-") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 46 { continue }
+        if serial && (b == 45 || b == 58) { continue }
+        return false
+    }
+    true
+}
+
+pub fn configured(raw: str, listener: u16, backends: Map<str,u16>) -> Result<Device,str> {
+    let serial = hemium.text(raw, "androidDevice")
+    let adb = std.num.parse_u64(hemium.field(raw, "androidAdbPort")) ?? 5037
+    let system = std.num.parse_u64(hemium.field(raw, "androidSystemPort")) ?? 8200
+    if serial.is_empty() {
+        for key in ["androidDevice", "androidAdbPort", "androidSystemPort", "androidServerApk", "androidTestApk", "androidApps"] {
+            if !hemium.field(raw, key).is_empty() { return .Err("Android options require --android-device SERIAL") }
+        }
+        return .Ok(Device {})
+    }
+    if !identifier(serial, true) { return .Err("Invalid Android device serial") }
+    if hemium.text(raw, "androidServerApk").is_empty() != hemium.text(raw, "androidTestApk").is_empty() {
+        return .Err("Supply both --android-server-apk and --android-test-apk")
+    }
+    if adb == 0 || system == 0 || adb > 65535 || system > 65535 || adb == system ||
+        adb == listener.to_u64() || system == listener.to_u64() {
+        return .Err("Supply distinct Android system, ADB and listener ports in 1..65535")
+    }
+    if backends.contains("uiautomator2") { return .Err("UiAutomator2 already has a configured driver endpoint") }
+    for key in backends.keys_view() {
+        let port = backends.get(key) ?? 0
+        if port.to_u64() == system || port.to_u64() == adb { return .Err("An Android port overlaps an external driver") }
+    }
+    .Ok(Device { serial: move serial, adb_port: adb.to_u16(), system_port: system.to_u16() })
+}
+
+priv fn invoke(d: Device, args: Vec<str>, limit_ms: u64 = 12000) -> Result<str,str> needs { std.sys.Process } {
+    if d.adb.is_empty() || d.serial.is_empty() { return .Err("No Android device configured") }
+    let argv: Vec<str> = ["-P", std.text.show(d.adb_port), "-s", d.serial.clone()]
+    for arg in args { argv.push(arg.clone()) }
+    let cmd = std.sys.Command { program: d.adb.clone(), args: move argv, cwd: "",
+        stdout: .Capture, stderr: .Capture, timeout_ns: limit_ms * 1000000 }
+    let .Ok(result) = try std.sys.Process.run_status(cmd) else { return .Err("Unable to run adb") }
+    if result.timed_out { return .Err("ADB command timed out") }
+    if result.status != .Code(0) {
+        let message = if result.stderr.is_empty() { result.stdout.trim() } else { result.stderr.trim() }
+        return .Err(hemium.support.truncate_string(message, 300))
+    }
+    .Ok(result.stdout.trim())
+}
+
+// Only the operator can choose helper binaries and local APK paths.
+pub fn prepare(mut d: Device, raw: str) -> Result<(),str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(adb) = std.sys.which("adb", .BinaryOnly) else { return .Err("adb missing from PATH") }
+    d.adb = move adb
+    d.apps = match app_catalog(hemium.field(raw, "androidApps")) {
+        .Ok(apps) => move apps,
+        .Err(message) => return .Err(message),
+    }
+    let .Ok("device") = invoke(d, ["get-state"]) else { return .Err("Android device is not connected or ready") }
+    for key in ["androidServerApk", "androidTestApk"] {
+        let file = hemium.text(raw, key)
+        if file.is_empty() { continue }
+        let .Ok(path) = try std.sys.Fs.resolve(file) else { return .Err("Missing $key") }
+        if !path.ends_with(".apk") { return .Err("Expected an APK file for $key") }
+        let result = match invoke(d, ["install", "--no-incremental", "-r", "-t", path.clone()], 120000) {
+            .Ok(message) => message,
+            .Err(message) => return .Err("Cannot install $key on this device. $message"),
+        }
+        if !result.contains("Success") { return .Err("Android rejected $key") }
+    }
+    let .Ok(output) = invoke(d, ["shell", "pm", "list", "instrumentation"]) else {
+        return .Err("Cannot query installed Android instrumentation")
+    }
+    if !output.contains(RUNNER) { return .Err("Install the UiAutomator2 APKs with --android-server-apk and --android-test-apk") }
+    .Ok(())
+}
+
+pub fn validate(d: Device, caps: str) -> str {
+    if hemium.lower(hemium.text(caps, "platformName")) != "android" { return "UiAutomator2 needs platformName Android" }
+    if !hemium.field(caps, "udid").is_empty() && hemium.text(caps, "udid") != d.serial {
+        return "Requested udid differs from --android-device"
+    }
+    for key in ["systemPort", "adbPort"] {
+        let raw = hemium.field(caps, key)
+        let expected = if key == "adbPort" { d.adb_port } else { d.system_port }
+        if !raw.is_empty() && raw != std.text.show(expected) { return "Requested $key differs from the Android listener configuration" }
+    }
+    for key in ["browserName", "remoteAdbHost"] {
+        let raw = hemium.field(caps, key)
+        if !raw.is_empty() && raw != "\"\"" { return "Unsupported native Android capability $key" }
+    }
+    for key in ["noReset", "fullReset", "autoLaunch", "forceAppLaunch", "shouldTerminateApp",
+                "dontStopAppOnReset", "enforceAppInstall", "autoGrantPermissions", "webSocketUrl"] {
+        let raw = hemium.field(caps, key)
+        if !raw.is_empty() && hemium.kind(raw) != "boolean" { return "Expected a boolean for $key" }
+    }
+    if hemium.field(caps, "autoGrantPermissions") == "true" { return "Native Android mode does not auto-grant permissions" }
+    if selected_apps(d, caps) is .Err(note) { return note }
+    if hemium.field(caps, "fullReset") == "true" || hemium.field(caps, "webSocketUrl") == "true" {
+        return "Native Android mode does not support fullReset or BiDi"
+    }
+    let app = hemium.text(caps, "appPackage")
+    let activity = hemium.text(caps, "appActivity")
+    for key in ["appPackage", "appActivity"] {
+        if !hemium.field(caps, key).is_empty() && !identifier(hemium.text(caps, key), false) { return "Invalid $key" }
+    }
+    if app.is_empty() && !activity.is_empty() && hemium.text(caps, "app").is_empty() { return "appActivity requires appPackage" }
+    ""
+}
+
+priv fn unforward(d: Device) needs { std.sys.Process } {
+    let _ = invoke(d, ["forward", "--remove", "tcp:${d.system_port}"])
+}
+
+pub fn close(d: Device) needs { std.sys.Process } {
+    let _ = invoke(d, ["shell", "am", "force-stop", SERVER.clone()])
+    if !d.terminate.is_empty() && identifier(d.terminate, false) {
+        let _ = invoke(d, ["shell", "am", "force-stop", d.terminate.clone()])
+    }
+    unforward(d)
+}
+
+priv fn launch(d: Device, app: str, activity: str, force: bool) -> bool needs { std.sys.Process } {
+    if !identifier(app, false) { return false }
+    if activity.is_empty() {
+        let .Ok(output) = invoke(d, ["shell", "cmd", "package", "resolve-activity", "--brief", app.clone()]) else { return false }
+        let rows = output.split("\n")
+        let parts = rows[rows.len() - 1].split("/")
+        if parts.len() != 2 || parts[0] != app { return false }
+        return launch(d, app, parts[1], force)
+    }
+    if !identifier(activity, false) { return false }
+    let args: Vec<str> = ["shell", "am", "start", "-W"]
+    if force { args.push("-S") }
+    args.push("-n")
+    args.push("$app/$activity")
+    let .Ok(output) = invoke(d, args, 30000) else { return false }
+    output.contains("Status: ok") && !output.contains("Error:")
+}
+
+priv fn wait_ready(d: Device) -> bool needs { http.Client, std.sys.Clock } {
+    let end = std.sys.Clock.now() + 30000000000u64
+    while std.sys.Clock.now() < end {
+        let req = http.ClientRequest.new(.Get, "http://127.0.0.1:${d.system_port}/status")
+            .with_max_response_bytes(65536)
+            .with_timeout(http.ClientTimeout { headers_ms: 500, idle_ms: 500, total_ms: 1000 })
+        if (try http.Client.execute(req)) is .Ok(res) {
+            let raw = res.text() ?? ""
+            if res.status == 200 && hemium.field(hemium.field(raw, "value"), "ready") == "true" { return true }
+        }
+        std.sys.Clock.sleep(std.time.nanos(100000000))
+    }
+    false
+}
+
+pub fn start(mut s: hemium.Session, d: Device, requested: str, settings: str) -> hemium.Reply
+    needs { http.Client, std.sys.Clock, std.sys.Process } {
+    let bad = validate(d, requested)
+    if !bad.is_empty() { return hemium.err("invalid argument", bad) }
+    let caps = app_capabilities(d, requested)
+    let .Ok(names) = selected_apps(d, caps) else { return hemium.err("invalid argument", "Unknown Android app") }
+    if invoke(d, ["shell", "pidof", SERVER.clone()]) is .Ok(pid) {
+        if !pid.is_empty() { return hemium.err("session not created", "Android instrumentation is already running") }
+    }
+    if invoke(d, ["forward", "--no-rebind", "tcp:${d.system_port}", "tcp:6790"]).is_err() {
+        return hemium.err("session not created", "Cannot reserve the Android system port")
+    }
+    let keep_data = hemium.field(caps, "noReset") == "true"
+    for alias in names {
+        if install_named(d, alias, keep_data && hemium.field(caps, "enforceAppInstall") != "true") is .Err(reason) {
+            unforward(d)
+            return hemium.err("session not created", reason)
+        }
+    }
+    // Android only provides UiAutomation to a waiting instrumentation runner.
+    // Run this fixed command on the device. No client data enters its shell.
+    let shell = invoke(d, ["shell", "-n",
+        "am instrument -w -e disableAnalytics true $RUNNER </dev/null >/dev/null 2>&1 &"])
+    if shell.is_err() {
+        unforward(d)
+        return hemium.err("session not created", "Cannot start UiAutomator2 instrumentation")
+    }
+    if !wait_ready(d) {
+        close(d)
+        return hemium.err("session not created", "UiAutomator2 did not become ready in 30 seconds")
+    }
+    let created = hemium.backend.request(d.system_port, "POST", "/session", hemium.caps.downstream_request(caps))
+    if created.status != 200 { close(d); return created }
+    let remote = hemium.proxy.session_id_from_value(created.body)
+    if remote.is_empty() || remote == "." || remote == ".." {
+        close(d)
+        return hemium.err("session not created", "UiAutomator2 supplied no usable session ID")
+    }
+    s.driver_port = d.system_port
+    s.remote = move remote
+    let applied = hemium.driver_lifecycle.apply_driver_settings(s, settings)
+    if applied.status != 200 { close(d); return applied }
+    let app = hemium.text(caps, "appPackage")
+    let activity = hemium.text(caps, "appActivity")
+    let stop_app = !keep_data && hemium.field(caps, "dontStopAppOnReset") != "true"
+    let force = hemium.field(caps, "forceAppLaunch") == "true" || stop_app
+    if !app.is_empty() && hemium.field(caps, "autoLaunch") != "false" && !launch(d, app, activity, force) {
+        let _ = hemium.backend.request(d.system_port, "DELETE", hemium.backend.session_path(s.remote, ""), "{}")
+        close(d)
+        return hemium.err("session not created", "Could not start the requested application activity")
+    }
+    let device = d.clone()
+    if stop_app || hemium.field(caps, "shouldTerminateApp") == "true" { device.terminate = app.clone() }
+    let result = hemium.obj(caps)
+    result.insert("deviceName", hemium.quote(d.serial))
+    result.insert("deviceUDID", hemium.quote(d.serial))
+    result.insert("udid", hemium.quote(d.serial))
+    add_device_details(d, hemium.backend.session_path(s.remote, ""), mut result)
+    s.state.insert("caps", hemium.pack(result))
+    s.android = move device
+    hemium.ok("null")
+}
+
+// Mirror the public subset of getDeviceDetails. In particular, don't copy
+// private Android identifiers or network data into the session capabilities.
+priv fn add_device_details(d: Device, base: str, mut result: Map<str,str>)
+    needs { std.sys.Process, std.sys.Clock, http.Client } {
+    let info = hemium.backend.request(d.system_port, "GET", "$base/appium/device/info", "{}")
+    if info.status == 200 {
+        let fields = hemium.obj(info.body)
+        for name in ["manufacturer", "model", "realDisplaySize", "displayDensity", "platformVersion"] {
+            let value = hemium.read(fields, name)
+            if value.is_empty() || value == "null" { continue }
+            let key = match name {
+                "manufacturer" => "deviceManufacturer", "model" => "deviceModel",
+                "realDisplaySize" => "deviceScreenSize", "displayDensity" => "deviceScreenDensity",
+                _ => "platformVersion",
+            }
+            result.insert(move key, move value)
+        }
+        let api = hemium.read(fields, "apiVersion")
+        let raw = if hemium.kind(api) == "string" { hemium.string(api) } else { api.clone() }
+        let version = std.num.parse_u64(raw) ?? 0
+        if version > 0 { result.insert("deviceApiLevel", std.text.show(version)) }
+    }
+    if info.status != 200 || hemium.field(info.body, "platformVersion").is_empty() {
+        if invoke(d, ["shell", "getprop", "ro.build.version.release"]) is .Ok(version) {
+            result.insert("platformVersion", hemium.quote(version))
+        }
+    }
+    let pixel = hemium.backend.request(d.system_port, "GET", "$base/appium/device/pixel_ratio", "{}")
+    if pixel.status == 200 && hemium.kind(pixel.body) == "number" { result.insert("pixelRatio", pixel.body.clone()) }
+    let rect = viewport(d, base, false)
+    if rect.status == 200 {
+        result.insert("statBarHeight", hemium.field(rect.body, "top"))
+        result.insert("viewportRect", rect.body.clone())
+    }
+}
+
+// Android reports the foreground component as "package/activity". Prefer the
+// resumed activity to the focus window while the soft keyboard has focus.
+pub fn focused_component(raw: str) -> str {
+    for tag in ["topResumedActivity", "mResumedActivity", "mFocusedApp", "mCurrentFocus"] {
+        for line in raw.split("\n") {
+            if !line.contains(tag) { continue }
+            for word in line.split(" ") {
+                if !word.contains("/") { continue }
+                let clean = word.replace("}", "")
+                let parts = clean.split("/")
+                if parts.len() == 2 && identifier(parts[0], false) && identifier(parts[1], false) {
+                    return clean
+                }
+            }
+        }
+    }
+    ""
+}
+
+pub fn device_command(d: Device, action: str, args: str) -> hemium.Reply needs { std.sys.Process } {
+    if action == "getCurrentPackage" || action == "getCurrentActivity" {
+        let .Ok(output) = invoke(d, ["shell", "dumpsys", "window", "windows"]) else {
+            return hemium.err("unknown error", "Cannot read focused window")
+        }
+        let current = focused_component(output)
+        if current.is_empty() {
+            if invoke(d, ["shell", "dumpsys", "activity", "activities"]) is .Ok(activities) {
+                current = focused_component(activities)
+            }
+        }
+        if current.is_empty() { return hemium.err("unknown error", "Android reported no focused activity") }
+        let pieces = current.split("/")
+        return hemium.ok(hemium.quote(if action == "getCurrentPackage" { pieces[0] } else { pieces[1] }))
+    }
+    if action == "isKeyboardShown" || action == "hideKeyboard" {
+        let .Ok(output) = invoke(d, ["shell", "dumpsys", "input_method"]) else {
+            return hemium.err("unknown error", "Cannot read keyboard state")
+        }
+        let shown = output.contains("mInputShown=true") || output.contains("isInputViewShown=true")
+        if action == "hideKeyboard" && shown {
+            if invoke(d, ["shell", "input", "keyevent", "111"]).is_err() {
+                return hemium.err("unknown error", "Could not dismiss the keyboard")
+            }
+        }
+        return hemium.ok(if shown { "true" } else { "false" })
+    }
+    if action == "installApp" {
+        let name = hemium.text(args, "appPath")
+        if !d.apps.contains(name) { return hemium.err("invalid argument", "Expected a name from --android-apps") }
+        let fields = hemium.obj(args)
+        // The Appium Python client supplies the same alias under both keys.
+        let _ = fields.remove("appPath")
+        if hemium.text(args, "app") == name { let _ = fields.remove("app") }
+        let options = fields.remove("options") ?? "{}"
+        if !fields.is_empty() || hemium.kind(options) != "object" || !hemium.obj(options).is_empty() {
+            return hemium.err("invalid argument", "Custom installation options are unsupported")
+        }
+        if install_named(d, name, false) is .Err(reason) { return hemium.err("unknown error", reason) }
+        return hemium.ok("null")
+    }
+    let app = hemium.text(args, "appId")
+    if app.is_empty() { app = hemium.text(args, "packageName") }
+    if !identifier(app, false) { return hemium.err("invalid argument", "Expected an installed Android package name") }
+    if action == "activateApp" {
+        if !launch(d, app, "", false) { return hemium.err("unknown error", "Cannot activate app") }
+        return hemium.ok("null")
+    }
+    if action == "terminateApp" {
+        let running = invoke(d, ["shell", "pidof", app.clone()]).is_ok()
+        if running && invoke(d, ["shell", "am", "force-stop", app.clone()]).is_err() {
+            return hemium.err("unknown error", "Cannot stop app")
+        }
+        return hemium.ok(if running { "true" } else { "false" })
+    }
+    let present = installed(d, app)
+    if action == "isAppInstalled" { return hemium.ok(if present { "true" } else { "false" }) }
+    if action == "queryAppState" {
+        if !present { return hemium.ok("0") }
+        if invoke(d, ["shell", "pidof", app.clone()]).is_err() { return hemium.ok("1") }
+        let top = device_command(d, "getCurrentPackage", "{}")
+        if top.status != 200 { return top }
+        return hemium.ok(if hemium.string(top.body) == app { "4" } else { "3" })
+    }
+    hemium.err("unknown method", "Unsupported device operation")
+}

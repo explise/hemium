@@ -3,6 +3,8 @@
 namespace hemium
 
 pub struct DriverRequest {
+    pub android: hemium.android.Device = hemium.android.Device {}
+    pub implicit_ms: u64 = 0
     pub id: str
     pub port: u16
     pub path: str
@@ -51,7 +53,11 @@ priv fn driver_loop(requests: std.sync.Channel<DriverRequest>, results: std.sync
     needs { std.sys.Process, std.sys.Clock, http.Client } {
     loop {
         let .Ok(req) = try requests.recv() else { break }
-        let reply = hemium.backend.request(req.port, req.method, req.path, req.body)
+        let reply = if req.android.serial.is_empty() {
+            hemium.backend.request(req.port, req.method, req.path, req.body)
+        } else {
+            hemium.android.request(req.android, req.method, req.path, req.body, req.implicit_ms)
+        }
         if results.send(DriverResult { id: req.id.clone(), reply: move reply }).is_err() { break }
         // Publish before signaling. Otherwise the reactor could observe an
         // empty queue and leave a completed request waiting for its next tick.

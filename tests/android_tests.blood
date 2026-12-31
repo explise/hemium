@@ -1,0 +1,159 @@
+// No real ADB or Android hardware is needed by this suite. The separate
+// tools/android_client.py exercises the same paths on a disposable emulator.
+namespace hemium.android
+
+priv fn test_device() -> Device {
+    Device { serial: "emulator-5558", adb: "/sdk/adb", adb_port: 15037, system_port: 8301 }
+}
+
+test "android_native configuration keeps the device, binaries and ports operator-selected" {
+    let ports = Map.new<str,u16>()
+    let .Ok(none) = configured("{}", 4723, ports) else { assert false; return }
+    assert none.serial.is_empty()
+    let .Ok(device) = configured(r#"{"androidDevice":"emulator-5558"}"#, 4723, ports) else { assert false; return }
+    assert device.serial == "emulator-5558" && device.adb_port == 5037 && device.system_port == 8200
+    for raw in [r#"{"androidAdbPort":15037}"#, r#"{"androidDevice":"-s"}"#, r#"{"androidDevice":"bad device"}"#,
+                r#"{"androidDevice":"usb","androidServerApk":"one.apk"}"#, r#"{"androidDevice":"usb","androidSystemPort":4723}"#,
+                r#"{"androidDevice":"usb","androidSystemPort":5037}"#, r#"{"androidDevice":"usb","androidAdbPort":0}"#,
+                r#"{"androidDevice":"usb","androidSystemPort":65536}"#] {
+        assert configured(raw, 4723, ports).is_err()
+    }
+    ports.insert("example", 8200)
+    assert configured(r#"{"androidDevice":"usb"}"#, 4723, ports).is_err()
+    ports.clear()
+    ports.insert("uiautomator2", 9000)
+    assert configured(r#"{"androidDevice":"usb"}"#, 4723, ports).is_err()
+}
+
+test "android_native validates installed app capabilities before connecting" {
+    let d = test_device()
+    assert validate(d, r#"{"platformName":"Android","udid":"emulator-5558","adbPort":15037,"systemPort":8301,"appPackage":"com.android.settings","appActivity":".Settings","noReset":true}"#).is_empty()
+    for extra in [r#""udid":"emulator-5554""#, r#""adbPort":1234"#, r#""systemPort":8302"#, r#""fullReset":true"#,
+                  r#""remoteAdbHost":"example.test""#, r#""app":"some.apk""#, r#""webSocketUrl":true"#,
+                  r#""appActivity":".OnlyActivity""#, r#""appPackage":"bad package""#, r#""appPackage":"-n""#] {
+        assert !validate(d, "{\"platformName\":\"Android\",$extra}").is_empty()
+    }
+    assert !validate(d, r#"{"platformName":"iOS"}"#).is_empty()
+}
+
+test "android_native focused activity prefers a resumed app to keyboard focus" {
+    let raw = "mCurrentFocus=Window{123 u0 InputMethod}\n mFocusedApp=ActivityRecord{1 u0 sample.one/.First t1}\n  topResumedActivity=ActivityRecord{2 u0 sample.two/.Second t2}"
+    assert focused_component(raw) == "sample.two/.Second"
+    assert focused_component("mCurrentFocus=Window{3 u0 org.hemium.fixture/.MainActivity}") == "org.hemium.fixture/.MainActivity"
+    assert focused_component("mCurrentFocus=null").is_empty()
+}
+
+test "android_native APK catalog uses metadata from aapt2 and accepts only configured names" {
+    let d = test_device()
+    let badging = "package: name='org.hemium.fixture' versionCode='1'\nlaunchable-activity: name='org.hemium.fixture.MainActivity'  label=''\n"
+    let .Ok(app) = apk_info("/pkg/fixture.apk", badging) else { assert false; return }
+    assert app.package_name == "org.hemium.fixture" && app.activity == "org.hemium.fixture.MainActivity"
+    d.apps.insert("demo", move app)
+    let raw = r#"{"platformName":"Android","app":"demo","otherApps":["demo","demo"]}"#
+    assert validate(d, raw).is_empty()
+    let .Ok(entries) = selected_apps(d, raw) else { assert false; return }
+    assert entries.len() == 1 && entries[0] == "demo"
+    let caps = app_capabilities(d, raw)
+    assert hemium.text(caps, "appPackage") == "org.hemium.fixture"
+    assert hemium.text(caps, "appActivity") == "org.hemium.fixture.MainActivity"
+    assert !caps.contains("/pkg/")
+    for bad in [r#"{"app":"missing"}"#, r#"{"app":"demo","appPackage":"another.package"}"#,
+        r#"{"otherApps":["bad"]}"#, r#"{"app":"/pkg/fixture.apk"}"#, r#"{"otherApps":"demo"}"#] {
+        assert selected_apps(d, bad).is_err()
+    }
+    assert apk_info("file.apk", "package: name='io.appium.uiautomator2.server'").is_err()
+    assert apk_info("file.apk", "package: name='invalid package'").is_err()
+    assert apk_info("file.apk", "no package").is_err()
+}
+
+// Reject unrecognised ADB arguments and host targets. Preserve the runner's
+// fixed wait flag so the instrumentation receives a usable UiAutomation.
+priv layer AndroidProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        assert cmd.program == "/sdk/adb" && cmd.timeout_ns > 0
+        let args = std.text.join(cmd.args, " ")
+        let prefix = "-P 15037 -s emulator-5558 "
+        assert args.starts_with(prefix)
+        let action = args[prefix.len()..args.len()]
+        let out = match action {
+            "shell pidof io.appium.uiautomator2.server" => return std.sys.Output { status: .Code(1), stdout: "", stderr: "" },
+            "forward --no-rebind tcp:8301 tcp:6790" | "forward --remove tcp:8301" |
+            "shell am force-stop io.appium.uiautomator2.server" | "shell am force-stop org.hemium.fixture" => "",
+            "shell getprop ro.build.version.release" => "15\n",
+            "install --no-incremental -r -t /pkg/fixture.apk" => "Success\n",
+            "shell pm path org.hemium.fixture" => "package:/data/app/org.hemium.fixture/base.apk\n",
+            "shell am start -W -S -n org.hemium.fixture/.MainActivity" => "Status: ok\n",
+            "shell dumpsys window windows" => "mCurrentFocus=Window{3 u0 org.hemium.fixture/.MainActivity}",
+            _ => {
+                assert action.starts_with("shell -n am instrument -w ") && action.contains(RUNNER)
+                ""
+            },
+        }
+        std.sys.Output { status: .Code(0), stdout: move out, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/hemium" }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { assert false }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) { assert false }
+}
+
+test "android_native installApp accepts client aliases and rejects unconfigured APKs" {
+    provide { AndroidProcess } {
+        let d = test_device()
+        d.apps.insert("demo", App { apk: "/pkg/fixture.apk", package_name: "org.hemium.fixture" })
+        assert device_command(d, "installApp", r#"{"app":"demo","appPath":"demo"}"#).status == 200
+        assert device_command(d, "installApp", r#"{"appPath":"fixture.apk"}"#).status == 400
+        assert device_command(d, "installApp", r#"{"appPath":"demo","grantPermissions":true}"#).status == 400
+        assert device_command(d, "installApp", r#"{"appPath":"demo","app":"another"}"#).status == 400
+        assert install_named(d, "demo", true).is_ok()
+    }
+}
+
+priv const ANDROID_BODY: str = r#"{"capabilities":{"alwaysMatch":{"platformName":"Android","appium:automationName":"UiAutomator2","appium:appPackage":"org.hemium.fixture","appium:appActivity":".MainActivity","appium:shouldTerminateApp":true}}}"#
+
+test "android_native reserves one device, creates a remote session and tears down on delete" {
+    provide { AndroidProcess, std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let options = hemium.Options { android: test_device() }
+        options.backends.insert("uiautomator2", options.android.system_port)
+        let server = hemium.Server.new(options)
+        http.ClientStubCtrl.on_get("/status", 200, r#"{"value":{"ready":true}}"#)
+        http.ClientStubCtrl.on_post("/session", 200, r#"{"value":{"sessionId":"device-id","capabilities":{}}}"#)
+        http.ClientStubCtrl.on_get("/session/device-id/appium/device/info", 200,
+            r#"{"value":{"platformVersion":"15","apiVersion":"35","manufacturer":"Android","model":"Test","displayDensity":320,"realDisplaySize":"720x1280","androidId":"private"}}"#)
+        http.ClientStubCtrl.on_get("/session/device-id/appium/device/pixel_ratio", 200, r#"{"value":2}"#)
+        http.ClientStubCtrl.on_get("/session/device-id/window/current/size", 200, r#"{"value":{"width":720,"height":1280}}"#)
+        http.ClientStubCtrl.on_get("/session/device-id/appium/device/system_bars", 200, r#"{"value":{"statusBar":48}}"#)
+        http.ClientStubCtrl.on_delete("/session/device-id", 200, r#"{"value":null}"#)
+        let start = server.dispatch("POST", "/session", ANDROID_BODY, 0, 0)
+        assert start.status == 200
+        let id = hemium.text(start.body, "sessionId")
+        assert !id.is_empty() && id != "device-id"
+        let caps = hemium.field(start.body, "capabilities")
+        assert hemium.text(caps, "platformVersion") == "15"
+        assert hemium.text(caps, "deviceUDID") == "emulator-5558"
+        assert hemium.field(caps, "deviceApiLevel") == "35" && !caps.contains("private")
+        assert hemium.field(caps, "pixelRatio") == "2" && hemium.field(caps, "statBarHeight") == "48"
+        assert hemium.field(hemium.field(caps, "viewportRect"), "height") == "1232"
+        let other = server.dispatch("POST", "/session", ANDROID_BODY, 1, 1)
+        assert other.status == 500 && hemium.text(other.body, "message").contains("busy")
+        let app = server.dispatch("GET", "/session/$id/appium/device/current_package", "{}", 2, 2)
+        assert app.status == 200 && hemium.string(app.body) == "org.hemium.fixture"
+        assert server.dispatch("DELETE", "/session/$id", "{}", 3, 3).status == 200
+        assert server.sessions.is_empty() && http.ClientStubCtrl.request_count() == 7
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "android_native failed server setup does not publish a session" {
+    provide { AndroidProcess, std.sys.Clock.Test, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let options = hemium.Options { android: test_device() }
+        options.backends.insert("uiautomator2", options.android.system_port)
+        let server = hemium.Server.new(options)
+        http.ClientStubCtrl.on_get("/status", 200, r#"{"value":{"ready":true}}"#)
+        http.ClientStubCtrl.on_post("/session", 200, r#"{"value":{}}"#)
+        let failed = server.dispatch("POST", "/session", ANDROID_BODY, 0, 0)
+        assert failed.status == 500 && server.sessions.is_empty()
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}

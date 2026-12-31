@@ -24,7 +24,7 @@ pub fn image_driver_container(state: Map<str,str>, parent: str) -> str {
 
 // Window metrics and Appium settings are optional for a W3C-only backend.
 // Without them the image finder works in screenshot pixels with its defaults.
-priv fn Session.image_screen(mut s: Session, port: u16, native: str, clicking: bool) -> Reply needs { http.Client } {
+priv fn Session.image_screen(mut s: Session, port: u16, native: str, clicking: bool) -> Reply needs { std.sys.Process, std.sys.Clock, http.Client } {
     let base = "/session/${s.id}"
     let settings = s.forward(port, "GET", "$base/appium/settings", "{}")
     if settings.status == 200 && kind(settings.body) == "object" {
@@ -56,7 +56,7 @@ priv fn Session.image_screen(mut s: Session, port: u16, native: str, clicking: b
 }
 
 pub fn Session.image_command(mut s: Session, options: Options, hit: hemium.routes.Hit, body: str)
-    -> Reply needs { http.Client } {
+    -> Reply needs { std.sys.Process, std.sys.Clock, http.Client } {
     let cmd = hit.command.clone()
     let checked = hemium.payload.validate(cmd, body, hit.payload)
     if checked.status != 200 { return checked }

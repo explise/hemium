@@ -97,7 +97,7 @@ pub fn RequestLane.respond(mut lane: RequestLane, conn: http.ConnId, move res: h
 }
 
 pub fn RequestLane.cancel(mut lane: RequestLane, mut server: Server, client: Option<http.ConnId>, now: u64)
-        needs { std.sys.Clock, http.Client } {
+        needs { std.sys.Clock, std.sys.Process, http.Client } {
     lane.drivers.disconnect(mut server, client)
     let i = lane.jobs.len()
     while i > 0 {
@@ -115,7 +115,7 @@ pub fn RequestLane.cancel(mut lane: RequestLane, mut server: Server, client: Opt
 
 pub fn RequestLane.drain(mut lane: RequestLane, mut server: Server, now: u64,
         mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64
-        needs { std.sys.Clock, http.Client, std.sys.Stdio, std.sys.Fs } {
+        needs { std.sys.Clock, std.sys.Process, http.Client, std.sys.Stdio, std.sys.Fs } {
     let i = lane.jobs.len()
     while i > 0 {
         i -= 1

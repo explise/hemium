@@ -15,7 +15,7 @@ priv const LIFE_FAKE: str = r#"{"capabilities":{"alwaysMatch":{"platformName":"F
 priv const LIFE_REMOTE: str = r#"{"capabilities":{"alwaysMatch":{"platformName":"iOS","appium:automationName":"XCUITest"}}}"#
 
 priv fn lifecycle_start(mut server: Server, payload: str, wall: u64 = 100) -> str
-        needs { std.sys.Random, std.sys.Clock, http.Client } {
+        needs { std.sys.Random, std.sys.Clock, std.sys.Process, http.Client } {
     let reply = server.dispatch("POST", "/session", payload, 0, wall)
     assert reply.status == 200
     let id = text(reply.body, "sessionId")
@@ -24,7 +24,7 @@ priv fn lifecycle_start(mut server: Server, payload: str, wall: u64 = 100) -> st
 }
 
 test "lifecycleport malformed later candidates cannot invoke the driver or evict a live session" {
-    provide { LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = Server.new(Options { backend: 8100, override_sessions: true })
         let id = lifecycle_start(mut server, LIFE_FAKE)
         let valid = r#"{"platformName":"iOS","appium:automationName":"XCUITest"}"#
@@ -42,7 +42,7 @@ test "lifecycleport malformed later candidates cannot invoke the driver or evict
 }
 
 test "lifecycleport initial settings merge by name from defaults, alwaysMatch and the selected firstMatch" {
-    provide { LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let defaults = r#"{"appium:options":{"settings":{"defaultOnly":true,"choice":"default","filter":"old"}}}"#
         let server = Server.new(Options { defaults: defaults.clone() })
         let always = r#"{"platformName":"Fake","appium:settings":{"shared":true,"choice":"always"},"appium:settings[filter]":"sheet"}"#
@@ -74,7 +74,7 @@ test "lifecycleport initial settings merge by name from defaults, alwaysMatch an
 }
 
 test "lifecycleport candidates override earlier bracket settings and leave unrelated duplicates invalid" {
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let defaults = r#"{"appium:settings[choice]":"default","appium:settings":{"fromDefaults":true}}"#
         let server = Server.new(Options { defaults: defaults.clone() })
         let always = r#"{"platformName":"Fake","appium:automationName":"Fake","appium:settings[choice]":"always"}"#
@@ -92,7 +92,7 @@ test "lifecycleport candidates override earlier bracket settings and leave unrel
 }
 
 test "lifecycleport session discovery exposes exactly the live sessions and their own negotiated capabilities" {
-    provide { LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = Server.new(Options {})
         let route = "/appium/sessions"
         assert server.dispatch("GET", route, "{}", 0, 0).status == 500
@@ -123,7 +123,7 @@ test "lifecycleport session discovery exposes exactly the live sessions and thei
 }
 
 test "lifecycleport interleaved sessions keep plugin data and driver clock status isolated through deletion" {
-    provide { LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = Server.new(Options { plugins: ["fake"] })
         let running = LIFE_FAKE.replace("\"platformName\"", "\"appium:runClock\":true,\"platformName\"")
         let a = lifecycle_start(mut server, running)
@@ -151,7 +151,7 @@ test "lifecycleport interleaved sessions keep plugin data and driver clock statu
 }
 
 test "lifecycleport empty defaults preserve requests and invalid combined settings cannot override the running session" {
-    provide { LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = Server.new(Options { defaults: "", override_sessions: true, backend: 8100 })
         let id = lifecycle_start(mut server, LIFE_FAKE)
         let live = "/session/$id/appium/settings"
@@ -173,7 +173,7 @@ test "lifecycleport empty defaults preserve requests and invalid combined settin
 }
 
 test "lifecycleport only selected settings reach the downstream update after driver startup" {
-    provide { LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let defaults = r#"{"platformName":"default","appium:deviceName":"fallback","appium:options":{"settings":{"base":1,"choice":"default"}}}"#
         let options = Options { defaults: defaults.clone(), backend: 8900 }
         options.backends.insert("xcuitest", 8100)
@@ -206,7 +206,7 @@ test "lifecycleport only selected settings reach the downstream update after dri
 }
 
 test "lifecycleport initial settings failure rolls back exactly once and preserves the initial error if cleanup fails" {
-    provide { LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = Server.new(Options { backend: 8100, discover: true, plugins: ["fake"] })
         let caps = LIFE_REMOTE.replace("\"platformName\"", "\"appium:settings[filter]\":42,\"platformName\"")
         for fails in [false, true] {
@@ -241,7 +241,7 @@ test "lifecycleport initial settings failure rolls back exactly once and preserv
 }
 
 test "lifecycleport a rejected startup cannot register a session or issue a settings update" {
-    provide { LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = Server.new(Options { backend: 8100 })
         let caps = LIFE_REMOTE.replace("\"platformName\"", "\"appium:settings[filter]\":42,\"platformName\"")
         http.ClientStubCtrl.on_post("/session", 500, r#"{"value":{"error":"session not created","message":"startup failed"}}"#)
@@ -259,7 +259,7 @@ test "lifecycleport a rejected startup cannot register a session or issue a sett
 }
 
 test "lifecycleport override releases every old session before starting another even when one driver fails" {
-    provide { LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = Server.new(Options { backend: 8100, discover: true })
         let old = Vec.new<str>()
         for remote in ["first", "second", "third"] {
@@ -297,7 +297,7 @@ test "lifecycleport override releases every old session before starting another 
 }
 
 test "lifecycleport delete failure stops routing, drops plugin state and suppresses a second teardown" {
-    provide { LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = Server.new(Options { backend: 8100, plugins: ["fake"], discover: true })
         http.ClientStubCtrl.on_post("/session", 200, r#"{"value":{"sessionId":"broken","capabilities":{}}}"#)
         http.ClientStubCtrl.on_delete("/session/broken", 500, r#"{"value":{"error":"unknown error","message":"teardown failed"}}"#)
@@ -321,7 +321,7 @@ test "lifecycleport delete failure stops routing, drops plugin state and suppres
 }
 
 test "lifecycleport concurrent idle deadlines are independent of status, discovery and commands to other sessions" {
-    provide { LifecycleRandom, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, LifecycleRandom, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = Server.new(Options { plugins: ["fake"], discover: true })
         let input = LIFE_FAKE.replace("\"platformName\"", "\"appium:newCommandTimeout\":0.25,\"platformName\"")
         let first = lifecycle_start(mut server, input)
@@ -345,7 +345,7 @@ test "lifecycleport concurrent idle deadlines are independent of status, discove
 }
 
 test "lifecycleport initial settings and proxied successes or failures restart the idle timer at completion" {
-    provide { LifecycleRandom, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, LifecycleRandom, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig {}) } {
         let options = Options { backend: 8100, plugins: ["fake"] }
         let server = Server.new(move options)
         let input = LIFE_REMOTE.replace("\"platformName\"", "\"appium:newCommandTimeout\":1,\"appium:settings[enabled]\":true,\"platformName\"")

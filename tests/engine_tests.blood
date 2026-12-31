@@ -4,7 +4,7 @@ namespace hemium
 priv const FAKE_SESSION: str = "{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"Fake\",\"appium:automationName\":\"Fake\"}}}"
 
 test "engine creates and deletes a local session without contacting an external driver" {
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = Server.new(Options { discover: true })
         let created = server.dispatch("POST", "/session", FAKE_SESSION, 5, 1000)
         assert created.status == 200
@@ -21,7 +21,7 @@ test "engine creates and deletes a local session without contacting an external 
 }
 
 test "engine refuses unmatched drivers without leaking a session" {
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = Server.new(Options {})
         let body = "{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"Android\",\"appium:automationName\":\"UiAutomator2\"}}}"
         let res = server.dispatch("POST", "/session", body, 0, 1)
@@ -32,7 +32,7 @@ test "engine refuses unmatched drivers without leaking a session" {
 }
 
 test "engine scopes settings and plugin commands to an existing session" {
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = Server.new(Options {})
         let created = server.dispatch("POST", "/session", FAKE_SESSION, 0, 1)
         let id = text(created.body, "sessionId")
@@ -46,7 +46,7 @@ test "engine scopes settings and plugin commands to an existing session" {
 }
 
 test "engine driver allowlist rejects disabled driver candidates" {
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = Server.new(Options { drivers: ["uiautomator2"] })
         let result = server.dispatch("POST", "/session", FAKE_SESSION, 0, 1)
         assert text(result.body, "error") == "session not created"
@@ -55,7 +55,7 @@ test "engine driver allowlist rejects disabled driver candidates" {
 }
 
 test "engine session override releases prior downstream sessions before creating a fresh one" {
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         http.ClientStubCtrl.on_delete("/session/device", 200, "{\"value\":null}")
         let server = Server.new(Options { backend: 8100, override_sessions: true })
         server.sessions.insert("old", Session { id: "old", remote: "device", last: 0, created: 0 })
@@ -68,7 +68,7 @@ test "engine session override releases prior downstream sessions before creating
 }
 
 test "engine exposes initial device settings on the Fake session and keeps them out of capabilities" {
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = Server.new(Options {})
         let caps = "{\"platformName\":\"Fake\",\"appium:automationName\":\"Fake\",\"appium:settings[limit]\":9,\"appium:settings\":{\"limit\":1,\"extra\":false}}"
         let res = server.dispatch("POST", "/session", "{\"capabilities\":{\"alwaysMatch\":$caps}}", 0, 0)
@@ -86,7 +86,7 @@ test "engine exposes initial device settings on the Fake session and keeps them 
 }
 
 test "engine initializes a wrapped app, clock and nonempty webviews from the fixture" {
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let xml = "<app width=\"380\" height=\"720\"><MockWebView/><MockWebView><html/></MockWebView></app>"
         let server = Server.new(Options { source: xml.clone() })
         let caps = "{\"platformName\":\"Fake\",\"appium:automationName\":\"Fake\",\"appium:runClock\":true}"
@@ -104,7 +104,7 @@ test "engine initializes a wrapped app, clock and nonempty webviews from the fix
 // packages/appium/test/unit/appiumdriver.spec.ts, executeCommand.
 test "lifecycleport HTTP preserves script results containing protocol and nested WebDriver errors as ordinary data" {
     let opts = Options { backend: 8100, plugins: ["fake"], base: "/wd/hub" }
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+    provide { std.sys.Process.Test, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
               std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig {}), Ingress.None, DriverWorkers.Off, WebDriver(move opts) } {
         http.ClientStubCtrl.on_post("/session", 200, r#"{"value":{"sessionId":"driver","capabilities":{}}}"#)
         let input = r#"{"capabilities":{"alwaysMatch":{"platformName":"iOS","appium:automationName":"XCUITest"}}}"#
@@ -128,7 +128,7 @@ test "lifecycleport HTTP preserves script results containing protocol and nested
 }
 
 test "lifecycleport plugin interception and downstream routing preserve the selected session and request query" {
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = Server.new(Options { backend: 8100, plugins: ["fake"] })
         http.ClientStubCtrl.on_post("/session", 200, r#"{"value":{"sessionId":"remote","capabilities":{}}}"#)
         http.ClientStubCtrl.on_post("/session/remote/element", 200,
@@ -163,7 +163,7 @@ test "lifecycleport plugin interception and downstream routing preserve the sele
 
 test "lifecycleport local BiDi advertisement and discovery agree on base path, listener and session ID" {
     for base in ["", "/wd/hub"] {
-        provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
             let server = Server.new(Options { port: 4444, base: base.clone(), discover: true })
             let caps = FAKE_SESSION.replace("\"platformName\"", "\"webSocketUrl\":true,\"platformName\"")
             let reply = server.dispatch("POST", "/session", caps, 0, 42)
@@ -185,7 +185,7 @@ test "lifecycleport local BiDi advertisement and discovery agree on base path, l
 }
 
 test "engine TLS only advertises BiDi for a requesting Fake client" {
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = Server.new(Options { ssl_certificate: "cert.pem", ssl_key: "key.pem" })
         let ordinary = server.dispatch("POST", "/session", FAKE_SESSION, 1, 1)
         assert ordinary.status == 200 && field(field(ordinary.body, "capabilities"), "webSocketUrl").is_empty()
@@ -199,7 +199,7 @@ test "engine TLS only advertises BiDi for a requesting Fake client" {
 }
 
 test "umbrella unsupported asynchronous scripts return 405 and never run a synchronous command" {
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = Server.new(Options {})
         let session = server.dispatch("POST", "/session", FAKE_SESSION, 1, 1)
         let path = "/session/${text(session.body, "sessionId")}/execute"
@@ -213,7 +213,7 @@ test "umbrella unsupported asynchronous scripts return 405 and never run a synch
 }
 
 test "registered handlers distinguish unavailable Fake methods from unknown paths and invalid selectors" {
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = Server.new(Options {})
         let session = server.dispatch("POST", "/session", FAKE_SESSION, 0, 1)
         let path = "/session/${text(session.body, "sessionId")}"

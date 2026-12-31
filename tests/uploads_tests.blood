@@ -364,7 +364,7 @@ test "storeport idle connect alone does not renew preparation and late frames ca
 }
 
 test "storeport plugin routes and fragmented websocket messages commit through the server together" {
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = Server.new(Options { base: "/wd/hub" })
         assert server.dispatch("POST", "/storage/add", UPLOAD_ARGS, 1, 1).status == 404
         server.options.plugins.push("storage")

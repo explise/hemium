@@ -150,8 +150,13 @@ priv fn plugin_info(name: str, category: str, plugin: hemium.plugins.BasePlugin)
     hemium.pack(result)
 }
 
-pub fn inspect(server: hemium.Server, scripts: bool, fake: bool) -> str {
-    let raw = if scripts { extensions(fake) } else { commands(server.routes, fake) }
+pub fn inspect(server: hemium.Server, scripts: bool, fake: bool, android: bool = false) -> str {
+    // Select by the current session. A separately configured remote driver
+    // does not inherit the native Android command set.
+    let raw = if android {
+        let driver = if scripts { "{\"executeMethodMap\":$ANDROID_EXECUTE}" } else { "{\"newMethodMap\":$ANDROID_METHODS}" }
+        inspect_metadata(server.routes, scripts, driver, [])
+    } else if scripts { extensions(fake) } else { commands(server.routes, fake) }
     if server.options.plugins.is_empty() { return raw }
     let result = hemium.obj(raw)
     for category in ["rest", "bidi"] {

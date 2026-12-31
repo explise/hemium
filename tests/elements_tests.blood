@@ -198,7 +198,7 @@ test "elements track empty alerts and fail missing alert references without chan
 // Exercise the same route, parameter and state transitions as the upstream
 // find-element, element-interaction, context and alert WebDriver suites.
 test "elements dispatch from native app to webview and frame and back through WebDriver routes" {
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = hemium.Server.new(hemium.Options {})
         let caps = "{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"Fake\",\"appium:automationName\":\"Fake\"}}}"
         let created = server.dispatch("POST", "/session", caps, 0, 1)

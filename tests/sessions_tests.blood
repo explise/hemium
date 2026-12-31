@@ -25,7 +25,7 @@ test "zero disables new command timeout and the expiry boundary is inclusive" {
 }
 
 test "a proxied session maps the local ID and deletes the remote on idle expiry" {
-    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Clock.Fixed, std.sys.Process.Test, http.Client.Stub(http.ClientStubConfig {}) } {
         http.ClientStubCtrl.on_post("/session", 200, "{\"value\":{\"sessionId\":\"device\",\"capabilities\":{}}}")
         http.ClientStubCtrl.on_get("/session/device/title", 200, "{\"value\":\"Home\"}")
         http.ClientStubCtrl.on_delete("/session/device", 200, "{\"value\":null}")
@@ -41,7 +41,7 @@ test "a proxied session maps the local ID and deletes the remote on idle expiry"
 }
 
 test "universal XML bypasses source translation outside the native app" {
-    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Clock.Fixed, std.sys.Process.Test, http.Client.Stub(http.ClientStubConfig {}) } {
         http.ClientStubCtrl.on_get("/session/remote/appium/context", 200, "{\"value\":\"WEBVIEW_1\"}")
         http.ClientStubCtrl.on_get("/session/remote/source", 200, "{\"value\":\"<html/>\"}")
         let opts = Options { backend: 8100, plugins: ["universal-xml"] }
@@ -57,7 +57,7 @@ test "universal XML bypasses source translation outside the native app" {
 }
 
 test "umbrella Fake plugin receives one timeout report and no report for ordinary shutdown" {
-    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = Server.new(Options { plugins: ["fake"] })
         let s = Session { id: "short", created: 50, last: 50 }
         hemium.timeouts.set_new_command_timeout_ms(mut s.state, 1000)

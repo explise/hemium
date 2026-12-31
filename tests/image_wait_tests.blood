@@ -4,14 +4,14 @@ namespace hemium
 // One white pixel. The bundled screenshot is a black pixel.
 priv const WHITE_SEARCH: str = r#"{"using":"-image","value":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC"}"#
 
-priv fn waiting_session(mut server: Server) -> str needs { std.sys.Random, std.sys.Clock, http.Client } {
+priv fn waiting_session(mut server: Server) -> str needs { std.sys.Random, std.sys.Clock, std.sys.Process, http.Client } {
     let caps = r#"{"capabilities":{"alwaysMatch":{"platformName":"Fake","appium:automationName":"Fake","timeouts":{"implicit":750}}}}"#
     let created = server.dispatch("POST", "/session", caps, 1, 8001)
     text(created.body, "sessionId")
 }
 
 test "image_wait keeps a single command active through the last poll, then returns an empty array" {
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = Server.new(Options { plugins: ["images"] })
         let id = waiting_session(mut server)
         let path = "/session/$id/elements"
@@ -34,7 +34,7 @@ test "image_wait keeps a single command active through the last poll, then retur
 }
 
 test "image_wait only retries an actual template miss" {
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = Server.new(Options { plugins: ["images"] })
         let id = waiting_session(mut server)
         let path = "/session/$id/element"
@@ -54,7 +54,7 @@ test "image_wait only retries an actual template miss" {
 }
 
 test "image_wait ends pending work when a session disappears" {
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = Server.new(Options { plugins: ["images"] })
         let id = waiting_session(mut server)
         let path = "/session/$id/element"
@@ -69,7 +69,7 @@ test "image_wait ends pending work when a session disappears" {
 }
 
 test "image_wait cancellation releases its byte budget and the idle timer only after the last client" {
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = Server.new(Options { plugins: ["images"] })
         let id = waiting_session(mut server)
         let path = "/session/$id/element"

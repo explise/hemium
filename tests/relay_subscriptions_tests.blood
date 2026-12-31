@@ -24,7 +24,7 @@ priv fn split_request() -> str {
 }
 
 test "relay_subscriptions emits a single receipt and removes both sides of a mixed subscription" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = bridge_server()
         let ws = bridge_socket(1)
         ws.bidi_command(mut server, split_request(), 1)
@@ -54,7 +54,7 @@ test "relay_subscriptions emits a single receipt and removes both sides of a mix
 }
 
 test "relay_subscriptions buffers events until acknowledgement and isolates connections" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = bridge_server()
         let ws = bridge_socket(1)
         let peer = bridge_socket(2)
@@ -75,7 +75,7 @@ test "relay_subscriptions buffers events until acknowledgement and isolates conn
 }
 
 test "relay_subscriptions failed split restores local state and keeps driver errors" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = bridge_server()
         let ws = bridge_socket(1)
         ws.bidi_command(mut server, split_request(), 1)
@@ -91,7 +91,7 @@ test "relay_subscriptions failed split restores local state and keeps driver err
 }
 
 test "relay_subscriptions private request IDs do not consume reused client IDs" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = bridge_server()
         let ws = bridge_socket(1)
         ws.bidi_command(mut server, split_request(), 1)
@@ -109,7 +109,7 @@ test "relay_subscriptions private request IDs do not consume reused client IDs" 
 }
 
 test "relay_subscriptions a pass-through subscription keeps the original ID and result" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = bridge_server()
         let ws = bridge_socket(1)
         let raw = r#"{"id": 5,  "method":"session.subscribe","channel":"r","params":{"events":["network"]}}"#
@@ -126,7 +126,7 @@ test "relay_subscriptions a pass-through subscription keeps the original ID and 
 }
 
 test "bidigraph observed replies preserve original frames and isolate duplicate IDs" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = bridge_server()
         let ws = bridge_socket(1)
         let raw = r#"{"id":  9,  "method":"session.subscribe","params":{"events":["network"]}}"#

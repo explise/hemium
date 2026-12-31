@@ -1,0 +1,686 @@
+// Translate the public WebDriver grammar to io.appium.uiautomator2.server.
+// Reference: appium-android/packages/uiautomator2-driver/lib/commands (10.13.4)
+// and io/appium/uiautomator2/server/AppiumServlet.java.
+namespace hemium.android
+
+pub struct Command {
+    pub method: str = "POST"
+    pub route: str = ""
+    pub body: str = "{}"
+    pub local: str = ""
+    pub conversion: str = ""
+}
+
+priv fn unsupported() -> Result<Command,str> { .Ok(Command { local: "unsupported" }) }
+
+priv fn fields(args: str, names: Vec<str>) -> str {
+    let all = hemium.obj(args)
+    let selected = Map.new<str,str>()
+    for name in names {
+        if all.contains(name) { selected.insert(name.clone(), hemium.read(all, name)) }
+    }
+    hemium.pack(selected)
+}
+
+priv fn element_ref(args: str, key: str = "elementId") -> str {
+    let raw = hemium.field(args, key)
+    if hemium.kind(raw) == "string" { return hemium.string(raw) }
+    hemium.payload.element_id(raw)
+}
+
+// A reference in an options object is not yet URL-encoded. A reference in
+// an incoming path is already encoded. Decode the latter exactly once.
+priv fn component(value: str) -> str {
+    if value == "." || value == ".." { return "" }
+    let escaped = ""
+    std.url.encode_component(mut escaped, value)
+    escaped
+}
+
+priv fn decoded(segment: str) -> str {
+    let value = ""
+    if (try std.url.decode_component(segment, mut value)).is_err() || value == "." || value == ".." { return "" }
+    value
+}
+
+priv fn point(args: str, x: str, y: str) -> str {
+    let left = hemium.field(args, x)
+    let top = hemium.field(args, y)
+    if hemium.kind(left) != "number" || hemium.kind(top) != "number" { return "" }
+    "{\"x\":$left,\"y\":$top}"
+}
+
+priv fn gesture(name: str, args: str) -> Result<Command,str> {
+    let payload = Map.new<str,str>()
+    let element = hemium.field(args, "elementId")
+    if hemium.support.has_json_value(element) {
+        let id = element_ref(args)
+        if id.is_empty() { return .Err("Expected elementId") }
+        payload.insert("origin", hemium.elements.element_json(id))
+    }
+    if name == "scroll_to" {
+        if hemium.text(args, "strategy").is_empty() || hemium.text(args, "selector").is_empty() {
+            return .Err("Expected a scroll strategy and selector")
+        }
+        payload.insert("params", fields(args, ["strategy", "selector", "maxSwipes", "direction", "fromStart"]))
+        return .Ok(Command { route: "/gestures/scroll_to", body: hemium.pack(payload) })
+    }
+    let click = name.ends_with("click")
+    for key in ["speed", "duration", "percent"] {
+        if (key == "speed" && click) || (key == "duration" && name != "long_click") ||
+            (key == "percent" && (click || name == "fling" || name == "drag")) { continue }
+        let v = hemium.field(args, key)
+        if hemium.support.has_json_value(v) {
+            if hemium.kind(v) != "number" { return .Err("Expected numeric $key") }
+            payload.insert(key.clone(), move v)
+        }
+    }
+    if name == "drag" {
+        let start = point(args, "startX", "startY")
+        let end = point(args, "endX", "endY")
+        if end.is_empty() || (start.is_empty() && !payload.contains("origin")) { return .Err("Missing drag coordinates") }
+        if !start.is_empty() { payload.insert("start", move start) }
+        payload.insert("end", move end)
+    } else if click {
+        let offset = point(args, "x", "y")
+        if offset.is_empty() && !payload.contains("origin") { return .Err("Expected elementId or click coordinates") }
+        if !offset.is_empty() { payload.insert("offset", move offset) }
+    } else {
+        if name != "fling" && !payload.contains("percent") { return .Err("Missing gesture percent") }
+        if !name.starts_with("pinch") {
+            let dir = hemium.lower(hemium.text(args, "direction"))
+            if dir != "up" && dir != "down" && dir != "left" && dir != "right" { return .Err("Invalid gesture direction") }
+            payload.insert("direction", hemium.quote(dir))
+        }
+        let area = Map.new<str,str>()
+        for key in ["left", "top", "width", "height"] {
+            let v = hemium.field(args, key)
+            if hemium.kind(v) == "number" { area.insert(key.clone(), move v) }
+        }
+        if area.len() == 4 { payload.insert("area", hemium.pack(area)) }
+        else if !payload.contains("origin") { return .Err("Expected elementId or left, top, width and height") }
+    }
+    .Ok(Command { route: "/appium/gestures/$name", body: hemium.pack(payload) })
+}
+
+priv fn press_key(args: str, long_press: bool) -> Result<Command,str> {
+    let payload = Map.new<str,str>()
+    for key in ["keycode", "metastate", "flags", "source"] {
+        let raw = hemium.field(args, key)
+        if key != "keycode" && !hemium.support.has_json_value(raw) { continue }
+        let value = if hemium.kind(raw) == "string" { hemium.string(raw) } else { raw.clone() }
+        let number: Option<i32> = try std.num.parse_i32(value)
+        let .Some(n) = number else { return .Err("Expected integer $key") }
+        payload.insert(key.clone(), "$n")
+    }
+    let name = if long_press { "long_press_keycode" } else { "press_keycode" }
+    .Ok(Command { route: "/appium/device/$name", body: hemium.pack(payload) })
+}
+
+// Both the focused /keys and element-scoped endpoints consume SendKeysModel.
+priv fn send_keys(route: str, args: str, replace: bool) -> Result<Command,str> {
+    let text = hemium.field(args, "text")
+    if text.is_empty() { text = hemium.field(args, "value") }
+    if hemium.kind(text) == "array" {
+        let .Ok(keys) = try std.json.decode<Vec<str>>(text) else { return .Err("Expected an array of strings") }
+        text = hemium.quote(std.text.join(keys, ""))
+    }
+    if hemium.kind(text) != "string" { return .Err("Expected text or a string array") }
+    .Ok(Command { route: route.clone(), body: "{\"text\":$text,\"replace\":$replace}" })
+}
+
+priv fn mobile(action: str, args: str) -> Result<Command,str> {
+    let name = match action {
+        "clickGesture" => "click", "longClickGesture" => "long_click", "doubleClickGesture" => "double_click",
+        "scrollGesture" => "scroll", "flingGesture" => "fling", "swipeGesture" => "swipe",
+        "dragGesture" => "drag", "pinchCloseGesture" => "pinch_close", "pinchOpenGesture" => "pinch_open",
+        "scroll" => "scroll_to", _ => "",
+    }
+    if !name.is_empty() { return gesture(name, args) }
+    let get = match action {
+        "batteryInfo" => "battery_info", "deviceInfo" => "info", "getDeclaredOrientation" => "declared_orientation",
+        "getDisplayDensity" => "display_density", "getSystemBars" => "system_bars", "getPixelRatio" => "pixel_ratio",
+        _ => "",
+    }
+    if !get.is_empty() {
+        let conversion = if action == "batteryInfo" { "battery" } else { "" }
+        return .Ok(Command { route: "/appium/device/$get", method: "GET", conversion: move conversion })
+    }
+    match action {
+        "scrollBackTo" => {
+            let from_id = component(element_ref(args))
+            let to_id = component(element_ref(args, "elementToId"))
+            if from_id.is_empty() || to_id.is_empty() { return .Err("Expected elementId and elementToId") }
+            .Ok(Command { route: "/appium/element/$from_id/scroll_to/$to_id" })
+        },
+        "replaceElementValue" => {
+            let id = component(element_ref(args))
+            if id.is_empty() || hemium.kind(hemium.field(args, "text")) != "string" {
+                return .Err("Expected elementId and text")
+            }
+            send_keys("/element/$id/value", args, true)
+        },
+        // The instrumentation server can target the focused element directly.
+        // No Settings APK, clipboard or input-method switch is needed.
+        "type" => {
+            let value = hemium.field(args, "text")
+            let kind = hemium.kind(value)
+            if kind != "string" && kind != "number" && kind != "boolean" { return .Err("Expected text to type") }
+            let text = hemium.quote(hemium.support.display_value(value, false))
+            .Ok(Command { route: "/keys", body: "{\"text\":$text,\"replace\":false}", conversion: "typed" })
+        },
+        "acceptAlert" | "dismissAlert" => {
+            let route = if action == "acceptAlert" { "/alert/accept" } else { "/alert/dismiss" }
+            .Ok(Command { route: move route, body: fields(args, ["buttonLabel"]) })
+        },
+        "pressKey" => press_key(args, hemium.field(args, "isLongPress") == "true"),
+        "openNotifications" => .Ok(Command { route: "/appium/device/open_notifications" }),
+        "resetAccessibilityCache" => .Ok(Command { route: "/appium/reset_ax_cache" }),
+        "listWindows" => .Ok(Command { route: "/appium/list_windows", body: fields(args, ["filters", "skipScreenshots"]) }),
+        "listDisplays" => .Ok(Command { route: "/appium/list_displays" }),
+        "scheduleAction" | "unscheduleAction" | "getActionHistory" => {
+            if hemium.text(args, "name").is_empty() { return .Err("Expected the action name") }
+            if action == "scheduleAction" {
+                if hemium.kind(hemium.field(args, "steps")) != "array" { return .Err("Expected action steps") }
+                let keys: Vec<str> = ["name", "steps", "maxPass", "maxFail", "times", "intervalMs", "maxHistoryItems"]
+                return .Ok(Command { route: "/appium/schedule_action", body: fields(args, keys) })
+            }
+            let route = if action == "getActionHistory" { "/appium/action_history" } else { "/appium/unschedule_action" }
+            .Ok(Command { route: move route, body: fields(args, ["name"]) })
+        },
+        "viewportRect" | "viewportScreenshot" => .Ok(Command { local: action.clone() }),
+        "getCurrentPackage" | "getCurrentActivity" | "activateApp" | "terminateApp" | "isAppInstalled" | "installApp" |
+        "queryAppState" | "isKeyboardShown" | "hideKeyboard" => .Ok(Command { local: action.clone(), body: args.clone() }),
+        _ => unsupported(),
+    }
+}
+
+// The servlet accepts native strategies, not CSS. For a standalone resource
+// ID use its "id" strategy so that the current session's package and
+// disableIdLocatorAutocompletion setting still govern name expansion.
+priv fn css_literal(value: str) -> str {
+    let escaped = value.replace("\\", "\\\\").replace("'", "\\'")
+    "'$escaped'"
+}
+
+priv fn css_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 128 && !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != 95 && b != 45 { return false }
+    }
+    true
+}
+
+priv fn css_filter(raw: str, standalone: bool) -> Option<(str,str)> {
+    let equal = std.text.find_byte_in(raw, 0, raw.len(), 61)
+    let lhs = raw[0..equal].trim()
+    let op = if equal == raw.len() { "" } else { "==" }
+    let value = ""
+    if equal < raw.len() {
+        if lhs.ends_with("*") || lhs.ends_with("^") || lhs.ends_with("$") {
+            op = if lhs.ends_with("*") { "CONTAINS" } else if lhs.ends_with("^") { "BEGINSWITH" } else { "ENDSWITH" }
+            lhs = lhs[0..lhs.len()-1].trim()
+        }
+        let token = raw[equal+1..raw.len()].trim()
+        if token.len() >= 2 && (token.byte(0) == 34 || token.byte(0) == 39) && token.byte(0) == token.byte(token.len()-1) {
+            value = token[1..token.len()-1].clone()
+        } else if css_name(token) {
+            value = token.clone()
+        } else { return .None }
+    }
+    let key = match lhs {
+        "checkable" | "checked" | "clickable" | "enabled" | "focusable" | "focused" | "long-clickable" |
+        "scrollable" | "selected" => {
+            if op.is_empty() { value = "true" }
+            else if op != "==" || (value != "true" && value != "false") { return .None }
+            return .Some(("filter", "$lhs == $value"))
+        },
+        "index" | "nth-child" | "instance" => {
+            let number: Option<u64> = try std.num.parse_u64(value)
+            let .Some(n) = number else { return .None }
+            if op != "==" || n > 9007199254740991 { return .None }
+            if lhs == "instance" {
+                if n == 9007199254740991 { return .None }
+                return .Some(("position", "${n + 1}"))
+            }
+            return .Some(("filter", "index == $n"))
+        },
+        "description" | "desc" | "content-desc" | "content-description" | "accessibility-id" => "content-desc",
+        "resource-id" | "id" => "resource-id",
+        "text" => "text", "class-name" => "class", "package-name" => "package",
+        _ => return .None,
+    }
+    if op.is_empty() { return .Some(("filter", "$key != nil AND $key != ''")) }
+    if key == "resource-id" && op == "==" {
+        if standalone && !value.is_empty() { return .Some(("id", move value)) }
+        // Avoid matching against the wrong package in a compound selector.
+        if !value.contains(":id/") { return .None }
+    }
+    if (key == "text" || key == "content-desc") && (op == "CONTAINS" || op == "BEGINSWITH") { op = "$op[c]" }
+    .Some(("filter", "$key $op ${css_literal(value)}"))
+}
+
+// One compound selector. Never send a CSS string to the Java parser, or
+// silently drop an unsupported part and select a different element.
+priv fn css_step(css: str, nested: bool) -> Option<(str,str)> {
+    if css.starts_with("#") && !nested {
+        let id = css[1..css.len()].clone()
+        if !css_name(id) { return .None }
+        return .Some(("id", move id))
+    }
+    let clauses = Vec.new<str>()
+    let position = ""
+    let i = 0u64
+    while i < css.len() && css.byte(i) != 91 && css.byte(i) != 58 { i += 1 }
+    let tag = css[0..i].clone()
+    if tag != "*" && !tag.is_empty() {
+        let suffix = tag.starts_with(".")
+        let name = if suffix { tag[1..tag.len()].clone() } else { tag.clone() }
+        for part in name.split(".") { if !css_name(part) { return .None } }
+        let exact = "class == ${css_literal(name)}"
+        if !suffix && name.contains(".") {
+            if !nested && i == css.len() { return .Some(("class name", move name)) }
+            clauses.push(exact)
+        } else {
+            let tail = css_literal(".$name")
+            clauses.push("($exact OR class ENDSWITH $tail)")
+        }
+    }
+    while i < css.len() {
+        let start = i + 1
+        let token = ""
+        if css.byte(i) == 91 {
+            let end = std.text.find_byte_in(css, start, css.len(), 93)
+            if end == css.len() { return .None }
+            token = css[start..end].trim()
+            i = end + 1
+        } else if css.byte(i) == 58 {
+            i = start
+            while i < css.len() && css.byte(i) != 40 && css.byte(i) != 91 && css.byte(i) != 58 { i += 1 }
+            token = css[start..i].clone()
+            if i < css.len() && css.byte(i) == 40 {
+                let end = std.text.find_byte_in(css, i + 1, css.len(), 41)
+                if end == css.len() { return .None }
+                let arg = css[i+1..end].trim()
+                token = "$token=$arg"
+                i = end + 1
+            }
+        } else { return .None }
+        let .Some((kind, value)) = css_filter(token, !nested && clauses.is_empty() && i == css.len() && position.is_empty()) else {
+            return .None
+        }
+        if kind == "id" { return .Some(("id", move value)) }
+        if kind == "position" { position = move value }
+        else { clauses.push(move value) }
+    }
+    let expr = if clauses.is_empty() { "TRUEPREDICATE" } else { std.text.join(clauses, " AND ") }
+    if nested || !position.is_empty() {
+        let suffix = if position.is_empty() { "" } else { "[$position]" }
+        let escaped = expr.replace("`", "``")
+        return .Some(("-android class chain", "*[`$escaped`]$suffix"))
+    }
+    .Some(("-android predicate string", move expr))
+}
+
+// Descendant and child combinators map to distinct class-chain separators.
+// Split outside attribute predicates, where spaces and '>' may be literal.
+priv fn css_locator(selector: str) -> Option<(str,str)> {
+    let css = selector.trim()
+    if css.is_empty() || css.len() > 16384 { return .None }
+    let steps = Vec.new<str>()
+    let separator = "**/"
+    let i = 0u64
+    while i < css.len() {
+        let start = i
+        while i < css.len() {
+            let b = css.byte(i)
+            if b == 62 || std.text.is_ascii_space(b) { break }
+            if b == 91 || b == 40 {
+                let close: u8 = if b == 91 { 93 } else { 41 }
+                i = std.text.find_byte_in(css, i + 1, css.len(), close)
+                if i == css.len() { return .None }
+            }
+            i += 1
+        }
+        if i == start { return .None }
+        let nested = start > 0 || i < css.len()
+        let .Some((strategy, step)) = css_step(css[start..i].clone(), nested) else { return .None }
+        if strategy != "-android class chain" { return .Some((move strategy, move step)) }
+        steps.push("$separator$step")
+        if i == css.len() { break }
+        while i < css.len() && std.text.is_ascii_space(css.byte(i)) { i += 1 }
+        separator = "/**/"
+        if i < css.len() && css.byte(i) == 62 {
+            i += 1
+            separator = "/"
+            while i < css.len() && std.text.is_ascii_space(css.byte(i)) { i += 1 }
+        }
+        if i == css.len() { return .None }
+    }
+    .Some(("-android class chain", std.text.join(steps, "")))
+}
+
+priv fn find_command(parent: str, many: bool, body: str) -> Result<Command,str> {
+    let strategy = hemium.text(body, "using")
+    let value = hemium.field(body, "value")
+    if strategy.is_empty() || hemium.kind(value) != "string" { return .Err("Expected a locator strategy and string value") }
+    let selector = hemium.string(value)
+    if selector.is_empty() { return .Ok(Command { local: "invalidSelector" }) }
+    if strategy == "css selector" {
+        let .Some((native_strategy, native_selector)) = css_locator(selector) else {
+            return .Ok(Command { local: "invalidSelector" })
+        }
+        strategy = move native_strategy
+        selector = move native_selector
+    }
+    // UiAutomator2's two legacy XPath shortcuts have dedicated native handlers.
+    if strategy == "xpath" {
+        let path = selector.replace(" =","=").replace("= ","=")
+        if !parent.is_empty() && (path.contains("/*[@firstVisible='true']") || path.contains("/*[@firstVisible=\"true\"]")) {
+            let mode = if many { "firstMany" } else { "find" }
+            return .Ok(Command { method: "GET", route: "/appium/element/${component(parent)}/first_visible", conversion: move mode })
+        }
+        if path == "//*[@scrollable='true']" || path == "//*[@scrollable=\"true\"]" {
+            strategy = "-android predicate string"
+            selector = "scrollable == true"
+        }
+    }
+    let params = Map.new<str,str>()
+    params.insert("strategy", hemium.quote(strategy))
+    params.insert("selector", hemium.quote(selector))
+    if !parent.is_empty() { params.insert("context", hemium.quote(parent)) }
+    let route = if many { "/elements" } else { "/element" }
+    .Ok(Command { route: move route, body: hemium.pack(params), conversion: "find" })
+}
+
+priv fn perform_actions(body: str) -> Result<Command,str> {
+    let raw = hemium.field(body, "actions")
+    if hemium.kind(raw) != "array" { return .Err("Expected a list of action sources") }
+    let actions = hemium.array(raw)
+    for action in mut actions {
+        if hemium.kind(action) != "object" { return .Err("Expected a WebDriver action source") }
+        if hemium.text(action, "type") != "pointer" { continue }
+        let source = hemium.obj(action)
+        source.insert("parameters", "{\"pointerType\":\"touch\"}")
+        action = hemium.pack(source)
+    }
+    .Ok(Command { route: "/actions", body: "{\"actions\":${hemium.list(actions)}}" })
+}
+
+priv fn element_command(method: str, parts: Vec<str>, body: str) -> Result<Command,str> {
+    let id = decoded(parts[2])
+    if id.is_empty() { return .Err("Invalid element id") }
+    let base = "/element/${component(id)}"
+    let action = parts[3].clone()
+    if method == "POST" && parts.len() == 4 {
+        return match action {
+            "element" | "elements" => find_command(id, action == "elements", body),
+            "value" => send_keys("$base/value", body, false),
+            "click" | "clear" => .Ok(Command { route: "$base/$action" }),
+            _ => unsupported(),
+        }
+    }
+    if method != "GET" { return unsupported() }
+    if parts.len() == 5 && action == "attribute" {
+        let attr = component(decoded(parts[4]))
+        if attr.is_empty() { return .Err("Expected an attribute name") }
+        return .Ok(Command { method: "GET", route: "$base/attribute/$attr", conversion: "string" })
+    }
+    if parts.len() != 4 { return unsupported() }
+    match action {
+        "displayed" | "enabled" | "selected" =>
+            .Ok(Command { method: "GET", route: "$base/attribute/$action", conversion: "boolean" }),
+        "location_in_view" => .Ok(Command { method: "GET", route: "$base/location" }),
+        "text" => .Ok(Command { method: "GET", route: "$base/text", conversion: "string" }),
+        "rect" | "size" | "name" | "location" | "screenshot" => .Ok(Command { method: "GET", route: "$base/$action" }),
+        _ => unsupported(),
+    }
+}
+
+// Each accepted route has a matching registration in AppiumServlet. The
+// native bridge never forwards other paths or verbs to instrumentation.
+priv fn servlet(method: str, tail: str, body: str) -> Result<Command,str> {
+    let parts = tail.split("/")
+    if parts.len() >= 4 && parts[1] == "element" { return element_command(method, parts, body) }
+    if method == "GET" {
+        if tail == "/window/rect" || (parts.len() == 4 && parts[1] == "window" && parts[3] == "size") {
+            let mode = if tail == "/window/rect" { "rect" } else { "" }
+            return .Ok(Command { method: "GET", route: "/window/current/size", conversion: move mode })
+        }
+        if parts.len() == 3 && parts[1] == "screenshot" {
+            let id = component(decoded(parts[2]))
+            if id.is_empty() { return .Err("Invalid element id") }
+            return .Ok(Command { method: "GET", route: "/element/$id/screenshot" })
+        }
+        if parts.len() == 5 && parts[1] == "appium" && parts[2] == "element" && parts[4] == "first_visible" {
+            let id = component(decoded(parts[3]))
+            if id.is_empty() { return .Err("Invalid element id") }
+            return .Ok(Command { method: "GET", route: "/appium/element/$id/first_visible" })
+        }
+        return match tail {
+            "" | "/orientation" | "/rotation" | "/screenshot" | "/source" | "/alert/text" |
+            "/element/active" | "/appium/settings" | "/appium/device/system_bars" | "/appium/device/info" |
+            "/appium/device/declared_orientation" | "/appium/device/display_density" | "/appium/device/pixel_ratio" |
+            "/appium/device/battery_info" => .Ok(Command { method: "GET", route: tail.clone() }),
+            "/alert_text" => .Ok(Command { method: "GET", route: "/alert/text" }),
+            _ => unsupported(),
+        }
+    }
+    if method == "DELETE" && tail == "/actions" { return .Ok(Command { method: "DELETE", route: "/actions" }) }
+    if method != "POST" { return unsupported() }
+    if parts.len() >= 5 && parts[1] == "appium" && parts[2] == "element" {
+        let id = component(decoded(parts[3]))
+        if id.is_empty() { return .Err("Invalid element id") }
+        if parts.len() == 5 && (parts[4] == "value" || parts[4] == "replace_value") {
+            return send_keys("/element/$id/value", body, parts[4] == "replace_value")
+        }
+        if parts.len() == 6 && parts[4] == "scroll_to" {
+            let other = component(decoded(parts[5]))
+            if other.is_empty() { return .Err("Invalid target element id") }
+            return .Ok(Command { route: "/appium/element/$id/scroll_to/$other" })
+        }
+        return unsupported()
+    }
+    match tail {
+        "/element" | "/elements" => find_command("", tail == "/elements", body),
+        "/keys" => send_keys("/keys", body, false),
+        "/actions" => perform_actions(body),
+        "/orientation" => {
+            let orientation = std.text.upper(hemium.text(body, "orientation"))
+            if orientation != "PORTRAIT" && orientation != "LANDSCAPE" { return .Err("Expected LANDSCAPE or PORTRAIT") }
+            .Ok(Command { route: "/orientation", body: "{\"orientation\":\"$orientation\"}", conversion: "void" })
+        },
+        "/rotation" => .Ok(Command { route: "/rotation", body: fields(body, ["x", "y", "z"]), conversion: "void" }),
+        "/back" | "/appium/device/open_notifications" | "/appium/reset_ax_cache" | "/appium/list_displays" =>
+            .Ok(Command { route: tail.clone() }),
+        "/alert/accept" | "/accept_alert" => mobile("acceptAlert", body),
+        "/alert/dismiss" | "/dismiss_alert" => mobile("dismissAlert", body),
+        "/appium/device/press_keycode" | "/appium/device/keyevent" => press_key(body, false),
+        "/appium/device/long_press_keycode" => press_key(body, true),
+        "/appium/list_windows" => mobile("listWindows", body),
+        "/appium/schedule_action" => mobile("scheduleAction", body),
+        "/appium/unschedule_action" => mobile("unscheduleAction", body),
+        "/appium/action_history" => mobile("getActionHistory", body),
+        "/appium/settings" | "/gestures/scroll_to" | "/appium/gestures/click" | "/appium/gestures/double_click" |
+        "/appium/gestures/long_click" | "/appium/gestures/drag" | "/appium/gestures/fling" | "/appium/gestures/swipe" |
+        "/appium/gestures/scroll" | "/appium/gestures/pinch_close" | "/appium/gestures/pinch_open" =>
+            .Ok(Command { route: tail.clone(), body: body.clone() }),
+        _ => unsupported(),
+    }
+}
+
+pub fn translate(method: str, tail: str, body: str) -> Result<Command,str> {
+    if method == "POST" && (tail == "/execute/sync" || tail == "/execute") {
+        let script = hemium.text(body, "script")
+        if !script.starts_with("mobile:") { return unsupported() }
+        let raw = hemium.field(body, "args")
+        let args = hemium.array(raw)
+        if (!raw.is_empty() && hemium.kind(raw) != "array") || args.len() > 1 ||
+            (!args.is_empty() && hemium.kind(args[0]) != "object") {
+            return .Err("Pass one options object to mobile commands")
+        }
+        return mobile(script[7..script.len()].trim(), args.get(0) ?? "{}")
+    }
+    if method == "GET" && (tail == "/context" || tail == "/appium/context") { return .Ok(Command { local: "context" }) }
+    if method == "GET" && (tail == "/contexts" || tail == "/appium/contexts") { return .Ok(Command { local: "contexts" }) }
+    if method == "POST" && (tail == "/context" || tail == "/appium/context") {
+        return .Ok(Command { local: "setContext", body: body.clone() })
+    }
+    if tail.starts_with("/appium/device/") {
+        let local = match tail {
+            "/appium/device/current_activity" => "getCurrentActivity", "/appium/device/current_package" => "getCurrentPackage",
+            "/appium/device/activate_app" => "activateApp", "/appium/device/terminate_app" => "terminateApp",
+            "/appium/device/app_installed" => "isAppInstalled", "/appium/device/app_state" => "queryAppState",
+            "/appium/device/install_app" => "installApp",
+            "/appium/device/is_keyboard_shown" => "isKeyboardShown", "/appium/device/hide_keyboard" => "hideKeyboard",
+            _ => "",
+        }
+        if !local.is_empty() {
+            let read_only = local.starts_with("get") || local == "isKeyboardShown"
+            if (read_only && method != "GET") || (!read_only && method != "POST") { return unsupported() }
+            return mobile(local, body)
+        }
+        if tail == "/appium/device/rotation" || tail == "/appium/device/orientation" {
+            return servlet(method, tail[14..tail.len()].clone(), body)
+        }
+    }
+    servlet(method, tail, body)
+}
+
+// Reuse the normal proxy request preparation, including path validation.
+// A multi-request command shares the proxy's four-minute deadline instead of
+// giving every retry a fresh four minutes.
+priv const COMMAND_MS: u64 = 240000
+
+priv fn send(d: Device, method: str, path: str, body: str, elapsed: u64) -> hemium.Reply needs { http.Client } {
+    if elapsed == 0 { return hemium.backend.request(d.system_port, method, path, body) }
+    if elapsed >= COMMAND_MS { return hemium.err("timeout", "Android command timed out") }
+    let remaining = COMMAND_MS - elapsed
+    let req = match hemium.proxy.prepare_request(d.system_port, method, path, body, Map.new<str,str>()) {
+        .Ok(request) => move request,
+        .Err(error) => return error,
+    }
+    req.timeout.total_ms = remaining
+    req.timeout.idle_ms = remaining
+    req.timeout.headers_ms = remaining
+    let .Ok(response) = try http.Client.execute(req) else {
+        return hemium.proxy.transport_error("Android instrumentation request failed")
+    }
+    hemium.proxy.command_reply(response.text() ?? "", response.status.to_u64())
+}
+
+priv fn elapsed_ms(started: u64) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_sub(std.sys.Clock.now() / 1000000, started)
+}
+
+priv fn viewport(d: Device, base: str, capture: bool) -> hemium.Reply needs { http.Client, std.sys.Clock } {
+    let started = std.sys.Clock.now() / 1000000
+    let screenshot = ""
+    if capture {
+        let result = send(d, "GET", "$base/screenshot", "{}", 0)
+        if result.status != 200 { return result }
+        screenshot = hemium.string(result.body)
+    }
+    let size = send(d, "GET", "$base/window/current/size", "{}", elapsed_ms(started))
+    if size.status != 200 { return size }
+    let bars = send(d, "GET", "$base/appium/device/system_bars", "{}", elapsed_ms(started))
+    if bars.status != 200 { return bars }
+    let width = std.num.parse_u64(hemium.field(size.body, "width")) ?? 0
+    let height = std.num.parse_u64(hemium.field(size.body, "height")) ?? 0
+    let top = std.num.parse_u64(hemium.field(bars.body, "statusBar")) ?? std.u64.MAX
+    if width == 0 || top >= height { return hemium.err("unknown error", "Invalid Android viewport dimensions") }
+    height -= top
+    if !capture { return hemium.ok("{\"left\":0,\"top\":$top,\"width\":$width,\"height\":$height}") }
+    let image = hemium.images.image_from_base64(screenshot)
+    let rect = hemium.images.Rect { x: 0, y: top, width, height }
+    let data = hemium.images.image_to_base64(hemium.images.crop_image(image, rect))
+    if data.is_empty() { return hemium.err("unknown error", "Could not crop the Android screenshot") }
+    hemium.ok(hemium.quote(data))
+}
+
+priv fn convert(mode: str, raw: str) -> hemium.Reply {
+    match mode {
+        "rect" => {
+            let size = hemium.obj(raw)
+            size.insert("x", "0")
+            size.insert("y", "0")
+            hemium.ok(hemium.pack(size))
+        },
+        "battery" => {
+            let values = hemium.obj(raw)
+            if values.remove("status") is .Some(status) { values.insert("state", move status) }
+            hemium.ok(hemium.pack(values))
+        },
+        "boolean" => {
+            let yes = if hemium.kind(raw) == "string" {
+                hemium.lower(hemium.string(raw)) == "true"
+            } else { raw != "null" && raw != "false" && raw != "0" }
+            hemium.ok(if yes { "true" } else { "false" })
+        },
+        "string" => hemium.ok(hemium.quote(hemium.support.display_value(raw, false))),
+        "void" => hemium.ok("null"),
+        "typed" => hemium.ok("true"),
+        "firstMany" => hemium.ok("[$raw]"),
+        _ => hemium.ok(raw.clone()),
+    }
+}
+
+pub fn request(d: Device, method: str, path: str, body: str, implicit_ms: u64) -> hemium.Reply
+    needs { std.sys.Process, std.sys.Clock, http.Client } {
+    let clean = hemium.proxy.path_only(path)
+    let id = hemium.proxy.session_id_from_path(clean)
+    if id.is_empty() || !clean.starts_with("/session/") { return hemium.err("invalid session id", "") }
+    let base = "/session/$id"
+    let tail = clean[base.len()..clean.len()].clone()
+    if tail.is_empty() && method == "DELETE" {
+        let deleted = hemium.backend.request(d.system_port, "DELETE", base, "{}")
+        close(d)
+        return deleted
+    }
+    let cmd = match translate(method, tail, body) {
+        .Ok(command) => move command,
+        .Err(message) => return hemium.err("invalid argument", message),
+    }
+    if !cmd.local.is_empty() {
+        if cmd.local == "unsupported" { return hemium.err("unknown method", "Unsupported native Android command") }
+        if cmd.local == "invalidSelector" { return hemium.err("invalid selector", "Expected a valid Android selector") }
+        if cmd.local == "context" { return hemium.ok("\"NATIVE_APP\"") }
+        if cmd.local == "contexts" { return hemium.ok("[\"NATIVE_APP\"]") }
+        if cmd.local == "setContext" {
+            let name = hemium.field(cmd.body, "name")
+            if name == "null" || hemium.string(name) == "NATIVE_APP" { return hemium.ok("null") }
+            // Appium NoSuchContextError uses UnknownError on the W3C wire.
+            return hemium.err("unknown error", "No such context found.")
+        }
+        if cmd.local == "viewportRect" || cmd.local == "viewportScreenshot" {
+            return viewport(d, base, cmd.local == "viewportScreenshot")
+        }
+        return device_command(d, cmd.local, cmd.body)
+    }
+    let find = cmd.conversion == "find" || cmd.conversion == "firstMany"
+    let many = cmd.route == "/elements" || cmd.conversion == "firstMany"
+    let wait = std.num.min(implicit_ms, COMMAND_MS)
+    let started = std.sys.Clock.now() / 1000000
+    let elapsed = 0u64
+    loop {
+        let reply = send(d, cmd.method, "$base${cmd.route}", cmd.body, elapsed)
+        if find {
+            let missing = (reply.status == 404 && hemium.text(reply.body, "error") == "no such element") ||
+                (reply.status == 200 && (reply.body == "[]" || reply.body == "null" || reply.body == "{}"))
+            if missing {
+                elapsed = std.num.max(elapsed, elapsed_ms(started))
+                if elapsed < wait {
+                    let delay = std.num.min(wait - elapsed, 250)
+                    std.sys.Clock.sleep(std.time.nanos(delay * 1000000))
+                    elapsed = std.num.max(elapsed + delay, elapsed_ms(started))
+                    if elapsed < COMMAND_MS { continue }
+                }
+                if many { return hemium.ok("[]") }
+                if reply.status == 200 { return hemium.err("no such element", "") }
+            }
+        }
+        if reply.status != 200 || cmd.conversion.is_empty() || cmd.conversion == "find" { return reply }
+        return convert(cmd.conversion, reply.body)
+    }
+}

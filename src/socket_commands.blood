@@ -40,7 +40,7 @@ pub fn SocketState.send_clock(mut ws: SocketState, server: Server, now: u64) nee
 }
 
 priv fn SocketState.command_result(mut ws: SocketState, mut server: Server, raw: str, now: u64) -> str
-    needs { std.sys.Clock, std.sys.Random, http.Client } {
+    needs { std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } {
     let id = field(raw, "id")
     let method = text(raw, "method")
     let params = field(raw, "params")
@@ -126,7 +126,7 @@ priv fn SocketState.command_result(mut ws: SocketState, mut server: Server, raw:
 }
 
 pub fn SocketState.bidi_command(mut ws: SocketState, mut server: Server, raw: str, now: u64)
-    needs { std.sys.Clock, std.sys.Random, http.Client } {
+    needs { std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } {
     if !ws.relay.target.is_empty() {
         let method = text(raw, "method")
         if method != "session.new" && method != "session.end" && !method.is_empty() &&

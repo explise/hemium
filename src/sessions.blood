@@ -4,6 +4,7 @@ namespace hemium
 pub const VERSION: str = "0.1.0"
 
 pub struct Options {
+    pub android: hemium.android.Device = hemium.android.Device {}
     pub port: u16 = 4723
     pub base: str = ""
     pub ssl_certificate: str = ""
@@ -42,6 +43,7 @@ pub struct Options {
 }
 
 pub struct Session {
+    pub android: hemium.android.Device = hemium.android.Device {}
     pub id: str
     pub created: u64
     pub creation_order: u64 = 0
@@ -130,7 +132,7 @@ pub fn Session.expired(s: Session, now: u64) -> bool {
     s.in_flight == 0 && timeout != 0 && now >= s.last && now - s.last >= timeout
 }
 
-pub fn Server.expire(mut server: Server, now: u64) needs { http.Client } {
+pub fn Server.expire(mut server: Server, now: u64) needs { std.sys.Process, http.Client } {
     let expired = Vec.new<str>()
     for id in server.sessions.keys_view() {
         if server.sessions.get_view(id) is .Some(s) {
@@ -148,12 +150,13 @@ pub fn Server.expire(mut server: Server, now: u64) needs { http.Client } {
     server.release_sessions(expired)
 }
 
-pub fn Server.release_sessions(mut server: Server, ids: Vec<str>) needs { http.Client } {
+pub fn Server.release_sessions(mut server: Server, ids: Vec<str>) needs { std.sys.Process, http.Client } {
     for id in ids {
         if server.sessions.remove(id) is .Some(s) {
             if !s.remote.is_empty() {
                 let _ = hemium.backend.request(s.endpoint(server.options), "DELETE",
                     hemium.backend.session_path(s.remote, ""), "{}")
+                if !s.android.serial.is_empty() { hemium.android.close(s.android) }
             }
         }
     }
@@ -182,21 +185,34 @@ priv fn Session.forward_path(s: Session, path: str) -> Option<str> {
     .Some(hemium.backend.session_path(s.remote, path[prefix.len()..path.len()]))
 }
 
-pub fn Session.forward(s: Session, port: u16, method: str, path: str, body: str) -> Reply needs { http.Client } {
+pub fn Session.forward(s: Session, port: u16, method: str, path: str, body: str) -> Reply needs { std.sys.Process, std.sys.Clock, http.Client } {
     let .Some(target) = s.forward_path(path) else { return err("invalid session id", "") }
+    if !s.android.serial.is_empty() {
+        return hemium.android.request(s.android, method, target, body, hemium.timeouts.implicit_timeout_ms(s.state) ?? 0)
+    }
     hemium.backend.request(port, method, target, body)
 }
 
 /// Native Android and iOS XML use different names. Web views keep their original DOM.
 pub fn Session.remote_command(mut s: Session, options: Options, method: str, path: str, cmd: str, body: str)
-    -> Reply needs { http.Client } {
+    -> Reply needs { std.sys.Process, std.sys.Clock, http.Client } {
     let dispatch = DriverPlan {}
     s.route_driver_command(options, method, path, cmd, body, mut dispatch)
 }
 
 pub fn Session.route_driver_command(mut s: Session, options: Options, method: str, path: str,
-        cmd: str, body: str, mut plan: DriverPlan) -> Reply needs { http.Client } {
+        cmd: str, body: str, mut plan: DriverPlan) -> Reply needs { std.sys.Process, std.sys.Clock, http.Client } {
     let port = s.endpoint(options)
+    if !s.android.serial.is_empty() {
+        if cmd == "timeouts" || cmd == "getTimeouts" {
+            return hemium.timeouts.handle(mut s.state, cmd, Map.new(), body)
+        }
+        if cmd == "logCustomEvent" || cmd == "getLogEvents" {
+            return hemium.events.handle(mut s.state, cmd, Map.new(), body)
+        }
+        // Do not relinquish the device until the forward and instrumentation are gone.
+        if cmd == "deleteSession" { plan.enabled = false }
+    }
     let platform = lower(text(read(s.state, "caps"), "platformName"))
     if options.plugins.contains("universal-xml") && hemium.xml.should_translate(s.state, platform, cmd, body) {
         let ctx = s.forward(port, "GET", "/session/${s.id}/appium/context", "{}")
@@ -220,6 +236,7 @@ pub fn Session.route_driver_command(mut s: Session, options: Options, method: st
     if plan.enabled && cmd != "timeouts" && cmd != "getTimeouts" {
         let .Some(target) = s.forward_path(path) else { return err("invalid session id", "") }
         plan.request = .Some(DriverRequest { id: s.id.clone(), port, path: move target,
+            android: s.android.clone(), implicit_ms: hemium.timeouts.implicit_timeout_ms(s.state) ?? 0,
             method: method.clone(), body: body.clone() })
         return ok("null")
     }

@@ -1,0 +1,109 @@
+// Named APKs for an operator-provisioned test device. Only startup reads host
+// paths. The WebDriver client selects an existing entry by its exact name.
+namespace hemium.android
+
+pub struct App {
+    pub apk: str
+    pub package_name: str
+    pub activity: str = ""
+}
+
+priv fn badging_name(line: str, kind: str) -> str {
+    let prefix = "$kind: name='"
+    if !line.starts_with(prefix) { return "" }
+    let rest = line[prefix.len()..line.len()]
+    let .Ok(end) = try rest.find("'") else { return "" }
+    let name = rest[0..end].clone()
+    if identifier(name, false) { name } else { "" }
+}
+
+priv fn apk_info(path: str, badging: str) -> Result<App,str> {
+    let package_name = ""
+    let activity = ""
+    for line in badging.split("\n") {
+        if line.starts_with("package:") { package_name = badging_name(line, "package") }
+        if activity.is_empty() && line.starts_with("launchable-activity:") {
+            activity = badging_name(line, "launchable-activity")
+        }
+    }
+    if package_name.is_empty() || package_name == SERVER || package_name == "$SERVER.test" {
+        return .Err("Expected an Android application package")
+    }
+    .Ok(App { apk: path.clone(), package_name: move package_name, activity: move activity })
+}
+
+priv fn app_catalog(raw: str) -> Result<Map<str,App>,str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let apps = Map.new<str,App>()
+    if raw.is_empty() || raw == "{}" { return .Ok(move apps) }
+    let .Ok(files) = try std.json.decode<Map<str,str>>(raw) else {
+        return .Err("--android-apps expects a JSON object mapping names to APK files")
+    }
+    if files.len() > 64 { return .Err("Too many Android apps (maximum 64)") }
+    let .Some(aapt) = std.sys.which("aapt2", .BinaryOnly) else {
+        return .Err("Add the Android SDK build-tools directory containing aapt2 to PATH for --android-apps")
+    }
+    for name in files.keys_view() {
+        if name.trim().is_empty() || name.len() > 4096 { return .Err("Invalid Android app name") }
+        let file = hemium.read(files, name)
+        let .Ok(path) = try std.sys.Fs.resolve(file) else { return .Err("Missing Android app $name") }
+        let .Ok(meta) = try std.sys.Fs.stat(path) else { return .Err("Cannot read Android app $name") }
+        if meta.kind != .File || !path.ends_with(".apk") { return .Err("Expected an APK for $name") }
+        let cmd = std.sys.Command { program: aapt.clone(), args: ["dump", "badging", path.clone()],
+            cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 30000000000 }
+        let .Ok(output) = try std.sys.Process.run_status(cmd) else { return .Err("Unable to run aapt2 for $name") }
+        if output.timed_out || output.status != .Code(0) { return .Err("Cannot inspect APK for $name") }
+        let .Ok(app) = apk_info(path, output.stdout) else { return .Err("Cannot identify package for $name") }
+        apps.insert(name.clone(), move app)
+    }
+    .Ok(move apps)
+}
+
+priv fn selected_apps(d: Device, caps: str) -> Result<Vec<str>,str> {
+    let extra = hemium.field(caps, "otherApps")
+    let names = Vec.new<str>()
+    if !extra.is_empty() {
+        let .Ok(entries) = try std.json.decode<Vec<str>>(extra) else { return .Err("Expected an array of names in otherApps") }
+        for alias in entries {
+            if !d.apps.contains(alias) { return .Err("Unknown appium:otherApps entry. Configure --android-apps first") }
+            if !names.contains(alias) { names.push(alias.clone()) }
+        }
+    }
+    let raw = hemium.field(caps, "app")
+    if !raw.is_empty() {
+        let alias = hemium.string(raw)
+        let .Some(app) = d.apps.get_view(alias) else { return .Err("Unknown appium:app name. Configure --android-apps first") }
+        let package_name = hemium.text(caps, "appPackage")
+        if !package_name.is_empty() && package_name != app.package_name {
+            return .Err("appPackage does not match the selected APK")
+        }
+        if !names.contains(alias) { names.push(move alias) }
+    }
+    .Ok(move names)
+}
+
+priv fn app_capabilities(d: Device, caps: str) -> str {
+    let alias = hemium.text(caps, "app")
+    let .Some(app) = d.apps.get_view(alias) else { return caps.clone() }
+    let result = hemium.obj(caps)
+    result.insert("appPackage", hemium.quote(app.package_name))
+    if !result.contains("appActivity") && !app.activity.is_empty() {
+        result.insert("appActivity", hemium.quote(app.activity))
+    }
+    hemium.pack(result)
+}
+
+priv fn installed(d: Device, package_name: str) -> bool needs { std.sys.Process } {
+    if !identifier(package_name, false) { return false }
+    let .Ok(paths) = invoke(d, ["shell", "pm", "path", package_name.clone()]) else { return false }
+    paths.starts_with("package:")
+}
+
+priv fn install_named(d: Device, alias: str, keep_installed: bool) -> Result<(),str> needs { std.sys.Process } {
+    let .Some(app) = d.apps.get_view(alias) else { return .Err("Unknown Android app name") }
+    if keep_installed && installed(d, app.package_name) { return .Ok(()) }
+    let result = invoke(d, ["install", "--no-incremental", "-r", "-t", app.apk.clone()], 120000)
+    if result is .Ok(output) {
+        if output.contains("Success") { return .Ok(()) }
+    }
+    .Err("Android did not install $alias")
+}
