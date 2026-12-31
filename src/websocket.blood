@@ -318,4 +318,9 @@ pub fn pump_peers(mut peers: Vec<Peer>, mut server: Server, now: u64)
             }
         }
     }
+    if !server.broadcasts.is_empty() {
+        for i in 0..peers.len() { peers[i].state.deliver_notices(server.broadcasts) }
+        server.broadcasts.clear()
+        server.broadcast_bytes = 0
+    }
 }

@@ -113,3 +113,28 @@ test "websocket flow control resumes at the lower limit and closes slow readers 
     assert second.check_flow(Options { buffered_bytes: 0 }, 0) && !second.closing
     assert second.check_flow(options, 1) && second.closing
 }
+
+test "websocket broadcasts tab events to other listeners with matching session and context" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options {})
+        server.sessions.insert("one", Session { id: "one", last: 0, created: 0 })
+        server.sessions.insert("two", Session { id: "two", last: 0, created: 0 })
+        let owner = SocketState { session: "one", ticket: 1 }
+        let watcher = SocketState { session: "one", ticket: 2 }
+        let other = SocketState { session: "two", ticket: 3 }
+        let sub = "{\"id\":1,\"method\":\"session.subscribe\",\"channel\":\"tabs\",\"params\":{\"events\":[\"browsingContext.contextCreated\"]}}"
+        watcher.bidi_command(mut server, sub, 1)
+        other.bidi_command(mut server, sub, 1)
+        assert text(next_frame(mut watcher), "type") == "success"
+        assert text(next_frame(mut other), "type") == "success"
+        owner.bidi_command(mut server, "{\"id\":2,\"method\":\"browsingContext.create\",\"params\":{\"type\":\"tab\"}}", 2)
+        let context = text(field(next_frame(mut owner), "result"), "context")
+        assert !context.is_empty()
+        watcher.deliver_notices(server.broadcasts)
+        other.deliver_notices(server.broadcasts)
+        let notice = next_frame(mut watcher)
+        assert text(notice, "channel") == "tabs" && text(notice, "method") == "browsingContext.contextCreated"
+        assert text(field(notice, "params"), "context") == context
+        assert other.tx.len() == 0 && owner.tx.len() == 0
+    }
+}

@@ -53,6 +53,8 @@ pub struct Server {
     pub uploads: Map<str,Upload> = Map.new()
     pub generation: u64 = 0
     pub storage: Map<str,str> = Map.new()
+    pub broadcasts: Vec<Notice> = []
+    pub broadcast_bytes: u64 = 0
 }
 
 pub fn Server.new(move options: Options) -> Server {

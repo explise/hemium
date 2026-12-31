@@ -8,9 +8,9 @@ priv fn with_channel(raw: str, channel: str) -> str {
     pack(record)
 }
 
-priv fn SocketState.emit_event(mut ws: SocketState, method: str, params: str) {
+priv fn SocketState.emit_event(mut ws: SocketState, method: str, params: str, context: str = "", user: str = "") {
     if ws.channels.is_empty() { return }
-    let ids = hemium.bidi.matching_subscriptions(ws.local, method, "", "")
+    let ids = hemium.bidi.matching_subscriptions(ws.local, method, context, user)
     let sent = Vec.new<str>()
     for id in ids {
         let channel = read(ws.channels, id)
@@ -118,10 +118,73 @@ pub fn SocketState.bidi_command(mut ws: SocketState, mut server: Server, raw: st
             return
         }
     }
+    let method = text(raw, "method")
+    let before = ""
+    if method == "browsingContext.close" {
+        if server.sessions.get_view(ws.session) is .Some(s) {
+            before = hemium.contexts.info(s.state, text(field(raw, "params"), "context"))
+        }
+    }
     let result = ws.command_result(mut server, raw, now)
     ws.send_text(with_channel(result, text(raw, "channel")))
     if text(result, "type") != "success" { return }
-    let method = text(raw, "method")
-    if method == "appium:fake.getPluginThing" { ws.emit_event("appium:fake.pluginThingRetrieved", "{}") }
+    if method == "appium:fake.getPluginThing" {
+        ws.publish(mut server, "appium:fake.pluginThingRetrieved", "{}")
+    }
+    if method == "browsingContext.create" || method == "browsingContext.close" ||
+       method == "browsingContext.navigate" || method == "browsingContext.reload" {
+        let context = if method == "browsingContext.create" { text(field(result, "result"), "context") }
+                      else { text(field(raw, "params"), "context") }
+        let info = before.clone()
+        if method != "browsingContext.close" {
+            if server.sessions.get_view(ws.session) is .Some(s) { info = hemium.contexts.info(s.state, context) }
+        }
+        if !info.is_empty() {
+            let user = text(info, "userContext")
+            if method == "browsingContext.create" {
+                ws.publish(mut server, "browsingContext.contextCreated", info, context, user)
+            } else if method == "browsingContext.close" {
+                ws.publish(mut server, "browsingContext.contextDestroyed", info, context, user)
+            } else {
+                let data = obj(field(result, "result"))
+                data.insert("context", quote(context))
+                data.insert("timestamp", "${std.time.wall_ns().to_u64() / 1000000}")
+                let payload = pack(data)
+                ws.publish(mut server, "browsingContext.navigationStarted", payload, context, user)
+                ws.publish(mut server, "browsingContext.domContentLoaded", payload, context, user)
+                ws.publish(mut server, "browsingContext.load", payload, context, user)
+            }
+        }
+    }
     if method == "session.end" { ws.finish_socket(1000) }
+}
+
+// Events from one client may be observed by other subscribed connections in
+// the same session. Pending events live for one reactor turn at most.
+pub struct Notice {
+    pub session: str
+    pub sender: u64
+    pub method: str
+    pub params: str
+    pub context: str
+    pub user: str
+}
+
+priv fn SocketState.publish(mut ws: SocketState, mut server: Server, method: str, params: str,
+                            context: str = "", user: str = "") {
+    ws.emit_event(method, params, context, user)
+    if server.broadcasts.len() >= 256 || server.broadcast_bytes + params.len() > 2097152 { return }
+    server.broadcast_bytes += params.len()
+    server.broadcasts.push(Notice {
+        session: ws.session.clone(), sender: ws.ticket, method: method.clone(), params: params.clone(),
+        context: context.clone(), user: user.clone(),
+    })
+}
+
+pub fn SocketState.deliver_notices(mut ws: SocketState, messages: Vec<Notice>) {
+    if ws.closing || ws.session.is_empty() || ws.channels.is_empty() { return }
+    for item in messages {
+        if item.sender == ws.ticket || item.session != ws.session { continue }
+        ws.emit_event(item.method, item.params, item.context, item.user)
+    }
 }
