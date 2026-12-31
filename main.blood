@@ -11,6 +11,7 @@ Hemium • local WebDriver automation
   -c, --config FILE              Read JSON or YAML configuration
   --default-capabilities JSON    Set fallback capabilities
   --fixture FILE                 Load local Fake driver XML or a ZIP fixture
+  --fixtures JSON                Map appium:app names to local XML or ZIP fixtures
   --screenshot FILE              Use a PNG for the Fake driver screenshot
   --driver-port N                Forward non-Fake sessions to a local WebDriver
   --use-plugins LIST             Comma-separated fake, images, storage, relaxed-caps, universal-xml
@@ -136,13 +137,14 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
     if !defaults.is_empty() { options.defaults = move defaults }
     let fixture = text(raw, "fixture")
     if !fixture.is_empty() {
-        let .Ok(data) = try std.sys.Fs.read_regular_bounded(fixture, hemium.archive.MAX_BYTES) else {
-            return diagnostic("Cannot read fixture or it exceeds the input limit")
+        match hemium.fixture.load(fixture) {
+            .Ok(xml) => { options.source = move xml },
+            .Err(message) => return diagnostic(message),
         }
-        options.source = hemium.archive.fixture_xml(data.view_of(), lower(fixture).ends_with(".zip"))
-        if options.source.is_empty() || hemium.elements.parse_xml(options.source).is_empty() {
-            return diagnostic("Cannot load XML fixture")
-        }
+    }
+    match hemium.fixture.catalog(field(raw, "fixtures")) {
+        .Ok(fixtures) => { options.fixtures = move fixtures },
+        .Err(message) => return diagnostic(message),
     }
     let screenshot = text(raw, "screenshot")
     if !screenshot.is_empty() {

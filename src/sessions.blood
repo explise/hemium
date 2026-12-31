@@ -30,6 +30,7 @@ pub struct Options {
     pub defaults: str = "{}"
     pub plugins: Vec<str> = []
     pub source: str = hemium.fixture.XML
+    pub fixtures: Map<str,str> = Map.new()
     pub screenshot: str = hemium.fixture.PNG
 }
 

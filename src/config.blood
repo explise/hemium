@@ -10,6 +10,7 @@ priv const EXTRA: str = """
   "show-build-info": {"type":"boolean"},
   "driver-port": {"type":"integer","minimum":1,"maximum":65535},
   "fixture": {"type":"string"},
+  "fixtures": {"type":"object"},
   "screenshot": {"type":"string"},
   "allow-cors": {"type":"boolean"},
   "callback-address": {"type":"string","appiumCliAliases":["ca"]},

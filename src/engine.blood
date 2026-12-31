@@ -10,6 +10,19 @@ priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
     let policy = app_policy(chosen.body, server.options.app_rules)
     if policy.status != 200 { return policy }
     let driver = lower(text(chosen.body, "automationName"))
+    let app = text(chosen.body, "app")
+    if driver == "fake" {
+        let clock = field(chosen.body, "runClock")
+        if !clock.is_empty() && kind(clock) != "boolean" {
+            return err("invalid argument", "appium:runClock must be a boolean")
+        }
+        if !field(chosen.body, "app").is_empty() && app.is_empty() {
+            return err("invalid argument", "appium:app must be a nonempty string")
+        }
+        if !app.is_empty() && !server.options.fixtures.is_empty() && !server.options.fixtures.contains(app) {
+            return err("invalid argument", "Unknown appium:app fixture name")
+        }
+    }
     let fields = obj(chosen.body)
     let settings = if driver == "fake" { hemium.caps.pull_settings(mut fields) } else { "{}" }
     let initial = hemium.timeouts.update_settings_reply("{}", settings, hemium.timeouts.max_settings_size_bytes())
@@ -39,7 +52,7 @@ priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
             return err("invalid argument", "webSocketUrl must be a boolean")
         }
         if ws == "true" { session.advertise_bidi(server.options) }
-        let source = server.options.source.clone()
+        let source = server.options.fixtures.get(app) ?? server.options.source.clone()
         let nodes = hemium.elements.parse_xml(source)
         if nodes.is_empty() { return err("session not created", "The XML fixture is empty") }
         let views = hemium.elements.count_webviews(nodes)

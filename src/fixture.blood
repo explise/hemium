@@ -45,3 +45,31 @@ pub const XML: str = """
 /// One-pixel black PNG for clients that only need a valid screenshot.
 /// An operator may supply a reference PNG with --screenshot.
 pub const PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+/// Read files at startup. The session's app capability is an opaque map key.
+pub fn load(path: str) -> Result<str,str> needs { std.sys.Fs } {
+    let .Ok(data) = try std.sys.Fs.read_regular_bounded(path, hemium.archive.MAX_BYTES) else {
+        return .Err("Cannot read fixture or it exceeds the input limit")
+    }
+    let xml = hemium.archive.fixture_xml(data.view_of(), hemium.lower(path).ends_with(".zip"))
+    if xml.is_empty() || hemium.elements.parse_xml(xml).is_empty() { return .Err("Cannot load XML fixture") }
+    .Ok(move xml)
+}
+
+pub fn catalog(raw: str) -> Result<Map<str,str>,str> needs { std.sys.Fs } {
+    let out = Map.new<str,str>()
+    if raw.is_empty() { return .Ok(move out) }
+    if hemium.kind(raw) != "object" { return .Err("Expected a fixture name to file mapping") }
+    let paths = hemium.obj(raw)
+    if paths.len() > 64 { return .Err("At most 64 named fixtures are supported") }
+    let size: u64 = 0
+    for key in paths.keys_view() {
+        let path = hemium.string(hemium.read(paths, key))
+        if key.trim().is_empty() || path.is_empty() { return .Err("Every fixture needs a name and file path") }
+        let .Ok(xml) = load(path) else { return .Err("Cannot load a named XML or ZIP fixture") }
+        size += xml.len()
+        if size > 33554432 { return .Err("Named fixtures exceed 32 MiB of decoded XML") }
+        out.insert(key.clone(), move xml)
+    }
+    .Ok(move out)
+}
