@@ -1,0 +1,618 @@
+namespace hemium.events
+
+priv fn parse_u64_or_zero(s: str) -> u64 {
+  if s == "" { return 0 }
+  return std.num.parse_u64(s) catch { _ => 0 }
+}
+
+priv fn read_or(state: Map<str,str>, key: str, fallback: str) -> str {
+  let value = hemium.read(state, key)
+  if value == "" { return fallback.clone() }
+  return value
+}
+
+priv fn is_digits(s: str) -> bool {
+  if s.is_empty() { return false }
+  for i in 0..s.len() {
+    let b = s.byte(i)
+    if b < 48 { return false }
+    if b > 57 { return false }
+  }
+  return true
+}
+
+priv fn millis_value(raw: str) -> str {
+  if raw == "" { return "0" }
+  if is_digits(raw) { return raw.clone() }
+  return hemium.quote(raw)
+}
+
+priv fn ensure_events(mut state: Map<str,str>) {
+  if state.contains("events") { return }
+  state.insert("events", "{\"commands\":[]}")
+}
+
+priv fn append_event_raw(mut state: Map<str,str>, event: str, raw_value: str) {
+  ensure_events(mut state)
+  let history_raw = read_or(state, "events", "{\"commands\":[]}")
+  let existing = hemium.field(history_raw, event)
+  let arr = if existing == "" { Vec.new<str>() } else { hemium.array(existing) }
+  arr.push(raw_value.clone())
+  let new_arr = hemium.list(arr)
+  let obj = hemium.obj(history_raw)
+  obj.insert(event.clone(), move new_arr)
+  let packed = hemium.pack(obj)
+  state.insert("events", move packed)
+}
+
+pub fn log_event(mut state: Map<str,str>, event: str) {
+  let stamp = millis_value(hemium.read(state, "now"))
+  append_event_raw(mut state, event, stamp)
+}
+
+pub fn log_custom_event(mut state: Map<str,str>, vendor: str, event: str) {
+  let name = "${vendor}:${event}"
+  log_event(mut state, name)
+}
+
+pub fn record(mut state: Map<str,str>, cmd: str, start_ms: u64, end_ms: u64) {
+  let duration: u64 = if end_ms >= start_ms { end_ms - start_ms } else { 0 }
+  let entry = "{\"cmd\":${hemium.quote(cmd)},\"start\":${std.text.show(start_ms)},\"end\":${std.text.show(end_ms)},\"duration\":${std.text.show(duration)}}"
+  let raw_timings = read_or(state, "commandTimings", "[]")
+  let timings = hemium.array(raw_timings)
+  timings.push(entry.clone())
+  let packed = hemium.list(timings)
+  state.insert("commandTimings", move packed)
+  append_event_raw(mut state, "commands", entry)
+}
+
+pub fn get_log_events(state: Map<str,str>, filters: Vec<str>) -> str {
+  let raw = read_or(state, "events", "{\"commands\":[]}")
+  if filters.len() == 0 { return raw }
+  let result: Map<str,str> = Map.new()
+  for i in 0..filters.len() {
+    let f = filters[i]
+    let val = hemium.field(raw, f)
+    if val != "" {
+      result.insert(f.clone(), move val)
+    }
+  }
+  return hemium.pack(result)
+}
+
+priv fn event_filter_list(params: Map<str,str>, body: str) -> Vec<str> {
+  let filters: Vec<str> = Vec.new<str>()
+  let raw_type = hemium.field(body, "type")
+  let raw_types = if raw_type != "" { raw_type } else { hemium.field(body, "types") }
+  if raw_types != "" {
+    let k = hemium.kind(raw_types)
+    if k == "array" {
+      let arr = hemium.array(raw_types)
+      for i in 0..arr.len() {
+        let item = arr[i]
+        let ik = hemium.kind(item)
+        if ik == "string" {
+          let s = hemium.string(item)
+          if s != "" { filters.push(move s) }
+        } else {
+          if item != "" { filters.push(item.clone()) }
+        }
+      }
+    } else {
+      if k == "string" {
+        let s = hemium.string(raw_types)
+        if s != "" { filters.push(move s) }
+      } else {
+        if raw_types != "null" { filters.push(raw_types.clone()) }
+      }
+    }
+  }
+  if filters.len() == 0 {
+    let p_type = hemium.read(params, "type")
+    if p_type != "" { filters.push(move p_type) }
+  }
+  if filters.len() == 0 {
+    let p_event = hemium.read(params, "eventType")
+    if p_event != "" { filters.push(move p_event) }
+  }
+  if filters.len() == 0 {
+    let p_types = hemium.read(params, "types")
+    if p_types != "" {
+      if p_types.contains(",") {
+        let parts = p_types.split(",")
+        for i in 0..parts.len() {
+          let part = parts[i].trim().clone()
+          if part != "" { filters.push(move part) }
+        }
+      } else {
+        filters.push(move p_types)
+      }
+    }
+  }
+  return filters
+}
+
+pub fn supported_log_types(state: Map<str,str>) -> Vec<str> {
+  let raw = hemium.read(state, "logTypes")
+  let obj = hemium.obj(raw)
+  let keys = obj.keys_view()
+  let names: Vec<str> = Vec.new<str>()
+  for i in 0..keys.len() {
+    names.push(keys[i].clone())
+  }
+  return names
+}
+
+pub fn get_log_types(state: Map<str,str>) -> hemium.Reply {
+  let names = supported_log_types(state)
+  let values: Vec<str> = Vec.new<str>()
+  for i in 0..names.len() {
+    values.push(hemium.quote(names[i]))
+  }
+  return hemium.ok(hemium.list(values))
+}
+
+priv fn descriptions_json(state: Map<str,str>) -> str {
+  let desc_raw = hemium.read(state, "logDescriptions")
+  if desc_raw != "" {
+    return hemium.pack(hemium.obj(desc_raw))
+  }
+  let names = supported_log_types(state)
+  if names.len() == 0 { return "{}" }
+  let out: Map<str,str> = Map.new()
+  for i in 0..names.len() {
+    let name = names[i]
+    out.insert(name.clone(), hemium.quote(""))
+  }
+  return hemium.pack(out)
+}
+
+pub fn get_log(state: Map<str,str>, log_type: str) -> hemium.Reply {
+  let raw_types = hemium.read(state, "logTypes")
+  let raw_log = hemium.field(raw_types, log_type)
+  if raw_log != "" {
+    return hemium.ok(raw_log)
+  }
+  let descriptions = descriptions_json(state)
+  let message = "Unsupported log type '${log_type}'. Supported types: ${descriptions}"
+  return hemium.err("invalid argument", message)
+}
+
+priv fn pick_text(params: Map<str,str>, body: str, key: str) -> str {
+  let from_body = hemium.text(body, key)
+  if from_body != "" { return from_body }
+  return hemium.read(params, key)
+}
+
+pub fn handle(mut state: Map<str,str>, cmd: str, params: Map<str,str>, body: str) -> hemium.Reply {
+  if cmd == "logCustomEvent" {
+    let vendor = pick_text(params, body, "vendor")
+    let event_name = pick_text(params, body, "event")
+    let final_event = if event_name == "" { pick_text(params, body, "name") } else { event_name }
+    log_custom_event(mut state, vendor, final_event)
+    return hemium.ok("null")
+  }
+  if cmd == "getLogEvents" {
+    let filters = event_filter_list(params, body)
+    let raw = get_log_events(state, filters)
+    return hemium.ok(raw)
+  }
+  if cmd == "getLogTypes" {
+    return get_log_types(state)
+  }
+  if cmd == "getLog" {
+    let log_type = pick_text(params, body, "type")
+    let final_type = if log_type == "" { pick_text(params, body, "logType") } else { log_type }
+    return get_log(state, final_type)
+  }
+  return hemium.err("unknown command", cmd)
+}
+
+priv fn array_contains_string(raw_array: str, value: str) -> bool {
+  let arr = hemium.array(raw_array)
+  for i in 0..arr.len() {
+    let item = arr[i]
+    let s = hemium.string(item)
+    if s == value { return true }
+  }
+  return false
+}
+
+pub fn ipc_topic_count(state: Map<str,str>) -> u64 {
+  let raw = read_or(state, "ipcTopics", "[]")
+  return hemium.array(raw).len()
+}
+
+priv fn max_topics(state: Map<str,str>) -> u64 {
+  let raw = hemium.read(state, "ipcMaxTopics")
+  if raw == "" { return 1000 }
+  return parse_u64_or_zero(raw)
+}
+
+priv fn max_obj_size(state: Map<str,str>) -> u64 {
+  let raw = hemium.read(state, "ipcMaxObjSize")
+  if raw == "" { return 1048576 }
+  return parse_u64_or_zero(raw)
+}
+
+priv fn ensure_topic(mut state: Map<str,str>, topic: str) -> bool {
+  let raw_topics = read_or(state, "ipcTopics", "[]")
+  if array_contains_string(raw_topics, topic) { return true }
+  let topics = hemium.array(raw_topics)
+  let limit = max_topics(state)
+  if topics.len() >= limit { return false }
+  topics.push(hemium.quote(topic))
+  let packed = hemium.list(topics)
+  state.insert("ipcTopics", move packed)
+  return true
+}
+
+priv fn obj_set(raw_obj: str, key: str, raw_value: str) -> str {
+  let m = hemium.obj(raw_obj)
+  m.insert(key.clone(), raw_value.clone())
+  return hemium.pack(m)
+}
+
+pub fn ipc_subscription_exists(state: Map<str,str>, topic: str, subscriber: str) -> bool {
+  let subs_raw = read_or(state, "ipcSubs", "{}")
+  let topic_subs = hemium.field(subs_raw, topic)
+  if topic_subs == "" { return false }
+  return array_contains_string(topic_subs, subscriber)
+}
+
+pub fn ipc_subscription_active(state: Map<str,str>, topic: str, subscriber: str) -> bool {
+  return ipc_subscription_exists(state, topic, subscriber)
+}
+
+pub fn ipc_subscribe(mut state: Map<str,str>, topic: str, subscriber: str) -> hemium.Reply {
+  if ipc_subscription_exists(state, topic, subscriber) {
+    return hemium.err("unknown error", "Subscription already exists for topic \"${topic}\" and subscriber \"${subscriber}\"")
+  }
+  let allowed = ensure_topic(mut state, topic)
+  if allowed == false {
+    let limit = max_topics(state)
+    return hemium.err("unknown error", "Cannot create new IPC topic '${topic}': maximum of ${limit} topics per session reached. Adjust with the --max-ipc-topics server arg.")
+  }
+  let subs_raw = read_or(state, "ipcSubs", "{}")
+  let existing = hemium.field(subs_raw, topic)
+  let arr = if existing == "" { Vec.new<str>() } else { hemium.array(existing) }
+  arr.push(hemium.quote(subscriber))
+  let new_arr = hemium.list(arr)
+  let new_subs = obj_set(subs_raw, topic, new_arr)
+  state.insert("ipcSubs", move new_subs)
+  return hemium.ok("null")
+}
+
+priv fn clear_inbox(mut state: Map<str,str>, topic: str, subscriber: str) {
+  let inbox_raw = read_or(state, "ipcInbox", "{}")
+  let topic_inbox = hemium.field(inbox_raw, topic)
+  if topic_inbox == "" { return }
+  let m = hemium.obj(topic_inbox)
+  let removed = m.remove(subscriber)
+  if removed is .None { return }
+  let new_topic_inbox = hemium.pack(m)
+  let new_inbox = obj_set(inbox_raw, topic, new_topic_inbox)
+  state.insert("ipcInbox", move new_inbox)
+}
+
+pub fn ipc_unsubscribe(mut state: Map<str,str>, topic: str, subscriber: str) -> hemium.Reply {
+  let subs_raw = read_or(state, "ipcSubs", "{}")
+  let existing = hemium.field(subs_raw, topic)
+  if existing == "" { return hemium.ok("false") }
+  let arr = hemium.array(existing)
+  let kept: Vec<str> = Vec.new<str>()
+  let removed: bool = false
+  for i in 0..arr.len() {
+    let item = arr[i]
+    let name = hemium.string(item)
+    if name == subscriber {
+      removed = true
+    } else {
+      kept.push(item.clone())
+    }
+  }
+  if removed == false { return hemium.ok("false") }
+  let new_arr = hemium.list(kept)
+  let new_subs = obj_set(subs_raw, topic, new_arr)
+  state.insert("ipcSubs", move new_subs)
+  clear_inbox(mut state, topic, subscriber)
+  return hemium.ok("true")
+}
+
+priv fn append_inbox(mut state: Map<str,str>, topic: str, subscriber: str, message: str) {
+  let inbox_raw = read_or(state, "ipcInbox", "{}")
+  let topic_inbox = hemium.field(inbox_raw, topic)
+  let topic_obj = if topic_inbox == "" { "{}" } else { topic_inbox }
+  let sub_arr_raw = hemium.field(topic_obj, subscriber)
+  let arr = if sub_arr_raw == "" { Vec.new<str>() } else { hemium.array(sub_arr_raw) }
+  arr.push(message.clone())
+  let new_sub_arr = hemium.list(arr)
+  let new_topic_inbox = obj_set(topic_obj, subscriber, new_sub_arr)
+  let new_inbox = obj_set(inbox_raw, topic, new_topic_inbox)
+  state.insert("ipcInbox", move new_inbox)
+}
+
+pub fn ipc_publish(mut state: Map<str,str>, topic: str, publisher: str, data: str) -> hemium.Reply {
+  let allowed = ensure_topic(mut state, topic)
+  if allowed == false {
+    let limit = max_topics(state)
+    return hemium.err("unknown error", "Cannot create new IPC topic '${topic}': maximum of ${limit} topics per session reached. Adjust with the --max-ipc-topics server arg.")
+  }
+  let max_size = max_obj_size(state)
+  let size = data.len()
+  if size > max_size {
+    return hemium.err("unknown error", "Error when ${publisher} is publishing to topic '${topic}': Message with size ${std.text.show(size)} bytes is bigger than max size of ${std.text.show(max_size)} bytes")
+  }
+  let data_kind = hemium.kind(data)
+  if data_kind == "" {
+    return hemium.err("unknown error", "Could not clone data for IPC publish from ${publisher} on topic ${topic}")
+  }
+  let timestamp = millis_value(hemium.read(state, "now"))
+  let message = "{\"publisher\":${hemium.quote(publisher)},\"data\":${data},\"topic\":${hemium.quote(topic)},\"timestampMs\":${timestamp}}"
+  let messages_raw = read_or(state, "ipcMessages", "{}")
+  let new_messages = obj_set(messages_raw, topic, message)
+  state.insert("ipcMessages", move new_messages)
+  let subs_raw = read_or(state, "ipcSubs", "{}")
+  let topic_subs = hemium.field(subs_raw, topic)
+  if topic_subs != "" {
+    let subs = hemium.array(topic_subs)
+    for i in 0..subs.len() {
+      let sub_raw = subs[i]
+      let sub = hemium.string(sub_raw)
+      if sub != publisher {
+        append_inbox(mut state, topic, sub, message)
+      }
+    }
+  }
+  return hemium.ok("null")
+}
+
+pub fn ipc_message_raw(state: Map<str,str>, topic: str) -> str {
+  let messages_raw = read_or(state, "ipcMessages", "{}")
+  return hemium.field(messages_raw, topic)
+}
+
+pub fn ipc_get_message(state: Map<str,str>, topic: str) -> hemium.Reply {
+  let raw = ipc_message_raw(state, topic)
+  if raw == "" { return hemium.ok("null") }
+  return hemium.ok(raw)
+}
+
+priv fn pop_inbox(mut state: Map<str,str>, topic: str, subscriber: str) -> str {
+  let inbox_raw = read_or(state, "ipcInbox", "{}")
+  let topic_inbox = hemium.field(inbox_raw, topic)
+  if topic_inbox == "" { return "" }
+  let sub_arr_raw = hemium.field(topic_inbox, subscriber)
+  if sub_arr_raw == "" { return "" }
+  let arr = hemium.array(sub_arr_raw)
+  if arr.len() == 0 { return "" }
+  let first = arr[0].clone()
+  let rest = arr.slice(1, arr.len())
+  let new_sub_arr = hemium.list(rest)
+  let new_topic_inbox = obj_set(topic_inbox, subscriber, new_sub_arr)
+  let new_inbox = obj_set(inbox_raw, topic, new_topic_inbox)
+  state.insert("ipcInbox", move new_inbox)
+  return first
+}
+
+pub fn ipc_next_message(mut state: Map<str,str>, topic: str, subscriber: str) -> hemium.Reply {
+  if ipc_subscription_exists(state, topic, subscriber) == false {
+    return hemium.err("invalid argument", "Cannot get message from subscription after unsubscribing")
+  }
+  let raw = pop_inbox(mut state, topic, subscriber)
+  if raw == "" { return hemium.ok("null") }
+  return hemium.ok(raw)
+}
+
+priv fn make_entry(id: u64, cmd: str, status: str, result: str, error: str) -> str {
+  return "{\"id\":${std.text.show(id)},\"cmd\":${hemium.quote(cmd)},\"status\":${hemium.quote(status)},\"result\":${hemium.quote(result)},\"error\":${hemium.quote(error)}}"
+}
+
+priv fn entry_id(entry: str) -> u64 {
+  return parse_u64_or_zero(hemium.field(entry, "id"))
+}
+
+priv fn entry_cmd(entry: str) -> str {
+  return hemium.text(entry, "cmd")
+}
+
+priv fn entry_status(entry: str) -> str {
+  return hemium.text(entry, "status")
+}
+
+priv fn entry_result(entry: str) -> str {
+  return hemium.text(entry, "result")
+}
+
+priv fn entry_error(entry: str) -> str {
+  return hemium.text(entry, "error")
+}
+
+priv fn queue_raw(state: Map<str,str>) -> str {
+  return read_or(state, "queueEntries", "[]")
+}
+
+pub fn queue_len(state: Map<str,str>) -> u64 {
+  return hemium.array(queue_raw(state)).len()
+}
+
+priv fn queue_has_active_delete(state: Map<str,str>) -> bool {
+  let entries = hemium.array(queue_raw(state))
+  for i in 0..entries.len() {
+    let e = entries[i]
+    let st = entry_status(e)
+    if st == "pending" {
+      if entry_cmd(e) == "deleteSession" { return true }
+    }
+    if st == "running" {
+      if entry_cmd(e) == "deleteSession" { return true }
+    }
+  }
+  return false
+}
+
+pub fn queue_enqueue(mut state: Map<str,str>, cmd: str) -> u64 {
+  let entries_raw = queue_raw(state)
+  let entries = hemium.array(entries_raw)
+  let id: u64 = entries.len() + 1
+  let active_delete = queue_has_active_delete(state)
+  let status: str = if cmd == "deleteSession" { "pending" } else { if active_delete { "cancelled" } else { "pending" } }
+  let error: str = if status == "cancelled" { "invalid session id" } else { "" }
+  let entry = make_entry(id, cmd, status, "", error)
+  entries.push(move entry)
+  let packed = hemium.list(entries)
+  state.insert("queueEntries", move packed)
+  return id
+}
+
+pub fn queue_next_pending(state: Map<str,str>) -> u64 {
+  let entries = hemium.array(queue_raw(state))
+  for i in 0..entries.len() {
+    let e = entries[i]
+    if entry_status(e) == "pending" {
+      return entry_id(e)
+    }
+  }
+  return 0
+}
+
+priv fn queue_update(mut state: Map<str,str>, id: u64, status: str, result: str, error: str) -> bool {
+  let entries = hemium.array(queue_raw(state))
+  let out: Vec<str> = Vec.new<str>()
+  let changed: bool = false
+  for i in 0..entries.len() {
+    let e = entries[i]
+    let eid = entry_id(e)
+    if eid == id {
+      let cmd = entry_cmd(e)
+      let new_entry = make_entry(eid, cmd, status, result, error)
+      out.push(move new_entry)
+      changed = true
+    } else {
+      out.push(e.clone())
+    }
+  }
+  if changed {
+    let packed = hemium.list(out)
+    state.insert("queueEntries", move packed)
+  }
+  return changed
+}
+
+pub fn queue_mark_running(mut state: Map<str,str>, id: u64) -> bool {
+  return queue_update(mut state, id, "running", "", "")
+}
+
+pub fn queue_complete(mut state: Map<str,str>, id: u64, result: str) -> bool {
+  return queue_update(mut state, id, "done", result, "")
+}
+
+pub fn queue_cancel_entry(mut state: Map<str,str>, id: u64, reason: str) -> bool {
+  return queue_update(mut state, id, "cancelled", "", reason)
+}
+
+pub fn queue_status(state: Map<str,str>, id: u64) -> str {
+  let entries = hemium.array(queue_raw(state))
+  for i in 0..entries.len() {
+    let e = entries[i]
+    if entry_id(e) == id { return entry_status(e) }
+  }
+  return ""
+}
+
+pub fn queue_error(state: Map<str,str>, id: u64) -> str {
+  let entries = hemium.array(queue_raw(state))
+  for i in 0..entries.len() {
+    let e = entries[i]
+    if entry_id(e) == id { return entry_error(e) }
+  }
+  return ""
+}
+
+pub fn queue_result(state: Map<str,str>, id: u64) -> str {
+  let entries = hemium.array(queue_raw(state))
+  for i in 0..entries.len() {
+    let e = entries[i]
+    if entry_id(e) == id { return entry_result(e) }
+  }
+  return ""
+}
+
+pub fn queue_cmd(state: Map<str,str>, id: u64) -> str {
+  let entries = hemium.array(queue_raw(state))
+  for i in 0..entries.len() {
+    let e = entries[i]
+    if entry_id(e) == id { return entry_cmd(e) }
+  }
+  return ""
+}
+
+pub fn queue_cancel_waiting(mut state: Map<str,str>, reason: str) -> u64 {
+  let entries = hemium.array(queue_raw(state))
+  let out: Vec<str> = Vec.new<str>()
+  let count: u64 = 0
+  for i in 0..entries.len() {
+    let e = entries[i]
+    if entry_status(e) == "pending" {
+      let eid = entry_id(e)
+      let cmd = entry_cmd(e)
+      let cancelled = make_entry(eid, cmd, "cancelled", "", reason)
+      out.push(move cancelled)
+      count += 1
+    } else {
+      out.push(e.clone())
+    }
+  }
+  let packed = hemium.list(out)
+  state.insert("queueEntries", move packed)
+  return count
+}
+
+pub fn queue_delete_outside(mut state: Map<str,str>) -> u64 {
+  return queue_cancel_waiting(mut state, "session was deleted")
+}
+
+pub fn queue_cancel_behind_delete(mut state: Map<str,str>) -> u64 {
+  let entries = hemium.array(queue_raw(state))
+  let delete_id: u64 = 0
+  for i in 0..entries.len() {
+    let e = entries[i]
+    let st = entry_status(e)
+    if st == "pending" {
+      if entry_cmd(e) == "deleteSession" {
+        let id = entry_id(e)
+        if delete_id == 0 { delete_id = id }
+      }
+    }
+    if st == "running" {
+      if entry_cmd(e) == "deleteSession" {
+        let id = entry_id(e)
+        if delete_id == 0 { delete_id = id }
+      }
+    }
+  }
+  if delete_id == 0 { return 0 }
+  let out: Vec<str> = Vec.new<str>()
+  let count: u64 = 0
+  for i in 0..entries.len() {
+    let e = entries[i]
+    let eid = entry_id(e)
+    if entry_status(e) == "pending" {
+      if eid > delete_id {
+        let cmd = entry_cmd(e)
+        let cancelled = make_entry(eid, cmd, "cancelled", "", "invalid session id")
+        out.push(move cancelled)
+        count += 1
+      } else {
+        out.push(e.clone())
+      }
+    } else {
+      out.push(e.clone())
+    }
+  }
+  if count > 0 {
+    let packed = hemium.list(out)
+    state.insert("queueEntries", move packed)
+  }
+  return count
+}

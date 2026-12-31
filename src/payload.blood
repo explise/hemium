@@ -1,0 +1,639 @@
+namespace hemium.payload
+
+// Payload validation, command argument assembly, element key conversion,
+// command validators and protocol response helpers for the hemium server.
+
+// ---------------------------------------------------------------------------
+// URL validation helpers
+// ---------------------------------------------------------------------------
+
+priv fn lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        return b + 32
+    }
+    b
+}
+
+priv fn is_alpha_byte(b: u8) -> bool {
+    if b >= 65 && b <= 90 {
+        return true
+    }
+    if b >= 97 && b <= 122 {
+        return true
+    }
+    false
+}
+
+priv fn is_scheme_byte(b: u8) -> bool {
+    if is_alpha_byte(b) {
+        return true
+    }
+    if b >= 48 && b <= 57 {
+        return true
+    }
+    if b == 43 || b == 45 || b == 46 {
+        return true
+    }
+    false
+}
+
+priv fn scheme_equals(url: str, colon: u64, name: str) -> bool {
+    if colon != name.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < colon {
+        if lower_byte(url.byte(i)) != name.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_special_scheme(url: str, colon: u64) -> bool {
+    if scheme_equals(url, colon, "http") {
+        return true
+    }
+    if scheme_equals(url, colon, "https") {
+        return true
+    }
+    if scheme_equals(url, colon, "ws") {
+        return true
+    }
+    if scheme_equals(url, colon, "wss") {
+        return true
+    }
+    if scheme_equals(url, colon, "ftp") {
+        return true
+    }
+    if scheme_equals(url, colon, "file") {
+        return true
+    }
+    false
+}
+
+// Approximates WHATWG URL.canParse: a valid scheme, no control bytes or spaces,
+// and for special schemes a non-empty host after the slashes (file may be empty).
+pub fn is_valid_url(url: str) -> bool {
+    let n = url.len()
+    if n == 0 {
+        return false
+    }
+    let scan: u64 = 0
+    while scan < n {
+        let b = url.byte(scan)
+        if b <= 32 || b == 127 {
+            return false
+        }
+        scan += 1
+    }
+    if !(is_alpha_byte(url.byte(0))) {
+        return false
+    }
+    let colon: u64 = std.u64.MAX
+    let pos: u64 = 1
+    while (pos < n) && (colon == std.u64.MAX) {
+        let b = url.byte(pos)
+        if b == 58 {
+            colon = pos
+        } else if is_scheme_byte(b) {
+            pos += 1
+        } else {
+            return false
+        }
+    }
+    if colon == std.u64.MAX {
+        return false
+    }
+    if !(is_special_scheme(url, colon)) {
+        return true
+    }
+    let after = colon + 1
+    let second = colon + 2
+    if second >= n {
+        return false
+    }
+    if url.byte(after) != 47 || url.byte(second) != 47 {
+        return false
+    }
+    let host_start = second + 1
+    let host_end: u64 = n
+    let walk: u64 = host_start
+    while (walk < n) && (host_end == n) {
+        let c = url.byte(walk)
+        if c == 47 || c == 63 || c == 35 || c == 92 {
+            host_end = walk
+        }
+        walk += 1
+    }
+    if host_end == host_start {
+        if scheme_equals(url, colon, "file") {
+            return true
+        }
+        return false
+    }
+    true
+}
+
+priv fn truncate(url: str, limit: u64) -> str {
+    if url.len() <= limit {
+        return url.clone()
+    }
+    let cut = url.floor_char_boundary(limit)
+    let head = url[0..cut].clone()
+    "${head}..."
+}
+
+// Validator for the setUrl command. Returns "" when the url param is valid,
+// otherwise the invalid-argument message.
+pub fn validate_set_url(body: str) -> str {
+    let raw = hemium.field(body, "url")
+    if hemium.kind(raw) != "string" {
+        return "The url parameter must be a valid URL"
+    }
+    let url = hemium.string(raw)
+    if is_valid_url(url) {
+        return ""
+    }
+    let shown = truncate(url, 100)
+    "'${shown}' must be a valid URL"
+}
+
+// Route metadata omits validator functions, so they are selected by command name.
+pub fn validate_command(cmd: str, body: str) -> str {
+    if cmd == "setUrl" {
+        return validate_set_url(body)
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// Payload spec parsing
+// ---------------------------------------------------------------------------
+
+priv fn strings_of(values: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0
+    while i < values.len() {
+        let raw = values.get_cloned(i) ?? ""
+        let name = hemium.string(raw)
+        if !(name.is_empty()) {
+            out.push(name.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn optional_names(spec: str, ensure_session: bool) -> Vec<str> {
+    let out = strings_of(hemium.array(hemium.field(spec, "optional")))
+    if ensure_session {
+        if !(out.contains("sessionId")) {
+            out.push("sessionId")
+        }
+        if !(out.contains("id")) {
+            out.push("id")
+        }
+    }
+    out
+}
+
+// Normalizes spec.required into a list of raw JSON arrays, one per alternative set.
+priv fn required_set_raws(spec: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let raw = hemium.field(spec, "required")
+    if raw.is_empty() {
+        return out
+    }
+    let items = hemium.array(raw)
+    if items.len() == 0 {
+        return out
+    }
+    let first = items.get_cloned(0) ?? ""
+    if hemium.kind(first) == "array" {
+        return items
+    }
+    out.push(raw.clone())
+    out
+}
+
+priv fn set_matches(names: Vec<str>, args: Map<str,str>) -> bool {
+    let i: u64 = 0
+    while i < names.len() {
+        let name = names.get_cloned(i) ?? ""
+        if !(args.contains(name)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn quoted_names(names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0
+    while i < names.len() {
+        let name = names.get_cloned(i) ?? ""
+        out.push(hemium.quote(name))
+        i += 1
+    }
+    out
+}
+
+priv fn keep_names(body: str, actual_names: Vec<str>, keep: Vec<str>) -> str {
+    let out: Map<str,str> = Map.new<str,str>()
+    let i: u64 = 0
+    while i < actual_names.len() {
+        let name = actual_names.get_cloned(i) ?? ""
+        if keep.contains(name) {
+            let value = hemium.field(body, name)
+            out.insert(name.clone(), value.clone())
+        }
+        i += 1
+    }
+    hemium.pack(out)
+}
+
+priv fn missing_message(spec: str, actual_names: Vec<str>, optional: Vec<str>) -> str {
+    let req_raw = hemium.field(spec, "required")
+    let opt_json = hemium.list(quoted_names(optional))
+    let actual_json = hemium.list(quoted_names(actual_names))
+    let wanted = "{\"required\":${req_raw},\"optional\":${opt_json}}"
+    "Parameters were incorrect. We wanted ${wanted} and actual were ${actual_json}"
+}
+
+// ---------------------------------------------------------------------------
+// checkParams / makeArgs / validate
+// ---------------------------------------------------------------------------
+
+// Filters body down to known parameters (matched required set + optional list).
+// Returns hemium.ok(filtered) or a W3C invalid argument error.
+pub fn check_params(spec: str, body: str, ensure_session: bool) -> hemium.Reply {
+    let actual_map = hemium.obj(body)
+    let actual_names = actual_map.keys_view().to_vec()
+    let optional = optional_names(spec, ensure_session)
+    let sets = required_set_raws(spec)
+    if sets.len() == 0 {
+        return hemium.ok(keep_names(body, actual_names, optional))
+    }
+    let found: bool = false
+    let matched_index: u64 = 0
+    let scan: u64 = 0
+    while scan < sets.len() {
+        if !found {
+            let set_raw = sets.get_cloned(scan) ?? "[]"
+            let names = strings_of(hemium.array(set_raw))
+            if set_matches(names, actual_map) {
+                found = true
+                matched_index = scan
+            }
+        }
+        scan += 1
+    }
+    if !found {
+        return hemium.err("invalid argument", missing_message(spec, actual_names, optional))
+    }
+    let matched_raw = sets.get_cloned(matched_index) ?? "[]"
+    let required_names = strings_of(hemium.array(matched_raw))
+    let keep: Vec<str> = Vec.new<str>()
+    let a: u64 = 0
+    while a < required_names.len() {
+        let item = required_names.get_cloned(a) ?? ""
+        keep.push(item.clone())
+        a += 1
+    }
+    let b: u64 = 0
+    while b < optional.len() {
+        let item = optional.get_cloned(b) ?? ""
+        keep.push(item.clone())
+        b += 1
+    }
+    hemium.ok(keep_names(body, actual_names, keep))
+}
+
+// Wraps primitive/array bodies under spec.wrap so they can be validated as objects.
+pub fn wrap_params(spec: str, body: str) -> str {
+    let name = hemium.text(spec, "wrap")
+    if name.is_empty() {
+        return body.clone()
+    }
+    if hemium.kind(body) == "object" {
+        return body.clone()
+    }
+    let out: Map<str,str> = Map.new<str,str>()
+    if hemium.kind(body) == "" {
+        out.insert(name.clone(), "null")
+    } else {
+        out.insert(name.clone(), body.clone())
+    }
+    hemium.pack(out)
+}
+
+// Unwraps a body like {"parameters": {...}} when spec.unwrap is set.
+pub fn unwrap_params(spec: str, body: str) -> str {
+    let name = hemium.text(spec, "unwrap")
+    if name.is_empty() {
+        return body.clone()
+    }
+    if hemium.kind(body) != "object" {
+        return body.clone()
+    }
+    let inner = hemium.field(body, name)
+    if inner.is_empty() {
+        return body.clone()
+    }
+    inner
+}
+
+// Full request pipeline: parse check, wrap, unwrap, filter, validate by cmd.
+// spec is the raw JSON of payloadParams with function-valued keys omitted.
+pub fn validate(cmd: str, body: str, spec: str) -> hemium.Reply {
+    validate_with(cmd, body, spec, true)
+}
+
+// Same as validate, but ensure_session=false drops sessionId/id (e.g. BiDi).
+pub fn validate_with(cmd: str, body: str, spec: str, ensure_session: bool) -> hemium.Reply {
+    let raw = if body.trim().is_empty() {
+        "{}"
+    } else {
+        body.clone()
+    }
+    if hemium.kind(raw) == "" {
+        return hemium.err("invalid argument", "The request body could not be parsed as JSON")
+    }
+    let wrapped = wrap_params(spec, raw)
+    let normal = unwrap_params(spec, wrapped)
+    if hemium.kind(normal) != "object" {
+        return hemium.err("invalid argument", "The request body must be a JSON object")
+    }
+    let checked = check_params(spec, normal, ensure_session)
+    if checked.status != 200 {
+        return checked
+    }
+    let problem = validate_command(cmd, checked.body)
+    if !(problem.is_empty()) {
+        return hemium.err("invalid argument", problem)
+    }
+    hemium.ok(checked.body)
+}
+
+priv fn reversed_keys(raw: str) -> Vec<str> {
+    let map = hemium.obj(raw)
+    let keys = map.keys_view().to_vec()
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = keys.len()
+    while i > 0 {
+        i -= 1
+        let name = keys.get_cloned(i) ?? ""
+        out.push(name.clone())
+    }
+    out
+}
+
+priv fn choose_required(sets: Vec<str>, args: Map<str,str>) -> Vec<str> {
+    let i: u64 = 0
+    while i < sets.len() {
+        let set_raw = sets.get_cloned(i) ?? "[]"
+        let names = strings_of(hemium.array(set_raw))
+        if set_matches(names, args) {
+            return names
+        }
+        i += 1
+    }
+    Vec.new<str>()
+}
+
+priv fn value_or_null(raw: str, name: str) -> str {
+    let value = hemium.field(raw, name)
+    if value.is_empty() {
+        return "null"
+    }
+    value
+}
+
+// Ordered positional argument list: matched required set, then spec optional,
+// then URL params in reverse order (session/element ids end up last).
+pub fn make_args(cmd: str, request_params: str, json_obj: str, spec: str) -> str {
+    let url_names = reversed_keys(request_params)
+    let arg_map = hemium.obj(json_obj)
+    let sets = required_set_raws(spec)
+    let chosen = choose_required(sets, arg_map)
+    let out: Vec<str> = Vec.new<str>()
+    let a: u64 = 0
+    while a < chosen.len() {
+        let name = chosen.get_cloned(a) ?? ""
+        out.push(value_or_null(json_obj, name))
+        a += 1
+    }
+    let opts = strings_of(hemium.array(hemium.field(spec, "optional")))
+    let b: u64 = 0
+    while b < opts.len() {
+        let name = opts.get_cloned(b) ?? ""
+        out.push(value_or_null(json_obj, name))
+        b += 1
+    }
+    let c: u64 = 0
+    while c < url_names.len() {
+        let name = url_names.get_cloned(c) ?? ""
+        out.push(value_or_null(request_params, name))
+        c += 1
+    }
+    let listed = hemium.list(out)
+    if cmd.len() == 0 {
+        return listed
+    }
+    listed
+}
+
+// validateExecuteMethodParams: params is a JSON array with zero or one plain
+// object argument. Ok body is the positional argument list for the command.
+pub fn validate_execute(cmd: str, params: str, spec: str) -> hemium.Reply {
+    if hemium.kind(params) != "array" {
+        return hemium.err("invalid argument", "Did not get correct format of arguments for execute method. Expected zero or one arguments to execute script and instead received: ${params}")
+    }
+    let items = hemium.array(params)
+    if items.len() > 1 {
+        return hemium.err("invalid argument", "Did not get correct format of arguments for execute method. Expected zero or one arguments to execute script and instead received: ${params}")
+    }
+    let first = if items.len() == 0 {
+        "{}"
+    } else {
+        items.get_cloned(0) ?? "{}"
+    }
+    if hemium.kind(first) != "object" {
+        return hemium.err("invalid argument", "Did not receive an appropriate execute method parameters object. It needs to be deserializable as a plain JS object")
+    }
+    let checked = check_params(spec, first, true)
+    if checked.status != 200 {
+        return checked
+    }
+    hemium.ok(make_args(cmd, "{}", checked.body, spec))
+}
+
+// ---------------------------------------------------------------------------
+// Element key conversion
+// ---------------------------------------------------------------------------
+
+pub fn element_key() -> str {
+    "element-6066-11e4-a52e-4f735466cecf"
+}
+
+pub fn legacy_element_key() -> str {
+    "ELEMENT"
+}
+
+// Extracts the element id from an object carrying either the W3C or legacy key.
+pub fn element_id(raw: str) -> str {
+    let w3c = hemium.field(raw, element_key())
+    if (w3c.len() > 0) && (hemium.kind(w3c) == "string") {
+        return hemium.string(w3c)
+    }
+    let legacy = hemium.field(raw, legacy_element_key())
+    if (legacy.len() > 0) && (hemium.kind(legacy) == "string") {
+        return hemium.string(legacy)
+    }
+    ""
+}
+
+// Pure W3C element reference: {"element-6066-...": id}
+pub fn to_w3c_element(raw: str) -> str {
+    let id = element_id(raw)
+    if id.is_empty() {
+        return raw.clone()
+    }
+    let out: Map<str,str> = Map.new<str,str>()
+    out.insert(element_key(), hemium.quote(id))
+    hemium.pack(out)
+}
+
+// Legacy element reference: {"ELEMENT": id}
+pub fn to_legacy_element(raw: str) -> str {
+    let id = element_id(raw)
+    if id.is_empty() {
+        return raw.clone()
+    }
+    let out: Map<str,str> = Map.new<str,str>()
+    out.insert("ELEMENT", hemium.quote(id))
+    hemium.pack(out)
+}
+
+// Element reference carrying both keys so W3C and legacy clients both work.
+pub fn element_keys(raw: str) -> str {
+    let id = element_id(raw)
+    if id.is_empty() {
+        return raw.clone()
+    }
+    let out: Map<str,str> = Map.new<str,str>()
+    out.insert(element_key(), hemium.quote(id))
+    out.insert("ELEMENT", hemium.quote(id))
+    hemium.pack(out)
+}
+
+// Recursively converts element references inside arbitrary JSON values so they
+// carry both element keys; other fields are preserved.
+pub fn convert_element_keys(raw: str) -> str {
+    let k = hemium.kind(raw)
+    if k == "array" {
+        let items = hemium.array(raw)
+        let out: Vec<str> = Vec.new<str>()
+        let i: u64 = 0
+        while i < items.len() {
+            let item = items.get_cloned(i) ?? "null"
+            out.push(convert_element_keys(item))
+            i += 1
+        }
+        return hemium.list(out)
+    }
+    if k != "object" {
+        return raw.clone()
+    }
+    let id = element_id(raw)
+    if !(id.is_empty()) {
+        let fields = hemium.obj(raw)
+        fields.insert(element_key(), hemium.quote(id))
+        fields.insert("ELEMENT", hemium.quote(id))
+        return hemium.pack(fields)
+    }
+    let fields = hemium.obj(raw)
+    let names = fields.keys_view().to_vec()
+    let out: Map<str,str> = Map.new<str,str>()
+    let i: u64 = 0
+    while i < names.len() {
+        let name = names.get_cloned(i) ?? ""
+        let value = hemium.field(raw, name)
+        let converted = convert_element_keys(value)
+        out.insert(name.clone(), converted.clone())
+        i += 1
+    }
+    hemium.pack(out)
+}
+
+// ---------------------------------------------------------------------------
+// Protocol helpers
+// ---------------------------------------------------------------------------
+
+// JSON stand-in for the shared Symbol.for('appium.responseEnvelope') marker.
+pub fn envelope_marker_key() -> str {
+    "appium.responseEnvelope"
+}
+
+// undefined becomes null; everything else passes through untouched.
+pub fn format_response_value(raw: str) -> str {
+    if raw.trim().is_empty() {
+        return "null"
+    }
+    raw.clone()
+}
+
+// Removes legacy top-level status/sessionId fields from a response object.
+pub fn ensure_w3c_response(raw: str) -> str {
+    if hemium.kind(raw) != "object" {
+        return raw.clone()
+    }
+    let fields = hemium.obj(raw)
+    let names = fields.keys_view().to_vec()
+    let out: Map<str,str> = Map.new<str,str>()
+    let i: u64 = 0
+    while i < names.len() {
+        let name = names.get_cloned(i) ?? ""
+        if name != "status" && name != "sessionId" {
+            let value = hemium.field(raw, name)
+            out.insert(name.clone(), value.clone())
+        }
+        i += 1
+    }
+    hemium.pack(out)
+}
+
+// Marks an object as an Appium-built response envelope (enumerable marker).
+pub fn mark_response_envelope(raw: str) -> str {
+    if hemium.kind(raw) != "object" {
+        return raw.clone()
+    }
+    let fields = hemium.obj(raw)
+    fields.insert(envelope_marker_key(), "true")
+    hemium.pack(fields)
+}
+
+// True for marked envelopes and for {protocol: W3C|MJSONWP, error: object}.
+// A command result like {protocol: 'W3C', value: 5} is not an envelope.
+pub fn is_protocol_response_envelope(raw: str) -> bool {
+    if hemium.kind(raw) != "object" {
+        return false
+    }
+    if hemium.field(raw, envelope_marker_key()) == "true" {
+        return true
+    }
+    if hemium.kind(hemium.field(raw, "error")) != "object" {
+        return false
+    }
+    let protocol = hemium.text(raw, "protocol")
+    if protocol == "W3C" {
+        return true
+    }
+    if protocol == "MJSONWP" {
+        return true
+    }
+    false
+}

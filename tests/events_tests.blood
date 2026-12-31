@@ -1,0 +1,275 @@
+namespace hemium.events
+
+test "log custom event and filter events" {
+  let state: Map<str,str> = Map.new()
+  state.insert("now", "1000")
+  let initial = get_log_events(state, Vec.new<str>())
+  assert initial == "{\"commands\":[]}"
+  log_custom_event(mut state, "myorg", "myevent")
+  let all = get_log_events(state, Vec.new<str>())
+  let event_arr_raw = hemium.field(all, "myorg:myevent")
+  assert event_arr_raw != ""
+  let event_arr = hemium.array(event_arr_raw)
+  assert event_arr.len() == 1
+  assert event_arr[0] == "1000"
+  let filters: Vec<str> = ["myorg:myevent"].to_vec()
+  let filtered = get_log_events(state, filters)
+  assert hemium.field(filtered, "myorg:myevent") != ""
+  assert hemium.field(filtered, "commands") == ""
+  let wrong: Vec<str> = ["testCommandDummy"].to_vec()
+  let none = get_log_events(state, wrong)
+  assert none == "{}"
+}
+
+test "multiple custom events and filtering" {
+  let state: Map<str,str> = Map.new()
+  state.insert("now", "2000")
+  log_custom_event(mut state, "org", "alpha")
+  state.insert("now", "3000")
+  log_custom_event(mut state, "org", "beta")
+  let both: Vec<str> = ["org:alpha", "org:beta"].to_vec()
+  let selected = get_log_events(state, both)
+  let a = hemium.array(hemium.field(selected, "org:alpha"))
+  let b = hemium.array(hemium.field(selected, "org:beta"))
+  assert a.len() == 1
+  assert b.len() == 1
+  assert a[0] == "2000"
+  assert b[0] == "3000"
+  let only_beta: Vec<str> = ["org:beta"].to_vec()
+  let beta_only = get_log_events(state, only_beta)
+  assert hemium.field(beta_only, "org:alpha") == ""
+  assert hemium.field(beta_only, "org:beta") != ""
+}
+
+test "record command timings in state and event history" {
+  let state: Map<str,str> = Map.new()
+  state.insert("now", "5000")
+  record(mut state, "click", 100, 250)
+  record(mut state, "swipe", 250, 200)
+  let timings_raw = hemium.read(state, "commandTimings")
+  let timings = hemium.array(timings_raw)
+  assert timings.len() == 2
+  let first = timings[0]
+  assert hemium.text(first, "cmd") == "click"
+  assert hemium.field(first, "start") == "100"
+  assert hemium.field(first, "end") == "250"
+  assert hemium.field(first, "duration") == "150"
+  let second = timings[1]
+  assert hemium.text(second, "cmd") == "swipe"
+  assert hemium.field(second, "duration") == "0"
+  let all = get_log_events(state, Vec.new<str>())
+  let cmd_events = hemium.array(hemium.field(all, "commands"))
+  assert cmd_events.len() == 2
+  assert hemium.text(cmd_events[0], "cmd") == "click"
+}
+
+test "base driver log types and get log" {
+  let state: Map<str,str> = Map.new()
+  let empty_types = get_log_types(state)
+  assert empty_types.status == 200
+  assert empty_types.body == "[]"
+  state.insert("logTypes", "{\"one\":[\"first\",\"logs\"],\"two\":[\"second\",\"logs\"]}")
+  state.insert("logDescriptions", "{\"one\":\"First logs\",\"two\":\"Seconds logs\"}")
+  let types = get_log_types(state)
+  assert types.status == 200
+  let arr = hemium.array(types.body)
+  assert arr.len() == 2
+  assert hemium.string(arr[0]) == "one"
+  assert hemium.string(arr[1]) == "two"
+  let one = get_log(state, "one")
+  assert one.status == 200
+  let logs = hemium.array(one.body)
+  assert logs.len() == 2
+  assert hemium.string(logs[0]) == "first"
+  assert hemium.string(logs[1]) == "logs"
+  let missing = get_log(state, "three")
+  assert missing.status != 200
+  let msg = hemium.text(missing.body, "message")
+  assert msg.contains("Unsupported log type 'three'")
+  assert msg.contains("First logs")
+  let no_types: Map<str,str> = Map.new()
+  let bad = get_log(no_types, "toString")
+  assert bad.status != 200
+  assert hemium.text(bad.body, "message") == "Unsupported log type 'toString'. Supported types: {}"
+}
+
+test "standard handle dispatches log commands" {
+  let state: Map<str,str> = Map.new()
+  state.insert("now", "6000")
+  state.insert("logTypes", "{\"appium\":[\"line1\"]}")
+  state.insert("logDescriptions", "{\"appium\":\"Appium logs\"}")
+  let params: Map<str,str> = Map.new()
+  let body = "{\"vendor\":\"myorg\",\"event\":\"myevent\"}"
+  let logged = handle(mut state, "logCustomEvent", params, body)
+  assert logged.status == 200
+  let types = handle(mut state, "getLogTypes", params, "")
+  assert types.status == 200
+  assert hemium.array(types.body).len() == 1
+  let log_reply = handle(mut state, "getLog", params, "{\"type\":\"appium\"}")
+  assert log_reply.status == 200
+  let logs = hemium.array(log_reply.body)
+  assert hemium.string(logs[0]) == "line1"
+  let events_reply = handle(mut state, "getLogEvents", params, "{\"type\":\"myorg:myevent\"}")
+  assert events_reply.status == 200
+  let ev_arr = hemium.array(hemium.field(events_reply.body, "myorg:myevent"))
+  assert ev_arr.len() == 1
+  assert ev_arr[0] == "6000"
+  let unknown = handle(mut state, "bogus", params, "")
+  assert unknown.status != 200
+  assert hemium.text(unknown.body, "message") == "bogus"
+}
+
+test "get log events handler supports type array" {
+  let state: Map<str,str> = Map.new()
+  state.insert("now", "7000")
+  log_custom_event(mut state, "a", "one")
+  log_custom_event(mut state, "b", "two")
+  let params: Map<str,str> = Map.new()
+  let body = "{\"type\":[\"a:one\",\"b:two\"]}"
+  let reply = handle(mut state, "getLogEvents", params, body)
+  assert reply.status == 200
+  assert hemium.field(reply.body, "a:one") != ""
+  assert hemium.field(reply.body, "b:two") != ""
+  assert hemium.field(reply.body, "commands") == ""
+}
+
+test "ipc pubsub delivers isolated copies and respects publisher exclusion" {
+  let state: Map<str,str> = Map.new()
+  state.insert("now", "8000")
+  let r1 = ipc_subscribe(mut state, "telemetry", "alice")
+  assert r1.status == 200
+  assert ipc_subscription_exists(state, "telemetry", "alice")
+  let dup = ipc_subscribe(mut state, "telemetry", "alice")
+  assert dup.status != 200
+  let r2 = ipc_subscribe(mut state, "telemetry", "bob")
+  assert r2.status == 200
+  assert ipc_topic_count(state) == 1
+  let data = "{\"temp\":21}"
+  let pub_reply = ipc_publish(mut state, "telemetry", "alice", data)
+  assert pub_reply.status == 200
+  let latest = ipc_get_message(state, "telemetry")
+  assert latest.status == 200
+  assert hemium.text(latest.body, "publisher") == "alice"
+  assert hemium.text(latest.body, "topic") == "telemetry"
+  assert hemium.field(latest.body, "data") == data
+  assert hemium.field(latest.body, "timestampMs") == "8000"
+  let bob_msg = ipc_next_message(mut state, "telemetry", "bob")
+  assert bob_msg.status == 200
+  assert hemium.text(bob_msg.body, "publisher") == "alice"
+  let bob_none = ipc_next_message(mut state, "telemetry", "bob")
+  assert bob_none.status == 200
+  assert bob_none.body == "null"
+  let alice_msg = ipc_next_message(mut state, "telemetry", "alice")
+  assert alice_msg.status == 200
+  assert alice_msg.body == "null"
+  let unsub = ipc_unsubscribe(mut state, "telemetry", "alice")
+  assert unsub.status == 200
+  assert unsub.body == "true"
+  assert ipc_subscription_exists(state, "telemetry", "alice") == false
+  let again = ipc_unsubscribe(mut state, "telemetry", "alice")
+  assert again.body == "false"
+  let after = ipc_next_message(mut state, "telemetry", "alice")
+  assert after.status != 200
+  assert hemium.text(after.body, "message") == "Cannot get message from subscription after unsubscribing"
+}
+
+test "ipc enforces topic and message size limits" {
+  let state: Map<str,str> = Map.new()
+  state.insert("ipcMaxTopics", "1")
+  state.insert("ipcMaxObjSize", "5")
+  let t1 = ipc_subscribe(mut state, "one", "alice")
+  assert t1.status == 200
+  let same = ipc_subscribe(mut state, "one", "bob")
+  assert same.status == 200
+  assert ipc_topic_count(state) == 1
+  let t2 = ipc_subscribe(mut state, "two", "alice")
+  assert t2.status != 200
+  let t2_msg = hemium.text(t2.body, "message")
+  assert t2_msg.contains("--max-ipc-topics")
+  let big = ipc_publish(mut state, "one", "alice", "{\"long\":123}")
+  assert big.status != 200
+  let big_msg = hemium.text(big.body, "message")
+  assert big_msg.contains("bigger than max size")
+  let small = ipc_publish(mut state, "one", "alice", "1")
+  assert small.status == 200
+  let pub_only_state: Map<str,str> = Map.new()
+  pub_only_state.insert("ipcMaxTopics", "1")
+  let p1 = ipc_publish(mut pub_only_state, "only", "alice", "1")
+  assert p1.status == 200
+  let p2 = ipc_publish(mut pub_only_state, "second", "alice", "1")
+  assert p2.status != 200
+  assert ipc_topic_count(pub_only_state) == 1
+}
+
+test "ipc subscription receives messages in publish order" {
+  let state: Map<str,str> = Map.new()
+  state.insert("now", "9000")
+  ipc_subscribe(mut state, "events", "bob")
+  ipc_subscribe(mut state, "events", "alice")
+  ipc_publish(mut state, "events", "publisher", "{\"n\":1}")
+  state.insert("now", "9001")
+  ipc_publish(mut state, "events", "publisher", "{\"n\":2}")
+  let first = ipc_next_message(mut state, "events", "bob")
+  assert first.status == 200
+  assert hemium.field(first.body, "data") == "{\"n\":1}"
+  let second = ipc_next_message(mut state, "events", "bob")
+  assert second.status == 200
+  assert hemium.field(second.body, "data") == "{\"n\":2}"
+  let third = ipc_next_message(mut state, "events", "bob")
+  assert third.body == "null"
+}
+
+test "queue cancels commands behind deleteSession and recovers" {
+  let state: Map<str,str> = Map.new()
+  let blocked = queue_enqueue(mut state, "blockedCommand")
+  let deletion = queue_enqueue(mut state, "deleteSession")
+  let cancelled1 = queue_enqueue(mut state, "countedCommand")
+  let cancelled2 = queue_enqueue(mut state, "countedCommand")
+  assert blocked == 1
+  assert deletion == 2
+  assert queue_status(state, blocked) == "pending"
+  assert queue_status(state, cancelled1) == "cancelled"
+  assert queue_error(state, cancelled1) == "invalid session id"
+  assert queue_error(state, cancelled2) == "invalid session id"
+  assert queue_next_pending(state) == blocked
+  assert queue_mark_running(mut state, blocked)
+  assert queue_complete(mut state, blocked, "ok")
+  assert queue_next_pending(state) == deletion
+  assert queue_complete(mut state, deletion, "ok")
+  assert queue_next_pending(state) == 0
+  let after = queue_enqueue(mut state, "countedCommand")
+  assert queue_status(state, after) == "pending"
+  assert queue_complete(mut state, after, "1")
+  assert queue_result(state, after) == "1"
+}
+
+test "queue outside deletion cancels waiting commands" {
+  let state: Map<str,str> = Map.new()
+  let running = queue_enqueue(mut state, "blockedCommand")
+  let waiting = queue_enqueue(mut state, "countedCommand")
+  assert queue_mark_running(mut state, running)
+  let cancelled_count = queue_delete_outside(mut state)
+  assert cancelled_count == 1
+  assert queue_status(state, waiting) == "cancelled"
+  assert queue_error(state, waiting) == "session was deleted"
+  assert queue_complete(mut state, running, "done")
+  let after = queue_enqueue(mut state, "countedCommand")
+  assert queue_status(state, after) == "pending"
+  assert queue_complete(mut state, after, "1")
+  assert queue_result(state, after) == "1"
+}
+
+test "queue cancel entry and pending ordering" {
+  let state: Map<str,str> = Map.new()
+  let a = queue_enqueue(mut state, "a")
+  let b = queue_enqueue(mut state, "b")
+  assert queue_len(state) == 2
+  assert queue_cmd(state, a) == "a"
+  assert queue_cancel_entry(mut state, a, "manual")
+  assert queue_status(state, a) == "cancelled"
+  assert queue_error(state, a) == "manual"
+  assert queue_next_pending(state) == b
+  assert queue_complete(mut state, b, "ok")
+  assert queue_result(state, b) == "ok"
+  assert queue_next_pending(state) == 0
+}

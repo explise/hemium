@@ -1,0 +1,352 @@
+namespace hemium.payload
+
+// Unit tests for hemium.payload: validation, filtering, wrapping, arguments,
+// element key conversion, validators and protocol helpers.
+
+test "no required params filters unknown args" {
+    let r = validate("getTimeouts", "{\"foo\":\"foo\",\"bar\":\"bar\",\"baz\":\"baz\"}", "{}")
+    assert r.status == 200
+    assert hemium.kind(r.body) == "object"
+    assert hemium.obj(r.body).len() == 0
+}
+
+test "optional params are kept" {
+    let r = validate("getTimeouts", "{\"foo\":\"foo\",\"bar\":\"bar\",\"baz\":\"baz\"}", "{\"optional\":[\"bar\",\"baz\"]}")
+    assert r.status == 200
+    assert hemium.text(r.body, "bar") == "bar"
+    assert hemium.text(r.body, "baz") == "baz"
+    assert hemium.field(r.body, "foo").is_empty()
+}
+
+test "session and element id are preserved by default" {
+    let r = validate("findElement", "{\"sessionId\":\"s1\",\"id\":\"e1\",\"bar\":\"bar\"}", "{\"optional\":[\"bar\"]}")
+    assert r.status == 200
+    assert hemium.text(r.body, "sessionId") == "s1"
+    assert hemium.text(r.body, "id") == "e1"
+    assert hemium.text(r.body, "bar") == "bar"
+}
+
+test "session and element id are dropped when ensure_session is false" {
+    let r = validate_with("getTimeouts", "{\"sessionId\":\"s1\",\"id\":\"e1\",\"bar\":\"bar\"}", "{\"optional\":[\"bar\"]}", false)
+    assert r.status == 200
+    assert hemium.text(r.body, "bar") == "bar"
+    assert hemium.field(r.body, "sessionId").is_empty()
+    assert hemium.field(r.body, "id").is_empty()
+}
+
+test "required params are kept and unknown dropped" {
+    let r = validate("setValue", "{\"foo\":\"foo\",\"bar\":\"bar\",\"baz\":\"baz\"}", "{\"required\":[\"foo\"],\"optional\":[\"bar\"]}")
+    assert r.status == 200
+    assert hemium.text(r.body, "foo") == "foo"
+    assert hemium.text(r.body, "bar") == "bar"
+    assert hemium.field(r.body, "baz").is_empty()
+}
+
+test "missing required params are rejected" {
+    let r = validate("setValue", "{\"bar\":\"bar\",\"baz\":\"baz\"}", "{\"required\":[\"foo\"],\"optional\":[\"bar\"]}")
+    assert r.status != 200
+    assert hemium.text(r.body, "error") == "invalid argument"
+    let msg = hemium.text(r.body, "message")
+    assert msg.contains("Parameters were incorrect")
+    assert msg.contains("foo")
+    assert msg.contains("bar")
+}
+
+test "alternative required sets pick the first match" {
+    let r = validate("cmd", "{\"foo\":\"foo\",\"bar\":\"bar\",\"baz\":\"baz\"}", "{\"required\":[[\"foo\"],[\"bar\"]],\"optional\":[\"baz\"]}")
+    assert r.status == 200
+    assert hemium.text(r.body, "foo") == "foo"
+    assert hemium.text(r.body, "baz") == "baz"
+    assert hemium.field(r.body, "bar").is_empty()
+}
+
+test "alternative required sets can match later alternatives" {
+    let r = validate("cmd", "{\"bar\":\"bar\",\"baz\":\"baz\"}", "{\"required\":[[\"foo\"],[\"bar\"]],\"optional\":[\"baz\"]}")
+    assert r.status == 200
+    assert hemium.text(r.body, "bar") == "bar"
+    assert hemium.text(r.body, "baz") == "baz"
+}
+
+test "alternative required sets fail when none match" {
+    let r = validate("cmd", "{\"baz\":\"baz\"}", "{\"required\":[[\"foo\"],[\"bar\"]],\"optional\":[\"baz\"]}")
+    assert r.status != 200
+}
+
+test "wrap turns an array body into a wrapped object" {
+    let spec = "{\"required\":[\"value\"],\"wrap\":\"value\"}"
+    let r = validate("setValue", "[{\"a\":1}]", spec)
+    assert r.status == 200
+    let value = hemium.field(r.body, "value")
+    assert hemium.kind(value) == "array"
+    assert hemium.array(value).len() == 1
+}
+
+test "wrap leaves object bodies untouched" {
+    let spec = "{\"required\":[\"value\"],\"wrap\":\"value\"}"
+    let r = validate("setValue", "{\"value\":\"hi\"}", spec)
+    assert r.status == 200
+    assert hemium.text(r.body, "value") == "hi"
+}
+
+test "wrap handles primitive bodies" {
+    let spec = "{\"required\":[\"value\"],\"wrap\":\"value\"}"
+    let r = validate("cmd", "42", spec)
+    assert r.status == 200
+    assert hemium.field(r.body, "value") == "42"
+}
+
+test "unwrap pulls out nested parameters" {
+    let spec = "{\"required\":[\"cookie\"],\"unwrap\":\"parameters\"}"
+    let r = validate("setCookie", "{\"parameters\":{\"cookie\":{\"name\":\"a\"}}}", spec)
+    assert r.status == 200
+    assert hemium.kind(hemium.field(r.body, "cookie")) == "object"
+}
+
+test "unwrap falls back to the whole body when the key is absent" {
+    let spec = "{\"required\":[\"cookie\"],\"unwrap\":\"parameters\"}"
+    let r = validate("setCookie", "{\"cookie\":\"c1\"}", spec)
+    assert r.status == 200
+    assert hemium.text(r.body, "cookie") == "c1"
+}
+
+test "wrap_params and unwrap_params behave directly" {
+    let wrapped = wrap_params("{\"wrap\":\"value\"}", "5")
+    assert hemium.field(wrapped, "value") == "5"
+    assert wrap_params("{\"wrap\":\"value\"}", "{\"a\":1}") == "{\"a\":1}"
+    let inner = unwrap_params("{\"unwrap\":\"parameters\"}", "{\"parameters\":{\"type\":1}}")
+    assert hemium.field(inner, "type") == "1"
+    assert unwrap_params("{\"unwrap\":\"parameters\"}", "{\"type\":1}") == "{\"type\":1}"
+}
+
+test "empty body is treated as an empty object" {
+    let r = validate("getTimeouts", "", "{}")
+    assert r.status == 200
+    assert hemium.kind(r.body) == "object"
+    assert hemium.obj(r.body).len() == 0
+}
+
+test "invalid json body is rejected" {
+    let r = validate("cmd", "{not json", "{}")
+    assert r.status != 200
+}
+
+test "non object body without wrap is rejected" {
+    let r = validate("cmd", "[1,2]", "{}")
+    assert r.status != 200
+}
+
+test "setUrl accepts valid urls" {
+    let spec = "{\"required\":[\"url\"]}"
+    assert validate("setUrl", "{\"url\":\"http://example.com\"}", spec).status == 200
+    assert validate("setUrl", "{\"url\":\"about:blank\"}", spec).status == 200
+    assert validate("setUrl", "{\"url\":\"data:text/plain,hi\"}", spec).status == 200
+    assert validate("setUrl", "{\"url\":\"ftp://example.com\"}", spec).status == 200
+}
+
+test "setUrl rejects invalid and non string urls" {
+    let spec = "{\"required\":[\"url\"]}"
+    let empty = validate("setUrl", "{\"url\":\"\"}", spec)
+    assert empty.status != 200
+    let bare = validate("setUrl", "{\"url\":\"example.com\"}", spec)
+    assert bare.status != 200
+    assert hemium.text(bare.body, "message") == "'example.com' must be a valid URL"
+    let numeric = validate("setUrl", "{\"url\":123}", spec)
+    assert numeric.status != 200
+    assert hemium.text(numeric.body, "message") == "The url parameter must be a valid URL"
+}
+
+test "validate_command only validates setUrl" {
+    assert validate_command("setUrl", "{\"url\":\"http://example.com\"}") == ""
+    assert validate_command("getTimeouts", "{}") == ""
+    assert validate_command("setUrl", "{\"url\":\"example.com\"}") == "'example.com' must be a valid URL"
+    assert validate_command("setUrl", "{\"url\":false}") == "The url parameter must be a valid URL"
+    assert validate_command("setUrl", "{}") == "The url parameter must be a valid URL"
+}
+
+test "is_valid_url matches url parsing basics" {
+    assert is_valid_url("http://example.com")
+    assert is_valid_url("https://example.com:8080/path?q=1#f")
+    assert is_valid_url("about:blank")
+    assert is_valid_url("data:text/plain,hi")
+    assert is_valid_url("mailto:user@example.com")
+    assert is_valid_url("ftp://example.com")
+    assert is_valid_url("file:///tmp/x")
+    assert !(is_valid_url(""))
+    assert !(is_valid_url("example.com"))
+    assert !(is_valid_url("http://"))
+    assert !(is_valid_url("http:///nohost"))
+    assert !(is_valid_url("1http://example.com"))
+    assert !(is_valid_url("http:/example.com"))
+    assert !(is_valid_url("ht tp://example.com"))
+    assert !(is_valid_url("http://exa mple.com"))
+}
+
+test "setUrl truncates long invalid urls in messages" {
+    let long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert !(is_valid_url(long))
+    let body = "{\"url\":\"${long}\"}"
+    let msg = validate_set_url(body)
+    assert msg.ends_with("...' must be a valid URL")
+    assert msg.len() < long.len()
+}
+
+test "check_params returns the filtered object" {
+    let r = check_params("{\"required\":[\"foo\"]}", "{\"foo\":\"1\",\"bar\":\"2\"}", true)
+    assert r.status == 200
+    assert hemium.text(r.body, "foo") == "1"
+    assert hemium.field(r.body, "bar").is_empty()
+}
+
+test "make_args orders required, optional and reversed url params" {
+    let request = "{\"sessionId\":\"s1\",\"elementId\":\"e1\"}"
+    let body = "{\"value\":\"hello\",\"sessionId\":\"s1\",\"extra\":1}"
+    let spec = "{\"required\":[\"value\"],\"optional\":[\"sessionId\"]}"
+    let args = make_args("setValue", request, body, spec)
+    let items = hemium.array(args)
+    assert items.len() == 4
+    assert (items.get_cloned(0) ?? "") == "\"hello\""
+    assert (items.get_cloned(1) ?? "") == "\"s1\""
+    assert (items.get_cloned(2) ?? "") == "\"e1\""
+    assert (items.get_cloned(3) ?? "") == "\"s1\""
+}
+
+test "make_args uses null for absent optional values" {
+    let args = make_args("cmd", "{\"sessionId\":\"s1\"}", "{\"foo\":1}", "{\"required\":[\"foo\"],\"optional\":[\"sessionId\"]}")
+    let items = hemium.array(args)
+    assert items.len() == 3
+    assert (items.get_cloned(0) ?? "") == "1"
+    assert (items.get_cloned(1) ?? "") == "null"
+    assert hemium.string(items.get_cloned(2) ?? "") == "s1"
+}
+
+test "make_args selects the matching required alternative" {
+    let spec = "{\"required\":[[\"alpha\"],[\"beta\"]],\"optional\":[\"tail\"]}"
+    let body = "{\"beta\":\"b\",\"tail\":\"t\"}"
+    let args = make_args("cmd", "{}", body, spec)
+    let items = hemium.array(args)
+    assert items.len() == 2
+    assert hemium.string(items.get_cloned(0) ?? "") == "b"
+    assert hemium.string(items.get_cloned(1) ?? "") == "t"
+}
+
+test "make_args with no required uses optional and url params only" {
+    let args = make_args("cmd", "{\"sessionId\":\"s9\"}", "{\"ignored\":1}", "{}")
+    let items = hemium.array(args)
+    assert items.len() == 1
+    assert hemium.string(items.get_cloned(0) ?? "") == "s9"
+}
+
+test "validate_execute accepts a single object argument" {
+    let spec = "{\"required\":[\"script\",\"args\"]}"
+    let params = "[{\"script\":\"return 1\",\"args\":[]}]"
+    let r = validate_execute("executeMethod", params, spec)
+    assert r.status == 200
+    let items = hemium.array(r.body)
+    assert items.len() == 2
+    assert hemium.string(items.get_cloned(0) ?? "") == "return 1"
+    assert hemium.kind(items.get_cloned(1) ?? "") == "array"
+}
+
+test "validate_execute accepts empty params" {
+    let r = validate_execute("executeMethod", "[]", "{}")
+    assert r.status == 200
+    assert hemium.kind(r.body) == "array"
+}
+
+test "validate_execute rejects malformed params" {
+    assert validate_execute("executeMethod", "[{},{}]", "{}").status != 200
+    assert validate_execute("executeMethod", "{}", "{}").status != 200
+    assert validate_execute("executeMethod", "[\"str\"]", "{}").status != 200
+}
+
+test "element key constants" {
+    assert element_key() == "element-6066-11e4-a52e-4f735466cecf"
+    assert legacy_element_key() == "ELEMENT"
+}
+
+test "element_id reads both element keys" {
+    assert element_id("{\"element-6066-11e4-a52e-4f735466cecf\":\"e1\"}") == "e1"
+    assert element_id("{\"ELEMENT\":\"e2\"}") == "e2"
+    assert element_id("{\"value\":1}") == ""
+    assert element_id("null") == ""
+}
+
+test "element reference conversions" {
+    let both = element_keys("{\"ELEMENT\":\"e1\"}")
+    assert hemium.text(both, element_key()) == "e1"
+    assert hemium.text(both, "ELEMENT") == "e1"
+    let w3c = to_w3c_element("{\"ELEMENT\":\"e1\"}")
+    assert hemium.text(w3c, element_key()) == "e1"
+    assert hemium.field(w3c, "ELEMENT").is_empty()
+    let legacy = to_legacy_element("{\"element-6066-11e4-a52e-4f735466cecf\":\"e1\"}")
+    assert hemium.text(legacy, "ELEMENT") == "e1"
+    assert hemium.field(legacy, element_key()).is_empty()
+}
+
+test "convert_element_keys handles nested structures" {
+    let raw = "{\"value\":{\"ELEMENT\":\"e1\"},\"items\":[{\"ELEMENT\":\"e2\"},{\"other\":1}]}"
+    let out = convert_element_keys(raw)
+    let value = hemium.field(out, "value")
+    assert hemium.text(value, element_key()) == "e1"
+    assert hemium.text(value, "ELEMENT") == "e1"
+    let items = hemium.array(hemium.field(out, "items"))
+    assert items.len() == 2
+    let first_item = items.get_cloned(0) ?? ""
+    assert hemium.text(first_item, element_key()) == "e2"
+    assert hemium.text(first_item, "ELEMENT") == "e2"
+    let second_item = items.get_cloned(1) ?? ""
+    assert hemium.field(second_item, "other") == "1"
+}
+
+test "format_response_value converts empty input to null" {
+    assert format_response_value("") == "null"
+    assert format_response_value("{\"a\":1}") == "{\"a\":1}"
+    assert format_response_value("5") == "5"
+}
+
+test "ensure_w3c_response strips legacy top level fields" {
+    let raw = "{\"status\":0,\"sessionId\":\"s1\",\"value\":{\"x\":1}}"
+    let out = ensure_w3c_response(raw)
+    assert hemium.field(out, "status").is_empty()
+    assert hemium.field(out, "sessionId").is_empty()
+    assert hemium.kind(hemium.field(out, "value")) == "object"
+    assert ensure_w3c_response("5") == "5"
+    assert ensure_w3c_response("[1,2]") == "[1,2]"
+}
+
+test "envelope detection rejects plain script results" {
+    assert !(is_protocol_response_envelope("{\"href\":\"https://example.com/home\",\"host\":\"example.com\",\"protocol\":\"https:\"}"))
+    assert !(is_protocol_response_envelope("{\"protocol\":\"W3C\",\"value\":5}"))
+    assert !(is_protocol_response_envelope("{\"protocol\":\"MJSONWP\",\"value\":{\"host\":\"example.com\"}}"))
+    assert !(is_protocol_response_envelope("null"))
+    assert !(is_protocol_response_envelope("[\"https\"]"))
+    assert !(is_protocol_response_envelope("{\"value\":{\"ready\":true}}"))
+}
+
+test "envelope detection accepts marked and error shapes" {
+    let marked = mark_response_envelope("{\"protocol\":\"W3C\",\"value\":{\"host\":\"example.com\"}}")
+    assert is_protocol_response_envelope(marked)
+    let marked_legacy = mark_response_envelope("{\"protocol\":\"MJSONWP\",\"value\":{\"host\":\"example.com\"}}")
+    assert is_protocol_response_envelope(marked_legacy)
+    assert is_protocol_response_envelope("{\"protocol\":\"W3C\",\"error\":{\"message\":\"failed\"}}")
+    assert is_protocol_response_envelope("{\"protocol\":\"MJSONWP\",\"error\":{\"message\":\"failed\"}}")
+    assert !(is_protocol_response_envelope("{\"protocol\":\"W3C\"}"))
+    assert !(is_protocol_response_envelope("{\"error\":{\"message\":\"failed\"}}"))
+}
+
+test "envelope marker field semantics" {
+    let other_copy = "{\"appium.responseEnvelope\":true,\"protocol\":\"W3C\",\"value\":[\"sid\",{}]}"
+    assert is_protocol_response_envelope(other_copy)
+    let false_marker = "{\"appium.responseEnvelope\":false,\"value\":{\"host\":\"example.com\"}}"
+    assert !(is_protocol_response_envelope(false_marker))
+    let null_marker = "{\"appium.responseEnvelope\":null,\"protocol\":\"W3C\",\"value\":5}"
+    assert !(is_protocol_response_envelope(null_marker))
+}
+
+test "mark_response_envelope preserves fields and ignores non objects" {
+    let env = mark_response_envelope("{\"protocol\":\"W3C\",\"value\":[\"sid\",{}]}")
+    assert hemium.text(env, "protocol") == "W3C"
+    assert hemium.field(env, envelope_marker_key()) == "true"
+    assert hemium.kind(hemium.field(env, "value")) == "array"
+    assert mark_response_envelope("5") == "5"
+}
