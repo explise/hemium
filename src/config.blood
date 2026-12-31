@@ -1,0 +1,630 @@
+// Adapted from appium/lib/cli, bootstrap and schema.
+namespace hemium.config
+
+priv struct Step {
+    pub next: u64 = 0
+    pub err: str = ""
+}
+
+priv struct ValueStep {
+    pub value: str = ""
+    pub next: u64 = 0
+    pub err: str = ""
+}
+
+priv fn step(next: u64, err: str) -> Step {
+    return Step {
+        next: next
+        err: err.clone()
+    }
+}
+
+priv fn value_step(value: str, next: u64, err: str) -> ValueStep {
+    return ValueStep {
+        value: value.clone()
+        next: next
+        err: err.clone()
+    }
+}
+
+priv fn parse_port(raw: str) -> Option<u64> {
+    let s: str = raw.trim()
+    if (s.len() == 0) {
+        return .None
+    }
+    if (s.len() > 10) {
+        return .None
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    while (i < s.len()) {
+        let b: u8 = s.byte(i)
+        if (b < 48 || b > 57) {
+            return .None
+        }
+        value = value * 10 + (b.to_u64() - 48)
+        i += 1
+    }
+    if (value < 1 || value > 65535) {
+        return .None
+    }
+    return .Some(value)
+}
+
+priv fn parse_bool_text(raw: str) -> Option<bool> {
+    let t: str = hemium.lower(raw.trim())
+    if (t == "true" || t == "1" || t == "yes") {
+        return .Some(true)
+    }
+    if (t == "false" || t == "0" || t == "no") {
+        return .Some(false)
+    }
+    return .None
+}
+
+priv fn bool_json(value: bool) -> str {
+    if (value) {
+        return "true"
+    }
+    return "false"
+}
+
+priv fn is_log_level(value: str) -> bool {
+    if (value == "error" || value == "warn" || value == "info" || value == "debug") {
+        return true
+    }
+    return false
+}
+
+priv fn normalize_text_arg(key: str, value: str) -> Option<str> {
+    if (key == "address" || key == "callbackAddress") {
+        let v: str = value.trim()
+        if (v.len() == 0) {
+            return .None
+        }
+        return .Some(v.clone())
+    }
+    if (key == "basePath") {
+        let v: str = value.trim()
+        if (v.len() > 0 && !v.starts_with("/")) {
+            return .None
+        }
+        return .Some(v.clone())
+    }
+    if (key == "logLevel") {
+        let lv: str = hemium.lower(value.trim())
+        if (!is_log_level(lv)) {
+            return .None
+        }
+        return .Some(lv)
+    }
+    if (key == "config" || key == "configFile" || key == "webhook") {
+        let v: str = value.trim()
+        if (v.len() == 0) {
+            return .None
+        }
+        return .Some(v.clone())
+    }
+    return .Some(value.trim().clone())
+}
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    let i: u64 = 0
+    while (i < args.len()) {
+        let t: str = args.get_cloned(i) ?? ""
+        if (t == flag) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+priv fn help_reply() -> hemium.Reply {
+    let out: Map<str,str> = Map.new()
+    out.insert("help", hemium.quote("Local WebDriver server with an in-process test driver or a managed backend."))
+    out.insert("usage", hemium.quote("hemium [server] [options]"))
+    out.insert("version", hemium.quote(hemium.VERSION))
+    out.insert("flags", hemium.quote("--help --version --address --port --base-path --config --default-capabilities --use-plugins --use-drivers --allow-cors --allow-insecure --deny-insecure --log-level --relaxed-security --session-override --allow-unknown-args --show-config"))
+    return hemium.ok(hemium.pack(out))
+}
+
+priv fn version_reply() -> hemium.Reply {
+    let out: Map<str,str> = Map.new()
+    out.insert("name", hemium.quote("hemium"))
+    out.insert("version", hemium.quote(hemium.VERSION))
+    return hemium.ok(hemium.pack(out))
+}
+
+priv fn config_get(m: Map<str,str>, canonical: str, kebab: str) -> Option<str> {
+    let a: Option<str> = m.lookup(canonical)
+    if (a is .Some(x)) {
+        return .Some(x)
+    }
+    if (kebab.len() > 0) {
+        let b: Option<str> = m.lookup(kebab)
+        if (b is .Some(x)) {
+            return .Some(x)
+        }
+        let snake: str = kebab.replace("-", "_")
+        if (snake != kebab) {
+            let c: Option<str> = m.lookup(snake)
+            if (c is .Some(x)) {
+                return .Some(x)
+            }
+        }
+    }
+    return .None
+}
+
+priv fn load_string_config(mut state: Map<str,str>, m: Map<str,str>, canonical: str, kebab: str) -> str {
+    let maybe: Option<str> = config_get(m, canonical, kebab)
+    if (maybe is .Some(raw)) {
+        if (hemium.kind(raw) != "string") {
+            return "Configuration key '${canonical}' must be a string"
+        }
+        let decoded: str = hemium.string(raw)
+        let norm: Option<str> = normalize_text_arg(canonical, decoded)
+        if (norm is .Some(value)) {
+            state.insert(canonical.clone(), hemium.quote(value))
+            return ""
+        }
+        return "Invalid value for configuration key '${canonical}'"
+    }
+    return ""
+}
+
+priv fn load_port_config(mut state: Map<str,str>, m: Map<str,str>, canonical: str, kebab: str) -> str {
+    let maybe: Option<str> = config_get(m, canonical, kebab)
+    if (maybe is .Some(raw)) {
+        if (hemium.kind(raw) != "number") {
+            return "Configuration key '${canonical}' must be an integer"
+        }
+        let parsed: Option<u64> = parse_port(raw)
+        if (parsed is .Some(n)) {
+            state.insert(canonical.clone(), "${n}")
+            return ""
+        }
+        return "Invalid value for configuration key '${canonical}'"
+    }
+    return ""
+}
+
+priv fn load_bool_config(mut state: Map<str,str>, m: Map<str,str>, canonical: str, kebab: str) -> str {
+    let maybe: Option<str> = config_get(m, canonical, kebab)
+    if (maybe is .Some(raw)) {
+        if (hemium.kind(raw) != "boolean") {
+            return "Configuration key '${canonical}' must be a boolean"
+        }
+        let b: bool = raw.trim() == "true"
+        state.insert(canonical.clone(), bool_json(b))
+    }
+    return ""
+}
+
+priv fn load_caps_config(mut state: Map<str,str>, m: Map<str,str>, canonical: str, kebab: str) -> str {
+    let maybe: Option<str> = config_get(m, canonical, kebab)
+    if (maybe is .Some(raw)) {
+        if (hemium.kind(raw) != "object") {
+            return "Configuration key '${canonical}' must be an object"
+        }
+        state.insert(canonical.clone(), raw.trim().clone())
+    }
+    return ""
+}
+
+priv fn json_array_strings(raw: str) -> Option<Vec<str>> {
+    if (hemium.kind(raw) != "array") {
+        return .None
+    }
+    let raw_items: Vec<str> = hemium.array(raw)
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while (i < raw_items.len()) {
+        let item: str = raw_items.get_cloned(i) ?? ""
+        if (hemium.kind(item) != "string") {
+            return .None
+        }
+        out.push(hemium.quote(hemium.string(item)))
+        i += 1
+    }
+    return .Some(out)
+}
+
+priv fn load_array_config(mut state: Map<str,str>, m: Map<str,str>, canonical: str, kebab: str) -> str {
+    let maybe: Option<str> = config_get(m, canonical, kebab)
+    if (maybe is .Some(raw)) {
+        let items_opt: Option<Vec<str>> = json_array_strings(raw)
+        if (items_opt is .Some(items)) {
+            state.insert(canonical.clone(), hemium.list(items))
+            return ""
+        }
+        return "Configuration key '${canonical}' must be an array of strings"
+    }
+    return ""
+}
+
+priv fn transform_csv_value(value: str) -> Option<Vec<str>> {
+    let trimmed: str = value.trim()
+    if (trimmed.len() > 0 && (trimmed.starts_with("[") || trimmed.starts_with("{"))) {
+        return json_array_strings(trimmed)
+    }
+    let out: Vec<str> = Vec.new()
+    let parts: Vec<str> = value.split(",")
+    let i: u64 = 0
+    while (i < parts.len()) {
+        let part: str = parts.get_cloned(i) ?? ""
+        let item: str = part.trim()
+        if (item.len() > 0) {
+            out.push(hemium.quote(item))
+        }
+        i += 1
+    }
+    return .Some(out)
+}
+
+priv fn load_log_filters_config(mut state: Map<str,str>, m: Map<str,str>, canonical: str, kebab: str) -> str {
+    let maybe: Option<str> = config_get(m, canonical, kebab)
+    if (maybe is .Some(raw)) {
+        let k: str = hemium.kind(raw)
+        if (k == "array" || k == "object") {
+            state.insert(canonical.clone(), raw.trim().clone())
+            return ""
+        }
+        if (k == "string") {
+            let decoded: str = hemium.string(raw)
+            let items_opt: Option<Vec<str>> = transform_csv_value(decoded)
+            if (items_opt is .Some(items)) {
+                state.insert(canonical.clone(), hemium.list(items))
+                return ""
+            }
+        }
+        return "Configuration key '${canonical}' must be a JSON array, object, or string"
+    }
+    return ""
+}
+
+priv fn apply_server_map(mut state: Map<str,str>, m: Map<str,str>) -> str {
+    let err: str = ""
+    err = load_string_config(mut state, m, "address", "address")
+    if (err.len() > 0) { return err }
+    err = load_port_config(mut state, m, "driverPort", "driver-port")
+    if !err.is_empty() { return err }
+    err = load_string_config(mut state, m, "fixture", "fixture")
+    if !err.is_empty() { return err }
+    err = load_string_config(mut state, m, "screenshot", "screenshot")
+    if !err.is_empty() { return err }
+    err = load_port_config(mut state, m, "port", "port")
+    if (err.len() > 0) { return err }
+    err = load_string_config(mut state, m, "basePath", "base-path")
+    if (err.len() > 0) { return err }
+    err = load_string_config(mut state, m, "callbackAddress", "callback-address")
+    if (err.len() > 0) { return err }
+    err = load_port_config(mut state, m, "callbackPort", "callback-port")
+    if (err.len() > 0) { return err }
+    err = load_string_config(mut state, m, "logLevel", "log-level")
+    if (err.len() > 0) { return err }
+    err = load_log_filters_config(mut state, m, "logFilters", "log-filters")
+    if (err.len() > 0) { return err }
+    err = load_bool_config(mut state, m, "logNoColors", "log-no-colors")
+    if (err.len() > 0) { return err }
+    err = load_bool_config(mut state, m, "logTimestamp", "log-timestamp")
+    if (err.len() > 0) { return err }
+    err = load_bool_config(mut state, m, "localTimezone", "local-timezone")
+    if (err.len() > 0) { return err }
+    err = load_bool_config(mut state, m, "relaxedSecurity", "relaxed-security")
+    if (err.len() > 0) { return err }
+    err = load_bool_config(mut state, m, "sessionOverride", "session-override")
+    if (err.len() > 0) { return err }
+    err = load_bool_config(mut state, m, "allowCors", "allow-cors")
+    if (err.len() > 0) { return err }
+    err = load_bool_config(mut state, m, "allowUnknownArgs", "allow-unknown-args")
+    if (err.len() > 0) { return err }
+    err = load_bool_config(mut state, m, "showConfig", "show-config")
+    if (err.len() > 0) { return err }
+    err = load_bool_config(mut state, m, "keepArtifacts", "keep-artifacts")
+    if (err.len() > 0) { return err }
+    err = load_bool_config(mut state, m, "isolateSimDevice", "isolate-sim-device")
+    if (err.len() > 0) { return err }
+    err = load_bool_config(mut state, m, "noPermsCheck", "no-perms-check")
+    if (err.len() > 0) { return err }
+    err = load_bool_config(mut state, m, "fullReset", "full-reset")
+    if (err.len() > 0) { return err }
+    err = load_bool_config(mut state, m, "noReset", "no-reset")
+    if (err.len() > 0) { return err }
+    err = load_caps_config(mut state, m, "defaultCapabilities", "default-capabilities")
+    if (err.len() > 0) { return err }
+    err = load_array_config(mut state, m, "allowInsecure", "allow-insecure")
+    if (err.len() > 0) { return err }
+    err = load_array_config(mut state, m, "denyInsecure", "deny-insecure")
+    if (err.len() > 0) { return err }
+    err = load_array_config(mut state, m, "useDrivers", "use-drivers")
+    if (err.len() > 0) { return err }
+    err = load_array_config(mut state, m, "usePlugins", "use-plugins")
+    if (err.len() > 0) { return err }
+    err = load_string_config(mut state, m, "config", "config")
+    if (err.len() > 0) { return err }
+    err = load_string_config(mut state, m, "configFile", "config-file")
+    if (err.len() > 0) { return err }
+    err = load_string_config(mut state, m, "webhook", "webhook")
+    if (err.len() > 0) { return err }
+    return ""
+}
+
+priv fn load_config_into(mut state: Map<str,str>, config: str) -> str {
+    let trimmed: str = config.trim()
+    if (trimmed.len() == 0) {
+        return "Invalid configuration: empty JSON"
+    }
+    if (hemium.kind(trimmed) != "object") {
+        return "Invalid configuration: expected a JSON object"
+    }
+    let top: Map<str,str> = hemium.obj(trimmed)
+    let plugin_opt: Option<str> = top.lookup("plugin")
+    if (plugin_opt is .Some(raw)) {
+        if (hemium.kind(raw) != "object") {
+            return "Configuration key 'plugin' must be an object"
+        }
+        state.insert("plugin", raw.trim().clone())
+    }
+    let driver_opt: Option<str> = top.lookup("driver")
+    if (driver_opt is .Some(raw)) {
+        if (hemium.kind(raw) != "object") {
+            return "Configuration key 'driver' must be an object"
+        }
+        state.insert("driver", raw.trim().clone())
+    }
+    let flat_err: str = apply_server_map(mut state, top)
+    if (flat_err.len() > 0) {
+        return flat_err
+    }
+    let server_opt: Option<str> = top.lookup("server")
+    if (server_opt is .Some(server_raw)) {
+        if (hemium.kind(server_raw) != "object") {
+            return "Configuration key 'server' must be an object"
+        }
+        let server_map: Map<str,str> = hemium.obj(server_raw)
+        let server_err: str = apply_server_map(mut state, server_map)
+        if (server_err.len() > 0) {
+            return server_err
+        }
+    }
+    return ""
+}
+
+priv fn append_array_state(mut state: Map<str,str>, key: str, items: Vec<str>, replace: bool) {
+    let merged: Vec<str> = Vec.new()
+    if (!replace) {
+        let prev: Option<str> = state.lookup(key)
+        if (prev is .Some(raw)) {
+            if (hemium.kind(raw) == "array") {
+                let old_items: Vec<str> = hemium.array(raw)
+                let j: u64 = 0
+                while (j < old_items.len()) {
+                    merged.push(old_items.get_cloned(j) ?? "")
+                    j += 1
+                }
+            }
+        }
+    }
+    let k: u64 = 0
+    while (k < items.len()) {
+        merged.push(items.get_cloned(k) ?? "")
+        k += 1
+    }
+    state.insert(key.clone(), hemium.list(merged))
+}
+
+priv fn cli_string_key(flag: str) -> str {
+    if flag == "--fixture" { return "fixture" }
+    if flag == "--screenshot" { return "screenshot" }
+    if (flag == "--address" || flag == "-a") { return "address" }
+    if (flag == "--base-path" || flag == "-pa") { return "basePath" }
+    if (flag == "--callback-address" || flag == "-ca") { return "callbackAddress" }
+    if (flag == "--log-level") { return "logLevel" }
+    if (flag == "--webhook") { return "webhook" }
+    if (flag == "--config" || flag == "-c") { return "config" }
+    if (flag == "--config-file") { return "configFile" }
+    return ""
+}
+
+priv fn cli_numeric_key(flag: str) -> str {
+    if flag == "--driver-port" { return "driverPort" }
+    if (flag == "--port" || flag == "-p") { return "port" }
+    if (flag == "--callback-port" || flag == "-cp") { return "callbackPort" }
+    return ""
+}
+
+priv fn cli_bool_key(flag: str) -> str {
+    if (flag == "--relaxed-security") { return "relaxedSecurity" }
+    if (flag == "--allow-cors") { return "allowCors" }
+    if (flag == "--log-no-colors") { return "logNoColors" }
+    if (flag == "--log-timestamp") { return "logTimestamp" }
+    if (flag == "--local-timezone") { return "localTimezone" }
+    if (flag == "--session-override") { return "sessionOverride" }
+    if (flag == "--allow-unknown-args") { return "allowUnknownArgs" }
+    if (flag == "--show-config") { return "showConfig" }
+    if (flag == "--keep-artifacts") { return "keepArtifacts" }
+    if (flag == "--isolate-sim-device") { return "isolateSimDevice" }
+    if (flag == "--no-perms-check") { return "noPermsCheck" }
+    if (flag == "--full-reset") { return "fullReset" }
+    if (flag == "--no-reset") { return "noReset" }
+    return ""
+}
+
+priv fn cli_array_key(flag: str) -> str {
+    if (flag == "--use-plugins") { return "usePlugins" }
+    if (flag == "--use-drivers") { return "useDrivers" }
+    if (flag == "--allow-insecure") { return "allowInsecure" }
+    if (flag == "--deny-insecure") { return "denyInsecure" }
+    return ""
+}
+
+priv fn take_value(args: Vec<str>, i: u64, inline: bool, inline_value: str, flag: str) -> ValueStep {
+    if (inline) {
+        return value_step(inline_value, i + 1, "")
+    }
+    if (i + 1 >= args.len()) {
+        return value_step("", i + 1, "Argument '${flag}' requires a value")
+    }
+    let v: str = args.get_cloned(i + 1) ?? ""
+    return value_step(v, i + 2, "")
+}
+
+priv fn process_token(mut state: Map<str,str>, mut seen: Map<str,str>, args: Vec<str>, i: u64) -> Step {
+    let token: str = args.get_cloned(i) ?? ""
+    if (!token.starts_with("-")) {
+        if (token == "server" && i == 0) {
+            return step(i + 1, "")
+        }
+        if (token == "driver" || token == "plugin" || token == "setup") {
+            return step(i + 1, "Subcommand '${token}' is not supported by this config parser")
+        }
+        return step(i + 1, "Unrecognized arguments: ${token}")
+    }
+    let flag: str = token.clone()
+    let inline: bool = false
+    let inline_value: str = ""
+    let pieces: Vec<str> = token.split("=")
+    if (pieces.len() > 1) {
+        flag = pieces.get_cloned(0) ?? ""
+        let vparts: Vec<str> = Vec.new()
+        let q: u64 = 1
+        while (q < pieces.len()) {
+            vparts.push(pieces.get_cloned(q) ?? "")
+            q += 1
+        }
+        inline_value = std.text.join(vparts, "=")
+        inline = true
+    }
+    if (flag == "--help" || flag == "-h" || flag == "--version" || flag == "-v") {
+        return step(i + 1, "")
+    }
+    let skey: str = cli_string_key(flag)
+    if (skey.len() > 0) {
+        let v: ValueStep = take_value(args, i, inline, inline_value, flag)
+        if (v.err.len() > 0) {
+            return step(i + 1, v.err)
+        }
+        let norm: Option<str> = normalize_text_arg(skey, v.value)
+        if (norm is .Some(text)) {
+            state.insert(skey.clone(), hemium.quote(text.clone()))
+            if (skey == "config") {
+                state.insert("configFile", hemium.quote(text))
+            }
+            return step(v.next, "")
+        }
+        return step(v.next, "Invalid value for '${flag}'")
+    }
+    let nkey: str = cli_numeric_key(flag)
+    if (nkey.len() > 0) {
+        let v: ValueStep = take_value(args, i, inline, inline_value, flag)
+        if (v.err.len() > 0) {
+            return step(i + 1, v.err)
+        }
+        let parsed: Option<u64> = parse_port(v.value)
+        if (parsed is .Some(n)) {
+            state.insert(nkey.clone(), "${n}")
+            return step(v.next, "")
+        }
+        return step(v.next, "Invalid value '${v.value}' for '${flag}': expected an integer between 1 and 65535")
+    }
+    let bkey: str = cli_bool_key(flag)
+    if (bkey.len() > 0) {
+        let b: bool = true
+        if (inline) {
+            let opt: Option<bool> = parse_bool_text(inline_value)
+            if (opt is .Some(x)) {
+                b = x
+            } else {
+                return step(i + 1, "Invalid boolean value '${inline_value}' for '${flag}'")
+            }
+        } else if (i + 1 < args.len()) {
+            let nxt: str = args.get_cloned(i + 1) ?? ""
+            let opt2: Option<bool> = parse_bool_text(nxt)
+            if (opt2 is .Some(x)) {
+                b = x
+                state.insert(bkey.clone(), bool_json(b))
+                return step(i + 2, "")
+            }
+        }
+        state.insert(bkey.clone(), bool_json(b))
+        return step(i + 1, "")
+    }
+    if (flag == "--default-capabilities" || flag == "-dc") {
+        let v: ValueStep = take_value(args, i, inline, inline_value, flag)
+        if (v.err.len() > 0) {
+            return step(i + 1, v.err)
+        }
+        let trimmed: str = v.value.trim()
+        if (hemium.kind(trimmed) != "object") {
+            return step(v.next, "The provided value for '${flag}' must be a valid JSON object")
+        }
+        state.insert("defaultCapabilities", trimmed.clone())
+        return step(v.next, "")
+    }
+    if (flag == "--log-filters") {
+        let v: ValueStep = take_value(args, i, inline, inline_value, flag)
+        if (v.err.len() > 0) {
+            return step(i + 1, v.err)
+        }
+        let trimmed: str = v.value.trim()
+        let k: str = hemium.kind(trimmed)
+        if (k == "array" || k == "object") {
+            state.insert("logFilters", trimmed.clone())
+            return step(v.next, "")
+        }
+        if (trimmed.starts_with("[") || trimmed.starts_with("{")) {
+            return step(v.next, "The provided value for '--log-filters' must be valid JSON")
+        }
+        let items_opt: Option<Vec<str>> = transform_csv_value(v.value)
+        if (items_opt is .Some(items)) {
+            state.insert("logFilters", hemium.list(items))
+            return step(v.next, "")
+        }
+        return step(v.next, "Invalid value for '--log-filters'")
+    }
+    let akey: str = cli_array_key(flag)
+    if (akey.len() > 0) {
+        let v: ValueStep = take_value(args, i, inline, inline_value, flag)
+        if (v.err.len() > 0) {
+            return step(i + 1, v.err)
+        }
+        let items_opt: Option<Vec<str>> = transform_csv_value(v.value)
+        if (items_opt is .Some(items)) {
+            let replace: bool = !seen.contains(akey)
+            append_array_state(mut state, akey, items, replace)
+            seen.insert(akey.clone(), "1")
+            return step(v.next, "")
+        }
+        return step(v.next, "Invalid value for '${flag}': must be comma-delimited or a JSON string array")
+    }
+    return step(i + 1, "Unrecognized arguments: ${token}")
+}
+
+pub fn parse(args: Vec<str>, config: str) -> hemium.Reply {
+    if (has_flag(args, "--help") || has_flag(args, "-h")) {
+        return help_reply()
+    }
+    if (has_flag(args, "--version") || has_flag(args, "-v")) {
+        return version_reply()
+    }
+    let state: Map<str,str> = Map.new()
+    state.insert("address", hemium.quote("127.0.0.1"))
+    state.insert("port", "4723")
+    state.insert("basePath", hemium.quote(""))
+    let cfg_err: str = load_config_into(mut state, config)
+    if (cfg_err.len() > 0) {
+        return hemium.err("invalid argument", cfg_err)
+    }
+    let seen: Map<str,str> = Map.new()
+    let i: u64 = 0
+    while (i < args.len()) {
+        let outcome: Step = process_token(mut state, mut seen, args, i)
+        if (outcome.err.len() > 0) {
+            return hemium.err("invalid argument", outcome.err)
+        }
+        i = outcome.next
+    }
+    return hemium.ok(hemium.pack(state))
+}

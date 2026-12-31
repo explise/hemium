@@ -1,0 +1,36 @@
+// Adapted from appium/test/unit/{parser,bootstrap/startup-config,schema/cli-transformers}.spec.ts.
+namespace hemium.config
+
+test "default local address, port and base path" {
+    let result = parse([], "{}")
+    assert result.status == 200
+    assert hemium.text(result.body, "address") == "127.0.0.1"
+    assert hemium.field(result.body, "port") == "4723"
+    assert hemium.text(result.body, "basePath") == ""
+}
+
+test "command line overrides server section and normalizes kebab case" {
+    let cfg = "{\"server\":{\"port\":5000,\"base-path\":\"/wd/hub\",\"allow-cors\":true}}"
+    let result = parse(["server", "--port=4724", "--use-plugins", "images,storage"], cfg)
+    assert result.status == 200
+    assert hemium.field(result.body, "port") == "4724"
+    assert hemium.text(result.body, "basePath") == "/wd/hub"
+    assert hemium.field(result.body, "allowCors") == "true"
+    assert hemium.field(result.body, "usePlugins") == "[\"images\",\"storage\"]"
+}
+
+test "configuration rejects invalid server shape, unknown switch, invalid port and bad JSON" {
+    for raw in ["[]", "{", "{\"server\":[]}", "{\"port\":false}"] { assert parse([], raw).status == 400 }
+    for value in ["0", "-1", "1.2", "65536", "bad"] { assert parse(["-p", value.clone()], "{}").status == 400 }
+    assert parse(["--typo"], "{}").status == 400
+    assert parse(["--port"], "{}").status == 400
+    assert parse(["--default-capabilities", "[]"], "{}").status == 400
+}
+
+test "version, help, default capabilities and boolean arguments" {
+    assert hemium.text(parse(["-v"], "{}").body, "version") == hemium.VERSION
+    assert hemium.text(parse(["--help"], "{}").body, "usage").contains("hemium")
+    let cfg = parse(["--allow-cors=false", "--default-capabilities={\"label\":\"a=b\"}"], "{}")
+    assert hemium.field(cfg.body, "allowCors") == "false"
+    assert hemium.text(hemium.field(cfg.body, "defaultCapabilities"), "label") == "a=b"
+}
