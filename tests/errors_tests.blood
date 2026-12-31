@@ -1,0 +1,120 @@
+// Ported from base-driver/test/unit/protocol/errors.spec.ts.
+namespace hemium.errors
+
+test "W3C error signatures and messages survive serialization" {
+    assert message("invalid session id") == "A session is either terminated or not started"
+    assert message("element click intercepted") == "The Element Click command could not be completed because the element receiving the events is obscuring the element that was requested clicked"
+    assert message("element not interactable") == "A command could not be completed because the element is not pointer- or keyboard interactable"
+    assert message("insecure certificate") == "Navigation caused the user agent to hit a certificate warning, which is usually the result of an expired or invalid TLS certificate"
+    assert message("invalid argument") == "The arguments passed to the command are either invalid or malformed"
+    assert message("no such element") == "An element could not be located on the page using the given search parameters."
+    assert message("no such frame") == "A request to switch to a frame could not be satisfied because the frame could not be found."
+    assert message("no such shadow root") == "The element does not have a shadow root attached."
+    assert message("detached shadow root") == "The referenced shadow root is no longer attached to the DOM."
+    assert message("unknown command") == "The requested resource could not be found, or a request was received using an HTTP method that is not supported by the mapped resource."
+    assert message("stale element reference") == "An element command failed because the referenced element is no longer attached to the DOM."
+    assert message("element not visible") == "An element command could not be completed because the element is not visible on the page."
+    assert message("invalid element state") == "An element command could not be completed because the element is in an invalid state (e.g. attempting to click a disabled element)."
+    assert message("unknown error") == "An unknown server-side error occurred while processing the command."
+    assert message("element not selectable") == "An attempt was made to select an element that cannot be selected."
+    assert message("javascript error") == "An error occurred while executing user supplied JavaScript."
+    assert message("timeout") == "An operation did not complete before its timeout expired."
+    assert message("no such window") == "A request to switch to a different window could not be satisfied because the window could not be found."
+    assert message("invalid cookie domain") == "An illegal attempt was made to set a cookie under a different domain than the current page."
+    assert message("invalid coordinates") == "The coordinates provided to an interactions operation are invalid."
+    assert message("unable to set cookie") == "A request to set a cookie's value could not be satisfied."
+    assert message("unexpected alert open") == "A modal dialog was open, blocking this operation"
+    assert message("no such alert") == "An attempt was made to operate on a modal dialog when one was not open."
+    assert message("script timeout") == "A script did not complete before its timeout expired."
+    assert message("invalid coordinates") == "The coordinates provided to an interactions operation are invalid."
+    assert message("invalid selector") == "Argument was an invalid selector (e.g. XPath/CSS)."
+    assert message("session not created") == "A new session could not be created."
+    assert message("move target out of bounds") == "Target provided for a move action is out of bounds."
+    assert message("no such cookie") == "No cookie matching the given path name was found amongst the associated cookies of the current browsing context’s active document"
+    assert message("unknown method") == "The requested command matched a known URL but did not match an method for that URL"
+    assert message("unsupported operation") == "A server-side error occurred. Command cannot be supported."
+}
+
+test "error conversion preserves supplied detail including legacy aliases" {
+    check_detail("invalid session id", "A session is either terminated or not started")
+    check_detail("element click intercepted", "The Element Click command could not be completed because the element receiving the events is obscuring the element that was requested clicked")
+    check_detail("element not interactable", "A command could not be completed because the element is not pointer- or keyboard interactable")
+    check_detail("insecure certificate", "Navigation caused the user agent to hit a certificate warning, which is usually the result of an expired or invalid TLS certificate")
+    check_detail("invalid argument", "The arguments passed to the command are either invalid or malformed")
+    check_detail("no such element", "An element could not be located on the page using the given search parameters.")
+    check_detail("no such frame", "A request to switch to a frame could not be satisfied because the frame could not be found.")
+    check_detail("no such shadow root", "The element does not have a shadow root attached.")
+    check_detail("detached shadow root", "The referenced shadow root is no longer attached to the DOM.")
+    check_detail("unknown command", "The requested resource could not be found, or a request was received using an HTTP method that is not supported by the mapped resource.")
+    check_detail("stale element reference", "An element command failed because the referenced element is no longer attached to the DOM.")
+    check_detail("element not visible", "An element command could not be completed because the element is not visible on the page.")
+    check_detail("invalid element state", "An element command could not be completed because the element is in an invalid state (e.g. attempting to click a disabled element).")
+    check_detail("unknown error", "An unknown server-side error occurred while processing the command.")
+    check_detail("element not selectable", "An attempt was made to select an element that cannot be selected.")
+    check_detail("javascript error", "An error occurred while executing user supplied JavaScript.")
+    check_detail("invalid selector", "An error occurred while searching for an element by XPath.")
+    check_detail("timeout", "An operation did not complete before its timeout expired.")
+    check_detail("no such window", "A request to switch to a different window could not be satisfied because the window could not be found.")
+    check_detail("invalid cookie domain", "An illegal attempt was made to set a cookie under a different domain than the current page.")
+    check_detail("invalid coordinates", "The coordinates provided to an interactions operation are invalid.")
+    check_detail("unable to set cookie", "A request to set a cookie's value could not be satisfied.")
+    check_detail("unexpected alert open", "A modal dialog was open, blocking this operation")
+    check_detail("no such alert", "An attempt was made to operate on a modal dialog when one was not open.")
+    check_detail("script timeout", "A script did not complete before its timeout expired.")
+    check_detail("invalid coordinates", "The coordinates provided to an interactions operation are invalid.")
+    check_detail("unsupported operation", "IME was not available.")
+    check_detail("unsupported operation", "An IME engine could not be started.")
+    check_detail("invalid selector", "Argument was an invalid selector (e.g. XPath/CSS).")
+    check_detail("session not created", "A new session could not be created.")
+    check_detail("move target out of bounds", "Target provided for a move action is out of bounds.")
+    check_detail("no such alert", "An attempt was made to operate on a modal dialog when one was not open.")
+    check_detail("no such cookie", "No cookie matching the given path name was found amongst the associated cookies of the current browsing context’s active document")
+    check_detail("unknown method", "Method has not yet been implemented")
+    check_detail("unknown method", "The requested command matched a known URL but did not match an method for that URL")
+    check_detail("unsupported operation", "A server-side error occurred. Command cannot be supported.")
+}
+
+priv fn check_detail(code: str, msg: str) {
+    let response = object(code, msg, "trace", "")
+    assert hemium.text(response, "error") == code
+    assert hemium.text(response, "message").contains(msg)
+    assert hemium.text(response, "stacktrace") == "trace"
+    assert hemium.field(response, "data") == ""
+}
+
+test "W3C HTTP status mapping" {
+    for code in ["invalid session id", "no such frame", "no such shadow root", "detached shadow root",
+                 "no such alert", "no such window", "stale element reference", "no such cookie",
+                 "no such element", "unknown command"] {
+        assert status(code) == 404
+    }
+    for code in ["javascript error", "move target out of bounds", "script timeout",
+                 "session not created", "timeout", "unable to set cookie", "unable to capture screen",
+                 "unexpected alert open", "unknown error", "unsupported operation", "not a real error code"] {
+        assert status(code) == 500
+    }
+    assert status("unknown method") == 405
+    assert status("element click intercepted") == 400
+    assert status("INVALID ARGUMENT") == 400
+}
+
+test "proxy errors preserve optional data, remote stack and W3C code" {
+    for data in ["", "{}", "{\"text\":\"Unsaved changes\"}"] {
+        let error = object("unexpected alert open", "alert", "remote stack", data)
+        let actual = downstream("{\"value\":$error}")
+        assert actual.status == 500
+        assert actual.body == error
+    }
+    let bidi = bidi_object("1", "unexpected alert open", "alert", "remote stack")
+    assert hemium.field(bidi, "data") == ""
+    assert hemium.field(bidi, "id") == "1"
+    for code in ["detached shadow root", "stale element reference", "no such element"] {
+        let error = object(code, "gone", "trace", "")
+        let actual = downstream("{\"value\":$error}")
+        assert actual.status == 404
+        assert actual.body == error
+    }
+    for invalid in ["null", "bad", "{}", "{\"value\":7}", "{\"value\":{\"error\":\"fake\"}}"] {
+        assert hemium.text(downstream(invalid).body, "error") == "unknown error"
+    }
+}

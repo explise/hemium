@@ -1,0 +1,95 @@
+namespace hemium.errors
+
+// Ported from upstream/base-driver/lib/protocol/errors.ts and
+// upstream/base-driver/lib/helpers/http-status-codes.ts.
+// W3C error catalog: https://w3c.github.io/webdriver/#errors
+// BiDi response shape: https://w3c.github.io/webdriver-bidi/#protocol-definition
+
+// Returns (canonical W3C error code, HTTP status, default message).
+// Code lookup is case-insensitive, matching errorFromW3CJsonCode.
+priv fn lookup(code: str) -> (str, u64, str) {
+    match std.text.ascii_lower_str(code) {
+        "invalid session id" => ("invalid session id", 404, "A session is either terminated or not started"),
+        "no such element" => ("no such element", 404, "An element could not be located on the page using the given search parameters."),
+        "no such shadow root" => ("no such shadow root", 404, "The element does not have a shadow root attached."),
+        "detached shadow root" => ("detached shadow root", 404, "The referenced shadow root is no longer attached to the DOM."),
+        "no such frame" => ("no such frame", 404, "A request to switch to a frame could not be satisfied because the frame could not be found."),
+        "unknown command" => ("unknown command", 404, "The requested resource could not be found, or a request was received using an HTTP method that is not supported by the mapped resource."),
+        "stale element reference" => ("stale element reference", 404, "An element command failed because the referenced element is no longer attached to the DOM."),
+        "element not visible" => ("element not visible", 400, "An element command could not be completed because the element is not visible on the page."),
+        "invalid element state" => ("invalid element state", 400, "An element command could not be completed because the element is in an invalid state (e.g. attempting to click a disabled element)."),
+        "unknown error" => ("unknown error", 500, "An unknown server-side error occurred while processing the command."),
+        "unknown method" => ("unknown method", 405, "The requested command matched a known URL but did not match an method for that URL"),
+        "unsupported operation" => ("unsupported operation", 500, "A server-side error occurred. Command cannot be supported."),
+        "element not selectable" => ("element not selectable", 400, "An attempt was made to select an element that cannot be selected."),
+        "element click intercepted" => ("element click intercepted", 400, "The Element Click command could not be completed because the element receiving the events is obscuring the element that was requested clicked"),
+        "element not interactable" => ("element not interactable", 400, "A command could not be completed because the element is not pointer- or keyboard interactable"),
+        "insecure certificate" => ("insecure certificate", 400, "Navigation caused the user agent to hit a certificate warning, which is usually the result of an expired or invalid TLS certificate"),
+        "javascript error" => ("javascript error", 500, "An error occurred while executing user supplied JavaScript."),
+        "invalid selector" => ("invalid selector", 400, "Argument was an invalid selector (e.g. XPath/CSS)."),
+        "timeout" => ("timeout", 500, "An operation did not complete before its timeout expired."),
+        "no such window" => ("no such window", 404, "A request to switch to a different window could not be satisfied because the window could not be found."),
+        "invalid argument" => ("invalid argument", 400, "The arguments passed to the command are either invalid or malformed"),
+        "invalid cookie domain" => ("invalid cookie domain", 400, "An illegal attempt was made to set a cookie under a different domain than the current page."),
+        "no such cookie" => ("no such cookie", 404, "No cookie matching the given path name was found amongst the associated cookies of the current browsing context’s active document"),
+        "unable to set cookie" => ("unable to set cookie", 500, "A request to set a cookie's value could not be satisfied."),
+        "unexpected alert open" => ("unexpected alert open", 500, "A modal dialog was open, blocking this operation"),
+        "no such alert" => ("no such alert", 404, "An attempt was made to operate on a modal dialog when one was not open."),
+        "script timeout" => ("script timeout", 500, "A script did not complete before its timeout expired."),
+        "invalid coordinates" => ("invalid coordinates", 400, "The coordinates provided to an interactions operation are invalid."),
+        "session not created" => ("session not created", 500, "A new session could not be created."),
+        "move target out of bounds" => ("move target out of bounds", 500, "Target provided for a move action is out of bounds."),
+        "unable to capture screen" => ("unable to capture screen", 500, "A screen capture was made impossible"),
+        _ => ("unknown error", 500, "An unknown server-side error occurred while processing the command."),
+    }
+}
+
+priv fn detail_message(code: str, detail: str, fallback: str) -> str {
+    if detail.len() == 0 {
+        fallback.clone()
+    } else if code == "session not created" {
+        "A new session could not be created. Details: ${detail}"
+    } else {
+        detail.clone()
+    }
+}
+
+pub fn status(code: str) -> u64 {
+    let entry = lookup(code)
+    entry.1
+}
+
+pub fn message(code: str) -> str {
+    let entry = lookup(code)
+    entry.2.clone()
+}
+
+// Raw JSON W3C error object. Empty detail uses the catalog default; empty data
+// omits the optional data member entirely. Raw data is embedded as JSON.
+pub fn object(code: str, detail: str, stack: str, data: str) -> str {
+    let entry = lookup(code)
+    let msg = detail_message(entry.0, detail, entry.2)
+    let data_field = if data.len() > 0 { ",\"data\":${data}" } else { "" }
+    "{\"error\":${std.json.encode(entry.0)},\"message\":${std.json.encode(msg)},\"stacktrace\":${std.json.encode(stack)}${data_field}}"
+}
+
+// BiDi error response conversion, matching ProtocolError.bidiErrObject:
+// integer request id (non-integer input falls back to 0), type "error",
+// error, stacktrace, message, and intentionally no data member.
+pub fn bidi_object(id: str, code: str, detail: str, stack: str) -> str {
+    let entry = lookup(code)
+    let msg = detail_message(entry.0, detail, entry.2)
+    let numeric = std.num.parse_u64(id) ?? 0
+    "{\"id\":${numeric},\"type\":\"error\",\"error\":${std.json.encode(entry.0)},\"stacktrace\":${std.json.encode(stack)},\"message\":${std.json.encode(msg)}}"
+}
+
+/// Reconstruct a downstream W3C failure without trusting its HTTP status.
+/// Missing or malformed envelopes are generic WebDriver errors.
+pub fn downstream(raw: str) -> hemium.Reply {
+    let value = hemium.field(raw, "value")
+    let code = hemium.text(value, "error")
+    let data = hemium.field(value, "data")
+    let body = object(code, hemium.text(value, "message"), hemium.text(value, "stacktrace"),
+        if hemium.kind(data) == "object" { data.clone() } else { "" })
+    hemium.Reply { status: status(code), body: move body }
+}

@@ -1,0 +1,85 @@
+namespace hemium
+
+/// A driver returns a JSON value. Only the HTTP transport adds the W3C envelope.
+pub struct Reply {
+    pub status: u64 = 200
+    pub body: str = "null"
+}
+
+pub fn ok(raw: str) -> Reply { Reply { body: raw.clone() } }
+
+pub fn quote(value: str) -> str { std.json.encode(value) }
+
+pub fn lower(value: str) -> str { std.text.ascii_lower_str(value) }
+
+pub fn read(state: Map<str,str>, key: str) -> str { state.get(key) ?? "" }
+
+pub fn kind(raw: str) -> str {
+    let cursor = std.json.Cursor.new(raw)
+    if (try cursor.skip_value()).is_err() || !cursor.at_end() { return "" }
+    let tag = std.json.Cursor.new(raw).kind() ?? .Null
+    match tag {
+        .Object => "object",
+        .Array => "array",
+        .Number => "number",
+        .Bool => "boolean",
+        .Null => "null",
+        .Str => "string",
+    }
+}
+
+priv fn extract(value: std.json.Cursor) -> str {
+    let bytes = value.raw() ?? []
+    std.text.from_utf8_slice(bytes) ?? ""
+}
+
+pub fn field(raw: str, key: str) -> str {
+    let c = std.json.Cursor.new(raw)
+    let .Some(value) = c.get_field(key) ?? .None else { return "" }
+    extract(value)
+}
+
+pub fn string(raw: str) -> str { std.json.decode<str>(raw) ?? "" }
+
+pub fn text(raw: str, key: str) -> str { string(field(raw, key)) }
+
+pub fn obj(raw: str) -> Map<str,str> {
+    let fields = Map.new<str,str>()
+    let c = std.json.Cursor.new(raw)
+    loop {
+        let .Some(item) = c.next_field() ?? .None else { break }
+        fields.insert(item.key_str() ?? "", extract(item.value))
+    }
+    fields
+}
+
+pub fn pack(values: Map<str,str>) -> str {
+    let result = "{"
+    for key in values.keys_view() {
+        if result.len() > 1 { result.push(",") }
+        result.push(quote(key))
+        result.push(":")
+        result.push(read(values, key))
+    }
+    result.push("}")
+    result
+}
+
+pub fn array(raw: str) -> Vec<str> {
+    let values = Vec.new<str>()
+    let c = std.json.Cursor.new(raw)
+    loop {
+        let .Some(value) = c.next_elem() ?? .None else { break }
+        values.push(extract(value))
+    }
+    values
+}
+
+pub fn list(values: Vec<str>) -> str { "[${std.text.join(values, ",")}]" }
+
+pub fn err(code: str, message: str) -> Reply {
+    Reply {
+        status: hemium.errors.status(code),
+        body: hemium.errors.object(code, message, "", ""),
+    }
+}

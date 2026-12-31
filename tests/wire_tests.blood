@@ -1,0 +1,20 @@
+namespace hemium
+
+test "JSON fields preserve nested objects, Unicode, escapes and explicit null" {
+    let raw = "{\"a\":[null,3,{\"β\":\"a\\\"b\"}],\"c\":false}"
+    assert pack(obj(raw)) == raw
+    let values = array(field(raw, "a"))
+    assert values.len() == 3
+    assert text(values[2], "β") == "a\"b"
+    assert field(raw, "absent") == ""
+    assert kind(values[0]) == "null"
+    assert kind(field(raw, "c")) == "boolean"
+    assert list(values) == field(raw, "a")
+}
+
+test "invalid JSON and multiple documents are rejected" {
+    for invalid in ["", "[", "{}", "null 3", "{\"x\":"] {
+        if invalid == "{}" { assert kind(invalid) == "object" }
+        else { assert kind(invalid) == "" }
+    }
+}
