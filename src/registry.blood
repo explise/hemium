@@ -1,0 +1,536 @@
+// Offline package resolution and command planning from Appium lib/utils/npm.ts
+// and lib/cli/{driver-command,plugin-command,extension-command}.ts.
+namespace hemium.registry
+
+priv fn valid_name_part(value: str) -> bool {
+    if value.is_empty() || value.starts_with(".") || value.starts_with("-") { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) { continue }
+        if b != 45 && b != 46 && b != 95 && b != 126 { return false }
+    }
+    true
+}
+
+pub fn valid_package_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 214 { return false }
+    if !name.starts_with("@") { return valid_name_part(name) }
+    let parts = name[1..name.len()].clone().split("/")
+    parts.len() == 2 && valid_name_part(parts[0]) && valid_name_part(parts[1])
+}
+
+pub struct InstallSpec {
+    pub source: str
+    pub name: str
+    pub version: str = ""
+    pub spec: str
+    pub argument: str
+}
+
+priv fn valid_selector(value: str) -> bool {
+    if value.trim().is_empty() { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) { continue }
+        if b >= 128 || !" .-_+~^=><*|".contains(value[i..i+1]) { return false }
+    }
+    true
+}
+
+pub fn resolve_install_spec(kind: str, spec: str, source: str, package_name: str, cwd: str) -> Result<InstallSpec,str> {
+    if kind != "driver" && kind != "plugin" { return .Err("Invalid extension type") }
+    if spec.trim().is_empty() || spec.starts_with("-") { return .Err("Invalid extension specification") }
+    for i in 0..spec.len() {
+        if spec.byte(i) < 32 || spec.byte(i) == 127 { return .Err("Control character in extension specification") }
+    }
+    if source == "github" || source == "git" {
+        if package_name.is_empty() { return .Err("When using --source=$source, must also use --package") }
+        if !valid_package_name(package_name) { return .Err("Invalid package name") }
+        if source == "github" {
+            let parts = spec.split("/")
+            if parts.len() != 2 || !valid_name_part(parts[0]) || !valid_name_part(parts[1]) {
+                return .Err("Github $kind spec $spec should be of the form <org>/<repo>")
+            }
+        }
+        let target = if source == "git" && spec.ends_with(".git") { spec[0..spec.len()-4].clone() } else { spec.clone() }
+        if target.is_empty() { return .Err("Missing git URL") }
+        return .Ok(InstallSpec { source: source.clone(), name: package_name.clone(), spec: target.clone(), argument: move target })
+    }
+    if !package_name.is_empty() { return .Err("When using --source=$source, cannot also use --package") }
+    if source == "local" {
+        let path = if std.path.is_abs(spec) { std.path.normalize(spec) } else { std.path.normalize(std.path.join(cwd, spec)) }
+        if !std.path.is_abs(path) { return .Err("A local installation needs an absolute working directory") }
+        return .Ok(InstallSpec { source: "local", name: move path, spec: spec.clone(), argument: spec.clone() })
+    }
+    if source != "npm" && source != "" && source != "appium" { return .Err("Unknown install source '$source'") }
+    if spec.byte(0) >= 128 { return .Err("Invalid package name") }
+    let at = spec.find_from("@", 1) ?? spec.len()
+    let alias = spec[0..at].clone()
+    let version = if at < spec.len() { spec[at+1..spec.len()].clone() } else { "" }
+    if at < spec.len() && !valid_selector(version) {
+        return .Err("Invalid registry selector")
+    }
+    let name = if source == "npm" { alias.clone() } else { hemium.packages.known_package(kind, alias) }
+    if !valid_package_name(name) { return .Err("Could not resolve $kind '$alias'") }
+    let argument = if version.is_empty() { name.clone() } else { "$name@$version" }
+    .Ok(InstallSpec { source: "npm", name: move name, version: move version, spec: spec.clone(), argument: move argument })
+}
+
+priv fn valid_identifiers(raw: str, prerelease: bool) -> bool {
+    if raw.is_empty() { return false }
+    for item in raw.split(".") {
+        if item.is_empty() { return false }
+        let numeric = true
+        for i in 0..item.len() {
+            let b = item.byte(i)
+            if b >= 48 && b <= 57 { continue }
+            if b != 45 && !(b >= 65 && b <= 90) && !(b >= 97 && b <= 122) { return false }
+            numeric = false
+        }
+        if numeric && prerelease && item.len() > 1 && item.starts_with("0") { return false }
+    }
+    true
+}
+
+/// npm's exact versions must contain three numeric components. Build data does not affect precedence.
+pub fn exact_version(raw: str) -> str {
+    let input = raw.trim()
+    if input.is_empty() || input.len() > 256 { return "" }
+    let start: u64 = if input.starts_with("v") { 1 } else { 0 }
+    let plus = input.find("+") ?? input.len()
+    if plus < start { return "" }
+    if plus < input.len() && !valid_identifiers(input[plus+1..input.len()], false) { return "" }
+    let version = input[start..plus].clone()
+    let dash = version.find("-") ?? version.len()
+    if dash < version.len() && !valid_identifiers(version[dash+1..version.len()], true) { return "" }
+    let parts = version[0..dash].clone().split(".")
+    if parts.len() != 3 { return "" }
+    for part in parts {
+        let .Some(number) = hemium.support.parse_u64_strict(part) else { return "" }
+        if number > 9007199254740991 || "$number" != part { return "" }
+    }
+    version
+}
+
+pub fn package_info(raw: str) -> str {
+    if hemium.kind(raw) == "array" {
+        let entries = hemium.array(raw)
+        if entries.len() == 1 && hemium.kind(entries[0]) == "object" { return entries[0].clone() }
+    }
+    if hemium.kind(raw) == "" || hemium.kind(raw) == "null" { return "{}" }
+    raw.clone()
+}
+
+priv fn packed_entry(raw: str) -> str {
+    let entry = if hemium.kind(raw) == "array" { hemium.array(raw).get_cloned(0) ?? "" } else { raw.clone() }
+    if hemium.kind(entry) != "object" { return "" }
+    if hemium.kind(hemium.field(entry, "version")) == "string" { return entry }
+    let data = hemium.obj(entry)
+    for key in data.keys_view() {
+        return hemium.read(data, key)
+    }
+    ""
+}
+
+/// Decode pack --dry-run results from npm's flat, array and package-keyed formats.
+pub fn packed_version(raw: str) -> str {
+    exact_version(hemium.text(packed_entry(raw), "version"))
+}
+
+pub fn sanitize_allow_scripts(policy: str) -> str {
+    let clean = Map.new<str,str>()
+    if hemium.kind(policy) == "object" {
+        let entries = hemium.obj(policy)
+        for key in entries.keys_view() {
+            let value = hemium.read(entries, key)
+            if !key.is_empty() && hemium.kind(value) == "boolean" { clean.insert(key.clone(), move value) }
+        }
+    }
+    hemium.pack(clean)
+}
+
+pub struct ResolvedPackage {
+    pub name: str = ""
+    pub version: str
+    pub allow_scripts: str
+}
+
+pub fn resolve_registry_package(packed: str, view_result: str) -> Option<ResolvedPackage> {
+    let entry = packed_entry(packed)
+    let version = exact_version(hemium.text(entry, "version"))
+    if version.is_empty() { return .None }
+    let manifest = package_info(view_result)
+    let package_name = hemium.text(entry, "name")
+    let view_name = hemium.text(manifest, "name")
+    if !package_name.is_empty() && !view_name.is_empty() && package_name != view_name { return .None }
+    let name = if package_name.is_empty() { view_name.clone() } else { package_name.clone() }
+    let declared = hemium.text(manifest, "version")
+    if !declared.is_empty() && exact_version(declared) != version { return .None }
+    let policy = sanitize_allow_scripts(hemium.field(manifest, "allowScripts"))
+    .Some(ResolvedPackage { name: move name, version: move version, allow_scripts: move policy })
+}
+
+pub struct Command {
+    pub argv: Vec<str>
+    pub lock_path: str
+    pub allow_scripts: str = "{}"
+}
+
+/// Describe arguments only. A registry result pins both the version and its matching policy.
+pub fn install_plan(cwd: str, spec: InstallSpec, has_appium: bool, omit_peer: bool, resolved: Option<ResolvedPackage>) -> Command {
+    let argv: Vec<str> = ["install", "--save-dev", "--no-progress", "--no-audit"]
+    if !has_appium {
+        if omit_peer { argv.push("--omit=peer") }
+        argv.push("--save-exact")
+        argv.push("--global-style")
+        argv.push("--no-package-lock")
+    }
+    if spec.source == "local" { argv.push("--install-links=false") }
+    let argument = spec.argument.clone()
+    let policy = "{}"
+    if spec.source == "npm" {
+        if resolved is .Some(pkg) {
+            let version = exact_version(pkg.version)
+            if !version.is_empty() && (pkg.name.is_empty() || pkg.name == spec.name) {
+                argument = "${spec.name}@$version"
+                policy = sanitize_allow_scripts(pkg.allow_scripts)
+            }
+        }
+    }
+    argv.push(move argument)
+    argv.push("--json")
+    Command { argv: move argv, lock_path: std.path.join(cwd, "node_modules/.cache/appium/.install.lock"), allow_scripts: move policy }
+}
+
+pub fn uninstall_plan(cwd: str, name: str) -> Option<Command> {
+    if !valid_package_name(name) { return .None }
+    .Some(Command {
+        argv: ["uninstall", name.clone(), "--no-audit"],
+        lock_path: std.path.join(cwd, "node_modules/.cache/appium/.install.lock"),
+    })
+}
+
+pub fn installation_receipt(kind: str, spec: InstallSpec, path: str, pkg: str) -> Result<str,str> {
+    let appium = hemium.field(pkg, "appium")
+    if kind != "driver" && kind != "plugin" { return .Err("Unknown extension type") }
+    let name = hemium.text(pkg, "name")
+    if !valid_package_name(name) { return .Err("Invalid or missing package name") }
+    let version = hemium.text(pkg, "version")
+    if version.is_empty() { return .Err("Missing package version") }
+    if hemium.kind(appium) != "object" { return .Err("Missing appium extension metadata") }
+    for key in ["${kind}Name", "mainClass"] {
+        if hemium.text(appium, key).trim().is_empty() { return .Err("Missing appium.$key") }
+    }
+    if kind == "driver" {
+        let problems = hemium.extensions.driver_problems(appium)
+        if !problems.is_empty() { return .Err(hemium.extensions.describe_errors(problems)) }
+    }
+    let record = hemium.obj(appium)
+    record.insert("pkgName", hemium.quote(name))
+    record.insert("version", hemium.quote(version))
+    record.insert("installType", hemium.quote(spec.source))
+    record.insert("installSpec", hemium.quote(spec.spec))
+    record.insert("installPath", hemium.quote(path))
+    let required = hemium.text(hemium.field(pkg, "peerDependencies"), "appium")
+    if !required.is_empty() { record.insert("appiumVersion", hemium.quote(required)) }
+    .Ok(hemium.pack(record))
+}
+
+priv fn policy_id(key: str) -> str {
+    if key.is_empty() { return "" }
+    if key.byte(0) >= 128 { return key.clone() }
+    let at = key.find_from("@", 1) ?? key.len()
+    if at == key.len() { return key.clone() }
+    let name = key[0..at].clone()
+    if !valid_package_name(name) { return key.clone() }
+    let spec = key[at+1..key.len()].trim()
+    if spec.is_empty() || spec == "*" { return name }
+    for version in spec.split("||") {
+        if exact_version(version).is_empty() { return key.clone() }
+    }
+    name
+}
+
+pub struct PolicyChange {
+    pub package_json: str
+    pub journal: str
+}
+
+/// Simulate the policy journal. User decisions win even when one key specifies an exact version.
+pub fn apply_policy(pkg: str, npmrc: str, installed_policy: str, declared_policy: str) -> PolicyChange {
+    let current = hemium.obj(sanitize_allow_scripts(hemium.field(pkg, "allowScripts")))
+    let added = Map.new<str,str>()
+    let decided = Set.new<str>()
+    for key in current.keys_view() { decided.insert(policy_id(key)) }
+    if current.len() == 0 {
+        for entry in npmrc.replace("\n", ",").split(",") {
+            let key = entry.trim()
+            if key.is_empty() || key == "undefined" || key == "null" { continue }
+            decided.insert(policy_id(key))
+            added.insert(key.clone(), "true")
+        }
+    }
+    let initial = added.len()
+    for policy in [installed_policy.clone(), declared_policy.clone()] {
+        let entries = hemium.obj(sanitize_allow_scripts(policy))
+        for key in entries.keys_view() {
+            if decided.contains(policy_id(key)) || hemium.read(added, key) == "false" { continue }
+            added.insert(key.clone(), hemium.read(entries, key))
+        }
+    }
+    if added.len() == initial || hemium.kind(pkg) != "object" {
+        return PolicyChange { package_json: pkg.clone(), journal: "" }
+    }
+    for key in added.keys_view() { current.insert(key.clone(), hemium.read(added, key)) }
+    let fields = hemium.obj(pkg)
+    fields.insert("allowScripts", hemium.pack(current))
+    let journal = Map.new<str,str>()
+    journal.insert("added", hemium.pack(added))
+    PolicyChange { package_json: hemium.pack(fields), journal: hemium.pack(journal) }
+}
+
+/// Remove only unchanged journal entries, leaving concurrent changes to the project intact.
+pub fn revoke_policy(pkg: str, journal: str) -> str {
+    if hemium.kind(pkg) != "object" || hemium.kind(journal) != "object" { return pkg.clone() }
+    let added = hemium.obj(sanitize_allow_scripts(hemium.field(journal, "added")))
+    let existing = hemium.obj(hemium.field(pkg, "allowScripts"))
+    let count = existing.len()
+    for key in added.keys_view() {
+        if hemium.read(existing, key) == hemium.read(added, key) { let _ = existing.shift_remove(key) }
+    }
+    if existing.len() == count { return pkg.clone() }
+    let fields = hemium.obj(pkg)
+    if existing.len() == 0 { let _ = fields.shift_remove("allowScripts") }
+    else { fields.insert("allowScripts", hemium.pack(existing)) }
+    hemium.pack(fields)
+}
+
+/// Filter a captured registry document. The caller supplies the clock for reproducible release-age checks.
+pub struct ReleaseSettings {
+    pub before: str = ""
+    pub min_release_age_days: u64 = 0
+    pub now: str = ""
+}
+
+pub struct Releases {
+    pub latest: str = ""
+    pub by_major: Map<u64,str>
+    pub manifests: Map<str,str>
+}
+
+priv fn timestamp(raw: str) -> Option<std.time.Timestamp> {
+    let value = if raw.len() == 10 { "${raw}T00:00:00Z" } else { raw.clone() }
+    try std.time.parse_rfc3339(value)
+}
+
+priv fn release_cutoff(settings: ReleaseSettings) -> Option<i64> {
+    let cutoff = std.i64.MAX
+    if !settings.before.is_empty() {
+        let .Some(before) = timestamp(settings.before) else { return .None }
+        cutoff = before.ns
+    }
+    if settings.min_release_age_days > 0 {
+        let .Some(now) = timestamp(settings.now) else { return .None }
+        let day_ns: u64 = 86400000000000
+        if settings.min_release_age_days > std.i64.MAX.to_u64() / day_ns { return .None }
+        let age = (settings.min_release_age_days * day_ns).to_i64()
+        let .Ok(limit) = try std.time.add(now, std.time.Duration { ns: -age }) else { return .None }
+        if limit.ns < cutoff { cutoff = limit.ns }
+    }
+    .Some(cutoff)
+}
+
+priv fn prefer_release(candidate: str, previous: str, manifests: Map<str,str>) -> bool {
+    if previous.is_empty() { return true }
+    let deprecated = !hemium.text(hemium.read(manifests, candidate), "deprecated").is_empty()
+    let previous_deprecated = !hemium.text(hemium.read(manifests, previous), "deprecated").is_empty()
+    if deprecated != previous_deprecated { return !deprecated }
+    hemium.support.compare_versions(candidate, ">", previous)
+}
+
+/// Preserve the exact latest tag, even when it is deprecated. Stable ranges prefer active releases.
+pub fn select_releases(document: str, settings: ReleaseSettings) -> Releases {
+    let out = Releases { by_major: Map.new(), manifests: Map.new() }
+    let .Some(cutoff) = release_cutoff(settings) else { return out }
+    if hemium.kind(document) != "object" { return out }
+    let versions = hemium.obj(hemium.field(document, "versions"))
+    let times = hemium.obj(hemium.field(document, "time"))
+    let latest = exact_version(hemium.text(hemium.field(document, "dist-tags"), "latest"))
+    let fallback = ""
+    for key in versions.keys_view() {
+        let version = exact_version(key)
+        if version.is_empty() { continue }
+        let manifest = hemium.read(versions, key)
+        if hemium.kind(manifest) != "object" { continue }
+        if cutoff != std.i64.MAX {
+            let .Some(published) = timestamp(hemium.string(hemium.read(times, key))) else { continue }
+            if published.ns > cutoff { continue }
+        }
+        out.manifests.insert(version.clone(), move manifest)
+        if version == latest { out.latest = version.clone() }
+        let .Some(parsed) = hemium.support.coerce_version(version) else { continue }
+        if !parsed.prerelease.is_empty() { continue }
+        let previous = out.by_major.get(parsed.major) ?? ""
+        if prefer_release(version, previous, out.manifests) {
+            out.by_major.insert(parsed.major, version.clone())
+        }
+        if !latest.is_empty() && hemium.support.compare_versions(version, ">", latest) { continue }
+        if prefer_release(version, fallback, out.manifests) { fallback = version.clone() }
+    }
+    if out.latest.is_empty() { out.latest = move fallback }
+    out
+}
+
+pub fn latest_safe_upgrade(releases: Releases, current: str) -> Result<str,str> {
+    let .Some(parsed) = hemium.support.coerce_version(current) else {
+        return .Err("Could not parse current version '$current'")
+    }
+    let candidate = releases.by_major.get(parsed.major) ?? ""
+    if !hemium.support.compare_versions(candidate, ">=", current) { return .Ok("") }
+    .Ok(candidate)
+}
+
+pub fn server_requirement(manifest: str) -> str {
+    for field in ["peerDependencies", "dependencies"] {
+        let range = hemium.text(hemium.field(manifest, field), "appium")
+        if !range.is_empty() { return range }
+    }
+    ""
+}
+
+pub struct Updates {
+    pub current: str
+    pub safe_update: str = ""
+    pub unsafe_update: str = ""
+    pub incompatible_version: str = ""
+    pub server_range: str = ""
+}
+
+/// When the tagged release requires a newer server, try the best eligible release of each newer major.
+pub fn check_updates(releases: Releases, current: str, server: str) -> Result<Updates,str> {
+    let .Some(installed) = hemium.support.coerce_version(current) else {
+        return .Err("Could not parse current version '$current'")
+    }
+    let result = Updates { current: current.clone() }
+    let latest = releases.latest.clone()
+    if !latest.is_empty() && !hemium.support.compare_versions(latest, ">", current) { return .Ok(result) }
+    let safe = releases.by_major.get(installed.major) ?? ""
+    if hemium.support.compare_versions(safe, ">", current) { result.safe_update = move safe }
+    let .Some(tagged) = hemium.support.coerce_version(latest) else { return .Ok(result) }
+    if tagged.major <= installed.major { return .Ok(result) }
+    let range = server_requirement(hemium.read(releases.manifests, latest))
+    if hemium.extensions.appium_compatible(range, server) {
+        result.unsafe_update = move latest
+        return .Ok(result)
+    }
+    result.incompatible_version = latest.clone()
+    result.server_range = move range
+    let best_major = installed.major
+    for major in releases.by_major.keys_view() {
+        if major <= best_major { continue }
+        let candidate = releases.by_major.get(major) ?? ""
+        if candidate.is_empty() || candidate == latest { continue }
+        let required = server_requirement(hemium.read(releases.manifests, candidate))
+        if hemium.extensions.appium_compatible(required, server) {
+            result.unsafe_update = move candidate
+            best_major = major
+        }
+    }
+    .Ok(result)
+}
+
+priv fn installed_dependency(packages: Map<str,str>, dir: str, name: str) -> str {
+    if !valid_package_name(name) { return "" }
+    let nested = "$dir/node_modules/$name"
+    if packages.contains(nested) { return nested }
+    let path = dir.clone()
+    loop {
+        let parent = std.path.parent_in(.Posix, path) ?? ""
+        if parent.is_empty() || parent == path { break }
+        if (std.path.file_name_in(.Posix, parent) ?? "") == "node_modules" {
+            let candidate = "$parent/$name"
+            if packages.contains(candidate) { return candidate }
+        }
+        path = move parent
+    }
+    ""
+}
+
+priv fn merge_decision(mut result: Map<str,str>, key: str, decision: str) {
+    if hemium.read(result, key) != "false" { result.insert(key.clone(), decision.clone()) }
+}
+
+priv fn restore_extension(mut result: Map<str,str>, packages: Map<str,str>, dir: str) {
+    let extension = hemium.read(packages, dir)
+    if hemium.kind(hemium.field(extension, "appium")) != "object" { return }
+    let policy = hemium.obj(sanitize_allow_scripts(hemium.field(extension, "allowScripts")))
+    if policy.len() == 0 { return }
+    let wanted = Map.new<str,Vec<str>>()
+    for key in policy.keys_view() {
+        let id = policy_id(key)
+        if !valid_package_name(id) {
+            if key.contains(":") || key.contains("/") && !key.starts_with("@") {
+                merge_decision(mut result, key, hemium.read(policy, key))
+            }
+            continue
+        }
+        let keys = wanted.remove(id) ?? []
+        keys.push(key.clone())
+        wanted.insert(id.clone(), move keys)
+    }
+    if wanted.len() == 0 { return }
+    let queue: Vec<str> = [dir.clone()]
+    let visited = Set.new<str>()
+    while !queue.is_empty() {
+        let path = queue.pop() ?? ""
+        if visited.contains(path) { continue }
+        visited.insert(path.clone())
+        let pkg = hemium.read(packages, path)
+        if hemium.kind(pkg) != "object" { continue }
+        let name = hemium.text(pkg, "name")
+        if path != dir && wanted.contains(name) {
+            let version = exact_version(hemium.text(pkg, "version"))
+            if !version.is_empty() {
+                let keys = wanted.get(name) ?? []
+                for key in keys {
+                    let matches = key == name
+                    if !matches {
+                        let selector = key[name.len()+1..key.len()].trim()
+                        matches = selector == "*" || selector.is_empty()
+                        for part in selector.split("||") {
+                            if exact_version(part) == version { matches = true }
+                        }
+                    }
+                    if matches { merge_decision(mut result, "$name@$version", hemium.read(policy, key)) }
+                }
+            }
+        }
+        for field in ["dependencies", "optionalDependencies", "peerDependencies"] {
+            let deps = hemium.obj(hemium.field(pkg, field))
+            for dep in deps.keys_view() {
+                let target = installed_dependency(packages, path, dep)
+                if !target.is_empty() && !visited.contains(target) { queue.push(move target) }
+            }
+        }
+    }
+}
+
+/// The snapshot maps project-relative node_modules directories to package.json documents.
+/// Only versions reachable from a registry extension inherit that extension's approvals.
+pub fn installed_policy(project: str, packages: Map<str,str>, exclude: str) -> str {
+    let result = Map.new<str,str>()
+    let seen = Set.new<str>()
+    for field in ["dependencies", "devDependencies", "optionalDependencies"] {
+        let deps = hemium.obj(hemium.field(project, field))
+        for name in deps.keys_view() {
+            if name == exclude || seen.contains(name) || !valid_package_name(name) { continue }
+            let value = hemium.read(deps, name)
+            if hemium.kind(value) != "string" { continue }
+            let spec = hemium.string(value)
+            if spec.contains(":") || spec.contains("/") { continue }
+            seen.insert(name.clone())
+            restore_extension(mut result, packages, "node_modules/$name")
+        }
+    }
+    hemium.pack(result)
+}

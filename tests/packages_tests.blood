@@ -1,0 +1,137 @@
+// Appium test/unit/utils/{package-json,read-package,manifest-lock}.spec.ts,
+// extension/{package-changed,import-paths,extension-config}.spec.ts and cli/setup-command.spec.ts.
+namespace hemium.packages
+
+test "pkgport reads normalized or raw package data and finds the closest package root" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/lib/subdir")?
+        assert read_package("/repo", true) == ""
+        assert find_package_json("/repo/lib").is_empty()
+        let raw = r#"{"name":"appium","version":"4.5.6","repository":"https://github.com/appium/appium"}"#
+        std.sys.write_text("/repo/package.json", raw)?
+        assert read_package("/repo", false) == raw
+        let normalized = read_package("/repo", true)
+        assert hemium.text(normalized, "_id") == "appium@4.5.6"
+        let repository = hemium.field(normalized, "repository")
+        assert hemium.text(repository, "type") == "git"
+        assert hemium.text(repository, "url") == "git+https://github.com/appium/appium.git"
+        let .Some(pkg) = enclosing_package("/repo/lib/subdir") else { assert false; return }
+        assert pkg.root == "/repo" && hemium.text(pkg.metadata, "name") == "appium"
+        std.sys.write_text("/repo/lib/package.json", r#"{"name":"local","version":1}"#)?
+        assert enclosing_package("/repo/lib/subdir").is_none()
+        assert parse_package_json("[]", true) == ""
+        assert parse_package_json("{", false) == ""
+    }
+}
+
+test "pkgport resolves scoped packages locally before hoisted versions and rejects invalid names" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/node_modules/@team/plugin")?
+        std.sys.Fs.make_dir_all("/repo/one/node_modules/@team/plugin")?
+        std.sys.write_text("/repo/node_modules/@team/plugin/package.json", "{}")?
+        assert dependency_path("/repo/one", "@team/plugin") == "/repo/node_modules/@team/plugin/package.json"
+        std.sys.write_text("/repo/one/node_modules/@team/plugin/package.json", "{}")?
+        assert dependency_path("/repo/one", "@team/plugin") == "/repo/one/node_modules/@team/plugin/package.json"
+        assert dependency_path("/repo/one", "../../repo") == ""
+        assert dependency_path("/repo", "missing") == ""
+    }
+}
+
+test "pkgport hashes only dependencies and devDependencies using the Appium cache representation" {
+    assert dependency_hash("{}") == "cf22329030ad56f73239f4f2b42727e1"
+    let hash = dependency_hash(r#"{"dependencies": { "abc": "1" }, "name":"old"}"#)
+    assert hash == "647d4194e9866a6fc134db140649e4b6"
+    assert hash == dependency_hash(r#"{"dependencies":{"abc":"1"},"peerDependencies":{"x":"2"}}"#)
+    assert hash != dependency_hash(r#"{"devDependencies":{"abc":"1"}}"#)
+    assert hash != dependency_hash(r#"{"dependencies":{"abc":"2"}}"#)
+}
+
+test "pkgport schedules hash writes only on change and refreshes after missing or unreadable metadata" {
+    provide { std.sys.MemFs } {
+        assert package_change("").is_none()
+        std.sys.Fs.make_dir_all("/repo/node_modules/.cache/appium")?
+        let .Some(missing) = package_change("/repo") else { assert false; return }
+        assert missing.changed && missing.write_hash == ""
+        std.sys.write_text("/repo/package.json", "{}")?
+        let .Some(first) = package_change("/repo") else { assert false; return }
+        assert first.changed && first.write_hash == dependency_hash("{}")
+        assert first.hash_path == "/repo/node_modules/.cache/appium/package.hash"
+        assert !std.sys.Fs.exists(first.hash_path)?
+        std.sys.write_text(first.hash_path, first.write_hash)?
+        let .Some(second) = package_change("/repo") else { assert false; return }
+        assert !second.changed && second.write_hash == ""
+        std.sys.write_text("/repo/package.json", "{")?
+        let .Some(unreadable) = package_change("/repo") else { assert false; return }
+        assert unreadable.changed && unreadable.write_hash == ""
+    }
+}
+
+test "pkgport resolves ordered ESM conditions and CJS fallback without executing a module" {
+    assert resolve_esm_entry_point(r#"{".":{"browser":"b","default":"d"}}"#) == "d"
+    assert resolve_esm_entry_point(r#"{"default":"d","import":"i"}"#) == "d"
+    assert resolve_esm_entry_point(r#"{"import":"i","default":"d"}"#) == "i"
+    assert resolve_esm_entry_point(r#"{".":{"import":{"default":"./entry.js"}}}"#) == "./entry.js"
+    assert entry_point(r#"{"type":"commonjs","main":"main.cjs","exports":"./module.js"}"#) == "main.cjs"
+    assert entry_point(r#"{"type":"module","main":"main.cjs","exports":"./module.js"}"#) == "./module.js"
+    assert entry_point("{}") == "index.js"
+    let pkg = r#"{"exports":{"./schema":{"require":"./dist/schema.js"}}}"#
+    assert schema_target(pkg, "schema") == "./dist/schema.js"
+    assert schema_target(pkg, "hidden.js") == ""
+    assert schema_target("{}", "schema.js") == "schema.js"
+}
+
+test "pkgport escapes extension import paths and assigns distinct reload identities" {
+    let path = "/tmp/home#100%/probe driver"
+    assert import_url(path, "index.js", .None) == "file:///tmp/home%23100%25/probe%20driver/index.js"
+    assert import_url(path, "schema?.js", .None).ends_with("/schema%3F.js")
+    assert import_url(path, "index.js", .Some(0)).ends_with("?reload=0")
+    assert import_url(path, "index.js", .Some(1)).ends_with("?reload=1")
+    assert import_url("C:\\home#100%\\probe", "index.js", .None) == "file:///C:/home%23100%25/probe/index.js"
+}
+
+test "pkgport plans each supported host preset in upstream driver order" {
+    assert std.text.join(get_preset_drivers("mobile", "darwin"), ",") == "uiautomator2,xcuitest,espresso"
+    assert std.text.join(get_preset_drivers("browser", "macOS"), ",") == "safari,gecko,chromium"
+    assert get_preset_drivers("desktop", "macOS")[0] == "mac2"
+    for host in ["win32", "Linux"] {
+        assert std.text.join(get_preset_drivers("mobile", host), ",") == "uiautomator2,espresso"
+        assert std.text.join(get_preset_drivers("browser", host), ",") == "gecko,chromium"
+    }
+    assert get_preset_drivers("desktop", "win32")[0] == "wincore"
+    assert get_preset_drivers("desktop", "linux")[0] == "linux"
+    assert get_preset_drivers("desktop", "unknown").is_empty()
+}
+
+test "pkgport setup skips installed extensions and reset schedules cleanup after uninstalls" {
+    let manifest = r#"{"drivers":{"uiautomator2":{}},"plugins":{"images":{}}}"#
+    let plan = setup_plan("", "linux", manifest)
+    assert plan.len() == 2
+    assert plan[0].kind == "driver" && plan[0].name == "espresso" && plan[0].action == "install"
+    assert plan[1].kind == "plugin" && plan[1].name == "inspector"
+    let reset = setup_plan("reset", "linux", manifest)
+    assert reset.len() == 4
+    assert reset[0].name == "uiautomator2" && reset[0].action == "uninstall"
+    assert reset[1].kind == "driver" && reset[1].action == "clear-manifest"
+    assert reset[2].name == "images" && reset[2].action == "uninstall"
+    assert reset[3].kind == "plugin" && reset[3].action == "clear-manifest"
+}
+
+test "pkgport lock contention preserves live owners and callback errors permit reuse" {
+    let locks = Map.new<str,str>()
+    let path = "/locks/home.lock"
+    locks.insert(path.clone(), "existing owner")
+    let blocked = with_manifest_lock(mut locks, "/appium", path) { assert false; .Ok("") }
+    let .Err(message) = blocked else { assert false; return }
+    assert message.contains("/appium") && message.contains(path)
+    assert message.contains("stop all Appium servers and extension CLI commands")
+    assert message.contains("before manually removing")
+    assert hemium.read(locks, path) == "existing owner"
+    let _ = locks.remove(path)
+    let failed = with_manifest_lock(mut locks, "/appium", path) { .Err("callback failed EEXIST") }
+    assert (failed.err() ?? "") == "callback failed EEXIST"
+    assert !locks.contains(path)
+    let acquired = with_manifest_lock(mut locks, "/appium", path) { .Ok("acquired") }
+    assert (acquired.ok() ?? "") == "acquired" && !locks.contains(path)
+    assert lock_error("/appium", path, "EACCES", "permission denied", false) == "permission denied"
+    assert lock_error("/appium", path, "EEXIST", "callback", true) == "callback"
+}

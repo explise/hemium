@@ -1,0 +1,276 @@
+// Appium lib/utils/{package-json,read-package,is-package-changed,package-changed,env}.ts,
+// lib/extension/extension-config.ts and lib/cli/setup-command.ts.
+namespace hemium.packages
+
+/// An empty result denotes a missing or malformed package, distinct from an empty object.
+pub fn parse_package_json(contents: str, normalize: bool) -> str {
+    if hemium.kind(contents) != "object" { return "" }
+    if !normalize { return contents.clone() }
+    let pkg = hemium.obj(contents)
+    let name = hemium.text(contents, "name").trim()
+    let version = hemium.text(contents, "version").trim()
+    pkg.insert("name", hemium.quote(name))
+    pkg.insert("version", hemium.quote(version))
+    pkg.insert("_id", hemium.quote("$name@$version"))
+    if hemium.text(contents, "readme").is_empty() {
+        pkg.insert("readme", hemium.quote("ERROR: No README data found!"))
+    }
+    let repo = hemium.text(contents, "repository").trim()
+    if !repo.is_empty() {
+        let url = repo.clone()
+        if repo.starts_with("https://github.com/") {
+            url = "git+$repo"
+            if !repo.ends_with(".git") { url.push(".git") }
+        }
+        let repository = Map.new<str,str>()
+        repository.insert("type", hemium.quote("git"))
+        repository.insert("url", hemium.quote(url))
+        pkg.insert("repository", hemium.pack(repository))
+    }
+    hemium.pack(pkg)
+}
+
+priv fn read_metadata(file: str) -> str needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded(file, 1048576) else { return "" }
+    bytes.to_str() ?? ""
+}
+
+pub fn read_package(cwd: str, normalize: bool) -> str needs { std.sys.Fs } {
+    let file = std.path.join(cwd, "package.json")
+    parse_package_json(read_metadata(file), normalize)
+}
+
+priv fn find_ancestor_file(cwd: str, relative: str) -> str needs { std.sys.Fs } {
+    let dir = std.path.normalize(cwd)
+    loop {
+        let candidate = std.path.join(dir, relative)
+        if (std.sys.Fs.exists(candidate) ?? false) { return candidate }
+        let parent = std.path.parent(dir) ?? ""
+        if parent == dir || parent.is_empty() { return "" }
+        dir = move parent
+    }
+}
+
+pub fn find_package_json(cwd: str) -> str needs { std.sys.Fs } {
+    find_ancestor_file(cwd, "package.json")
+}
+
+pub struct Package {
+    pub root: str
+    pub metadata: str
+}
+
+pub fn enclosing_package(cwd: str) -> Option<Package> needs { std.sys.Fs } {
+    let file = find_package_json(cwd)
+    if file.is_empty() { return .None }
+    let raw = read_metadata(file)
+    if hemium.kind(raw) != "object" { return .None }
+    for key in ["name", "version"] {
+        if hemium.kind(hemium.field(raw, key)) != "string" { return .None }
+    }
+    .Some(Package { root: std.path.parent(file) ?? "", metadata: move raw })
+}
+
+/// Look up an installed package, searching nested node_modules before hoisted dependencies.
+pub fn dependency_path(cwd: str, name: str) -> str needs { std.sys.Fs } {
+    if !hemium.registry.valid_package_name(name) { return "" }
+    find_ancestor_file(cwd, "node_modules/$name/package.json")
+}
+
+priv fn dependencies_json(pkg: str, field: str) -> str {
+    let deps = hemium.obj(hemium.field(pkg, field))
+    let entries = Map.new<str,str>()
+    for name in deps.keys_view() {
+        let spec = hemium.read(deps, name)
+        if hemium.kind(spec) == "string" {
+            entries.insert(name.clone(), hemium.quote(hemium.string(spec)))
+        } else {
+            entries.insert(name.clone(), spec.clone())
+        }
+    }
+    hemium.pack(entries)
+}
+
+/// Same dependency-only cache key as is-package-changed.ts. This is not an integrity check.
+pub fn dependency_hash(pkg: str) -> str {
+    if hemium.kind(pkg) != "object" { return "" }
+    let fields = Map.new<str,str>()
+    for name in ["dependencies", "devDependencies"] {
+        fields.insert(name.clone(), dependencies_json(pkg, name))
+    }
+    std.enc.hex_str(std.crypto.md5(hemium.pack(fields)))
+}
+
+pub struct PackageChange {
+    pub hash_path: str
+    pub changed: bool
+    pub write_hash: str
+}
+
+/// Inspect the cache without mutating the filesystem. An unreadable package forces a refresh.
+pub fn package_change(home: str) -> Option<PackageChange> needs { std.sys.Fs } {
+    if home.is_empty() { return .None }
+    let file = find_package_json(home)
+    let path = std.path.join(home, "node_modules/.cache/appium/package.hash")
+    let hash = if file.is_empty() { "" } else { dependency_hash(read_metadata(file)) }
+    let changed = hash.is_empty() || hash != read_metadata(path)
+    .Some(PackageChange {
+        hash_path: move path,
+        changed: changed,
+        write_hash: if changed { hash.clone() } else { "" },
+    })
+}
+
+priv fn export_target(raw: str, schema: bool, depth: u64) -> str {
+    if depth >= 64 { return "" }
+    if hemium.kind(raw) == "string" { return hemium.string(raw) }
+    if hemium.kind(raw) != "object" { return "" }
+    let obj = hemium.obj(raw)
+    if obj.contains(".") { return export_target(hemium.read(obj, "."), schema, depth + 1) }
+    for key in obj.keys_view() {
+        if key == "import" || key == "default" || (schema && (key == "node" || key == "require" || key == "module-sync")) {
+            let target = export_target(hemium.read(obj, key), schema, depth + 1)
+            if !target.is_empty() { return target }
+        }
+    }
+    ""
+}
+
+pub fn resolve_esm_entry_point(exports_json: str) -> str {
+    export_target(exports_json, false, 0)
+}
+
+pub fn entry_point(pkg: str) -> str {
+    if hemium.text(pkg, "type") == "module" {
+        let target = resolve_esm_entry_point(hemium.field(pkg, "exports"))
+        if !target.is_empty() { return target }
+    }
+    let main = hemium.text(pkg, "main")
+    if main.is_empty() { return "index.js" }
+    main
+}
+
+/// An explicit exports table must actually expose the requested schema.
+pub fn schema_target(pkg: str, schema: str) -> str {
+    let exports = hemium.field(pkg, "exports")
+    if exports.is_empty() || exports == "null" { return schema.clone() }
+    let key = if schema.starts_with("./") { schema.clone() } else { "./$schema" }
+    export_target(hemium.field(exports, key), true, 0)
+}
+
+/// File URL for a POSIX or Windows drive path. The caller owns the optional reload counter.
+pub fn import_url(root: str, target: str, reload: Option<u64>) -> str {
+    if root.is_empty() || target.is_empty() { return "" }
+    let windows = std.path.is_fully_qualified_win(root)
+    let path = if windows {
+        std.path.normalize_in(.Windows, std.path.join_in(.Windows, root, target)).replace("\\", "/")
+    } else {
+        std.path.normalize_in(.Posix, std.path.join_in(.Posix, root, target))
+    }
+    if !windows && !path.starts_with("/") { return "" }
+    let url = "file://"
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        if i > 0 { url.push("/") }
+        if i == 0 && windows && parts[i].ends_with(":") {
+            url.push("/${parts[i]}")
+        } else {
+            std.url.encode_component(mut url, parts[i])
+        }
+    }
+    if reload is .Some(counter) { url.push("?reload=$counter") }
+    url
+}
+
+pub fn known_package(kind: str, name: str) -> str {
+    if kind == "driver" {
+        return match name {
+            "uiautomator2" | "xcuitest" | "espresso" | "mac2" | "wincore" | "safari" | "chromium" => "appium-$name-driver",
+            "gecko" => "appium-geckodriver",
+            "linux" => "@appium/linux-driver",
+            _ => "",
+        }
+    }
+    if kind == "plugin" {
+        return match name {
+            "execute-driver" | "images" | "relaxed-caps" | "storage" | "universal-xml" => "@appium/$name-plugin",
+            "inspector" => "appium-inspector-plugin",
+            _ => "",
+        }
+    }
+    ""
+}
+
+pub fn determine_platform_name(platform: str) -> str {
+    match hemium.lower(platform) {
+        "darwin" | "macos" | "mac" => "macOS",
+        "win32" | "windows" => "Windows",
+        _ => "Linux",
+    }
+}
+
+pub fn get_preset_drivers(preset: str, platform: str) -> Vec<str> {
+    let host = determine_platform_name(platform)
+    if preset == "mobile" {
+        if host == "macOS" { return ["uiautomator2", "xcuitest", "espresso"] }
+        return ["uiautomator2", "espresso"]
+    }
+    if preset == "browser" {
+        if host == "macOS" { return ["safari", "gecko", "chromium"] }
+        return ["gecko", "chromium"]
+    }
+    if preset == "desktop" {
+        if host == "macOS" { return ["mac2"] }
+        if host == "Windows" { return ["wincore"] }
+        if hemium.lower(platform) == "linux" { return ["linux"] }
+    }
+    []
+}
+
+@derive(std.Json)
+pub struct SetupAction {
+    pub kind: str
+    pub action: str
+    pub name: str = ""
+}
+
+/// Plan only. Reset keeps manifest cleanup separate from each uninstall attempt.
+pub fn setup_plan(preset: str, platform: str, manifest: str) -> Vec<SetupAction> {
+    let plan = Vec.new<SetupAction>()
+    if preset != "" && preset != "mobile" && preset != "browser" && preset != "desktop" && preset != "reset" { return plan }
+    for kind in ["driver", "plugin"] {
+        let installed = hemium.extensions.manifest_section(manifest, kind)
+        if preset == "reset" {
+            for name in installed.keys_view() {
+                plan.push(SetupAction { kind: kind.clone(), action: "uninstall", name: name.clone() })
+            }
+            plan.push(SetupAction { kind: kind.clone(), action: "clear-manifest" })
+            continue
+        }
+        let selected = if preset.is_empty() { "mobile" } else { preset.clone() }
+        let candidates: Vec<str> = if kind == "driver" { get_preset_drivers(selected, platform) } else { ["images", "inspector"] }
+        for name in candidates {
+            if !installed.contains(name) {
+                plan.push(SetupAction { kind: kind.clone(), action: "install", name: name.clone() })
+            }
+        }
+    }
+    plan
+}
+
+pub fn lock_error(home: str, path: str, code: str, message: str, acquired: bool) -> str {
+    if acquired || code != "EEXIST" { return message.clone() }
+    "$message Another process may still be using APPIUM_HOME '$home'. If a previous process exited unexpectedly, stop all Appium servers and extension CLI commands using this APPIUM_HOME before manually removing '$path', then retry."
+}
+
+/// Caller-owned, process-local lock table. Existing locks are never removed on contention.
+pub fn with_manifest_lock(mut locks: Map<str,str>, home: str, path: str, action: () -> Result<str,str>) -> Result<str,str> {
+    if path.is_empty() || home.is_empty() { return .Err("Missing manifest lock path or APPIUM_HOME") }
+    if locks.contains(path) {
+        return .Err(lock_error(home, path, "EEXIST", "Could not acquire lock", false))
+    }
+    locks.insert(path.clone(), home.clone())
+    let outcome = action()
+    let _ = locks.remove(path)
+    outcome
+}

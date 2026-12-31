@@ -1,0 +1,221 @@
+// Appium test/unit/utils/{npm,npm-registry}.spec.ts and extension/extension-command.spec.ts.
+// These fixtures replace npm invocations with their input and output values.
+namespace hemium.registry
+
+test "pkgport resolves known aliases, scoped packages and explicit tags" {
+    let .Ok(alias) = resolve_install_spec("plugin", "images@latest", "", "", "/app") else { assert false; return }
+    assert alias.source == "npm" && alias.spec == "images@latest"
+    assert alias.name == "@appium/images-plugin" && alias.argument == "@appium/images-plugin@latest"
+    let .Ok(scoped) = resolve_install_spec("driver", "@team/demo@^3", "npm", "", "/app") else { assert false; return }
+    assert scoped.name == "@team/demo" && scoped.version == "^3"
+    assert hemium.packages.known_package("driver", "gecko") == "appium-geckodriver"
+    assert hemium.packages.known_package("driver", "linux") == "@appium/linux-driver"
+    assert hemium.packages.known_package("plugin", "inspector") == "appium-inspector-plugin"
+    assert resolve_install_spec("plugin", "unlisted", "", "", "/app").is_err()
+    for name in ["", "@team", "@scope/", "-flag", "../bad", "a/b", "a b", "p@tag@tag", "p@file:demo", "é", "p@🚩", "p@tag;"] {
+        assert resolve_install_spec("driver", name, "npm", "", "/app").is_err()
+    }
+}
+
+test "pkgport install sources validate required and forbidden package arguments" {
+    for source in ["local", "npm"] {
+        assert resolve_install_spec("driver", "demo", source, "pkg", "/app").is_err()
+    }
+    for source in ["github", "git"] {
+        assert resolve_install_spec("driver", "org/demo", source, "", "/app").is_err()
+    }
+    assert resolve_install_spec("driver", "org/demo/nested", "github", "driver", "/app").is_err()
+    let .Ok(git) = resolve_install_spec("driver", "https://example.com/pkg.git", "git", "pkg", "/app") else { assert false; return }
+    assert git.argument == "https://example.com/pkg" && git.name == "pkg"
+    let .Ok(local) = resolve_install_spec("driver", "../my driver", "local", "", "/app/src") else { assert false; return }
+    assert local.name == "/app/my driver"
+    let link = install_plan("/app", local, true, true, .None)
+    assert link.argv.len() == 7 && link.argv[4] == "--install-links=false"
+    assert link.argv[5] == "../my driver" && !link.argv.contains("--omit=peer")
+    let isolated = install_plan("/app", local, false, false, .None)
+    assert isolated.argv.contains("--no-package-lock") && isolated.argv.contains("--install-links=false")
+    assert !isolated.argv.contains("--omit=peer")
+}
+
+test "pkgport validates exact npm versions and decodes old and npm 12 response shapes" {
+    assert packed_version(r#"[{"name":"pkg","version":"1.2.3"}]"#) == "1.2.3"
+    assert packed_version(r#"{"pkg":{"name":"pkg","version":"1.2.3"}}"#) == "1.2.3"
+    assert packed_version(r#"{"version":"v1.2.3-rc.2+build.4"}"#) == "1.2.3-rc.2"
+    for invalid in ["", "1.2", "1.2.03", "1.2.3-", "1.2.3-01", "1.2.3+", "1.2.3-x..y", "1.0.x", "1.0.0.0", "^1.2.3"] {
+        assert exact_version(invalid) == ""
+    }
+    for invalid in ["{}", "[]", "null", r#"[{"name":"pkg"}]"#, r#"{"version":5}"#] {
+        assert packed_version(invalid).is_empty()
+    }
+    assert package_info(r#"[{"name":"pkg"}]"#) == r#"{"name":"pkg"}"#
+    assert package_info(r#"["1.2.3"]"#) == r#"["1.2.3"]"#
+    assert package_info(r#"[{"name":"a"},{"name":"b"}]"#) == r#"[{"name":"a"},{"name":"b"}]"#
+}
+
+test "pkgport pins registry installs and matching script declarations under the same lock as uninstall" {
+    let packed = r#"{"pkg":{"version":"1.2.0"}}"#
+    let view_result = r#"[{"version":"1.2.0","allowScripts":{"native":true,"bad":"yes","":true,"also":1}}]"#
+    let resolved = resolve_registry_package(packed, view_result)
+    let .Ok(spec) = resolve_install_spec("plugin", "pkg@^1", "npm", "", "/app") else { assert false; return }
+    let command = install_plan("/app", spec, false, true, resolved)
+    assert command.allow_scripts == r#"{"native":true}"#
+    assert std.text.join(command.argv, " ") == "install --save-dev --no-progress --no-audit --omit=peer --save-exact --global-style --no-package-lock pkg@1.2.0 --json"
+    assert command.lock_path == "/app/node_modules/.cache/appium/.install.lock"
+    let .Some(remove) = uninstall_plan("/app", "pkg") else { assert false; return }
+    assert remove.lock_path == command.lock_path && std.text.join(remove.argv, " ") == "uninstall pkg --no-audit"
+    assert resolve_registry_package(packed, r#"{"version":"2.0.0"}"#).is_none()
+    assert resolve_registry_package(r#"{"name":"wrong","version":"1.2.0"}"#, r#"{"name":"pkg"}"#).is_none()
+    let mismatch = resolve_registry_package(r#"{"name":"wrong","version":"1.2.0"}"#, view_result)
+    let ignored = install_plan("/app", spec, true, false, mismatch)
+    assert ignored.argv.contains("pkg@^1") && ignored.allow_scripts == "{}"
+    assert resolve_registry_package("[]", view_result).is_none()
+    assert sanitize_allow_scripts(r#"[{"native":true}]"#) == "{}"
+    assert sanitize_allow_scripts(r#""yes""#) == "{}"
+    let unpinned = install_plan("/app", spec, true, false, .None)
+    assert unpinned.argv.contains("pkg@^1") && unpinned.allow_scripts == "{}"
+    assert !unpinned.argv.contains("--install-links=false")
+}
+
+test "pkgport receipts require driver and plugin metadata and retain the server requirement" {
+    let .Ok(spec) = resolve_install_spec("driver", "demo", "npm", "", "/app") else { assert false; return }
+    let pkg = r#"{"name":"demo","version":"1.0.0","peerDependencies":{"appium":"^4"},"appium":{"driverName":"test","automationName":"Demo","platformNames":["Fake"],"mainClass":"DemoDriver"}}"#
+    let .Ok(record) = installation_receipt("driver", spec, "/app/demo", pkg) else { assert false; return }
+    assert hemium.text(record, "pkgName") == "demo" && hemium.text(record, "appiumVersion") == "^4"
+    assert hemium.text(record, "automationName") == "Demo"
+    assert hemium.text(record, "installPath") == "/app/demo" && hemium.text(record, "installType") == "npm"
+    let plugin = r#"{"name":"demo","version":"1.0.0","appium":{"pluginName":"test","mainClass":"Demo"}}"#
+    assert installation_receipt("plugin", spec, "/app/demo", plugin).is_ok()
+    assert installation_receipt("driver", spec, "/app/demo", plugin).is_err()
+    assert installation_receipt("plugin", spec, "/app/demo", pkg).is_err()
+    assert installation_receipt("driver", spec, "/app/demo", "{}").is_err()
+}
+
+test "pkgport journal respects user policy across versions and merges conflicting extension policies" {
+    let pkg = r#"{"allowScripts":{"native":false,"@team/tool@1.0.0":true},"name":"project"}"#
+    let declarations = r#"{"native@2.0.0":true,"@team/tool":false,"other":true,"build":true}"#
+    let change = apply_policy(pkg, "ignored", r#"{"other":false}"#, declarations)
+    assert hemium.field(change.journal, "added") == r#"{"other":false,"build":true}"#
+    let active = hemium.field(change.package_json, "allowScripts")
+    assert active == r#"{"native":false,"@team/tool@1.0.0":true,"other":false,"build":true}"#
+    assert revoke_policy(change.package_json, change.journal) == pkg
+    let edited = r#"{"name":"edited","allowScripts":{"other":true,"build":true,"added":false}}"#
+    assert revoke_policy(edited, change.journal) == r#"{"name":"edited","allowScripts":{"other":true,"added":false}}"#
+}
+
+test "pkgport npmrc approvals remain effective during install and cleanup removes only transient entries" {
+    let change = apply_policy("{}", "approved, null\nother\nundefined", "{}", r#"{"approved@*":false,"added":true}"#)
+    assert hemium.field(change.package_json, "allowScripts") == r#"{"approved":true,"other":true,"added":true}"#
+    assert revoke_policy(change.package_json, change.journal) == "{}"
+    let unchanged = apply_policy("{}", "approved", "{}", r#"{"approved":false}"#)
+    assert unchanged.journal.is_empty() && unchanged.package_json == "{}"
+    assert revoke_policy(change.package_json, "{bad") == change.package_json
+}
+
+priv fn releases_document() -> str {
+    """
+    {
+      "name": "pkg", "dist-tags":{"latest":"2.0.0"},
+      "versions":{"1.0.0":{}, "1.1.0":{}, "1.2.0":{}, "2.0.0":{}, "1.3.0-beta.1":{}},
+      "time":{
+        "1.0.0":"2020-01-01T00:00:00.000Z", "1.1.0":"2021-01-01T00:00:00.000Z",
+        "1.2.0":"2025-12-30T01:00:00Z", "2.0.0":"2025-12-30T02:00:00Z"
+      }
+    }
+    """
+}
+
+test "pkgport latest and safe versions select stable releases and coerce installed majors" {
+    let releases = select_releases(releases_document(), ReleaseSettings {})
+    assert releases.latest == "2.0.0"
+    assert (latest_safe_upgrade(releases, "1.0.0").ok() ?? "") == "1.2.0"
+    assert (latest_safe_upgrade(releases, "1").ok() ?? "") == "1.2.0"
+    assert (latest_safe_upgrade(releases, "1.2.0").ok() ?? "") == "1.2.0"
+    assert (latest_safe_upgrade(releases, "1.2.1").ok() ?? "error") == ""
+    assert latest_safe_upgrade(releases, "unknown").is_err()
+    assert select_releases("{}", ReleaseSettings {}).latest.is_empty()
+    let .Ok(updates) = check_updates(releases, "1.0.0", "4.0.0") else { assert false; return }
+    assert updates.safe_update == "1.2.0" && updates.unsafe_update == "2.0.0"
+    let .Ok(none) = check_updates(releases, "2.0.0", "4.0.0") else { assert false; return }
+    assert none.safe_update == "" && none.unsafe_update == ""
+}
+
+test "pkgport release age and before filter latest and safe candidates without downgrading" {
+    let before = ReleaseSettings { before: "2021-06-01" }
+    let age = ReleaseSettings { min_release_age_days: 30, now: "2025-12-31T12:00:00Z" }
+    for settings in [before, age] {
+        let releases = select_releases(releases_document(), settings)
+        assert releases.latest == "1.1.0"
+        assert (latest_safe_upgrade(releases, "1.0.0").ok() ?? "") == "1.1.0"
+        assert (latest_safe_upgrade(releases, "1.1.0").ok() ?? "") == "1.1.0"
+        assert (latest_safe_upgrade(releases, "1.2.0").ok() ?? "error") == ""
+    }
+    let none = select_releases(releases_document(), ReleaseSettings { before: "2019-01-01" })
+    assert none.latest.is_empty() && none.by_major.len() == 0
+    assert select_releases(releases_document(), ReleaseSettings { before: "invalid" }).latest == ""
+    assert select_releases(releases_document(), ReleaseSettings { min_release_age_days: 30 }).latest == ""
+}
+
+test "pkgport deprecated latest remains tagged while safe ranges choose an active version" {
+    let raw = r#"{"dist-tags":{"latest":"1.2.0"},"versions":{"1.2.0":{"deprecated":"withdrawn"},"1.1.0":{},"1.0.0":{}}}"#
+    let releases = select_releases(raw, ReleaseSettings {})
+    assert releases.latest == "1.2.0"
+    assert (latest_safe_upgrade(releases, "1.0.0").ok() ?? "") == "1.1.0"
+    let .Ok(updates) = check_updates(releases, "1.0.0", "4.0.0") else { assert false; return }
+    assert updates.safe_update == "1.1.0" && updates.unsafe_update == ""
+}
+
+test "pkgport incompatible latest falls back to the newest eligible compatible major" {
+    let document = """
+    {
+      "dist-tags":{"latest":"3.0.0"},
+      "versions":{
+        "1.0.0":{}, "2.0.0":{"dependencies":{"appium":"*"}}, "2.1.0":{},
+        "3.0.0":{"peerDependencies":{"appium":"^999.0.0"}}
+      },
+      "time":{
+        "1.0.0":"2020-01-01", "2.0.0":"2021-01-01",
+        "2.1.0":"2025-12-30", "3.0.0":"2022-01-01"
+      }
+    }
+    """
+    let releases = select_releases(document, ReleaseSettings { before: "2024-01-01" })
+    let .Ok(result) = check_updates(releases, "1.0.0", "4.2.0") else { assert false; return }
+    assert result.current == "1.0.0" && result.safe_update == ""
+    assert result.incompatible_version == "3.0.0" && result.server_range == "^999.0.0"
+    assert result.unsafe_update == "2.0.0"
+}
+
+test "pkgport restores only the reachable exact versions of registry extension dependencies" {
+    let packages = Map.new<str,str>()
+    packages.insert("node_modules/driver", """
+      {"name":"driver","appium":{"driverName":"demo"},
+       "dependencies":{"native":"*","helper":"*"},
+       "allowScripts":{"native":true,"addon@1.0.0 || 2.1.0":true,"absent":true,"other@latest":true,"native@^2":false}}
+      """)
+    packages.insert("node_modules/driver/node_modules/native", r#"{"name":"native","version":"1.0.0"}"#)
+    packages.insert("node_modules/driver/node_modules/helper", r#"{"name":"helper","optionalDependencies":{"addon":"*"},"peerDependencies":{"driver":"*"}}"#)
+    packages.insert("node_modules/driver/node_modules/helper/node_modules/addon", r#"{"name":"addon","version":"2.1.0"}"#)
+    packages.insert("node_modules/addon", r#"{"name":"addon","version":"3.0.0"}"#)
+    let project = r#"{"devDependencies":{"driver":"1.0.0"}}"#
+    let policy = installed_policy(project, packages, "")
+    assert hemium.field(policy, "native@1.0.0") == "true"
+    assert hemium.field(policy, "addon@2.1.0") == "true"
+    assert hemium.obj(policy).len() == 2
+    assert installed_policy(project, packages, "driver") == "{}"
+    assert installed_policy(r#"{"devDependencies":{"driver":"file:../driver"}}"#, packages, "") == "{}"
+    assert installed_policy(r#"{"dependencies":{"driver":"git+https://example.com/driver"}}"#, packages, "") == "{}"
+}
+
+test "pkgport restores hoisted dependencies and honors denials across extensions" {
+    let packages = Map.new<str,str>()
+    packages.insert("node_modules/a", r#"{"appium":{},"dependencies":{"@team/native":"*"},"allowScripts":{"@team/native@*":false}}"#)
+    packages.insert("node_modules/b", r#"{"appium":{},"dependencies":{"@team/native":"*"},"allowScripts":{"@team/native":true,"https://example.com/addon.tgz":true}}"#)
+    packages.insert("node_modules/@team/native", r#"{"name":"@team/native","version":"1.2.3"}"#)
+    packages.insert("node_modules/ordinary", r#"{"dependencies":{"@team/native":"*"},"allowScripts":{"@team/native":false}}"#)
+    let project = r#"{"dependencies":{"a":"1","b":"1","ordinary":"1"}}"#
+    let policy = installed_policy(project, packages, "")
+    assert hemium.field(policy, "@team/native@1.2.3") == "false"
+    assert hemium.field(policy, "https://example.com/addon.tgz") == "true"
+    let skipped = installed_policy(project, packages, "a")
+    assert hemium.field(skipped, "@team/native@1.2.3") == "true"
+}
