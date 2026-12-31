@@ -1,0 +1,48 @@
+// Dot paths for packages/appium/lib/utils/object.ts.
+namespace hemium.objects
+
+priv fn descend(node: std.json.DocNode, parts: Vec<str>, at: u64, fallback: str) -> str {
+    if at == parts.len() { return std.text.from_utf8_slice(node.raw_bytes()) ?? fallback.clone() }
+    let key = parts[at].clone()
+    if !useful(key) { return fallback.clone() }
+    if node.is_array() {
+        if key == "length" && at + 1 == parts.len() { return "${node.len()}" }
+        let .Some(index) = hemium.support.parse_u64_strict(key) else { return fallback.clone() }
+        if "$index" != key || index >= node.len() { return fallback.clone() }
+        let .Some(item) = node.at(index) else { return fallback.clone() }
+        return descend(item, parts, at + 1, fallback)
+    }
+    if !node.is_object() { return fallback.clone() }
+    let .Some(child) = node.get(key) else { return fallback.clone() }
+    descend(child, parts, at + 1, fallback)
+}
+
+/// Return the original JSON value at a dot-separated path. The empty string
+/// denotes an absent property, distinct from the JSON value null.
+pub fn get_path(raw: str, path: str, fallback: str = "") -> str {
+    let .Ok(doc) = try std.json.Doc.parse(raw) else { return fallback.clone() }
+    descend(doc.root(), path.split("."), 0, fallback)
+}
+
+pub fn set_path(raw: str, path: str, value: str) -> str {
+    if hemium.kind(raw) != "object" { return raw.clone() }
+    let parts = path.split(".")
+    if parts.is_empty() || parts.len() > std.json.MAX_DEPTH { return raw.clone() }
+    for key in parts { if !useful(key) { return raw.clone() } }
+    let opts = std.json.ParseOptions { max_depth: std.json.MAX_DEPTH - parts.len() }
+    if (try std.json.Doc.parse_with(value, opts)).is_err() { return raw.clone() }
+    let stack = Vec.new<Map<str,str>>()
+    let current = raw.clone()
+    for key in parts {
+        let parent = hemium.obj(current)
+        current = hemium.read(parent, key)
+        stack.push(move parent)
+    }
+    let result = value.clone()
+    while !stack.is_empty() {
+        let .Ok(parent) = try stack.pop() else { return raw.clone() }
+        parent.insert(parts[stack.len()].clone(), move result)
+        result = hemium.pack(parent)
+    }
+    result
+}

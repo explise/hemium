@@ -1,0 +1,89 @@
+// Adapted from packages/appium/test/unit/utils/object.spec.ts (getPath, setPath, defaultsDeep).
+namespace hemium.objects
+
+test "objectport schema traversal resolves hyphenated properties and alias destinations" {
+    let schema = """
+{"properties":{"server":{"properties":{
+    "allow-insecure":{"appiumCliDest":"allowInsecure"},
+    "log":{"appiumCliDest":"logFile"}
+}}}}
+"""
+    assert get_path(schema, "properties.server.properties.log.appiumCliDest") == "\"logFile\""
+    assert get_path(schema, "properties.server.properties.allow-insecure.appiumCliDest") == "\"allowInsecure\""
+    assert get_path(schema, "properties.server.properties.missing", "fallback") == "fallback"
+}
+
+test "objectport traversal distinguishes undefined, explicit null, false and zero" {
+    let raw = "{\"a\":{\"nil\":null,\"b\":false,\"n\":0,\"s\":\"\"}}"
+    assert get_path(raw, "a.nil", "42") == "null"
+    assert get_path(raw, "a.b", "42") == "false"
+    assert get_path(raw, "a.n", "42") == "0"
+    assert get_path(raw, "a.s", "42") == "\"\""
+    for missing in ["a.nil.x", "a.b.x", "a.n.x", "a.s.x", "a.missing"] {
+        assert get_path(raw, missing, "fallback") == "fallback"
+    }
+    assert get_path("null", "a", "missing") == "missing"
+    assert get_path("{\"a\":1} trailing", "a", "missing") == "missing"
+}
+
+test "objectport paths follow canonical array indexes and expose array length" {
+    let raw = "{\"nested\":[{\"id\":42},null,[false]],\"record\":{\"01\":true}}"
+    assert get_path(raw, "nested.0.id") == "42"
+    assert get_path(raw, "nested.1", "missing") == "null"
+    assert get_path(raw, "nested.2.0") == "false"
+    assert get_path(raw, "nested.length") == "3"
+    assert get_path(raw, "record.01") == "true"
+    for invalid in ["nested.3", "nested.-1", "nested.00", "nested.+0", "nested.length.x", "nested.18446744073709551616"] {
+        assert get_path(raw, invalid, "missing") == "missing"
+    }
+}
+
+test "objectport setPath replaces non-plain intermediates and preserves sibling data" {
+    for value in ["null", "true", "17", "\"old\"", "[{\"name\":\"old\"}]"] {
+        let target = "{\"a\":{\"b\":$value,\"keep\":false},\"other\":[1,2]}"
+        let updated = set_path(target, "a.b.c", "1")
+        assert updated == "{\"a\":{\"b\":{\"c\":1},\"keep\":false},\"other\":[1,2]}"
+        assert get_path(target, "a.b") == value
+    }
+    assert set_path("{}", "a.0.b", "true") == "{\"a\":{\"0\":{\"b\":true}}}"
+}
+
+test "objectport setPath validates the entire request before creating properties" {
+    let original = "{ \"keep\": 1 }"
+    for path in ["", ".x", "a..b", "a.", "__proto__.x", "a.__proto__.x", "constructor.x", "prototype.x", "a.b.constructor"] {
+        assert set_path(original, path, "\"polluted\"") == original
+    }
+    for invalid in ["", "{", "1 false"] { assert set_path(original, "a.b", invalid) == original }
+    assert set_path(original, std.text.repeat("a.", std.json.MAX_DEPTH), "0") == original
+}
+
+test "objectport deep traversal and merge preserve values past 64 levels" {
+    let prefix = std.text.repeat("node.", 67)
+    let first = set_path("{}", "${prefix}first", "1")
+    let second = set_path("{}", "${prefix}second", "2")
+    let merged = merge_plain_objects(first, [second.clone()])
+    assert get_path(merged, "${prefix}first") == "1"
+    assert get_path(merged, "${prefix}second") == "2"
+    assert get_path(defaults_deep(second, [first.clone()]), "${prefix}first") == "1"
+}
+
+test "objectport generated schema and parser keep extension overrides isolated" {
+    let schema = hemium.schema.server_schema()
+    let defaults = schema.defaults()
+    assert get_path(defaults, "driver.fake.sillyWebServerHost") == "\"sillyhost\""
+    let config = "{\"server\":{\"driver\":{\"fake\":{\"sillyWebServerHost\":\"example\"}}}}"
+    let parsed = hemium.config.parse(["--driver-fake-silly-web-server-port=5100"], config)
+    assert parsed.status == 200
+    assert get_path(parsed.body, "driver.fake.sillyWebServerHost") == "\"example\""
+    assert get_path(parsed.body, "driver.fake.sillyWebServerPort") == "5100"
+    assert get_path(defaults, "driver.fake.sillyWebServerPort").is_empty()
+}
+
+test "objectport assignment stays within JSON depth limits and escapes literal keys" {
+    let path = "project.quoted\"value.β"
+    let raw = set_path("{}", path, "[true,null]")
+    assert get_path(raw, path) == "[true,null]"
+    let deep = "${std.text.repeat("part.", std.json.MAX_DEPTH - 2)}leaf"
+    assert set_path("{}", deep, "[[1]]") == "{}"
+    assert get_path("[1]", "18446744073709551615", "missing") == "missing"
+}

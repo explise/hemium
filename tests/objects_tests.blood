@@ -69,3 +69,183 @@ test "objects compact, difference and zip retain array order" {
     assert zip("[1,2]", "[\"a\",\"b\"]") == "[[1,\"a\"],[2,\"b\"]]"
     assert zip("[1,2]", "[\"a\"]") == "[[1,\"a\"],[2,null]]"
 }
+
+test "objectport pickBy supplies both the native value and its property name" {
+    let data = hemium.obj("{\"a\":1,\"b\":\"\",\"c\":3}")
+    let nonempty = pick_by(data) { value, _ => value != "\"\"" }
+    assert hemium.pack(nonempty) == "{\"a\":1,\"c\":3}"
+    let selected = pick_by(data) { _, key => key == "a" }
+    assert hemium.pack(selected) == "{\"a\":1}"
+    assert hemium.pack(data) == "{\"a\":1,\"b\":\"\",\"c\":3}"
+}
+
+test "objectport mapValues and mapKeys transform typed dictionaries without mutating them" {
+    let data = Map.new<str,u64>()
+    data.insert("a", 1)
+    data.insert("b", 2)
+    let doubled = map_values(data) { value, _ => value * 2 }
+    assert std.json.encode(doubled) == "{\"a\":2,\"b\":4}"
+    let renamed = map_keys(data) { _, key => "${key}Key" }
+    assert std.json.encode(renamed) == "{\"aKey\":1,\"bKey\":2}"
+    assert std.json.encode(data) == "{\"a\":1,\"b\":2}"
+}
+
+test "objectport pull removes every matching occurrence from the same vector" {
+    let data: Vec<u64> = [1, 2, 1, 3, 1]
+    pull(mut data, [1])
+    assert data == [2, 3]
+}
+
+test "objectport omit and pick preserve input order and ignore repeated or absent keys" {
+    let raw = "{\"a\":1,\"b\":2,\"c\":3}"
+    assert omit(raw, "a") == "{\"b\":2,\"c\":3}"
+    assert omit_keys(raw, ["a", "c"]) == "{\"b\":2}"
+    assert pick(raw, ["c", "a", "c", "unknown"]) == "{\"a\":1,\"c\":3}"
+    assert pick(raw, []) == "{}"
+    let spaced = "{ \"a\": 1 }"
+    assert omit_keys(spaced, []) == spaced
+    for scalar in ["null", "\"text\"", "42", "[1]"] {
+        assert omit(scalar, "a") == scalar && omit_keys(scalar, ["a"]) == scalar
+    }
+}
+
+priv fn read_receiver_value(receiver: str) -> str { hemium.field(receiver, "value") }
+
+test "objectport bindAll keeps selected receivers when extracting an object method" {
+    let .Some(target) = Dictionary.from_json("{\"value\":1}") else { assert false; return }
+    target.set_method("getValue", read_receiver_value)
+    target.set_method("other", read_receiver_value)
+    let .Some(unbound) = target.method("getValue") else { assert false; return }
+    let alternate = "{\"value\":99}"
+    assert unbound.call(alternate) == "99"
+    bind_all(mut target, ["getValue", "value", "missing"])
+    let .Some(extracted) = target.method("getValue") else { assert false; return }
+    let .Some(other) = target.method("other") else { assert false; return }
+    assert extracted.call() == "1"
+    assert extracted.call(alternate) == "1"
+    assert (target.call("getValue") ?? "") == "1"
+    assert (target.call("other") ?? "") == "1"
+    assert target.call("missing").is_none()
+    assert unbound.call(alternate) == "99" && other.call(alternate) == "99"
+    assert target.to_json() == "{\"value\":1}"
+    assert target.method("value").is_none() && target.method("missing").is_none()
+}
+
+test "objectport defaults keep function pointers and later data without serializing methods" {
+    let source = Dictionary {}
+    source.set_method("logHandler", read_receiver_value)
+    let .Some(other) = Dictionary.from_json("{\"port\":4723,\"logHandler\":null}") else { assert false; return }
+    let merged = dictionary_defaults([Dictionary {}, source.clone(), other.clone()])
+    let .Some(handler) = merged.method("logHandler") else { assert false; return }
+    assert handler.call("{\"value\":42}") == "42"
+    assert merged.to_json() == "{\"port\":4723}"
+    assert source.to_json() == "{}" && source.method("logHandler").is_some()
+    let reversed = dictionary_defaults([other.clone(), source.clone()])
+    assert reversed.method("logHandler").is_none()
+    assert reversed.to_json() == other.to_json()
+    assert Dictionary.from_json("[]").is_none()
+}
+
+test "objectport zip keeps typed missing values until the JSON boundary" {
+    let numbers: Vec<u64> = [1, 2]
+    let letters: Vec<str> = ["a"]
+    let zipped = zip_optional(numbers, letters)
+    let (first, letter) = zipped[0]
+    let (second, missing) = zipped[1]
+    assert first == 1 && (letter ?? "") == "a"
+    assert second == 2 && missing.is_none()
+    assert zip("[1,2]", "[\"a\"]") == "[[1,\"a\"],[2,null]]"
+    assert zip("[1]", "[true,false]") == "[[1,true]]"
+}
+
+test "objectport map transformations handle captured arguments, collisions and changed value types" {
+    let values = Map.new<str,u64>()
+    values.insert("alpha", 3)
+    values.insert("beta", 5)
+    let prefix = "n"
+    let labels = map_values(values) { value, key => "$prefix-$key-$value" }
+    assert hemium.read(labels, "alpha") == "n-alpha-3"
+    assert hemium.read(labels, "beta") == "n-beta-5"
+    let renamed = map_keys(values) { value, key => "$key$value" }
+    assert std.json.encode(renamed) == "{\"alpha3\":3,\"beta5\":5}"
+    let same = map_keys(values) { _, _ => "shared" }
+    assert std.json.encode(same) == "{\"shared\":5}"
+    let min: u64 = 4
+    let filtered = pick_by(values) { value, _ => value >= min }
+    assert std.json.encode(filtered) == "{\"beta\":5}"
+}
+
+test "objectport casing splits acronyms without separating digits or punctuation" {
+    assert kebab_case("someXMLParser") == "some-xml-parser"
+    assert kebab_case("getHTTPResponse") == "get-http-response"
+    assert kebab_case("XMLHttpRequest") == "xml-http-request"
+    assert kebab_case("HTTP2Server") == "http2-server"
+    assert kebab_case("apiV2Client") == "api-v2-client"
+    assert kebab_case("driver.fake_name") == "driver.fake-name"
+    assert camel_case("   v2_server--API\tkey  ") == "v2ServerApiKey"
+    assert camel_case(" \t  \n ") == ""
+    assert capitalize("élève") == "Élève"
+    assert capitalize("URLValue") == "URLValue"
+    assert capitalize("") == ""
+}
+
+test "objectport falsy filtering keeps nonempty strings and containers" {
+    let raw = "[0,-0,0.0,1,\"\",\"x\",false,null,\"0\",true,[],{}]"
+    assert compact(raw) == "[1,\"x\",\"0\",true,[],{}]"
+    let names: Vec<str> = ["a", "b", "c", "b", "a", "d"]
+    pull(mut names, ["b", "d", "b", "missing"])
+    assert names == ["a", "c", "a"]
+    pull(mut names, [])
+    assert names == ["a", "c", "a"]
+}
+
+test "objectport difference uses JS primitive equality without coercion or object identity across arrays" {
+    assert difference("[1,2,3,2]", "[2,4]") == "[1,3]"
+    assert difference("[1.0,1e0,-0,2,2,\"1\",true,null]", "[1,0,null]") == "[2,2,\"1\",true]"
+    assert difference("[\"\\u0061\",\"b\",\"a\"]", "[\"a\"]") == "[\"b\"]"
+    assert difference("[{},[1],false]", "[{},[1],false]") == "[{},[1]]"
+    assert difference("[0.12345671,0.12345672]", "[0.12345672]") == "[0.12345671]"
+}
+
+test "objectport defaults fill only absent nested keys and skip unavailable sources" {
+    let target = "{\"nested\":{\"x\":1,\"y\":2},\"arr\":[1],\"nil\":null,\"empty\":\"\"}"
+    let first = "{\"nested\":{\"x\":9,\"z\":3},\"arr\":[2],\"nil\":false,\"empty\":true}"
+    let last = "{\"nested\":{\"z\":4,\"w\":5},\"b\":2}"
+    let merged = defaults_deep(target, ["", first.clone(), "null", last.clone()])
+    assert hemium.support.is_equal(merged, "{\"nested\":{\"x\":1,\"y\":2,\"z\":3,\"w\":5},\"arr\":[1],\"nil\":null,\"empty\":\"\",\"b\":2}")
+    assert get_path(target, "nested.z").is_empty()
+    assert get_path(first, "nested.x") == "9" && get_path(last, "nested.z") == "4"
+    assert defaults_deep("null", ["", "null"]) == "{}"
+    assert defaults_deep("", ["{\"a\":1}", "{\"b\":2}"]) == "{\"a\":1,\"b\":2}"
+}
+
+test "objectport deep merge replaces non-plain values and keeps original nested data" {
+    let target = "{\"a\":1,\"nested\":{\"x\":1,\"y\":2},\"array\":[1,2]}"
+    let source = "{\"b\":2,\"nested\":{\"y\":3,\"z\":4},\"array\":[3]}"
+    let merged = merge_plain_objects(target, ["", source.clone(), "null"])
+    assert hemium.support.is_equal(merged, "{\"a\":1,\"b\":2,\"nested\":{\"x\":1,\"y\":3,\"z\":4},\"array\":[3]}")
+    assert get_path(target, "nested.y") == "2" && get_path(source, "nested.x").is_empty()
+    for replacement in ["null", "false", "0", "[1,2]", "\"replaced\""] {
+        let changed = merge_plain_objects(target, ["{\"nested\":$replacement}"])
+        assert get_path(changed, "nested") == replacement
+    }
+}
+
+test "objectport defaults preserve a bound method while filling nested native dictionary data" {
+    let .Some(source) = Dictionary.from_json("{\"value\":1,\"nested\":{\"a\":1}}") else { assert false; return }
+    source.set_method("getValue", read_receiver_value)
+    bind_all(mut source, ["getValue"])
+    let .Some(first) = Dictionary.from_json("{\"value\":9,\"nested\":{\"b\":2}}") else { assert false; return }
+    let output = dictionary_defaults([first.clone(), source.clone()])
+    assert (output.call("getValue") ?? "") == "1"
+    assert hemium.support.is_equal(output.to_json(), "{\"value\":9,\"nested\":{\"a\":1,\"b\":2}}")
+    assert get_path(first.to_json(), "nested.a").is_empty()
+    assert get_path(source.to_json(), "nested.b").is_empty()
+}
+
+test "objectport missing merge sources leave the original JSON unchanged" {
+    let original = "{ \"a\": 1, \"nested\": { \"b\": true } }"
+    assert defaults_deep(original, ["null", ""]) == original
+    assert merge_plain_objects(original, ["", "null"]) == original
+    assert merge_plain_objects(original, []) == original
+}
