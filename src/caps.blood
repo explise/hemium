@@ -575,6 +575,10 @@ pub fn merge_caps(primary_raw: str, secondary_raw: str) -> hemium.Reply {
 }
 
 pub fn process_capabilities(w3c_raw: str, constraints_raw: str) -> hemium.Reply {
+    select_candidate(w3c_raw, constraints_raw, false, false)
+}
+
+priv fn select_candidate(w3c_raw: str, constraints_raw: str, require_driver: bool, backend: bool) -> hemium.Reply {
     if hemium.kind(w3c_raw) != "object" {
         return hemium.err("invalid argument", "The capabilities argument must be a JSON object")
     }
@@ -659,9 +663,18 @@ pub fn process_capabilities(w3c_raw: str, constraints_raw: str) -> hemium.Reply 
     let errors: Vec<str> = []
     let chosen: str = ""
     let found: bool = false
+    let unmatched = ""
     for i in 0..merged.len() {
         let vr = validate_caps(merged[i].clone(), full_constraints.clone(), false)
         if vr.status == 200 {
+            if require_driver {
+                let driver = hemium.lower(hemium.text(vr.body, "automationName"))
+                let platform = hemium.lower(hemium.text(vr.body, "platformName"))
+                if (driver == "fake" && platform != "fake") || (driver != "fake" && !backend) {
+                    unmatched = "No configured driver matches $driver on $platform"
+                    continue
+                }
+            }
             if !found {
                 chosen = vr.body.clone()
                 found = true
@@ -671,6 +684,7 @@ pub fn process_capabilities(w3c_raw: str, constraints_raw: str) -> hemium.Reply 
         }
     }
     if found { return hemium.ok(chosen) }
+    if !unmatched.is_empty() { return hemium.err("session not created", unmatched) }
     if errors.len() > 0 {
         if first_arr.len() > 1 {
             let joined = std.text.join(errors, "; ")
@@ -687,19 +701,27 @@ pub fn parse_caps(w3c_raw: str, constraints_raw: str) -> hemium.Reply {
 }
 
 pub fn server_constraints() -> str {
-    let p: Map<str,str> = Map.new()
-    p.insert("presence", "true")
-    p.insert("isString", "true")
-    let a: Map<str,str> = Map.new()
-    a.insert("presence", "true")
-    a.insert("isString", "true")
-    let out: Map<str,str> = Map.new()
-    out.insert("platformName", hemium.pack(p))
-    out.insert("automationName", hemium.pack(a))
-    return hemium.pack(out)
+    let out = hemium.obj(hemium.inspector.BASE_CONSTRAINTS)
+    out.insert("automationName", "{\"presence\":true,\"isString\":true}")
+    hemium.pack(out)
+}
+
+/// Reconstruct a W3C envelope after options, defaults and firstMatch have been resolved.
+pub fn downstream_request(caps: str) -> str {
+    let data = hemium.obj(caps)
+    let out = Map.new<str,str>()
+    for key in data.keys_view() {
+        let name = if is_standard_cap(key) || key.contains(":") { key.clone() } else { "appium:$key" }
+        out.insert(move name, hemium.read(data, key))
+    }
+    "{\"capabilities\":{\"alwaysMatch\":${hemium.pack(out)},\"firstMatch\":[{}]}}"
 }
 
 pub fn negotiate(body: str, defaults: str, relaxed: bool) -> hemium.Reply {
+    negotiate_for(body, defaults, relaxed, false, false)
+}
+
+pub fn negotiate_for(body: str, defaults: str, relaxed: bool, require_driver: bool, backend: bool) -> hemium.Reply {
     if hemium.kind(body) != "object" {
         return hemium.err("invalid argument", "The capabilities argument must be a JSON object")
     }
@@ -712,7 +734,18 @@ pub fn negotiate(body: str, defaults: str, relaxed: bool) -> hemium.Reply {
     if promoted.status != 200 { return promoted }
     let with_defaults = inject_defaults(promoted.body.clone(), defaults)
     if with_defaults.status != 200 { return with_defaults }
-    let chosen = process_capabilities(with_defaults.body.clone(), server_constraints())
+    let chosen = select_candidate(with_defaults.body, server_constraints(), require_driver, backend)
     if chosen.status != 200 { return chosen }
-    return hemium.ok(chosen.body.clone())
+    let values = hemium.obj(chosen.body)
+    for name in ["noReset", "fullReset", "printPageSourceOnFindFailure", "webSocketUrl"] {
+        let value = hemium.read(values, name)
+        if hemium.kind(value) == "string" {
+            let raw = hemium.string(value)
+            if raw == "true" || raw == "false" { values.insert(name.clone(), raw.clone()) }
+        }
+    }
+    if hemium.read(values, "noReset") == "true" && hemium.read(values, "fullReset") == "true" {
+        return hemium.err("invalid argument", "noReset and fullReset are mutually exclusive")
+    }
+    hemium.ok(hemium.pack(values))
 }

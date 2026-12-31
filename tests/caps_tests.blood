@@ -54,3 +54,34 @@ test "type and presence constraints apply before starting a session" {
     assert validate_caps("{\"mode\":\"FAKE\"}", rules, false).status == 200
     assert validate_caps("{\"mode\":\"invalid\"}", rules, false).status == 400
 }
+
+test "caps negotiation skips unavailable drivers when selecting firstMatch" {
+    let android = "{\"platformName\":\"Android\",\"appium:automationName\":\"UiAutomator2\"}"
+    let fake = "{\"platformName\":\"Fake\",\"appium:automationName\":\"Fake\"}"
+    let body = "{\"capabilities\":{\"firstMatch\":[$android,$fake]}}"
+    let local = negotiate_for(body, "{}", false, true, false)
+    let external = negotiate_for(body, "{}", false, true, true)
+    assert hemium.text(local.body, "automationName") == "Fake"
+    assert hemium.text(external.body, "automationName") == "UiAutomator2"
+}
+
+test "caps sent to a backend include defaults and preserve vendor namespaces" {
+    let body = "{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"Android\",\"automationName\":\"UiAutomator2\",\"cloud:option\":1}}}"
+    let caps = negotiate_for(body, "{\"noReset\":true}", true, true, true)
+    assert caps.status == 200
+    let wire = hemium.field(downstream_request(caps.body), "capabilities")
+    let values = hemium.field(wire, "alwaysMatch")
+    assert hemium.field(wire, "firstMatch") == "[{}]"
+    assert hemium.text(values, "appium:automationName") == "UiAutomator2"
+    assert hemium.field(values, "appium:noReset") == "true"
+    assert hemium.field(values, "cloud:option") == "1"
+    assert hemium.field(values, "automationName") == ""
+}
+
+test "caps use Appium base constraints and reject conflicting reset options" {
+    for extra in ["\"appium:app\":12", "\"appium:platformVersion\":[]", "\"webSocketUrl\":7",
+                  "\"appium:fullReset\":true,\"appium:noReset\":true", "\"appium:noReset\":{}"] {
+        let body = "{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"Fake\",\"appium:automationName\":\"Fake\",$extra}}}"
+        assert negotiate(body, "{}", false).status == 400
+    }
+}
