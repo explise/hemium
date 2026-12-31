@@ -589,12 +589,12 @@ priv fn save_item(mut state: Map<str,str>, ns: str, name: str, data: str, sha1: 
   replace_item(mut state, ns, name, item_json(ns, name, data, sha1, next))
 }
 
-pub fn save_binary(mut state: Map<str,str>, name: str, sha1: str, bytes: [u8]) -> bool {
-  let size = bytes.len()
+pub fn save_upload(mut state: Map<str,str>, name: str, sha1: str, move stream: hemium.base64_stream.Encoder) -> bool {
+  let size = stream.size
   if size > 8388608 || hemium.read(state, "storage.items").len() + size * 2 > 33554432 { return false }
   let seq = (std.num.parse_u64(hemium.read(state, "storage.seq")) ?? 0) + 1
   state.insert("storage.seq", "$seq")
-  let data = std.enc.base64_str(bytes, .Standard)
+  let data = hemium.base64_stream.Encoder.finish(move stream)
   let entry = hemium.obj(item_json("default", name, data, sha1, seq))
   entry.insert("size", "$size")
   entry.insert("encoding", "\"base64\"")

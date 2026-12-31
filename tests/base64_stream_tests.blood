@@ -1,0 +1,33 @@
+// From support/test/unit/internal/base64-encode-stream.spec.ts.
+namespace hemium.base64_stream
+
+priv fn chunks(bytes: [u8], step: u64) -> str {
+    let stream = Encoder {}
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = if at + step < bytes.len() { at + step } else { bytes.len() }
+        stream.push(bytes[at..end])
+        stream.push(b"")
+        at = end
+    }
+    assert stream.size == bytes.len()
+    Encoder.finish(move stream)
+}
+
+test "base64_stream handles empty input, complete triplets and both final padding lengths" {
+    assert chunks(b"", 1) == ""
+    assert chunks(b"a", 1) == "YQ=="
+    assert chunks(b"ab", 1) == "YWI="
+    assert chunks(b"abc", 1) == "YWJj"
+    assert chunks(b"hello", 5) == "aGVsbG8="
+}
+
+test "base64_stream handles one-byte and irregular splits across binary and text data" {
+    let data = Vec.new<u8>()
+    for i in 0..256 { data.push(i.to_u8()) }
+    let sentence = "The quick brown fox jumps over the lazy dog"
+    for step in [1u64, 2u64, 3u64, 4u64, 5u64, 7u64, 64u64, 255u64] {
+        assert chunks(data, step) == std.enc.base64_str(data, .Standard)
+        assert chunks(sentence, step) == std.enc.base64_str(sentence, .Standard)
+    }
+}

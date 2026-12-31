@@ -1,0 +1,43 @@
+// Port of support/lib/internal/base64-encode-stream.ts.
+namespace hemium.base64_stream
+
+/// Keep at most two undecided input bytes between writes. Each completed
+/// triplet is appended directly to the final base64 value.
+pub struct Encoder {
+    pub size: u64 = 0
+    pub text: str = ""
+    pub tail: [u8;3] = [0u8;3]
+    pub used: u64 = 0
+}
+
+pub fn Encoder.push(mut stream: Encoder, bytes: [u8]) {
+    stream.size += bytes.len()
+    let start: u64 = 0
+    if stream.used > 0 {
+        while stream.used < 3 && start < bytes.len() {
+            stream.tail[stream.used] = bytes[start]
+            stream.used += 1
+            start += 1
+        }
+        if stream.used == 3 {
+            std.enc.push_base64(mut stream.text, stream.tail, 3, .Standard)
+            stream.used = 0
+        }
+    }
+    let count = ((bytes.len() - start) / 3) * 3
+    if count > 0 {
+        let aligned = bytes[start..start+count]
+        std.enc.push_base64(mut stream.text, aligned, aligned.len(), .Standard)
+        start += count
+    }
+    while start < bytes.len() {
+        stream.tail[stream.used] = bytes[start]
+        stream.used += 1
+        start += 1
+    }
+}
+
+pub fn Encoder.finish(move stream: Encoder) -> str {
+    if stream.used > 0 { std.enc.push_base64(mut stream.text, stream.tail, stream.used, .Standard) }
+    stream.text
+}

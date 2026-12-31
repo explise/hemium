@@ -11,7 +11,7 @@ pub struct Upload {
     pub updated: u64
     pub generation: u64
     pub writer: u64 = 0
-    pub data: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub data: hemium.base64_stream.Encoder = hemium.base64_stream.Encoder {}
     pub digest: std.crypto.Sha1 = std.crypto.Sha1.new()
     pub notice: str = ""
 }
@@ -89,20 +89,21 @@ pub fn SocketState.upload_chunk(mut ws: SocketState, mut server: Server, payload
     }
     item.writer = ws.ticket
     item.updated = now
-    let pending = item.data.len()
+    let pending = item.data.size
     for key in server.uploads.keys_view() {
-        if server.uploads.get_view(key) is .Some(other) { pending += other.data.len() }
+        if server.uploads.get_view(key) is .Some(other) { pending += other.data.size }
     }
-    if item.data.len() + payload.len() > MAX_UPLOAD_BYTES || pending + payload.len() > 2 * MAX_UPLOAD_BYTES {
+    if item.data.size + payload.len() > MAX_UPLOAD_BYTES || pending + payload.len() > 2 * MAX_UPLOAD_BYTES {
         item.notice = invalid_upload("In-memory upload limit exceeded")
     } else {
-        item.data.push_bytes(payload)
+        item.data.push(payload)
         item.digest.update(payload)
         let hash = Vec.filled<u8>(20, 0)
         item.digest.finish_into(mut hash)
         let actual = std.enc.hex_str(hash)
         if actual == item.expected {
-            if !hemium.storage.save_binary(mut server.storage, item.name, actual, item.data.view_of()) {
+            let stream = std.mem.replace(mut item.data, hemium.base64_stream.Encoder {})
+            if !hemium.storage.save_upload(mut server.storage, item.name, actual, move stream) {
                 item.notice = invalid_upload("In-memory storage limit exceeded")
             } else {
                 item.notice = "{\"value\":{\"success\":true,\"name\":${quote(item.name)},\"sha1\":${quote(actual)}}}"
@@ -112,7 +113,7 @@ pub fn SocketState.upload_chunk(mut ws: SocketState, mut server: Server, payload
         }
     }
     if !item.notice.is_empty() {
-        item.data = std.bytes.Bytes.new()
+        item.data = hemium.base64_stream.Encoder {}
         item.digest.wipe()
     }
     server.uploads.insert(ws.upload.clone(), move item)
