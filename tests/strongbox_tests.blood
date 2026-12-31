@@ -1,0 +1,308 @@
+// Appium packages/strongbox/test/unit/{base-item,strongbox,strongbox-windows}.spec.ts
+// and packages/strongbox/test/e2e/strongbox.e2e.spec.ts, with isolated in-memory files.
+namespace hemium.strongbox
+
+priv fn sample_box() -> Strongbox fails { Error } {
+    create("test", Options { flavor: .Posix, data_dir: "/some/dir/strongbox" })?
+}
+
+priv fn creation_error(mut store: Strongbox, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = store.create_item(name) catch {
+        Error { message } => return message,
+        _ => ?,
+    }
+    ""
+}
+
+test "strongbox names preserve case and fold compatibility forms before slugification" {
+    assert slugify(" -- SLUG...test_123...") == "SLUG-test-123"
+    assert slugify("RÉSUMÉ déjà vu") == "RESUME-deja-vu"
+    assert slugify("café") == "cafe"
+    assert slugify("ﬃ ５ ¼") == "ffi-5-1-4"
+    assert slugify("東京").is_empty()
+}
+
+test "strongbox uses scoped data directory and suffix unless overridden" {
+    assert (try create("test", Options {})).is_err()
+    let local = if std.path.host_flavor() is .Windows { r"C:\native" } else { "/native" }
+    assert create("test", Options { container: local.clone() })?.container == local
+    let store = sample_box()?
+    assert store.name == "test"
+    assert store.id == "test"
+    assert store.suffix == DEFAULT_SUFFIX
+    assert store.container == "/some/dir/strongbox/strongbox"
+    let other = create("My App", Options { flavor: .Posix, data_dir: "/my data", suffix: "mooo box" })?
+    assert other.id == "My-App"
+    assert other.suffix == "mooo-box"
+    assert other.container == "/my data/mooo-box"
+    let direct = create("test", Options { flavor: .Posix, container: "/somewhere", suffix: "unused" })?
+    assert direct.container == "/somewhere"
+    let clean = create("test", Options { flavor: .Posix, container: "/some dir/a/../another one/./" })?
+    assert clean.container == "/some-dir/another-one"
+    let bad = try create("test", Options { flavor: .Posix, container: "somewhere/else" })
+    assert bad.is_err()
+    if bad is .Err(e) { assert e.message == "container slug somewhere/else must be an absolute path" }
+}
+
+test "strongbox windows drive and UNC roots survive mixed separators and normalization" {
+    let drive = create("test", Options { flavor: .Windows, container: r"C:\some dir\another one" })?
+    assert drive.container == r"C:\some-dir\another-one"
+    assert BaseItem.new("new file", drive)?.id == r"C:\some-dir\another-one\new-file"
+    let mixed = create("test", Options { flavor: .Windows, container: r"C:/some dir/drop me\..\another one" })?
+    assert mixed.container == drive.container
+    let rooted = create("test", Options { flavor: .Windows, container: r"\some dir/another one" })?
+    assert rooted.container == r"\some-dir\another-one"
+    let unc = create("test", Options { flavor: .Windows, container: r"\\server\share\some dir\another one" })?
+    assert unc.container == r"\\server\share\some-dir\another-one"
+    let share = create("test", Options { flavor: .Windows, container: r"\\server-a\my share\more data" })?
+    assert share.container == r"\\server-a\my share\more-data"
+    let root = create("test", Options { flavor: .Windows, container: r"\\server\share" })?
+    assert root.container == r"\\server\share\"
+    assert (try create("test", Options { flavor: .Windows, container: "C:relative" })).is_err()
+}
+
+test "strongbox base item creates its directory on first write and refreshes the shared cache" {
+    provide { std.sys.MemFs } {
+        let store = create("test", Options { flavor: .Posix, container: "/some/dir" })?
+        let item = BaseItem.new("foo", store)?
+        assert item.id == "/some/dir/foo"
+        assert BaseItem.to_file_path(store.container, "my key", .Posix)? == "/some/dir/my-key"
+        assert item.value(store).is_none()
+        assert item.read(mut store)?.is_none()
+        item.clear(mut store)?
+        assert !std.sys.Fs.exists(store.container)?
+        item.write(mut store, .Text("bar"))?
+        assert std.sys.Fs.read_text(item.id)? == "bar"
+        assert item.value(store) == .Some(.Text("bar"))
+        std.sys.write_text(item.id, "skunk")?
+        item.write(mut store, .Text("bar"))?
+        assert std.sys.Fs.read_text(item.id)? == "skunk"
+        assert item.read(mut store)? == .Some(.Text("skunk"))
+        assert item.value(store) == .Some(.Text("skunk"))
+        item.clear(mut store)?
+        assert !std.sys.Fs.exists(item.id)?
+        assert item.value(store).is_none()
+        assert item.read(mut store)?.is_none()
+        item.clear(mut store)?
+    }
+}
+
+test "strongbox creates empty items, eagerly reads existing ones and rejects duplicate ids" {
+    provide { std.sys.MemFs } {
+        let store = sample_box()?
+        assert store.get_item("test").is_none()
+        let item = store.create_item("SLUG test")?
+        assert item.name == "SLUG test"
+        assert item.id == "/some/dir/strongbox/strongbox/SLUG-test"
+        assert item.container == store.container
+        assert item.encoding is .Utf8
+        assert item.value(store).is_none()
+        assert store.get_item(item.id) == .Some(item.clone())
+        let expected = "Item with id \"${item.id}\" already exists"
+        assert creation_error(mut store, "SLUG test")? == expected
+        assert creation_error(mut store, "SLUG--test")? == expected
+        item.write(mut store, .Text("foo bar"))?
+        let reader = sample_box()?
+        let existing = reader.create_item("SLUG test")?
+        assert existing.value(reader) == .Some(.Text("foo bar"))
+        reader.forget(existing.id)
+        assert reader.get_item(existing.id).is_none()
+        assert reader.create_item("SLUG-test")?.value(reader) == .Some(.Text("foo bar"))
+    }
+}
+
+test "strongbox refuses empty item slugs before touching the filesystem" {
+    provide { std.sys.MemFs } {
+        let store = sample_box()?
+        for name in ["---", r"@#$", " ", "", "../.."] {
+            assert creation_error(mut store, name)? == "Item name '$name' must contain at least one alphanumeric character"
+        }
+        assert !std.sys.Fs.exists(store.container)?
+    }
+}
+
+test "strongbox create with value, overwrite, reread and remove" {
+    provide { std.sys.MemFs } {
+        let store = sample_box()?
+        let item = store.create_item_with_value("test", .Text("value"))?
+        assert std.sys.Fs.read_text(item.id)? == "value"
+        assert item.value(store) == .Some(.Text("value"))
+        item.write(mut store, .Text("new value"))?
+        assert std.sys.Fs.read_text(item.id)? == "new value"
+        assert item.value(store) == .Some(.Text("new value"))
+        item.clear(mut store)?
+        assert !std.sys.Fs.exists(item.id)?
+        assert item.read(mut store)?.is_none()
+        assert item.value(store).is_none()
+    }
+}
+
+test "strongbox preserves empty persisted strings and overwrites files from a second instance" {
+    provide { std.sys.MemFs } {
+        let first = sample_box()?
+        let placeholder = first.create_item("unwritten")?
+        let item = first.create_item_with_value("test", .Text(""))?
+        assert placeholder.value(first).is_none()
+        assert item.read(mut first)? == .Some(.Text(""))
+        assert first.list_items()?.len() == 1
+        let second = sample_box()?
+        let updated = second.create_item_with_value("test", .Text("changed"))?
+        assert std.sys.Fs.read_text(updated.id)? == "changed"
+        assert item.value(first) == .Some(.Text(""))
+        assert item.read(mut first)? == .Some(.Text("changed"))
+    }
+}
+
+test "strongbox list and iteration ignore missing containers, invalid basenames and directories" {
+    provide { std.sys.MemFs } {
+        let store = create("test", Options { flavor: .Posix, container: "/data" })?
+        assert store.list_items()?.is_empty()
+        let empty = store.iterate()?
+        assert empty.next(mut store).is_none()
+        let zebra = store.create_item_with_value("zebra item", .Text("a"))?
+        std.sys.write_text("/data/alpha", "b")?
+        std.sys.write_text("/data/_", "hidden")?
+        std.sys.Fs.make_dir_all("/data/nested")?
+        let entries = std.sys.Fs.list("/data")?
+        let files = entries.filter { e => e.name == "zebra-item" || e.name == "alpha" }
+        let items = store.list_items()?
+        assert items.len() == 2
+        let cursor = store.iterate()?
+        for i in 0..2 {
+            assert items[i].id == std.path.join_in(.Posix, "/data", files[i].name)
+            assert cursor.next(mut store) == .Some(items[i].clone())
+        }
+        assert cursor.next(mut store).is_none()
+        assert items.contains(zebra)
+        assert zebra.name == "zebra item"
+        let .Some(alpha) = store.get_item("/data/alpha") else {
+            assert false
+            return
+        }
+        assert alpha.value(store).is_none()
+        assert alpha.read(mut store)? == .Some(.Text("b"))
+        assert zebra.read(mut store)? == .Some(.Text("a"))
+    }
+}
+
+test "strongbox independent instances share persisted files but list values lazily" {
+    provide { std.sys.MemFs } {
+        let writer = sample_box()?
+        let first = writer.create_item_with_value("item a", .Text("hello"))?
+        let second = writer.create_item_with_value("item-b", .Text("world"))?
+        let reader = sample_box()?
+        assert writer.container == reader.container
+        let items = reader.list_items()?
+        assert items.len() == 2
+        for item in items {
+            assert item.value(reader).is_none()
+            assert item.id == first.id || item.id == second.id
+            let expected = if item.id == first.id { "hello" } else { "world" }
+            assert item.read(mut reader)? == .Some(.Text(expected.clone()))
+            assert item.value(reader) == .Some(.Text(expected))
+        }
+    }
+}
+
+test "strongbox clear all normally touches registered files only, force also removes the container" {
+    provide { std.sys.MemFs } {
+        let store = create("test", Options { flavor: .Posix, container: "/data" })?
+        let first = store.create_item_with_value("first", .Text("a"))?
+        let second = store.create_item_with_value("second item", .Text("b"))?
+        std.sys.write_text("/data/unregistered", "other")?
+        store.clear_all()?
+        assert first.value(store).is_none()
+        assert second.value(store).is_none()
+        assert !std.sys.Fs.exists(first.id)?
+        assert !std.sys.Fs.exists(second.id)?
+        assert std.sys.Fs.exists("/data/unregistered")?
+        store.clear_all(true)?
+        assert !std.sys.Fs.exists("/data")?
+    }
+}
+
+test "strongbox directory and item IO failures propagate without registering failed reads" {
+    provide { std.sys.MemFs } {
+        let store = create("test", Options { flavor: .Posix, container: "/data" })?
+        std.sys.write_text("/data", "not a directory")?
+        assert (try store.iterate()).is_err()
+        assert (try store.list_items()).is_err()
+        assert (try creation_error(mut store, "child")).is_err()
+        assert store.get_item("/data/child").is_none()
+        std.sys.Fs.remove("/data")?
+        let item = store.create_item("child")?
+        std.sys.Fs.make_dir_all(item.id)?
+        assert (try item.clear(mut store)).is_err()
+        assert (try item.read(mut store)).is_err()
+        assert (try item.write(mut store, .Text("ignored"))).is_err()
+        assert item.value(store).is_none()
+        assert (try store.clear_all()).is_err()
+    }
+}
+
+test "strongbox supports buffer, encoded text and filesystem encoding aliases" {
+    provide { std.sys.MemFs } {
+        assert parse_encoding(.None)? is .Buffer
+        assert parse_encoding(.Some("binary"))? is .Latin1
+        assert parse_encoding(.Some("utf-8"))? is .Utf8
+        assert parse_encoding(.Some("ucs-2"))? is .Utf16Le
+        assert (try parse_encoding(.Some("unknown"))).is_err()
+        let store = sample_box()?
+        let empty = store.create_item("test", .Base64)?
+        assert empty.encoding is .Base64
+        assert empty.value(store).is_none()
+        empty.write(mut store, .Text("value"))?
+        assert empty.value(store) == .Some(.Text("value"))
+        assert empty.read(mut store)? == .Some(.Text("valu"))
+        let b64 = store.create_item_with_value("encoded", .Text("aGVsbG8="), .Base64)?
+        assert b64.encoding is .Base64
+        assert std.sys.Fs.read_text(b64.id)? == "hello"
+        assert b64.read(mut store)? == .Some(.Text("aGVsbG8="))
+        let url = store.create_item_with_value("url", .Text("-_8"), .Base64Url)?
+        assert url.read(mut store)? == .Some(.Text("-_8"))
+        let raw = store.create_item_with_value("raw", .Buffer([0, 255, 128]), .Buffer)?
+        assert raw.read(mut store)? == .Some(.Buffer([0, 255, 128]))
+        let hex = store.create_item_with_value("hex", .Text("0041FF"), .Hex)?
+        assert hex.read(mut store)? == .Some(.Text("0041ff"))
+        let wide = store.create_item_with_value("wide", .Text("a😀"), .Utf16Le)?
+        assert std.sys.Fs.read(wide.id)?.len() == 6
+        assert wide.read(mut store)? == .Some(.Text("a😀"))
+        let ascii = store.create_item_with_value("ascii", .Text("á"), .Ascii)?
+        assert ascii.read(mut store)? == .Some(.Text("a"))
+        let latin = store.create_item_with_value("latin", .Text("á"), .Latin1)?
+        assert latin.read(mut store)? == .Some(.Text("á"))
+    }
+}
+
+test "strongbox refresh after external removal retains the last known value until a successful clear" {
+    provide { std.sys.MemFs } {
+        let store = sample_box()?
+        let item = store.create_item_with_value("result", .Text("cached"))?
+        std.sys.Fs.remove(item.id)?
+        assert item.read(mut store)? == .Some(.Text("cached"))
+        item.clear(mut store)?
+        assert item.value(store) == .Some(.Text("cached"))
+        assert store.list_items()?.is_empty()
+        item.write(mut store, .Text("new"))?
+        assert std.sys.Fs.read_text(item.id)? == "new"
+        item.clear(mut store)?
+        assert item.value(store).is_none()
+    }
+}
+
+test "strongbox rejects mismatched containers and refuses recursive removal at the root" {
+    provide { std.sys.MemFs } {
+        let store = sample_box()?
+        let item = store.create_item_with_value("kept", .Text("payload"))?
+        let cursor = store.iterate()?
+        let other = create("other", Options { flavor: .Posix, container: "/other" })?
+        assert cursor.next(mut other).is_none()
+        assert cursor.next(mut store) == .Some(item.clone())
+        assert (try item.clear(mut other)).is_err()
+        assert (try item.write(mut other, .Text("bad"))).is_err()
+        assert (try item.read(mut other)).is_err()
+        let root = create("root", Options { flavor: .Posix, container: "/" })?
+        assert (try root.clear_all(true)).is_err()
+        assert std.sys.Fs.read_text(item.id)? == "payload"
+    }
+}

@@ -1,0 +1,379 @@
+// Appium packages/strongbox/lib/{index,base-item,util}.ts
+namespace hemium.strongbox
+
+pub const DEFAULT_SUFFIX: str = "strongbox"
+
+pub struct Options {
+    pub container: str = ""
+    /// Inject envPaths(slugify(name)).data when no container is supplied.
+    pub data_dir: str = ""
+    pub suffix: str = DEFAULT_SUFFIX
+    pub flavor: std.path.PathFlavor = std.path.host_flavor()
+}
+
+pub struct Error { pub message: str }
+
+@derive(Copy, Eq)
+pub enum Encoding { Utf8, Utf16Le, Ascii, Latin1, Base64, Base64Url, Hex, Buffer }
+
+@derive(Eq)
+pub enum Value { Text(str), Buffer(Vec<u8>) }
+
+/// Item handles share the owning box's cache, including handles returned by a later listing.
+@derive(Eq)
+pub struct BaseItem {
+    pub name: str
+    pub container: str
+    pub id: str
+    pub encoding: Encoding
+}
+
+pub struct Strongbox {
+    pub name: str
+    pub id: str
+    pub container: str
+    pub suffix: str
+    priv flavor: std.path.PathFlavor
+    priv items: Map<str,BaseItem>
+    priv values: Map<str,Value>
+}
+
+pub fn parse_encoding(name: Option<str>) -> Encoding fails { Error } {
+    let .Some(label) = name else { return .Buffer }
+    match label {
+        "utf8" | "utf-8" => .Utf8,
+        "ucs2" | "ucs-2" | "utf16le" => .Utf16Le,
+        "ascii" => .Ascii,
+        "binary" | "latin1" => .Latin1,
+        "base64" => .Base64,
+        "base64url" => .Base64Url,
+        "hex" => .Hex,
+        _ => fail Error { message: "Unknown item encoding '$label'" },
+    }
+}
+
+pub fn slugify(name: str) -> str {
+    let result = ""
+    let separator = false
+    for ch in name.chars() {
+        let cp: u32 = ch
+        if cp >= 0x0300 && cp <= 0x036f { continue }
+        if cp < 128 {
+            if !std.text.is_ascii_alnum(cp.to_u8()) {
+                separator = !result.is_empty()
+                continue
+            }
+            if separator { result.push("-") }
+            separator = false
+            std.text.push_char(mut result, ch)
+            continue
+        }
+        let text = folded_ascii(cp)
+        for i in 0..text.len() {
+            let b = text.byte(i)
+            if b == 45 {
+                separator = !result.is_empty()
+            } else {
+                if separator { result.push("-") }
+                separator = false
+                std.text.push_scalar(mut result, b.to_u32())
+            }
+        }
+    }
+    result
+}
+
+priv fn container_path(path: str, flavor: std.path.PathFlavor) -> str fails { Error } {
+    if !std.path.is_abs_in(flavor, path) {
+        fail Error { message: "container slug $path must be an absolute path" }
+    }
+    let normalized = std.path.normalize_in(flavor, path)
+    let sep = if flavor is .Windows { "\\" } else { "/" }
+    let root: u64 = if flavor is .Windows { std.path.parse_win_prefix(normalized).root_end } else { 1 }
+    let result = normalized[0..root].clone()
+    // Node treats a bare UNC share as an absolute root with a trailing separator.
+    if flavor is .Windows && !result.ends_with(sep) { result.push(sep) }
+    for part in normalized[root..].clone().split(sep) {
+        let slug = slugify(part)
+        if !slug.is_empty() { result = std.path.join_in(flavor, result, slug) }
+    }
+    result
+}
+
+pub fn create(name: str, options: Options) -> Strongbox fails { Error } {
+    let suffix = slugify(options.suffix)
+    let flavor = options.flavor
+    let container = if !options.container.is_empty() {
+        container_path(options.container, flavor)?
+    } else {
+        if !std.path.is_abs_in(flavor, options.data_dir) {
+            fail Error { message: "An absolute data directory or container is required" }
+        }
+        std.path.normalize_in(flavor, std.path.join_in(flavor, options.data_dir, suffix))
+    }
+    Strongbox {
+        name: name.clone(), id: slugify(name), container, suffix, flavor,
+        items: Map.new<str,BaseItem>(), values: Map.new<str,Value>(),
+    }
+}
+
+pub fn BaseItem.to_file_path(container: str, name: str, flavor: std.path.PathFlavor = std.path.host_flavor())
+    -> str fails { Error } {
+    let slug = slugify(name)
+    if slug.is_empty() {
+        fail Error { message: "Item name '$name' must contain at least one alphanumeric character" }
+    }
+    std.path.join_in(flavor, container, slug)
+}
+
+pub fn BaseItem.new(name: str, owner: Strongbox, encoding: Encoding = .Utf8) -> BaseItem fails { Error } {
+    BaseItem {
+        name: name.clone(), container: owner.container.clone(),
+        id: BaseItem.to_file_path(owner.container, name, owner.flavor)?, encoding,
+    }
+}
+
+pub fn BaseItem.value(item: BaseItem, owner: Strongbox) -> Option<Value> {
+    owner.values.lookup(item.id)
+}
+
+priv fn check_owner(item: BaseItem, owner: Strongbox) fails { std.sys.IoError } {
+    let expected = BaseItem.to_file_path(owner.container, item.name, owner.flavor) catch {
+        Error { .. } => fail std.sys.io(.Invalid, item.id),
+    }
+    if item.container != owner.container || item.id != expected {
+        fail std.sys.io(.Invalid, item.id)
+    }
+}
+
+pub fn BaseItem.read(item: BaseItem, mut owner: Strongbox) -> Option<Value>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    check_owner(item, owner)?
+    let bytes = std.sys.Fs.read(item.id) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return item.value(owner),
+        _ => ?,
+    }
+    let value = decode(move bytes, item.encoding)
+    owner.values.insert(item.id.clone(), value.clone())
+    .Some(value)
+}
+
+pub fn BaseItem.write(item: BaseItem, mut owner: Strongbox, value: Value)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    check_owner(item, owner)?
+    if owner.values.get_view(item.id) is .Some(old) {
+        if old == value { return }
+    }
+    std.sys.Fs.make_dir_all(item.container)?
+    match value {
+        .Buffer(data) => std.sys.Fs.write(item.id, data)?,
+        .Text(text) => std.sys.Fs.write(item.id, encode(text, item.encoding))?,
+    }
+    owner.values.insert(item.id.clone(), value.clone())
+}
+
+pub fn BaseItem.clear(item: BaseItem, mut owner: Strongbox) needs { std.sys.Fs } fails { std.sys.IoError } {
+    check_owner(item, owner)?
+    try {
+        if std.sys.Fs.stat(item.id)?.kind is .Dir { fail std.sys.io(.IsDir, item.id) }
+        std.sys.Fs.remove(item.id)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        _ => ?,
+    }
+    let _ = owner.values.remove(item.id)
+}
+
+pub fn Strongbox.get_item(owner: Strongbox, id: str) -> Option<BaseItem> {
+    owner.items.lookup(id)
+}
+
+pub fn Strongbox.create_item(mut owner: Strongbox, name: str, encoding: Encoding = .Utf8) -> BaseItem
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let item = BaseItem.new(name, owner, encoding)?
+    if owner.items.contains(item.id) {
+        fail Error { message: "Item with id \"${item.id}\" already exists" }
+    }
+    let _ = item.read(mut owner)?
+    owner.items.insert(item.id.clone(), item.clone())
+    item
+}
+
+pub fn Strongbox.create_item_with_value(mut owner: Strongbox, name: str, value: Value, encoding: Encoding = .Utf8)
+    -> BaseItem needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let item = owner.create_item(name, encoding)?
+    errdefer owner.forget(item.id)
+    item.write(mut owner, value)?
+    item
+}
+
+/// Explicitly release the registration while leaving its persisted file intact.
+pub fn Strongbox.forget(mut owner: Strongbox, id: str) {
+    let _ = owner.items.remove(id)
+    let _ = owner.values.remove(id)
+}
+
+pub fn Strongbox.clear_all(mut owner: Strongbox, force: bool = false) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if force && std.path.is_root_in(owner.flavor, owner.container) {
+        fail std.sys.io(.Invalid, owner.container)
+    }
+    let items = owner.items.values()
+    for item in items { item.clear(mut owner)? }
+    if force { std.sys.Fs.remove_tree(owner.container)? }
+}
+
+/// Fs.list supplies one directory snapshot. Resolve entries in its order, leaving file data lazy.
+pub struct Items {
+    priv container: str
+    priv entries: Vec<std.sys.DirEntry>
+    priv position: u64 = 0
+}
+
+pub fn Strongbox.iterate(owner: Strongbox) -> Items needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(owner.container) catch {
+        std.sys.IoError { kind: .NotFound, .. } => [],
+        _ => ?,
+    }
+    Items { container: owner.container.clone(), entries }
+}
+
+pub fn Items.next(mut cursor: Items, mut owner: Strongbox) -> Option<BaseItem> {
+    if owner.container != cursor.container { return .None }
+    while cursor.position < cursor.entries.len() {
+        let i = cursor.position
+        cursor.position += 1
+        if !(cursor.entries[i].kind is .File) { continue }
+        let .Ok(item) = try BaseItem.new(cursor.entries[i].name, owner) else { continue }
+        if owner.get_item(item.id) is .Some(known) { return .Some(known) }
+        owner.items.insert(item.id.clone(), item.clone())
+        return .Some(item)
+    }
+    .None
+}
+
+pub fn Strongbox.list_items(mut owner: Strongbox) -> Vec<BaseItem> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cursor = owner.iterate()?
+    let items: Vec<BaseItem> = []
+    while cursor.next(mut owner) is .Some(item) { items.push(move item) }
+    items
+}
+
+priv fn decode(move bytes: Vec<u8>, encoding: Encoding) -> Value {
+    match encoding {
+        .Utf8 => .Text(std.text.from_utf8_lossy(bytes)),
+        .Buffer => .Buffer(bytes),
+        .Base64 => .Text(std.enc.base64_str(bytes, .Standard)),
+        .Base64Url => .Text(std.enc.base64_str(bytes, .UrlNoPad)),
+        .Hex => .Text(std.enc.hex_str(bytes)),
+        .Utf16Le => {
+            let units: Vec<u16> = []
+            for i in 0..(bytes.len() / 2) { units.push(std.bytes.load_u16_le(bytes, i * 2)) }
+            .Text(std.utf16.utf16_to_utf8_lossy(units))
+        },
+        .Ascii | .Latin1 => {
+            let result = ""
+            for b in bytes {
+                let c = if encoding is .Ascii { b & 127 } else { b }
+                std.text.push_scalar(mut result, c.to_u32())
+            }
+            .Text(result)
+        },
+    }
+}
+
+priv fn encode(text: str, encoding: Encoding) -> Vec<u8> {
+    match encoding {
+        .Utf8 | .Buffer => std.bytes.of_str(text),
+        .Hex => {
+            let end: u64 = 0
+            while end < text.len() && std.text.is_ascii_hexdigit(text.byte(end)) { end += 1 }
+            std.enc.hex_decode_vec(text[0..(end - end % 2)]) ?? []
+        },
+        .Base64 | .Base64Url => {
+            let clean = ""
+            for i in 0..text.len() {
+                let b = text.byte(i)
+                if b == 61 { break }
+                if b == 45 { clean.push("+") }
+                else if b == 95 { clean.push("/") }
+                else if std.text.is_ascii_alnum(b) || b == 43 || b == 47 { std.text.push_scalar(mut clean, b.to_u32()) }
+            }
+            let n = clean.len()
+            let end = if n % 4 == 1 { n - 1 } else { n }
+            std.enc.base64_decode_vec_with(clean[0..end], .StandardNoPad, .Lenient) ?? []
+        },
+        .Ascii | .Latin1 | .Utf16Le => {
+            let data = std.bytes.Bytes.new()
+            let units = std.utf16.utf8_to_utf16(text)
+            for unit in units {
+                if encoding is .Utf16Le { data.push_u16_le(unit) }
+                else { data.push_byte((unit & 255).to_u8()) }
+            }
+            std.bytes.Bytes.into_vec(move data)
+        },
+    }
+}
+
+// Unicode 17 NFKD, with U+0300..036F removed and non-ASCII-alphanumeric runs mapped to "-",
+// projected into 64-codepoint pages. Multi-character expansions use space-delimited entries.
+priv fn folded_ascii(cp: u32) -> str {
+    let page = match cp / 64 {
+        2 => "- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - a - - - - - - - 2 3 - - - - - 1 o - 1-4 1-2 3-4 -",
+        3 => "AAAAAA-CEEEEIIII-NOOOOO--UUUUY--aaaaaa-ceeeeiiii-nooooo--uuuuy-y",
+        4 => "A a A a A a C c C c C c C c D d - - E e E e E e E e E e G g G g G g G g H h - - I i I i I i I i I - IJ ij J j K k - L l L l L l L-",
+        5 => "l- - - N n N n N n -n - - O o O o O o - - R r R r R r S s S s S s S s T t T t - - U u U u U u U u U u U u W w Y y Y Z z Z z Z z s",
+        6 => "--------------------------------Oo-------------Uu---------------",
+        7 => "- - - - DZ Dz dz LJ Lj lj NJ Nj nj A a I i O o U u U u U u U u U u - A a A a - - - - G g K k O o O o - - j DZ Dz dz G g - - N n A a - - - -",
+        8 => "AaAaEeEeIiIiOoOoRrRrUuUuSsTt--Hh------AaEeOoOoOoOoYy------------",
+        10 => "------------------------------------------------h-jr---wy-------",
+        11 => "---------------------------------lsx----------------------------",
+        116 => "--------------------------------------------A-B-DE-GHIJKLMN-O-PR",
+        117 => "TUWa---bde---g-km-o---ptu--v------iruv--------------------------",
+        118 => "----------------------------c---f--------------------------z----",
+        120 => "AaBbBbBbCcDdDdDdDdDdEeEeEeEeEeFfGgHhHhHhHhHhIiIiKkKkKkLlLlLlLlMm",
+        121 => "MmMmNnNnNnNnOoOoOoOoPpPpRrRrRrRrSsSsSsSsSsTtTtTtTtUuUuUuUuUuVvVv",
+        122 => "W w W w W w W w W w X x X x Y y Z z Z z Z z h t w y a- s - - - - A a A a A a A a A a A a A a A a A a A a A a A a E e E e E e E e",
+        123 => "EeEeEeEeIiIiOoOoOoOoOoOoOoOoOoOoOoOoUuUuUuUuUuUuUuYyYyYyYy------",
+        129 => "------------------------------------------------0i--456789-----n",
+        130 => "0 1 2 3 4 5 6 7 8 9 - - - - - - a e o x - h k l m n p s t - - - - - - - - - - - Rs - - - - - - - - - - - - - - - - - - - - - - -",
+        132 => "a-c a-s C -C - c-o c-u - - -F g H H H h - I I L l - N No - - P Q R R R - - SM TEL TM - Z - - - Z - K A B C - e E F - M o - - - - i - FAX - - - -",
+        133 => "- - - - - D d e i j - - - - - - 1-7 1-9 1-10 1-3 2-3 1-5 2-5 3-5 4-5 1-6 5-6 1-8 3-8 5-8 7-8 1- I II III IV V VI VII VIII IX X XI XII L C D M i ii iii iv v vi vii viii ix x xi xii l c d m",
+        134 => "- - - - - - - - - 0-3 - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -",
+        145 => "- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 -1- -2- -3- -4- -5- -6- -7- -8- -9- -10- -11- -12-",
+        146 => "-13- -14- -15- -16- -17- -18- -19- -20- 1- 2- 3- 4- 5- 6- 7- 8- 9- 10- 11- 12- 13- 14- 15- 16- 17- 18- 19- 20- -a- -b- -c- -d- -e- -f- -g- -h- -i- -j- -k- -l- -m- -n- -o- -p- -q- -r- -s- -t- -u- -v- -w- -x- -y- -z- A B C D E F G H I J",
+        147 => "KLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0---------------------",
+        177 => "------------------------------------------------------------jV--",
+        201 => "- - - - - - - - - - - - - - - - PTE 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -",
+        202 => "- - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50",
+        203 => "1- 2- 3- 4- 5- 6- 7- 8- 9- 10- 11- 12- Hg erg eV LTD - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -",
+        205 => "- - - - - - - - - - - - - - - - - - - - - - - - 0- 1- 2- 3- 4- 5- 6- 7- 8- 9- 10- 11- 12- 13- 14- 15- 16- 17- 18- 19- 20- 21- 22- 23- 24- hPa da AU bar oV pc dm dm2 dm3 IU - - - - -",
+        206 => "pA nA -A mA kA KB MB GB cal kcal pF nF -F -g mg kg Hz kHz MHz GHz THz -l ml dl kl fm nm -m mm cm km mm2 cm2 m2 km2 mm3 cm3 m3 km3 m-s m-s2 Pa kPa MPa GPa rad rad-s rad-s2 ps ns -s ms pV nV -V mV kV MV pW nW -W mW kW MW",
+        207 => "k- M- a-m- Bq cc cd C-kg Co- dB Gy ha HP in KK KM kt lm ln log lx mb mil mol PH p-m- PPM PR sr Sv Wb V-m A-m 1- 2- 3- 4- 5- 6- 7- 8- 9- 10- 11- 12- 13- 14- 15- 16- 17- 18- 19- 20- 21- 22- 23- 24- 25- 26- 27- 28- 29- 30- 31- gal",
+        671 => "-------------------------------------------------SCFQ-----------",
+        1004 => "ff fi fl ffi ffl st st - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -",
+        1020 => "----------------0123456789-------ABCDEFGHIJKLMNOPQRSTUVWXYZ-----",
+        1021 => "-abcdefghijklmnopqrstuvwxyz-------------------------------------",
+        1054 => "-------------------------------------q--------------------------",
+        1843 => "----------------------ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789------",
+        1872 => "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzABCDEFGHIJKL",
+        1873 => "MNOPQRSTUVWXYZabcdefg-ijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWX",
+        1874 => "YZabcdefghijklmnopqrstuvwxyzA-CD--G--JK--NOPQ-STUVWXYZabcd-f-hij",
+        1875 => "klmn-pqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuv",
+        1876 => "wxyzAB-DEFG--JKLMNOPQ-STUVWXY-abcdefghijklmnopqrstuvwxyzAB-DEFG-",
+        1877 => "IJKLM-O---STUVWXY-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRST",
+        1878 => "UVWXYZabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZabcdef",
+        1879 => "ghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqr",
+        1880 => "stuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzABCD",
+        1881 => "EFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOP",
+        1882 => "QRSTUVWXYZabcdefghijklmnopqrstuvwxyz----------------------------",
+        1887 => "--------------01234567890123456789012345678901234567890123456789",
+        1988 => "0- 0- 1- 2- 3- 4- 5- 6- 7- 8- 9- - - - - - -A- -B- -C- -D- -E- -F- -G- -H- -I- -J- -K- -L- -M- -N- -O- -P- -Q- -R- -S- -T- -U- -V- -W- -X- -Y- -Z- -S- C R CD WZ - A B C D E F G H I J K L M N O P",
+        1989 => "Q R S T U V W X Y Z HV MV SD SS PPV WC - - - - - - - - - - - - - - - - - - - - - - - - - - MC MD MR - - - - - - - - - - - - - - - - - - -",
+        1990 => "- - - - - - - - - - - - - - - - DJ - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -",
+        2031 => "------------------------------------------------0123456789------",
+        _ => return "-",
+    }
+    let pos = (cp % 64).to_u64()
+    if page.len() == 64 { return std.text.from_scalar(page.byte(pos).to_u32()) }
+    page.split(" ")[pos].clone()
+}
