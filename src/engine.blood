@@ -122,11 +122,9 @@ priv fn session_command(mut s: Session, server: Server, hit: hemium.routes.Hit, 
         if cmd == "execute" {
             let script = text(body, "script")
             if hemium.plugins.base_lookup_execute(server.fake_plugin.base, script) is .Some(spec) {
-                let args = array(field(body, "args"))
-                if args.len() > 1 || (args.len() == 1 && kind(args[0]) != "object") {
-                    return err("invalid argument", "Expected a single object of named parameters")
-                }
-                let params = if args.is_empty() { Map.new<str,str>() } else { obj(args[0]) }
+                let checked = hemium.plugins.execute_params(spec, field(body, "args"))
+                if checked.status != 200 { return checked }
+                let params = obj(checked.body)
                 if spec.command == "getFakeThing" { return ok(quote(server.fake_plugin.fake_thing)) }
                 if spec.command == "getFakeDriverClockStatus" {
                     return ok(if read(s.state, "clockRunning") == "true" { "true" } else { "false" })
