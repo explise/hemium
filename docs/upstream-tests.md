@@ -163,8 +163,8 @@ The [compatibility notes](compatibility.md) distinguish server features, library
 
 | Appium suite | Related Blood tests |
 | --- | --- |
-| [`command-timeout`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/fake-plugin/test/unit/command-timeout.spec.ts) | [plugins](../tests/plugins_tests.blood), [plugin_hooks](../tests/plugin_hooks_tests.blood), [engine](../tests/engine_tests.blood) |
-| [`plugin`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/fake-plugin/test/unit/plugin.spec.ts) | [plugins](../tests/plugins_tests.blood), [plugin_hooks](../tests/plugin_hooks_tests.blood), [engine](../tests/engine_tests.blood) |
+| [`command-timeout`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/fake-plugin/test/unit/command-timeout.spec.ts) | [plugins](../tests/plugins_tests.blood), [plugin_hooks](../tests/plugin_hooks_tests.blood), [engine](../tests/engine_tests.blood), [sessions](../tests/sessions_tests.blood) |
+| [`plugin`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/fake-plugin/test/unit/plugin.spec.ts) | [plugins](../tests/plugins_tests.blood), [plugin_hooks](../tests/plugin_hooks_tests.blood), [engine](../tests/engine_tests.blood), [sessions](../tests/sessions_tests.blood) |
 
 ## http-server
 
@@ -172,7 +172,7 @@ The [compatibility notes](compatibility.md) distinguish server features, library
 | --- | --- |
 | [`express/middleware`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/http-server/test/unit/express/middleware.spec.ts) | [middleware](../tests/middleware_tests.blood), [server](../tests/server_tests.blood) |
 | [`express/reject-foreign-host`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/http-server/test/unit/express/reject-foreign-host.spec.ts) | [middleware](../tests/middleware_tests.blood), [server](../tests/server_tests.blood) |
-| [`express/server`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/http-server/test/unit/express/server.spec.ts) | [server](../tests/server_tests.blood), [wire](../tests/wire_tests.blood) |
+| [`express/server`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/http-server/test/unit/express/server.spec.ts) | [server](../tests/server_tests.blood), [wire](../tests/wire_tests.blood), [config](../tests/config_tests.blood) |
 | [`express/websocket-upgrade`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/http-server/test/unit/express/websocket-upgrade.spec.ts) | [websocket](../tests/websocket_tests.blood), [middleware](../tests/middleware_tests.blood) |
 | [`host-upgrade`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/http-server/test/unit/host-upgrade.spec.ts) | [middleware](../tests/middleware_tests.blood), [server](../tests/server_tests.blood) |
 | [`network`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/http-server/test/unit/network.spec.ts) | [network](../tests/network_tests.blood) |
@@ -181,9 +181,9 @@ The [compatibility notes](compatibility.md) distinguish server features, library
 
 | Appium suite | Related Blood tests |
 | --- | --- |
-| [`finder`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/images-plugin/test/unit/finder.spec.ts) | [images](../tests/images_tests.blood), [image_finder](../tests/image_finder_tests.blood), [driver_images](../tests/driver_images_tests.blood), [image_wait](../tests/image_wait_tests.blood) |
+| [`finder`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/images-plugin/test/unit/finder.spec.ts) | [images](../tests/images_tests.blood), [image_finder](../tests/image_finder_tests.blood), [image_search](../tests/image_search_tests.blood), [image_compare](../tests/image_compare_tests.blood), [image_features](../tests/image_features_tests.blood), [driver_images](../tests/driver_images_tests.blood), [image_wait](../tests/image_wait_tests.blood) |
 | [`image-element`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/images-plugin/test/unit/image-element.spec.ts) | [images](../tests/images_tests.blood), [image_finder](../tests/image_finder_tests.blood), [driver_images](../tests/driver_images_tests.blood) |
-| [`plugin`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/images-plugin/test/unit/plugin.spec.ts) | [images](../tests/images_tests.blood), [image_finder](../tests/image_finder_tests.blood), [driver_images](../tests/driver_images_tests.blood), [image_wait](../tests/image_wait_tests.blood) |
+| [`plugin`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/images-plugin/test/unit/plugin.spec.ts) | [images](../tests/images_tests.blood), [image_finder](../tests/image_finder_tests.blood), [image_search](../tests/image_search_tests.blood), [image_compare](../tests/image_compare_tests.blood), [image_features](../tests/image_features_tests.blood), [driver_images](../tests/driver_images_tests.blood), [image_wait](../tests/image_wait_tests.blood) |
 
 ## logger
 
@@ -198,7 +198,7 @@ The [compatibility notes](compatibility.md) distinguish server features, library
 
 | Appium suite | Related Blood tests |
 | --- | --- |
-| [`opencv`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/opencv/test/unit/opencv.spec.ts) | [images](../tests/images_tests.blood) |
+| [`opencv`](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/opencv/test/unit/opencv.spec.ts) | [images](../tests/images_tests.blood), [image_compare](../tests/image_compare_tests.blood), [image_features](../tests/image_features_tests.blood), [image_search](../tests/image_search_tests.blood) |
 
 ## relaxed-caps-plugin
 

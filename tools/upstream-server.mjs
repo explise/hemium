@@ -3,9 +3,8 @@
 // Replace installation, server startup and the transport helpers. Never patch
 // an assertion or supply a simulated answer from the server under test.
 import assert from 'node:assert/strict';
-import {createHash} from 'node:crypto';
+import {http, loadSuite, pinFiles} from './suites.mjs';
 import {mkdtemp, readFile, rm} from 'node:fs/promises';
-import {registerHooks} from 'node:module';
 import {tmpdir} from 'node:os';
 import {resolve} from 'node:path';
 import {after, before, describe} from 'node:test';
@@ -18,13 +17,7 @@ const packages = resolve(checkout, 'packages');
 const lib = resolve(dependencies, 'node_modules/webdriverio');
 assert.equal(JSON.parse(await readFile(resolve(lib, 'package.json'))).version, '10.3.0');
 const {remote} = await import(pathToFileURL(resolve(lib, 'build/node.js')).href);
-async function pinned(relative, hash) {
-  const path = resolve(packages, relative);
-  const bytes = await readFile(path);
-  assert.equal(createHash('sha256').update(bytes).digest('hex'), hash, relative);
-  const lines = bytes.toString('utf8').split('\n');
-  return (first, last) => lines.slice(first - 1, last).join('\n');
-}
+const pinned = pinFiles(packages);
 const xml = resolve(packages, 'fake-driver/test/fixtures/app.xml');
 await pinned('fake-driver/test/fixtures/app.xml', '2215caaaba1605e09a7913522330e51def21d51eb1d994a7cf718526e1300d25');
 const helper = await pinned('appium/test/helpers.ts', '856abe74bd73019d44e16f67a80c631fefecf687ac599a7a272353bb52d2472e');
@@ -77,30 +70,7 @@ export default function register({appiumServer, getHome, ports, wdOpts, wdio, ht
 }
 `;
 
-const hooks = registerHooks({
-  resolve(specifier, context, next) {
-    if (specifier === 'hemium:server-suites') return {shortCircuit: true, url: specifier};
-    return next(specifier, context);
-  },
-  load(url, context, next) {
-    if (url === 'hemium:server-suites') return {shortCircuit: true, format: 'module-typescript', source};
-    return next(url, context);
-  },
-});
-let register;
-try { register = (await import('hemium:server-suites')).default; }
-finally { hooks.deregister(); }
-
-async function http(method, url, body, {throwOnError = true} = {}) {
-  assert.equal(new URL(url).hostname, '127.0.0.1');
-  const response = await fetch(url, {
-    method, headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
-    signal: AbortSignal.timeout(5000), redirect: 'error',
-  });
-  const data = await response.json();
-  if (!response.ok && throwOnError) throw new Error(`HTTP ${response.status} ${JSON.stringify(data)}`);
-  return {status: response.status, data, headers: Object.fromEntries(response.headers)};
-}
+const register = await loadSuite('hemium:server-suites', source);
 
 describe('Hemium with Appium 4.2.0 server suites', {concurrency: 1}, () => {
   const ports = {};
