@@ -1,0 +1,1012 @@
+namespace hemium.timeouts
+
+pub fn max_safe_integer() -> u64 {
+    9007199254740991
+}
+
+pub fn max_timer_delay_ms() -> u64 {
+    2147483647
+}
+
+pub fn max_settings_size_bytes() -> u64 {
+    20971520
+}
+
+pub fn default_command_timeout_seconds() -> u64 {
+    60
+}
+
+pub fn map_set(mut m: Map<str,str>, key: str, value: str) {
+    m.insert(key.clone(), value.clone())
+}
+
+pub fn map_get_or(m: Map<str,str>, key: str, fallback: str) -> str {
+    let found: Option<str> = m.lookup(key)
+    if found is .Some(value) {
+        return value
+    }
+    return fallback.clone()
+}
+
+pub fn copy_map_into(mut target: Map<str,str>, source: Map<str,str>) {
+    let keys = source.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        let key: str = keys[i].clone()
+        let found: Option<str> = source.lookup(key.clone())
+        if found is .Some(value) {
+            map_set(mut target, key, value)
+        }
+        i += 1
+    }
+}
+
+pub fn parse_nonneg_decimal(raw: str) -> Option<u64> {
+    let s: str = raw.trim()
+    if s.len() == 0 {
+        return .None
+    }
+    let i: u64 = 0
+    let value: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48 {
+            return .None
+        }
+        if b > 57 {
+            return .None
+        }
+        let digit: u64 = (b - 48).to_u64()
+        if value > 1844674407370955161 {
+            return .None
+        }
+        let next: u64 = value * 10
+        if next > std.u64.MAX - digit {
+            return .None
+        }
+        value = next + digit
+        i += 1
+    }
+    return .Some(value)
+}
+
+pub fn parse_exact_nonneg_safe(raw: str) -> Option<u64> {
+    let parsed: Option<u64> = parse_nonneg_decimal(raw)
+    if parsed is .Some(value) {
+        if value > max_safe_integer() {
+            return .None
+        }
+        return .Some(value)
+    }
+    return .None
+}
+
+pub fn parse_leading_timeout_text(text: str) -> Option<u64> {
+    let s: str = text.trim()
+    if s.len() == 0 {
+        return .None
+    }
+    let i: u64 = 0
+    let first: u8 = s.byte(0)
+    if first == 45 {
+        return .None
+    }
+    if first == 43 {
+        i = 1
+    }
+    let start: u64 = i
+    let value: u64 = 0
+    let reading: bool = true
+    while i < s.len() && reading {
+        let b: u8 = s.byte(i)
+        if b >= 48 && b <= 57 {
+            let digit: u64 = (b - 48).to_u64()
+            if value > 1844674407370955161 {
+                return .None
+            }
+            let next: u64 = value * 10
+            if next > std.u64.MAX - digit {
+                return .None
+            }
+            value = next + digit
+            i += 1
+        } else {
+            reading = false
+        }
+    }
+    if i == start {
+        return .None
+    }
+    if value > max_safe_integer() {
+        return .None
+    }
+    return .Some(value)
+}
+
+pub fn parse_timeout_argument(raw: str) -> Option<u64> {
+    let k: str = hemium.kind(raw)
+    if k == "string" {
+        let decoded: str = hemium.string(raw)
+        return parse_leading_timeout_text(decoded)
+    }
+    if k == "number" {
+        return parse_leading_timeout_text(raw)
+    }
+    return .None
+}
+
+pub fn valid_standard_timeout(raw: str) -> bool {
+    let k: str = hemium.kind(raw)
+    if k == "null" {
+        return true
+    }
+    if k != "number" {
+        return false
+    }
+    let parsed: Option<u64> = parse_exact_nonneg_safe(raw)
+    return parsed.is_some()
+}
+
+pub fn timeout_state_text(raw: str) -> str {
+    let k: str = hemium.kind(raw)
+    if k == "null" {
+        return "null"
+    }
+    let parsed: Option<u64> = parse_exact_nonneg_safe(raw)
+    if parsed is .Some(value) {
+        return "${value}"
+    }
+    return "null"
+}
+
+pub fn invalid_timeout_message(name: str, raw: str) -> str {
+    return "Invalid ${name} timeout value ${raw}: expected null or a non-negative safe integer"
+}
+
+pub fn invalid_legacy_message(raw: str) -> str {
+    let k: str = hemium.kind(raw)
+    let shown: str = if k == "string" { hemium.string(raw) } else { raw }
+    return "Invalid timeout value '${shown}'"
+}
+
+pub fn milliseconds_to_seconds_text(ms: u64) -> str {
+    let secs: u64 = ms / 1000
+    let rem: u64 = ms % 1000
+    if rem == 0 {
+        return "${secs}"
+    }
+    if rem < 10 {
+        return "${secs}.00${rem}"
+    }
+    if rem < 100 {
+        return "${secs}.0${rem}"
+    }
+    return "${secs}.${rem}"
+}
+
+pub fn seconds_to_ms(raw: str) -> Option<u64> {
+    let s: str = raw.trim()
+    if s.len() == 0 || s == "null" {
+        return .None
+    }
+    let i: u64 = 0
+    let whole: u64 = 0
+    let frac: u64 = 0
+    let frac_digits: u64 = 0
+    let whole_digits: u64 = 0
+    let seen_dot: bool = false
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 46 {
+            if seen_dot {
+                return .None
+            }
+            seen_dot = true
+        } else if b >= 48 && b <= 57 {
+            let d: u64 = (b - 48).to_u64()
+            if seen_dot {
+                if frac_digits >= 3 {
+                    return .None
+                }
+                frac = frac * 10 + d
+                frac_digits += 1
+            } else {
+                if whole > 1844674407370955 {
+                    return .None
+                }
+                whole = whole * 10 + d
+                if whole > 18446744073709551 {
+                    return .None
+                }
+                whole_digits += 1
+            }
+        } else {
+            return .None
+        }
+        i += 1
+    }
+    if whole_digits == 0 && frac_digits == 0 {
+        return .None
+    }
+    let scaled_frac: u64 = if frac_digits == 0 { 0 } else if frac_digits == 1 { frac * 100 } else if frac_digits == 2 { frac * 10 } else { frac }
+    let base: u64 = whole * 1000
+    if base > std.u64.MAX - scaled_frac {
+        return .None
+    }
+    return .Some(base + scaled_frac)
+}
+
+pub fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        return std.u64.MAX
+    }
+    return a + b
+}
+
+pub fn deadline_after(now_ms: u64, delay_ms: u64) -> u64 {
+    return saturating_add_u64(now_ms, delay_ms)
+}
+
+pub fn deadline_remaining(deadline_ms: u64, now_ms: u64) -> u64 {
+    if now_ms >= deadline_ms {
+        return 0
+    }
+    return deadline_ms - now_ms
+}
+
+pub fn deadline_expired(deadline_ms: u64, now_ms: u64) -> bool {
+    return now_ms >= deadline_ms
+}
+
+pub fn state_timeout_ms(state: Map<str,str>, key: str) -> Option<u64> {
+    let raw: str = hemium.read(state, key)
+    let text: str = raw.trim()
+    if text.len() == 0 || text == "null" {
+        return .None
+    }
+    return parse_nonneg_decimal(text)
+}
+
+pub fn script_timeout_ms(state: Map<str,str>) -> Option<u64> {
+    return state_timeout_ms(state, "script")
+}
+
+pub fn page_load_timeout_ms(state: Map<str,str>) -> Option<u64> {
+    return state_timeout_ms(state, "pageLoad")
+}
+
+pub fn implicit_timeout_ms(state: Map<str,str>) -> Option<u64> {
+    return state_timeout_ms(state, "implicit")
+}
+
+pub fn state_timeout_json(state: Map<str,str>, key: str) -> str {
+    let parsed: Option<u64> = state_timeout_ms(state, key)
+    if parsed is .Some(value) {
+        return "${value}"
+    }
+    return "null"
+}
+
+pub fn command_timeout_ms(state: Map<str,str>) -> u64 {
+    let raw_ms: str = hemium.read(state, "newCommandTimeoutMs")
+    let parsed_ms: Option<u64> = parse_nonneg_decimal(raw_ms)
+    if parsed_ms is .Some(value) {
+        return value
+    }
+    let raw_seconds: str = hemium.read(state, "newCommandTimeout")
+    let parsed_seconds: Option<u64> = seconds_to_ms(raw_seconds)
+    if parsed_seconds is .Some(value) {
+        return value
+    }
+    return 0
+}
+
+pub fn effective_command_timeout_ms(state: Map<str,str>) -> u64 {
+    let requested: u64 = command_timeout_ms(state)
+    if requested > max_timer_delay_ms() {
+        return max_timer_delay_ms()
+    }
+    return requested
+}
+
+pub fn set_new_command_timeout_ms(mut state: Map<str,str>, ms: u64) {
+    map_set(mut state, "newCommandTimeout", milliseconds_to_seconds_text(ms))
+    map_set(mut state, "newCommandTimeoutMs", "${ms}")
+}
+
+pub fn current_settings(state: Map<str,str>) -> str {
+    let raw: str = hemium.read(state, "settings")
+    if raw.len() > 0 && hemium.kind(raw) == "object" {
+        return raw
+    }
+    return "{}"
+}
+
+pub fn new_device_settings(defaults_raw: str) -> str {
+    if hemium.kind(defaults_raw) != "object" {
+        return "{}"
+    }
+    return hemium.pack(hemium.obj(defaults_raw))
+}
+
+pub fn count_changed_settings(existing_raw: str, updates_raw: str) -> u64 {
+    if hemium.kind(updates_raw) != "object" {
+        return 0
+    }
+    let existing: Map<str,str> = Map.new()
+    if hemium.kind(existing_raw) == "object" {
+        existing = hemium.obj(existing_raw)
+    }
+    let updates: Map<str,str> = hemium.obj(updates_raw)
+    let keys = updates.keys_view()
+    let changed: u64 = 0
+    let i: u64 = 0
+    while i < keys.len() {
+        let key: str = keys[i].clone()
+        let new_value: str = map_get_or(updates, key.clone(), "")
+        let old_value: Option<str> = existing.lookup(key.clone())
+        let same: bool = false
+        if old_value is .Some(value) {
+            if value == new_value {
+                same = true
+            }
+        }
+        if same == false {
+            changed += 1
+        }
+        i += 1
+    }
+    return changed
+}
+
+pub fn update_settings_reply(existing_raw: str, updates_raw: str, limit_bytes: u64) -> hemium.Reply {
+    if hemium.kind(updates_raw) != "object" {
+        return hemium.err("invalid argument", "Settings update should be called with valid JSON.")
+    }
+    let updates: Map<str,str> = hemium.obj(updates_raw)
+    if updates.contains("__proto__") {
+        return hemium.err("invalid argument", "Settings updates must not use the '__proto__' key, because assigning it would rewrite the prototype of the settings object")
+    }
+    let existing: Map<str,str> = Map.new()
+    if hemium.kind(existing_raw) == "object" {
+        existing = hemium.obj(existing_raw)
+    }
+    let merged: Map<str,str> = Map.new()
+    copy_map_into(mut merged, existing)
+    let keys = updates.keys_view()
+    let i: u64 = 0
+    while i < keys.len() {
+        let key: str = keys[i].clone()
+        let new_value: str = map_get_or(updates, key.clone(), "")
+        let old_value: Option<str> = existing.lookup(key.clone())
+        let unchanged: bool = false
+        if old_value is .Some(value) {
+            if value == new_value {
+                unchanged = true
+            }
+        }
+        if unchanged == false {
+            map_set(mut merged, key, new_value)
+        }
+        i += 1
+    }
+    let packed: str = hemium.pack(merged)
+    if packed.len() >= limit_bytes {
+        return hemium.err("invalid argument", "New settings cannot be applied, because the overall object size exceeds the allowed limit")
+    }
+    return hemium.ok(packed)
+}
+
+pub fn active_command_count(state: Map<str,str>) -> u64 {
+    let raw: str = hemium.read(state, "activeCommands")
+    let parsed: Option<u64> = parse_nonneg_decimal(raw)
+    if parsed is .Some(value) {
+        return value
+    }
+    return 0
+}
+
+pub fn has_running_commands(state: Map<str,str>) -> bool {
+    return active_command_count(state) > 0
+}
+
+pub fn session_is_active(state: Map<str,str>) -> bool {
+    return hemium.read(state, "sessionId").trim().len() > 0
+}
+
+pub fn commands_queue_enabled(state: Map<str,str>) -> bool {
+    let raw: str = hemium.read(state, "commandsQueueEnabled").trim()
+    return raw != "false"
+}
+
+pub fn shutdown_unexpectedly(state: Map<str,str>) -> bool {
+    return hemium.read(state, "shutdownUnexpectedly").trim() == "true"
+}
+
+pub fn clear_new_command_timeout(mut state: Map<str,str>) {
+    map_set(mut state, "commandDeadline", "null")
+}
+
+pub fn start_new_command_timeout(mut state: Map<str,str>, now_ms: u64) {
+    if has_running_commands(state) {
+        clear_new_command_timeout(mut state)
+        return
+    }
+    let requested: u64 = command_timeout_ms(state)
+    if requested == 0 {
+        clear_new_command_timeout(mut state)
+        return
+    }
+    let capped: u64 = effective_command_timeout_ms(state)
+    let deadline: u64 = deadline_after(now_ms, capped)
+    map_set(mut state, "commandDeadline", "${deadline}")
+}
+
+pub fn begin_command(mut state: Map<str,str>) {
+    let next: u64 = active_command_count(state) + 1
+    map_set(mut state, "activeCommands", "${next}")
+    clear_new_command_timeout(mut state)
+}
+
+pub fn decrement_active_command_count(mut state: Map<str,str>) -> u64 {
+    let current: u64 = active_command_count(state)
+    if current == 0 {
+        return 0
+    }
+    let next: u64 = current - 1
+    map_set(mut state, "activeCommands", "${next}")
+    return next
+}
+
+pub fn finish_command(mut state: Map<str,str>, now_ms: u64, restart: bool) {
+    let remaining: u64 = decrement_active_command_count(mut state)
+    if remaining > 0 {
+        return
+    }
+    if restart == false {
+        return
+    }
+    if session_is_active(state) == false {
+        return
+    }
+    if shutdown_unexpectedly(state) {
+        return
+    }
+    if commands_queue_enabled(state) == false {
+        return
+    }
+    start_new_command_timeout(mut state, now_ms)
+}
+
+pub fn command_deadline_ms(state: Map<str,str>) -> Option<u64> {
+    let raw: str = hemium.read(state, "commandDeadline")
+    let text: str = raw.trim()
+    if text.len() == 0 || text == "null" {
+        return .None
+    }
+    return parse_nonneg_decimal(text)
+}
+
+pub fn command_timeout_expired(state: Map<str,str>, now_ms: u64) -> bool {
+    let deadline: Option<u64> = command_deadline_ms(state)
+    if deadline is .Some(value) {
+        return deadline_expired(value, now_ms)
+    }
+    return false
+}
+
+pub fn command_timeout_remaining_ms(state: Map<str,str>, now_ms: u64) -> Option<u64> {
+    let deadline: Option<u64> = command_deadline_ms(state)
+    if deadline is .Some(value) {
+        return .Some(deadline_remaining(value, now_ms))
+    }
+    return .None
+}
+
+pub fn implicit_deadline_from_text(value_text: str, start_ms: u64) -> Option<u64> {
+    let text: str = value_text.trim()
+    if text.len() == 0 || text == "null" {
+        return .None
+    }
+    let parsed: Option<u64> = parse_nonneg_decimal(text)
+    if parsed is .Some(ms) {
+        return .Some(deadline_after(start_ms, ms))
+    }
+    return .None
+}
+
+pub fn implicit_deadline(state: Map<str,str>, start_ms: u64) -> Option<u64> {
+    let raw: str = hemium.read(state, "implicit")
+    return implicit_deadline_from_text(raw, start_ms)
+}
+
+pub fn implicit_wait_allows_retry(state: Map<str,str>, start_ms: u64, now_ms: u64) -> bool {
+    let deadline: Option<u64> = implicit_deadline(state, start_ms)
+    if deadline is .Some(value) {
+        if deadline_expired(value, now_ms) {
+            return false
+        }
+    }
+    return true
+}
+
+pub fn implicit_wait_expired(state: Map<str,str>, start_ms: u64, now_ms: u64) -> bool {
+    let deadline: Option<u64> = implicit_deadline(state, start_ms)
+    if deadline is .Some(value) {
+        return deadline_expired(value, now_ms)
+    }
+    return false
+}
+
+pub fn implicit_remaining_ms(state: Map<str,str>, start_ms: u64, now_ms: u64) -> Option<u64> {
+    let deadline: Option<u64> = implicit_deadline(state, start_ms)
+    if deadline is .Some(value) {
+        return .Some(deadline_remaining(value, now_ms))
+    }
+    return .None
+}
+
+pub fn implicit_wait_decision(state: Map<str,str>, start_ms: u64, now_ms: u64, condition_met: bool) -> str {
+    if condition_met {
+        return "satisfied"
+    }
+    if implicit_wait_allows_retry(state, start_ms, now_ms) {
+        return "retry"
+    }
+    return "timeout"
+}
+
+pub fn script_deadline(state: Map<str,str>, start_ms: u64) -> Option<u64> {
+    let timeout: Option<u64> = script_timeout_ms(state)
+    if timeout is .Some(ms) {
+        return .Some(deadline_after(start_ms, ms))
+    }
+    return .None
+}
+
+pub fn async_script_expired(state: Map<str,str>, start_ms: u64, now_ms: u64) -> bool {
+    let deadline: Option<u64> = script_deadline(state, start_ms)
+    if deadline is .Some(value) {
+        return deadline_expired(value, now_ms)
+    }
+    return false
+}
+
+pub fn async_script_decision(state: Map<str,str>, start_ms: u64, now_ms: u64, finished: bool) -> str {
+    if finished {
+        return "complete"
+    }
+    let deadline: Option<u64> = script_deadline(state, start_ms)
+    if deadline is .Some(value) {
+        if deadline_expired(value, now_ms) {
+            return "timeout"
+        }
+    }
+    return "pending"
+}
+
+pub fn option_u64_or(value: Option<u64>, fallback: u64) -> u64 {
+    if value is .Some(actual) {
+        return actual
+    }
+    return fallback
+}
+
+pub fn read_raw_argument(params: Map<str,str>, body: str, body_key: str, param_key: str) -> Option<str> {
+    if hemium.kind(body) == "object" {
+        let bm: Map<str,str> = hemium.obj(body)
+        if bm.contains(body_key) {
+            return .Some(map_get_or(bm, body_key, ""))
+        }
+    }
+    if params.contains(param_key) {
+        return .Some(map_get_or(params, param_key, ""))
+    }
+    return .None
+}
+
+pub fn read_u64_argument(params: Map<str,str>, body: str, key: str) -> Option<u64> {
+    if hemium.kind(body) == "object" {
+        let bm: Map<str,str> = hemium.obj(body)
+        if bm.contains(key) {
+            let raw: str = map_get_or(bm, key, "")
+            return parse_timeout_argument(raw)
+        }
+    }
+    if params.contains(key) {
+        let plain: str = map_get_or(params, key, "")
+        return parse_leading_timeout_text(plain)
+    }
+    return .None
+}
+
+pub fn read_bool_argument(params: Map<str,str>, body: str, key: str, fallback: bool) -> bool {
+    if hemium.kind(body) == "object" {
+        let bm: Map<str,str> = hemium.obj(body)
+        if bm.contains(key) {
+            let raw: str = map_get_or(bm, key, "")
+            let text: str = raw.trim()
+            if text == "true" {
+                return true
+            }
+            if text == "false" {
+                return false
+            }
+        }
+    }
+    if params.contains(key) {
+        let raw: str = map_get_or(params, key, "")
+        let text: str = raw.trim()
+        if text == "true" {
+            return true
+        }
+        if text == "false" {
+            return false
+        }
+    }
+    return fallback
+}
+
+pub fn apply_named_timeout(mut state: Map<str,str>, state_key: str, raw: str) -> hemium.Reply {
+    let k: str = hemium.kind(raw)
+    if k == "null" {
+        map_set(mut state, state_key, "null")
+        return hemium.ok("null")
+    }
+    let parsed: Option<u64> = parse_timeout_argument(raw)
+    if parsed is .Some(ms) {
+        map_set(mut state, state_key, "${ms}")
+        return hemium.ok("null")
+    }
+    return hemium.err("invalid argument", "Invalid ${state_key} timeout value")
+}
+
+pub fn handle_named_timeout(mut state: Map<str,str>, params: Map<str,str>, body: str, state_key: str, arg_key: str) -> hemium.Reply {
+    let direct: Option<str> = read_raw_argument(params, body, arg_key, arg_key)
+    if direct is .Some(raw) {
+        return apply_named_timeout(mut state, state_key, raw)
+    }
+    let legacy: Option<str> = read_raw_argument(params, body, "ms", "ms")
+    if legacy is .Some(raw) {
+        return apply_named_timeout(mut state, state_key, raw)
+    }
+    return hemium.err("invalid argument", "A timeout value must be provided")
+}
+
+pub fn handle_implicit_wait(mut state: Map<str,str>, params: Map<str,str>, body: str) -> hemium.Reply {
+    let first: Option<str> = read_raw_argument(params, body, "ms", "ms")
+    if first is .Some(raw) {
+        return apply_named_timeout(mut state, "implicit", raw)
+    }
+    let second: Option<str> = read_raw_argument(params, body, "implicit", "implicit")
+    if second is .Some(raw) {
+        return apply_named_timeout(mut state, "implicit", raw)
+    }
+    let third: Option<str> = read_raw_argument(params, body, "timeout", "timeout")
+    if third is .Some(raw) {
+        return apply_named_timeout(mut state, "implicit", raw)
+    }
+    return hemium.err("invalid argument", "A timeout value must be provided for implicitWait")
+}
+
+pub fn handle_timeouts(mut state: Map<str,str>, body: str) -> hemium.Reply {
+    let body_text: str = if body.trim().len() == 0 { "{}" } else { body }
+    if hemium.kind(body_text) != "object" {
+        return hemium.err("invalid argument", "Timeout parameters must be a JSON object")
+    }
+    let p: Map<str,str> = hemium.obj(body_text)
+    if p.contains("type") && p.contains("ms") {
+        let type_raw: str = map_get_or(p, "type", "")
+        let ms_raw: str = map_get_or(p, "ms", "")
+        if hemium.kind(type_raw) == "string" && hemium.kind(ms_raw) != "null" {
+            let type_text: str = hemium.string(type_raw)
+            if type_text.len() > 0 {
+                let parsed_ms: Option<u64> = parse_timeout_argument(ms_raw)
+                if parsed_ms is .Some(value_ms) {
+                    if type_text == "command" {
+                        set_new_command_timeout_ms(mut state, value_ms)
+                        return hemium.ok("null")
+                    }
+                    if type_text == "implicit" {
+                        map_set(mut state, "implicit", "${value_ms}")
+                        return hemium.ok("null")
+                    }
+                    if type_text == "page load" {
+                        map_set(mut state, "pageLoad", "${value_ms}")
+                        return hemium.ok("null")
+                    }
+                    if type_text == "script" {
+                        map_set(mut state, "script", "${value_ms}")
+                        return hemium.ok("null")
+                    }
+                    return hemium.err("invalid argument", "'${type_text}' type is not supported for the timeout API")
+                }
+                return hemium.err("invalid argument", invalid_legacy_message(ms_raw))
+            }
+        }
+    }
+    let has_script: bool = false
+    let script_text: str = ""
+    let has_page_load: bool = false
+    let page_load_text: str = ""
+    let has_implicit: bool = false
+    let implicit_text: str = ""
+    let has_command: bool = false
+    let command_ms: u64 = 0
+    if p.contains("script") {
+        let raw: str = map_get_or(p, "script", "null")
+        if valid_standard_timeout(raw) == false {
+            return hemium.err("invalid argument", invalid_timeout_message("script", raw))
+        }
+        has_script = true
+        script_text = timeout_state_text(raw)
+    }
+    if p.contains("pageLoad") {
+        let raw: str = map_get_or(p, "pageLoad", "null")
+        if valid_standard_timeout(raw) == false {
+            return hemium.err("invalid argument", invalid_timeout_message("pageLoad", raw))
+        }
+        has_page_load = true
+        page_load_text = timeout_state_text(raw)
+    }
+    if p.contains("implicit") {
+        let raw: str = map_get_or(p, "implicit", "null")
+        if valid_standard_timeout(raw) == false {
+            return hemium.err("invalid argument", invalid_timeout_message("implicit", raw))
+        }
+        has_implicit = true
+        implicit_text = timeout_state_text(raw)
+    }
+    if p.contains("command") {
+        let raw: str = map_get_or(p, "command", "null")
+        if hemium.kind(raw) != "null" {
+            let parsed_command: Option<u64> = parse_timeout_argument(raw)
+            if parsed_command is .Some(ms) {
+                has_command = true
+                command_ms = ms
+            } else {
+                return hemium.err("invalid argument", invalid_legacy_message(raw))
+            }
+        }
+    }
+    if has_script {
+        map_set(mut state, "script", script_text.clone())
+    }
+    if has_page_load {
+        map_set(mut state, "pageLoad", page_load_text.clone())
+    }
+    if has_implicit {
+        map_set(mut state, "implicit", implicit_text.clone())
+    }
+    if has_command {
+        set_new_command_timeout_ms(mut state, command_ms)
+    }
+    return hemium.ok("null")
+}
+
+pub fn handle_update_settings(mut state: Map<str,str>, body: str) -> hemium.Reply {
+    let existing: str = current_settings(state)
+    let result: hemium.Reply = update_settings_reply(existing, body, max_settings_size_bytes())
+    if result.status == 200 {
+        map_set(mut state, "settings", result.body.clone())
+        return hemium.ok("null")
+    }
+    return result
+}
+
+pub fn handle_async_script(state: Map<str,str>, body: str) -> hemium.Reply {
+    let body_text: str = if body.trim().len() == 0 { "{}" } else { body }
+    if hemium.kind(body_text) != "object" {
+        return hemium.err("invalid argument", "Script parameters must be a JSON object")
+    }
+    let m: Map<str,str> = hemium.obj(body_text)
+    let elapsed: u64 = 0
+    if m.contains("elapsedMs") {
+        let raw: str = map_get_or(m, "elapsedMs", "0")
+        let parsed: Option<u64> = parse_timeout_argument(raw)
+        if parsed is .Some(value) {
+            elapsed = value
+        } else {
+            return hemium.err("invalid argument", "Invalid elapsed time")
+        }
+    }
+    let finished: bool = true
+    if m.contains("finished") {
+        let raw: str = map_get_or(m, "finished", "true")
+        let text: str = raw.trim()
+        if text == "false" {
+            finished = false
+        }
+        if text == "true" {
+            finished = true
+        }
+    }
+    let decision: str = async_script_decision(state, 0, elapsed, finished)
+    if decision == "timeout" {
+        return hemium.err("script timeout", "Async script timed out")
+    }
+    if decision == "pending" {
+        return hemium.ok("{\"pending\":true}")
+    }
+    return hemium.ok("null")
+}
+
+pub fn timeouts_json(state: Map<str,str>) -> str {
+    let fields: Map<str,str> = Map.new()
+    map_set(mut fields, "script", state_timeout_json(state, "script"))
+    map_set(mut fields, "pageLoad", state_timeout_json(state, "pageLoad"))
+    map_set(mut fields, "implicit", state_timeout_json(state, "implicit"))
+    let command_ms: u64 = command_timeout_ms(state)
+    map_set(mut fields, "command", "${command_ms}")
+    return hemium.pack(fields)
+}
+
+pub fn handle_command_timer(mut state: Map<str,str>, cmd: str, params: Map<str,str>, body: str) -> hemium.Reply {
+    if cmd == "startNewCommandTimeout" {
+        let now_ms: u64 = option_u64_or(read_u64_argument(params, body, "nowMs"), 0)
+        start_new_command_timeout(mut state, now_ms)
+        return hemium.ok("null")
+    }
+    if cmd == "clearNewCommandTimeout" {
+        clear_new_command_timeout(mut state)
+        return hemium.ok("null")
+    }
+    if cmd == "beginCommand" || cmd == "startCommand" {
+        begin_command(mut state)
+        return hemium.ok("null")
+    }
+    if cmd == "finishCommand" || cmd == "endCommand" {
+        let now_ms: u64 = option_u64_or(read_u64_argument(params, body, "nowMs"), 0)
+        let restart: bool = read_bool_argument(params, body, "restart", true)
+        finish_command(mut state, now_ms, restart)
+        return hemium.ok("null")
+    }
+    if cmd == "hasRunningCommands" {
+        let result: str = if has_running_commands(state) { "true" } else { "false" }
+        return hemium.ok(result)
+    }
+    if cmd == "commandTimeoutExpired" {
+        let now_ms: u64 = option_u64_or(read_u64_argument(params, body, "nowMs"), 0)
+        let result: str = if command_timeout_expired(state, now_ms) { "true" } else { "false" }
+        return hemium.ok(result)
+    }
+    if cmd == "commandTimeoutState" {
+        let now_ms: u64 = option_u64_or(read_u64_argument(params, body, "nowMs"), 0)
+        let fields: Map<str,str> = Map.new()
+        let running_json: str = if has_running_commands(state) { "true" } else { "false" }
+        let expired_json: str = if command_timeout_expired(state, now_ms) { "true" } else { "false" }
+        map_set(mut fields, "running", running_json)
+        map_set(mut fields, "expired", expired_json)
+        let deadline: Option<u64> = command_deadline_ms(state)
+        if deadline is .Some(value) {
+            map_set(mut fields, "deadline", "${value}")
+        } else {
+            map_set(mut fields, "deadline", "null")
+        }
+        let remaining: Option<u64> = command_timeout_remaining_ms(state, now_ms)
+        if remaining is .Some(value) {
+            map_set(mut fields, "remaining", "${value}")
+        } else {
+            map_set(mut fields, "remaining", "null")
+        }
+        return hemium.ok(hemium.pack(fields))
+    }
+    return hemium.err("unknown command", cmd)
+}
+
+pub fn init(mut state: Map<str,str>, caps: str) -> hemium.Reply {
+    let trimmed_caps: str = caps.trim()
+    let cap_text: str = if trimmed_caps.len() == 0 { "{}" } else { caps }
+    if hemium.kind(cap_text) != "object" {
+        return hemium.err("invalid argument", "Capabilities must be a JSON object")
+    }
+    let cap_map: Map<str,str> = hemium.obj(cap_text)
+    let has_script_cap: bool = false
+    let script_cap_text: str = ""
+    let has_page_load_cap: bool = false
+    let page_load_cap_text: str = ""
+    let has_implicit_cap: bool = false
+    let implicit_cap_text: str = ""
+    if cap_map.contains("timeouts") {
+        let timeouts_raw: str = map_get_or(cap_map, "timeouts", "null")
+        let timeout_kind: str = hemium.kind(timeouts_raw)
+        if timeout_kind != "null" {
+            if timeout_kind != "object" {
+                return hemium.err("invalid argument", "The timeouts capability must be a JSON object")
+            }
+            let tm: Map<str,str> = hemium.obj(timeouts_raw)
+            if tm.contains("script") {
+                let raw: str = map_get_or(tm, "script", "null")
+                if valid_standard_timeout(raw) == false {
+                    return hemium.err("invalid argument", invalid_timeout_message("script", raw))
+                }
+                has_script_cap = true
+                script_cap_text = timeout_state_text(raw)
+            }
+            if tm.contains("pageLoad") {
+                let raw: str = map_get_or(tm, "pageLoad", "null")
+                if valid_standard_timeout(raw) == false {
+                    return hemium.err("invalid argument", invalid_timeout_message("pageLoad", raw))
+                }
+                has_page_load_cap = true
+                page_load_cap_text = timeout_state_text(raw)
+            }
+            if tm.contains("implicit") {
+                let raw: str = map_get_or(tm, "implicit", "null")
+                if valid_standard_timeout(raw) == false {
+                    return hemium.err("invalid argument", invalid_timeout_message("implicit", raw))
+                }
+                has_implicit_cap = true
+                implicit_cap_text = timeout_state_text(raw)
+            }
+        }
+    }
+    let command_seconds: u64 = default_command_timeout_seconds()
+    if cap_map.contains("newCommandTimeout") {
+        let raw: str = map_get_or(cap_map, "newCommandTimeout", "")
+        let parsed: Option<u64> = parse_timeout_argument(raw)
+        if parsed is .Some(value) {
+            command_seconds = value
+        } else {
+            return hemium.err("invalid argument", "Invalid newCommandTimeout value")
+        }
+    }
+    let final_script: str = if has_script_cap { script_cap_text.clone() } else { "30000" }
+    let final_page_load: str = if has_page_load_cap { page_load_cap_text.clone() } else { "300000" }
+    let final_implicit: str = if has_implicit_cap { implicit_cap_text.clone() } else { "0" }
+    map_set(mut state, "script", final_script)
+    map_set(mut state, "pageLoad", final_page_load)
+    map_set(mut state, "implicit", final_implicit)
+    map_set(mut state, "newCommandTimeout", "${command_seconds}")
+    map_set(mut state, "newCommandTimeoutMs", "${command_seconds * 1000}")
+    map_set(mut state, "settings", "{}")
+    map_set(mut state, "activeCommands", "0")
+    map_set(mut state, "commandDeadline", "null")
+    if state.contains("commandsQueueEnabled") == false {
+        map_set(mut state, "commandsQueueEnabled", "true")
+    }
+    if state.contains("shutdownUnexpectedly") == false {
+        map_set(mut state, "shutdownUnexpectedly", "false")
+    }
+    return hemium.ok("{}")
+}
+
+pub fn handle(mut state: Map<str,str>, cmd: str, params: Map<str,str>, body: str) -> hemium.Reply {
+    if cmd == "getTimeouts" {
+        return hemium.ok(timeouts_json(state))
+    }
+    if cmd == "timeouts" {
+        return handle_timeouts(mut state, body)
+    }
+    if cmd == "getSettings" {
+        return hemium.ok(current_settings(state))
+    }
+    if cmd == "updateSettings" {
+        return handle_update_settings(mut state, body)
+    }
+    if cmd == "implicitWait" || cmd == "setImplicitWait" {
+        return handle_implicit_wait(mut state, params, body)
+    }
+    if cmd == "setScriptTimeout" {
+        return handle_named_timeout(mut state, params, body, "script", "script")
+    }
+    if cmd == "setPageLoadTimeout" {
+        return handle_named_timeout(mut state, params, body, "pageLoad", "pageLoad")
+    }
+    if cmd == "getScriptTimeout" {
+        return hemium.ok(state_timeout_json(state, "script"))
+    }
+    if cmd == "getPageLoadTimeout" {
+        return hemium.ok(state_timeout_json(state, "pageLoad"))
+    }
+    if cmd == "executeScript" || cmd == "script" {
+        return hemium.ok("null")
+    }
+    if cmd == "executeAsyncScript" || cmd == "asyncScript" {
+        return handle_async_script(state, body)
+    }
+    if cmd == "startNewCommandTimeout" || cmd == "clearNewCommandTimeout" || cmd == "beginCommand" || cmd == "startCommand" || cmd == "finishCommand" || cmd == "endCommand" || cmd == "hasRunningCommands" || cmd == "commandTimeoutExpired" || cmd == "commandTimeoutState" {
+        return handle_command_timer(mut state, cmd, params, body)
+    }
+    return hemium.err("unknown command", cmd)
+}

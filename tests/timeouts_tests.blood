@@ -1,0 +1,70 @@
+// Adapted from base-driver/test/unit/basedriver/{timeout,capability-timeouts,
+// command-timeout,device-settings}.spec.ts.
+namespace hemium.timeouts
+
+test "capability timeouts set initial session values and nullable script timeout" {
+    let state = Map.new<str,str>()
+    assert init(mut state, "{\"timeouts\":{\"script\":null,\"implicit\":3},\"newCommandTimeout\":5}").status == 200
+    let raw = timeouts_json(state)
+    assert hemium.field(raw, "command") == "5000"
+    assert hemium.field(raw, "implicit") == "3"
+    assert hemium.field(raw, "script") == "null"
+}
+
+test "invalid timeout values do not partially update any timer" {
+    let state = Map.new<str,str>()
+    assert init(mut state, "{}").status == 200
+    let before = timeouts_json(state)
+    for value in ["-1", "1.5", "9007199254740992", "true", "\"2\"", "[]", "{}"] {
+        let result = handle_timeouts(mut state, "{\"script\":5,\"implicit\":$value,\"command\":400}")
+        assert result.status == 400
+        assert timeouts_json(state) == before
+    }
+    assert handle_timeouts(mut state, "{\"implicit\":null,\"command\":-1}").status == 400
+    assert timeouts_json(state) == before
+}
+
+test "W3C timers allow null, zero and the maximum safe integer" {
+    let state = Map.new<str,str>()
+    for value in ["null", "0", "42", "9007199254740991"] {
+        let result = handle_timeouts(mut state, "{\"script\":$value,\"pageLoad\":$value,\"implicit\":$value,\"command\":0}")
+        assert result.status == 200
+        for name in ["script", "pageLoad", "implicit"] { assert hemium.field(timeouts_json(state), name) == value }
+        assert command_timeout_ms(state) == 0
+    }
+}
+
+test "legacy timeout parses numeric strings, rejects negative and unknown types" {
+    let state = Map.new<str,str>()
+    assert handle_timeouts(mut state, "{\"type\":\"implicit\",\"ms\":\"42\"}").status == 200
+    assert hemium.read(state, "implicit") == "42"
+    assert handle_timeouts(mut state, "{\"type\":\"unknown\",\"ms\":5}").status == 400
+    assert parse_timeout_argument("\"abc\"").is_none()
+    assert parse_timeout_argument("-1").is_none()
+}
+
+test "settings merge retains unchanged entries and enforces size before commit" {
+    let before = "{\"x\":1,\"y\":false}"
+    let changed = update_settings_reply(before, "{\"y\":true}", 64)
+    assert changed.status == 200
+    assert hemium.field(changed.body, "x") == "1"
+    assert hemium.field(changed.body, "y") == "true"
+    assert update_settings_reply(before, "{\"z\":1}", 8).status != 200
+    assert update_settings_reply(before, "[]", 64).status == 400
+    assert update_settings_reply(before, "{\"__proto__\":{}}", 64).status == 400
+}
+
+test "concurrent command completion restarts the timer only after the last command" {
+    let state = Map.new<str,str>()
+    state.insert("sessionId", "abc")
+    assert init(mut state, "{\"newCommandTimeout\":2}").status == 200
+    begin_command(mut state)
+    begin_command(mut state)
+    finish_command(mut state, 500, true)
+    assert has_running_commands(state)
+    assert command_deadline_ms(state).is_none()
+    finish_command(mut state, 1000, true)
+    assert !has_running_commands(state)
+    assert !command_timeout_expired(state, 2999)
+    assert command_timeout_expired(state, 3000)
+}

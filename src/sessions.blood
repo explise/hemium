@@ -51,8 +51,10 @@ pub fn Server.discover(server: Server) -> Reply {
 }
 
 pub fn Session.expired(s: Session, now: u64) -> bool {
-    let timeout = std.num.parse_u64(read(s.state, "newCommandTimeout")) ?? 60
-    timeout != 0 && now >= s.last && (now - s.last) / 1000 >= timeout
+    let timeout = if s.state.contains("newCommandTimeoutMs") || s.state.contains("newCommandTimeout") {
+        hemium.timeouts.effective_command_timeout_ms(s.state)
+    } else { 60000 }
+    timeout != 0 && now >= s.last && now - s.last >= timeout
 }
 
 pub fn Server.expire(mut server: Server, now: u64) needs { http.Client } {

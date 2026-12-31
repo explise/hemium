@@ -1,0 +1,56 @@
+// Ported behaviors from basedriver/capabilities.spec.ts, capability.spec.ts,
+// appium/helpers/capability.spec.ts and relaxed-caps-plugin/plugin.spec.ts.
+namespace hemium.caps
+
+test "standard capabilities stay unprefixed, providers retain their namespace" {
+    for name in ["platformName", "browserName", "timeouts", "webSocketUrl", "unhandledPromptBehavior"] {
+        assert is_standard_cap(name)
+    }
+    assert !is_standard_cap("automationName")
+    let caps = strip_appium_prefixes("{\"platformName\":\"Android\",\"appium:platformName\":\"ignored\",\"cloud:key\":1,\"appium:app\":\"A\"}")
+    assert hemium.text(caps, "platformName") == "Android"
+    assert hemium.field(caps, "cloud:key") == "1"
+    assert hemium.text(caps, "app") == "A"
+}
+
+test "nested options override top-level values with the same name" {
+    let raw = "{\"platformName\":\"fake\",\"appium:automationName\":\"old\",\"appium:options\":{\"automationName\":\"Fake\",\"app\":\"a\"}}"
+    let result = negotiate("{\"capabilities\":{\"alwaysMatch\":$raw}}", "{}", false)
+    assert result.status == 200
+    assert hemium.text(result.body, "automationName") == "Fake"
+    assert hemium.text(result.body, "app") == "a"
+    assert hemium.field(result.body, "options") == ""
+}
+
+test "firstMatch picks the first complete candidate without mutating defaults" {
+    let body = "{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"Android\"},\"firstMatch\":[{\"appium:automationName\":\"Fake\"},{\"appium:automationName\":\"Other\"}]}}"
+    let result = negotiate(body, "{\"deviceName\":\"phone\",\"platformName\":\"other\"}", false)
+    assert result.status == 200
+    assert hemium.text(result.body, "automationName") == "Fake"
+    assert hemium.text(result.body, "deviceName") == "phone"
+    assert hemium.text(result.body, "platformName") == "Android"
+}
+
+test "relaxed capabilities are opt-in" {
+    let raw = "{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"Fake\",\"automationName\":\"Fake\"}}}"
+    assert negotiate(raw, "{}", false).status == 400
+    assert negotiate(raw, "{}", true).status == 200
+}
+
+test "reject missing capabilities, invalid firstMatch and conflicting keys" {
+    for raw in ["null", "[]", "{}", "{\"capabilities\":{}}", "{\"capabilities\":{\"firstMatch\":[]}}",
+                "{\"capabilities\":{\"firstMatch\":[false]}}", "{\"capabilities\":{\"firstMatch\":{}}}"] {
+        assert negotiate(raw, "{}", false).status == 400
+    }
+    assert merge_caps("{\"a\":1}", "{\"a\":2}").status == 400
+    assert promote_appium_options("{\"appium:options\":12}").status == 500
+}
+
+test "type and presence constraints apply before starting a session" {
+    let rules = "{\"mode\":{\"presence\":true,\"isString\":true,\"inclusionCaseInsensitive\":[\"Fake\"]}}"
+    assert validate_caps("{}", rules, true).status == 200
+    assert validate_caps("{}", rules, false).status == 400
+    assert validate_caps("{\"mode\":false}", rules, false).status == 400
+    assert validate_caps("{\"mode\":\"FAKE\"}", rules, false).status == 200
+    assert validate_caps("{\"mode\":\"invalid\"}", rules, false).status == 400
+}
