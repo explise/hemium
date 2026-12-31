@@ -1,16 +1,13 @@
 // Run the original Fake-driver assertions with a native Hemium listener.
 // The five pinned suites only import Node builtins and one session helper.
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
+import {launch} from './loopback.mjs';
 import {createHash} from 'node:crypto';
-import {once} from 'node:events';
 import {mkdtemp, readFile, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {registerHooks} from 'node:module';
-import {createServer} from 'node:net';
 import {resolve} from 'node:path';
 import {after, before, describe} from 'node:test';
-import {setTimeout as delay} from 'node:timers/promises';
 import {pathToFileURL} from 'node:url';
 
 const [checkout, binary, dependencies, reference] = process.argv.slice(2);
@@ -120,33 +117,12 @@ describe('Appium 4.2.0 assertions against Hemium with ' + driver, {concurrency: 
         '--default-capabilities', '{"appium:automationName":"Reference"}',
       ];
     }
-    const probe = createServer();
-    probe.listen(0, '127.0.0.1');
-    await once(probe, 'listening');
-    context.port = probe.address().port;
-    await new Promise((done, reject) => probe.close(err => err ? reject(err) : done()));
-    processHandle = spawn(resolve(binary), [
-      '--port', String(context.port), '--log-level', 'silent', ...options,
-    ], {stdio: ['ignore', 'ignore', 'inherit']});
-    await once(processHandle, 'spawn');
-    for (let i = 0; i < 100 && processHandle.exitCode === null; i++) {
-      try {
-        const result = await fetch('http://127.0.0.1:' + context.port + '/status',
-          {signal: AbortSignal.timeout(500)});
-        if ((await result.json()).value?.ready) return;
-      } catch {}
-      await delay(30);
-    }
-    throw new Error('Hemium listener did not start');
+    processHandle = await launch(binary, options);
+    context.port = processHandle.port;
   });
   after(async () => {
     try {
-      if (processHandle?.pid && processHandle.exitCode === null && !processHandle.signalCode) {
-        const done = once(processHandle, 'exit');
-        processHandle.kill();
-        const timer = setTimeout(() => processHandle.kill('SIGKILL'), 3000);
-        try { await done; } finally { clearTimeout(timer); }
-      }
+      await processHandle?.close();
     } finally {
       try { await upstream?.close(); }
       finally { if (home) await rm(home, {recursive: true, force: true}); }
