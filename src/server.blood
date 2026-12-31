@@ -1,0 +1,86 @@
+// HTTP boundary. All sessions live in one service instance and are mutated
+// on the reactor thread. Clients cannot choose a listening or upstream host.
+namespace hemium
+
+priv fn method_name(method: http.Method) -> str {
+    match method {
+        .Get => "GET", .Post => "POST", .Delete => "DELETE", .Options => "OPTIONS",
+        .Patch => "PATCH", .Head => "HEAD", .Put => "PUT", _ => "OTHER",
+    }
+}
+
+priv fn response(reply: Reply, cors: bool) -> http.Response {
+    let raw = "{\"value\":${reply.body}}"
+    let res = http.Response.text(reply.status.to_u16(), move raw)
+        .with_content_type("application/json; charset=utf-8")
+        .with_header("Cache-Control", "no-cache")
+    if cors {
+        return res.with_header("Access-Control-Allow-Origin", "*")
+            .with_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+            .with_header("Access-Control-Allow-Headers", "Content-Type, X-Idempotency-Key")
+    }
+    res
+}
+
+pub fn Server.serve_request(mut server: Server, req: http.Request) -> http.Response
+    needs { std.sys.Clock, std.sys.Random, http.Client } {
+    let cors = server.options.cors
+    let host = req.header("Host") ?? ""
+    let origin = req.header("Origin") ?? ""
+    if !hemium.middleware.allowed(host, origin, "127.0.0.1", cors) {
+        return response(hemium.middleware.forbidden("Host or Origin rejected"), false)
+    }
+    let method = method_name(req.method())
+    if cors && method == "OPTIONS" { return response(ok("null"), true) }
+    let path = hemium.routes.normalize(std.text.from_utf8_slice(req.path()) ?? "", server.options.base)
+    if path.is_empty() { return response(err("unknown command", ""), cors) }
+    let body = if req.body_bytes().len() == 0 { "{}" } else { std.text.from_utf8_slice(req.body_bytes()) ?? "" }
+    if kind(body) == "" { return response(err("invalid argument", "Malformed JSON body"), cors) }
+    let now = std.sys.Clock.now() / 1000000
+    let wall = std.time.wall_ns().to_u64() / 1000000
+    let key = req.header("X-Idempotency-Key") ?? ""
+    let cacheable = !key.is_empty() && key.len() <= 512 && (method == "POST" || method == "PATCH")
+    let cache_key = "$method $path $key"
+    if cacheable {
+        if hemium.middleware.lookup(mut server.cache, cache_key, now) is .Some(hit) {
+            return response(hit, cors)
+        }
+    }
+    let reply = server.dispatch(method, path, body, now, wall)
+    if cacheable { hemium.middleware.remember(mut server.cache, cache_key, now, reply) }
+    response(reply, cors)
+}
+
+priv fn make_server(move options: Options) -> Mutex<Server> {
+    Mutex.new(Server.new(move options))
+}
+
+pub layer WebDriver(move options: Options): http.Exchange, http.Ticker
+    needs { std.sys.Clock, std.sys.Random, http.Client } {
+    let server: Mutex<Server> = make_server(move options)
+
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {
+        // Dynamic driver/plugin routes are resolved by the WebDriver method map.
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let res = server.with { mut state => state.serve_request(req) }
+        return .Reply(move res)
+    }
+
+    fn on_tick(now: u64) -> http.TickAction {
+        server.with { mut state => state.expire(now) }
+        return .Continue
+    }
+}
+
+pub fn serve(move options: Options) needs { std.sys.Host } fails { std.sys.IoError, http.RouteConflict } {
+    let port = options.port
+    let config = http.Config { max_body: 16777216, read_progress_ms: 15000 }
+    let settings = http.ServeOptions { config: config, tick_ms: .Some(1000), max_conns: 256 }
+    let client = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.WorkerLane.None, http.PipeLane.None, http.SseHub.None,
+              http.LiteralLookup, tls.Disabled, http.ClientFetch(client), WebDriver(move options) } {
+        http.serve_exchange(port, settings)?
+    }
+}

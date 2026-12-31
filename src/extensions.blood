@@ -567,7 +567,7 @@ pub fn doctor_extensions(manifest: str, ext_type: str) -> str {
     for i in 0..names.len() {
         let name = names[i].clone()
         let rec = hemium.read(section, name)
-        if hemium.kind(rec) == "object" {
+        if hemium.kind(rec) == "object" && hemium.text(rec, "installType") != "builtin" {
             if hemium.field(rec, "installPath") == "" {
                 warnings.push("${name}: missing installPath")
             }
@@ -578,8 +578,8 @@ pub fn doctor_extensions(manifest: str, ext_type: str) -> str {
             if av.len() == 0 {
                 warnings.push("${name}: missing appiumVersion")
             } else {
-                if !version_matches(av, "2.0.0") {
-                    warnings.push("${name}: appiumVersion ${av} is not compatible with 2.0.0")
+                if !version_matches(av, "4.2.0") {
+                    warnings.push("${name}: appiumVersion ${av} is not compatible with 4.2.0")
                 }
             }
         }
@@ -611,15 +611,15 @@ pub fn doctor_extension(manifest: str, ext_type: str, name: str) -> str {
             problems.push(dup[i].clone())
         }
     }
-    if hemium.kind(rec) == "object" {
+    if hemium.kind(rec) == "object" && hemium.text(rec, "installType") != "builtin" {
         if hemium.field(rec, "installPath") == "" { warnings.push("Missing installPath") }
         if hemium.field(rec, "installType") == "" { warnings.push("Missing installType") }
         let av = hemium.text(rec, "appiumVersion")
         if av.len() == 0 {
             warnings.push("Missing appiumVersion")
         } else {
-            if !version_matches(av, "2.0.0") {
-                warnings.push("appiumVersion '${av}' is not compatible with 2.0.0")
+            if !version_matches(av, "4.2.0") {
+                warnings.push("appiumVersion '${av}' is not compatible with 4.2.0")
             }
         }
     }
@@ -788,7 +788,7 @@ pub fn install_extension(manifest: str, ext_type: str, spec: str, opts: Map<str,
     let install_type = option_default(opts, "installtype", "npm")
     let install_path = option_default(opts, "installpath", "/extensions/${kind}/${name}")
     let install_spec = option_default(opts, "installspec", spec)
-    let appium_version = option_default(opts, "appiumversion", "2.0.0")
+    let appium_version = option_default(opts, "appiumversion", "4.2.0")
     let record = make_record(name, version, pkg_name, main_class, automation, platforms, install_type, install_path, install_spec, appium_version, kind)
     let probs = extension_problems(record, kind)
     if probs.len() > 0 {

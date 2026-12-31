@@ -1,0 +1,46 @@
+// AppiumDriver session-creation, dispatch and cleanup behaviors.
+namespace hemium
+
+priv const FAKE_SESSION: str = "{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"Fake\",\"appium:automationName\":\"Fake\"}}}"
+
+test "engine creates and deletes a local session without contacting an external driver" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options { discover: true })
+        let created = server.dispatch("POST", "/session", FAKE_SESSION, 5, 1000)
+        assert created.status == 200
+        let id = text(created.body, "sessionId")
+        assert !id.is_empty()
+        let base = "/session/$id"
+        assert server.dispatch("GET", "$base/source", "{}", 6, 1001).status == 200
+        assert server.sessions.len() == 1
+        assert server.dispatch("DELETE", base, "{}", 7, 1002).status == 200
+        assert server.sessions.is_empty()
+        assert server.dispatch("GET", "$base/source", "{}", 8, 1003).status == 404
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "engine refuses unmatched drivers without leaking a session" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options {})
+        let body = "{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"Android\",\"appium:automationName\":\"UiAutomator2\"}}}"
+        let res = server.dispatch("POST", "/session", body, 0, 1)
+        assert text(res.body, "error") == "session not created"
+        assert server.dispatch("POST", "/session", "{}", 0, 1).status == 400
+        assert server.sessions.is_empty()
+    }
+}
+
+test "engine scopes settings and plugin commands to an existing session" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options {})
+        let created = server.dispatch("POST", "/session", FAKE_SESSION, 0, 1)
+        let id = text(created.body, "sessionId")
+        let base = "/session/$id"
+        assert server.dispatch("GET", "$base/fake_data", "{}", 2, 2).status == 404
+        server.options.plugins.push("fake")
+        assert server.dispatch("POST", "$base/fake_data", "{\"data\":\"hi\"}", 3, 3).status == 200
+        assert server.dispatch("GET", "$base/fake_data", "{}", 4, 4).body == "\"hi\""
+        assert server.dispatch("GET", "/session/absent/fake_data", "{}", 5, 5).status == 404
+    }
+}

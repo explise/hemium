@@ -1,0 +1,128 @@
+namespace hemium
+
+priv const HELP: str = """
+Hemium • local WebDriver automation
+
+  hemium [server] [options]
+  hemium driver list | plugin list | driver doctor
+
+  -p, --port N                   Listen on 127.0.0.1 (default 4723)
+  -pa, --base-path PATH          Mount the API under a prefix such as /wd/hub
+  -c, --config FILE              Read JSON configuration, optionally under server
+  --default-capabilities JSON    Set fallback capabilities
+  --fixture FILE                 Load local Fake driver XML at startup
+  --screenshot FILE              Use a PNG for the Fake driver screenshot
+  --driver-port N                Forward non-Fake sessions to a local WebDriver
+  --use-plugins LIST             Comma-separated fake, images, storage, relaxed-caps
+  --allow-insecure LIST          Enable *:session_discovery explicitly
+  --deny-insecure LIST           Deny specific features even if enabled
+  --allow-cors                   Allow browser-origin requests
+  --show-config                  Print merged options and exit
+  -v, --version                  Print version and exit
+  -h, --help                     Show this message
+"""
+
+priv fn string_list(raw: str, key: str) -> Vec<str> {
+    let names = Vec.new<str>()
+    for item in array(field(raw, key)) { names.push(string(item)) }
+    names
+}
+
+priv fn diagnostic(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("hemium: $message")
+    1
+}
+
+priv fn print_result(line: str) -> u8 needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out("$line\n")).is_err() { return 1 }
+    0
+}
+
+priv fn load_config(args: Vec<str>) -> str needs { std.sys.Fs } {
+    for i in 0..args.len() {
+        let arg = args[i].clone()
+        if arg == "--config" || arg == "-c" || arg == "--config-file" {
+            if i + 1 == args.len() { return "" }
+            return std.sys.Fs.read_text(args[i+1]) ?? ""
+        }
+        if arg.starts_with("--config=") || arg.starts_with("--config-file=") || arg.starts_with("-c=") {
+            let start = (arg.find("=") ?? 0) + 1
+            return std.sys.Fs.read_text(arg[start..arg.len()].clone()) ?? ""
+        }
+    }
+    "{}"
+}
+
+priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
+    if args.contains("-h") || args.contains("--help") { return print_result(HELP) }
+    if args.contains("-v") || args.contains("--version") { return print_result(VERSION) }
+    if !args.is_empty() && (args[0] == "driver" || args[0] == "plugin") {
+        return show_extensions(args)
+    }
+    let config = load_config(args)
+    if config.is_empty() { return diagnostic("Cannot read configuration file") }
+    let parsed = hemium.config.parse(args, config)
+    if parsed.status != 200 { return diagnostic(text(parsed.body, "message")) }
+    let raw = parsed.body.clone()
+    if field(raw, "showConfig") == "true" { return print_result(raw) }
+    let address = text(raw, "address")
+    if address != "localhost" && address != "127.0.0.1" { return diagnostic("Only loopback binding is supported") }
+    let port = std.num.parse_u64(field(raw, "port")) ?? 4723
+    let backend = std.num.parse_u64(field(raw, "driverPort")) ?? 0
+    if port == backend { return diagnostic("The backend and listener need distinct ports") }
+    let base = text(raw, "basePath")
+    if base.ends_with("/") { base = base[0..base.len()-1].clone() }
+    let plugins = string_list(raw, "usePlugins")
+    for name in plugins {
+        if name != "fake" && name != "storage" && name != "images" && name != "relaxed-caps" {
+            return diagnostic("Unknown plugin $name")
+        }
+    }
+    let discover = hemium.policy.permitted("session_discovery", "appium",
+        string_list(raw, "allowInsecure"), string_list(raw, "denyInsecure"), field(raw, "relaxedSecurity") == "true")
+    let options = Options {
+        port: port.to_u16(), backend: backend.to_u16(), base: base.clone(), discover: discover,
+        cors: field(raw, "allowCors") == "true", relaxed: plugins.contains("relaxed-caps"),
+        plugins: move plugins,
+    }
+    let defaults = field(raw, "defaultCapabilities")
+    if !defaults.is_empty() { options.defaults = move defaults }
+    let fixture = text(raw, "fixture")
+    if !fixture.is_empty() {
+        options.source = std.sys.Fs.read_text(fixture) ?? ""
+        if options.source.is_empty() { return diagnostic("Cannot load XML fixture") }
+    }
+    let screenshot = text(raw, "screenshot")
+    if !screenshot.is_empty() {
+        let data = std.sys.Fs.read(screenshot) ?? []
+        if data.len() < 8 || data[0] != 137 || data[1] != 80 || data[2] != 78 || data[3] != 71 {
+            return diagnostic("Cannot load PNG screenshot")
+        }
+        options.screenshot = std.enc.base64_str(data, .Standard)
+    }
+    std.sys.Stdio.eprintln("Hemium $VERSION • http://127.0.0.1:$port$base")
+    let served: Option<()> = try serve(move options)
+    if served.is_none() { return diagnostic("HTTP server failed. Check the port and listener permissions.") }
+    0
+}
+
+priv fn show_extensions(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let drivers = "{\"fake\":{\"installType\":\"builtin\",\"automationName\":\"Fake\",\"platformNames\":[\"Fake\"],\"version\":${quote(VERSION)},\"pkgName\":\"hemium-fake\",\"mainClass\":\"FakeDriver\"}}"
+    let plugins = Map.new<str,str>()
+    for name in ["fake", "storage", "images", "relaxed-caps"] {
+        plugins.insert(name.clone(), "{\"installType\":\"builtin\",\"pkgName\":\"hemium-$name\",\"mainClass\":${quote(name)},\"version\":${quote(VERSION)}}")
+    }
+    let manifest = "{\"schemaRev\":4,\"drivers\":$drivers,\"plugins\":${pack(plugins)}}"
+    if args.len() > 1 && (args[1] == "install" || args[1] == "uninstall" || args[1] == "update") {
+        return diagnostic("This build uses compiled extensions. Use --driver-port for an external driver.")
+    }
+    let result = hemium.extensions.run(manifest, args)
+    if result.status != 200 { return diagnostic(text(result.body, "message")) }
+    print_result(result.body)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        execute(std.os.args())
+    }
+}
