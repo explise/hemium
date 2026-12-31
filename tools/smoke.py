@@ -22,14 +22,15 @@ ELEMENT = "element-6066-11e4-a52e-4f735466cecf"
 
 
 @contextlib.contextmanager
-def running(binary, *flags, output=None, env=None):
+def running(binary, *flags, output=None, env=None, startup_seconds=3):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     process = subprocess.Popen([str(binary), "--port", str(port), "--log-level", "silent", *flags],
                                stdout=output, stderr=output, env=env)
     try:
-        for _ in range(100):
+        deadline = time.monotonic() + startup_seconds
+        while time.monotonic() < deadline:
             if process.poll() is not None:
                 raise RuntimeError(f"server exited with {process.returncode}")
             try:
