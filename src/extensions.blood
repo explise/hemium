@@ -82,50 +82,14 @@ priv fn uninstall_success(name: str, removed: str, updated: str) -> str {
 }
 
 pub fn parse_version(v: str) -> Vec<u64> {
-    let s = v.trim()
-    let out = Vec.new<u64>()
-    let cur: u64 = 0
-    let has: bool = false
-    let i: u64 = 0
-    while i < s.len() {
-        let b = s.byte(i)
-        if b >= 48 {
-            if b <= 57 {
-                cur = cur * 10 + (b - 48).to_u64()
-                has = true
-            } else {
-                if has {
-                    out.push(cur)
-                    cur = 0
-                    has = false
-                    if out.len() >= 3 { break }
-                }
-            }
-        } else {
-            if has {
-                out.push(cur)
-                cur = 0
-                has = false
-                if out.len() >= 3 { break }
-            }
-        }
-        i += 1
-    }
-    if has {
-        if out.len() < 3 { out.push(cur) }
-    }
-    while out.len() < 3 { out.push(0) }
-    return out
+    let .Some(ver) = hemium.support.coerce_version(v) else { return [0, 0, 0] }
+    [ver.major, ver.minor, ver.patch]
 }
 
 pub fn compare_versions(a: str, b: str) -> i64 {
-    let pa = parse_version(a)
-    let pb = parse_version(b)
-    for i in 0..pa.len() {
-        if pa[i] > pb[i] { return 1 }
-        if pa[i] < pb[i] { return -1 }
-    }
-    return 0
+    if hemium.support.compare_versions(a, "<", b) { return -1 }
+    if hemium.support.compare_versions(a, ">", b) { return 1 }
+    0
 }
 
 pub fn version_component_count(v: str) -> u64 {

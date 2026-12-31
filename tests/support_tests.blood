@@ -1,0 +1,73 @@
+// Adapted from support/test/unit/{util,timing,plist}.spec.ts.
+namespace hemium.support
+
+test "support duration preserves nanoseconds and rounds the text to milliseconds" {
+  let timer = Timer.start_at(1172941153404030)
+  let .Ok(d) = timer.duration_at(1172951164887132) else { assert false
+    return }
+  assert d.as_nanoseconds() == 10011483102
+  assert d.as_seconds() == 10.011483102
+  assert d.as_milliseconds() == 10011.483102
+  assert d.to_text() == "10011"
+  assert Duration.new(1500000).to_text() == "2"
+  assert Duration.new(std.u64.MAX).to_text() == "18446744073710"
+}
+
+test "support rejects elapsed time without a starting instant" {
+  assert Timer.new().duration_at(0).is_err()
+  assert Timer.start_at(10).duration_at(9).is_err()
+}
+
+test "support numeric comparisons ignore build metadata but preserve prerelease precedence" {
+  assert compare_versions("10.0", "<", "11.0")
+  assert compare_versions("11.0", ">=", "11.0")
+  assert compare_versions("11.0", "==", "11.0")
+  assert compare_versions("13.10", ">", "13.5")
+  assert compare_versions("11.1", "!=", "11.10")
+  assert !compare_versions("12.0", "<", "10")
+  assert compare_versions("2.0.0-beta.1", ">", "1.9.9")
+  assert compare_versions("2.0.0-beta.1", "<", "2.0.0")
+  assert !compare_versions("2.0.0-beta.1", ">", "2.0.0")
+  assert compare_versions("2.0.0-beta.10", ">", "2.0.0-beta.2")
+  assert compare_versions("2.0.0-alpha.1", "<", "2.0.0-beta.1")
+  assert compare_versions("2.0.0-beta.1", "=", "2.0.0-beta.1")
+  assert compare_versions("v2.0.0+build.23", "==", "2")
+  assert !compare_versions("x", "==", "0")
+}
+
+test "support formats byte sizes and rejects integer overflow" {
+  assert to_readable_size_string("0") == "0 B"
+  assert to_readable_size_string("1536") == "1.50 KB"
+  assert to_readable_size_string_from_u64(MIB) == "1.00 MB"
+  assert to_readable_size_string_from_u64(GIB) == "1.00 GB"
+  assert parse_u64_strict("18446744073709551616").is_none()
+  assert parse_u64_strict("-1").is_none()
+}
+
+test "support identifier conversion preserves ordinary plist dictionaries" {
+  let raw = "[{\"UID\":1},{\"UID\":4294967296},{\"UID\":1,\"other\":2}]"
+  let converted = to_cf_uid_deep(raw)
+  assert converted == "[{\"CF$$UID\":1},{\"UID\":4294967296},{\"UID\":1,\"other\":2}]"
+  assert from_cf_uid_deep(converted) == raw
+}
+
+test "support wraps legacy and W3C elements and handles Unicode text" {
+  let raw = wrap_element("id-1")
+  assert hemium.text(raw, "ELEMENT") == "id-1"
+  assert hemium.text(raw, w3c_element_id()) == "id-1"
+  assert unwrap_element(raw) == "id-1"
+  assert unwrap_element("{\"ELEMENT\":\"old\"}") == "old"
+  assert truncate_string_with("aβcd", 3, "…") == "aβ…"
+  assert pluralize("word", 2, true) == "2 words"
+  assert pluralize("key", 0, false) == "keys"
+  assert pluralize("city", 2, false) == "cities"
+  assert hex_encode([255, 0, 10]) == "ff000a"
+  assert base64_encode([97, 98, 99]) == "YWJj"
+}
+
+test "support only considers path descendants after normalization" {
+  assert is_sub_path("/tmp/foo/", "/tmp/foo/bar")
+  assert !is_sub_path("/tmp/foo", "/tmp/foobar")
+  assert !is_sub_path("/tmp/foo", "/tmp/foo/../out")
+  assert is_same_destination("/tmp/a/b/..", "/tmp/a/")
+}
