@@ -1,0 +1,172 @@
+// Transport-neutral configuration and extension route dispatch from
+// packages/http-server/lib/server.ts. Host callbacks are opaque handles.
+namespace hemium.http_server
+
+pub fn normalize_base_path(value: str) -> Result<str,str> {
+    if hemium.kind(value) != "string" { return .Err("Invalid path prefix $value") }
+    .Ok(hemium.routes.normalize_base(hemium.string(value)))
+}
+
+pub fn allowed_hostnames(hostname: Option<str>, address: Option<str>, machine: str) -> Vec<str> {
+    let names = Vec.new<str>()
+    for name in [(hostname ?? "").clone(), (address ?? "").clone()] {
+        if !name.is_empty() && !hemium.network.is_broadcast_ip(name) { names.push(name.clone()) }
+    }
+    let bind = hostname ?? (address ?? "0.0.0.0")
+    if bind.is_empty() || hemium.network.is_broadcast_ip(bind) { names.push(machine.clone()) }
+    names
+}
+
+@derive(std.Json)
+pub struct Configuration {
+    pub base: str
+    pub extra: str
+    pub stages: Vec<str>
+}
+
+pub fn configure(path: str, extra: str, foreign_hosts: bool, cors: bool, legacy: bool) -> Result<Configuration,str> {
+    let base = match normalize_base_path(path) {
+        .Err(message) => { return .Err(move message) },
+        .Ok(prefix) => prefix,
+    }
+    let stages: Vec<str> = ["endLogFormatter", "handleLogContext", "noCache"]
+    if foreign_hosts { stages.push("rejectForeignHosts") }
+    if legacy { stages.push("handleUpgrade") }
+    stages.push(if cors { "allowCrossDomain" } else { "rejectBrowserOrigin" })
+    for name in ["handleIdempotency", "defaultToJSONContentType", "urlencoded", "methodOverride",
+                 "parseJsonBody", "startLogFormatter", "frontRouter", "addRoutes", "catchAllHandler"] {
+        stages.push(name.clone())
+    }
+    let methods = if hemium.kind(extra) == "object" { extra.clone() } else { "{}" }
+    .Ok(Configuration { base: move base, extra: move methods, stages: move stages })
+}
+
+@derive(std.Json)
+pub struct Call {
+    pub id: u64
+    pub params: Map<str,str>
+    pub argument: str = ""
+    pub name: str = ""
+}
+
+@derive(std.Json)
+pub struct Response {
+    pub status: u64 = 200
+    pub headers: Map<str,str> = Map.new()
+    pub body: str = ""
+}
+
+pub fn finish(method: str, move response: Response) -> Response {
+    response.headers.insert("cache-control", "no-cache")
+    if method == "HEAD" || response.status == 204 || response.status == 304 { response.body = "" }
+    move response
+}
+
+pub fn envelope(reply: hemium.Reply) -> Response {
+    let response = Response { status: reply.status, body: "{\"value\":${reply.body}}" }
+    response.headers.insert("content-type", "application/json; charset=utf-8")
+    response
+}
+
+@derive(std.Json)
+pub struct Plan {
+    pub calls: Vec<Call> = []
+    pub body: str = "{}"
+    pub parse_error: str = ""
+    pub fallback: Response = Response {}
+}
+
+priv struct Lookup {
+    method: str
+    path: str
+    allowed: Vec<str> = []
+    plan: Plan = Plan {}
+}
+
+/// A mount consumes only complete pathname segments, with parameter names
+/// resolved in the router that declared the callback.
+priv fn mounted_path(pattern: str, path: str) -> Option<str> {
+    if pattern.is_empty() || pattern == "/" { return .Some("/") }
+    let segments = pattern.split("/")
+    let values = path.split("/")
+    if values.len() < segments.len() { return .None }
+    let actual = Vec.new<str>()
+    for i in 0..segments.len() { actual.push(values[i].clone()) }
+    let prefix = std.text.join(actual, "/")
+    if !hemium.middleware.route_match(pattern, prefix) { return .None }
+    .Some(move prefix)
+}
+
+priv fn Lookup.walk(mut lookup: Lookup, layers: str, root: str, inherited: Map<str,u64>, depth: u64) -> bool {
+    if depth > 32 {
+        lookup.plan.fallback = envelope(hemium.err("invalid argument", "Nested router limit exceeded"))
+        return true
+    }
+    let bindings = inherited.clone()
+    let rows = hemium.array(layers)
+    for row in rows {
+        if hemium.text(row, "method") == "PARAM" {
+            bindings.insert(hemium.text(row, "path"), hemium.option_number(row, "id", 0))
+        }
+    }
+    let bad_json = !lookup.plan.parse_error.is_empty()
+    for row in rows {
+        let method = hemium.text(row, "method")
+        if method == "PARAM" { continue }
+        let path = hemium.text(row, "path")
+        let pattern = if path == "/" && !root.is_empty() { root.clone() } else { "$root$path" }
+        if method == "MOUNT" {
+            if mounted_path(pattern, lookup.path).is_none() { continue }
+            if lookup.walk(hemium.field(row, "layers"), pattern, bindings, depth + 1) { return true }
+            continue
+        }
+        let use_handler = method == "USE"
+        let target = if use_handler {
+            let .Some(prefix) = mounted_path(pattern, lookup.path) else { continue }
+            prefix
+        } else { lookup.path.clone() }
+        if !pattern.is_empty() && !hemium.middleware.route_match(pattern, target) { continue }
+        let driver = hemium.field(row, "driver") == "true"
+        if driver && method != "HEAD" && !lookup.allowed.contains(method) { lookup.allowed.push(method.clone()) }
+        let head = !driver && lookup.method == "HEAD" && method == "GET"
+        if !head && !use_handler && method != "ALL" && method != lookup.method { continue }
+        // A malformed body never runs extension middleware or param hooks.
+        // Unscoped middleware does not establish a route for an unknown URL.
+        if bad_json && !driver {
+            if use_handler && path.is_empty() { continue }
+            lookup.plan.fallback = envelope(hemium.err("invalid argument", lookup.plan.parse_error))
+            return true
+        }
+        let params = hemium.plugins.route_params(pattern, target) ?? Map.new<str,str>()
+        if !bad_json {
+            for name in params.keys_view() {
+                if bindings.lookup(name) is .Some(id) {
+                    lookup.plan.calls.push(Call {
+                        id: id, params: params.clone(), name: name.clone(), argument: hemium.read(params, name),
+                    })
+                }
+            }
+        }
+        lookup.plan.calls.push(Call { id: hemium.option_number(row, "id", 0), params: move params })
+        if !use_handler { return true }
+    }
+    false
+}
+
+/// Build a callable route chain without running user code. For a registered
+/// WebDriver command, driver session checks precede any deferred parse error.
+pub fn prepare(method: str, path: str, input: str, layers: str, encoding: str = "") -> Plan {
+    let lookup = Lookup { method: std.text.ascii_upper_str(method), path: hemium.routes.normalize(path, "") }
+    let body = hemium.middleware.parse_request_body(std.bytes.of_str(input), encoding)
+    if !body.error_type.is_empty() {
+        return Plan { fallback: envelope(hemium.err("invalid argument", body.message)) }
+    }
+    lookup.plan.body = body.body.clone()
+    if body.invalid_argument.is_some() { lookup.plan.parse_error = "The request body is not valid JSON" }
+    lookup.plan.fallback = envelope(hemium.err("unknown command", ""))
+    if !lookup.walk(layers, "", Map.new(), 0) && !lookup.allowed.is_empty() {
+        lookup.plan.fallback = envelope(hemium.err("unknown method", ""))
+        lookup.plan.fallback.headers.insert("allow", std.text.join(lookup.allowed, ", "))
+    }
+    lookup.plan.clone()
+}

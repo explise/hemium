@@ -1,0 +1,27 @@
+namespace hemium.http_server
+
+test "httpserverbridge configuration normalizes paths and preserves front-router order" {
+    let .Ok(config) = configure("\"wd/hub///\"", "[]", true, false, true) else { assert false; return }
+    assert config.base == "/wd/hub" && config.extra == "{}"
+    assert config.stages[3] == "rejectForeignHosts"
+    assert config.stages[config.stages.len()-3] == "frontRouter"
+    assert config.stages[config.stages.len()-2] == "addRoutes"
+    assert normalize_base_path("false").is_err()
+    assert allowed_hostnames(.Some("::"), .Some("device.test"), "fixture").contains("fixture")
+    assert !allowed_hostnames(.Some("127.0.0.1"), .Some("device.test"), "fixture").contains("fixture")
+}
+
+test "httpserverbridge command method errors and extension body errors precede callbacks" {
+    let layers = r#"[{"method":"USE","path":"","id":1},{"method":"POST","path":"/session","driver":true,"id":2},{"method":"MOUNT","path":"/plugin","layers":[{"method":"PARAM","path":"id","id":3},{"method":"POST","path":"/:id","id":4}]}]"#
+    let unsupported = prepare("HEAD", "/session", "", layers).fallback
+    assert unsupported.status == 405 && hemium.read(unsupported.headers, "allow") == "POST"
+    assert finish("HEAD", move unsupported).body.is_empty()
+    let command = prepare("POST", "/session", "{", layers)
+    assert command.calls.len() == 1 && command.calls[0].id == 2 && !command.parse_error.is_empty()
+    let invalid = prepare("POST", "/plugin/123", "{", layers)
+    assert invalid.calls.is_empty() && invalid.fallback.status == 400
+    let missing = prepare("POST", "/plugin/missing/extra", "{", layers)
+    assert missing.calls.is_empty() && missing.fallback.status == 404
+    let valid = prepare("POST", "/plugin/123", "{}", layers)
+    assert valid.calls.len() == 3 && valid.calls[1].argument == "123" && valid.calls[2].id == 4
+}
