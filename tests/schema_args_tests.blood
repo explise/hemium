@@ -1,0 +1,138 @@
+// Appium packages/appium/test/unit/schema/{arg-spec,cli-args,cli-transformers}.spec.ts.
+namespace hemium.schema
+
+test "schemaport extension parser metadata scopes aliases and prefers the CLI description" {
+    let spec = argument("foo", """
+        {"type":"string","appiumCliAliases":["fooooo","F"],"appiumCliDescription":"foo",
+         "description":"bar","appiumDeprecated":true,"enum":["herp","derp"]}
+        """, "plugin", "blob")
+    assert std.text.join(spec.flags(), ",") == "--plugin-blob-foo,--plugin-blob-fooooo,--plugin-blob-F"
+    assert spec.help() == "[DEPRECATED] foo" && spec.metavar == "FOO"
+    assert std.text.join(spec.choices(), ",") == "herp,derp"
+    assert spec.to_text() == "[ArgSpec] foo (plugin-blob.json#/properties/foo) (ext: plugin/blob)"
+    assert argument("foo", r#"{"type":"string","description":"bar"}"#).help() == "bar"
+}
+
+test "schemaport cli integer coercions use decimal prefixes and deferred warnings" {
+    let spec = argument("foo", r#"{"type":"integer"}"#, "plugin", "blob")
+    for input in ["4723", "+10", " 10 ", "10.0"] {
+        let .Ok(parsed) = parse_argument(spec, input) else { assert false; return }
+        assert parsed.value == (if input == "4723" { "4723" } else { "10" })
+        assert parsed.warning.is_empty() && parsed.fallback.is_empty()
+    }
+    for input in ["10.5", "4723abc", "0x10"] {
+        let .Ok(parsed) = parse_argument(spec, input) else { assert false; return }
+        let expected = if input == "10.5" { "10" } else if input == "0x10" { "0" } else { "4723" }
+        assert parsed.value == expected
+        assert parsed.warning == "The value '$input' of --plugin-blob-foo was coerced"
+        assert parsed.fallback == "The value of --plugin-blob-foo was coerced"
+    }
+    assert parse_argument(spec, "abc").is_err()
+}
+
+test "schemaport numeric warnings withhold control characters, directional marks and oversized values" {
+    let spec = argument("foo", r#"{"type":"integer"}"#, "plugin", "blob")
+    for escape in ["000a","001b","009b","2028","2029","202e","200b","2066"] {
+        let input = hemium.string("\"4723\\u${escape}forged\"")
+        let .Ok(parsed) = parse_argument(spec, input) else { assert false; return }
+        assert parsed.value == "4723" && parsed.warning == parsed.fallback
+        assert parsed.warning == "The value of --plugin-blob-foo was coerced"
+    }
+    let long_value = "10-"
+    for _ in 0..92 { long_value.push("a") }
+    long_value.push("-private")
+    let .Ok(parsed) = parse_argument(spec, long_value) else { assert false; return }
+    assert parsed.value == "10" && parsed.warning == parsed.fallback
+    assert !parsed.warning.contains("private") && !parsed.fallback.contains("10")
+}
+
+test "schemaport numeric and string arguments distinguish automatic conversion from literal input" {
+    let spec = argument("foo", r#"{"type":"number"}"#, "plugin", "blob")
+    let .Ok(float) = parse_argument(spec, "10.5") else { assert false; return }
+    assert float.value == "10.5" && float.warning.is_empty()
+    let .Ok(partial) = parse_argument(spec, "7abc") else { assert false; return }
+    assert partial.value == "7" && partial.warning == "The value '7abc' of --plugin-blob-foo was coerced"
+    let .Ok(exponent) = parse_argument(spec, "-2e3junk") else { assert false; return }
+    assert exponent.value == "-2000" && !exponent.warning.is_empty()
+    let .Ok(literal) = parse_argument(argument("foo", r#"{"type":"string"}"#), "10.5") else { assert false; return }
+    assert literal.value == "\"10.5\""
+}
+
+test "schemaport transformers handle regular file snapshots, directory literals and long inline JSON" {
+    let files = Map.new<str,str>()
+    files.insert("features.csv", "adb_shell\nget_server_logs\r\n\n")
+    files.insert("caps.json", r#"{"foo":1}"#)
+    for input in ["adb_shell,get_server_logs", "features.csv", "adb_shell, , get_server_logs,"] {
+        let .Ok(csv) = transform_cli("csv", input, files) else { assert false; return }
+        assert csv == r#"["adb_shell","get_server_logs"]"#
+    }
+    let .Ok(directory) = transform_cli("csv", "adb_shell", files) else { assert false; return }
+    assert directory == "[\"adb_shell\"]"
+    assert transform_cli("json", "caps", files).is_err()
+    for input in ["caps.json", r#"{"foo":1}"#] {
+        let .Ok(raw) = transform_cli("json", input, files) else { assert false; return }
+        assert hemium.field(raw, "foo") == "1"
+    }
+    let app = ""
+    for _ in 0..300 { app.push("a") }
+    let .Ok(raw) = transform_cli("json", "{\"appium:app\":\"$app\"}", files) else { assert false; return }
+    assert hemium.text(raw, "appium:app") == app
+}
+
+test "schemaport string enum membership precedes custom JSON conversion" {
+    let spec = argument("foo", r#"{"type":"string","appiumCliTransformer":"json","enum":["{\"herp\": \"derp\"}","herp"]}"#)
+    let .Ok(valid) = parse_argument(spec, r#"{"herp": "derp"}"#) else { assert false; return }
+    assert hemium.text(valid.value, "herp") == "derp"
+    let .Err(invalid) = parse_argument(spec, "herp") else { assert false; return }
+    assert invalid.contains("valid JSON")
+    let .Err(unknown) = parse_argument(spec, r#"{"georgy": "porgy"}"#) else { assert false; return }
+    assert unknown.contains("one of the allowed values")
+}
+
+test "schemaport cli object types require plain objects and validate parsed nested values" {
+    let spec = argument("foo", r#"{"type":"object","properties":{"count":{"type":"number","minimum":1}}}"#)
+    assert spec.transformer == "json" && spec.metavar == "FOO"
+    let .Err(message) = parse_argument(spec, "123") else { assert false; return }
+    assert message.contains("must be a plain object")
+    assert parse_argument(spec, "[1]").is_err() && parse_argument(spec, "{").is_err()
+    assert parse_argument(spec, r#"{"count":0}"#).is_err()
+    assert parse_argument(spec, r#"{"count":1}"#).is_ok()
+    let boolean = argument("foo", r#"{"type":"boolean"}"#)
+    assert boolean.action == "store_const" && boolean.transformer.is_empty() && boolean.metavar.is_empty()
+    let .Ok(flag) = parse_argument(boolean, "") else { assert false; return }
+    assert flag.value == "true"
+}
+
+test "schemaport array transformer expands comma-separated files and flattens one level" {
+    let files = Map.new<str,str>()
+    files.insert("features", "adb_shell\nget_server_logs\n")
+    files.insert("filters", r#"[{"text":"one"},{"text":"two"}]"#)
+    files.insert("extra", r#"{"text":"three"}"#)
+    let list = argument("foo", r#"{"type":"array","appiumCliTransformer":"csv"}"#)
+    let .Ok(csv) = parse_argument(list, "features, other", files) else { assert false; return }
+    assert csv.value == r#"["adb_shell","get_server_logs","other"]"#
+    let filters = argument("filters", r#"{"type":"array","appiumCliTransformer":"json"}"#)
+    let .Ok(json) = parse_argument(filters, "filters, extra", files) else { assert false; return }
+    assert json.value == r#"[{"text":"one"},{"text":"two"},{"text":"three"}]"#
+    let plain = argument("foo", r#"{"type":"array"}"#)
+    assert plain.metavar == "FOO" && plain.transformer == "csv"
+    let .Ok(literal) = parse_argument(plain, "features, other", files) else { assert false; return }
+    assert literal.value == r#"["features","other"]"#
+}
+
+test "schemaport invalid parser keywords are rejected before any argument is installed" {
+    let schema = Schema {}
+    for doc in [
+        r#"{"type":"null"}"#, r#"{"type":"donkey"}"#, r#"{"type":"number","enum":["herp","derp"]}"#,
+        r#"{"type":"string","enum":[]}"#,r#"{"type":"string","enum":["one","one"]}"#,
+        r#"{"type":"string","appiumCliAliases":[]}"#, r#"{"type":"string","appiumCliAliases":["p","p"]}"#,
+        r#"{"type":"string","appiumCliAliases":[""]}"#, r#"{"type":"string","appiumCliAliases":"bad"}"#,
+        r#"{"type":"string","appiumCliTransformer":"unknown"}"#, r#"{"type":"string","appiumCliDest":false}"#,
+        r#"{"type":"string","appiumCliIgnored":false}"#, r#"{"type":"string","appiumCliDescription":""}"#,
+        r#"{"type":"string","appiumDeprecated":false}"#, r#"{"type":"integer","minimum":"one"}"#,
+    ] {
+        let root = "{\"type\":\"object\",\"properties\":{\"foo\":$doc}}"
+        assert schema.register_extension("plugin", "blob", root).is_err()
+        assert schema.args.is_empty() && schema.sections.is_empty()
+    }
+}

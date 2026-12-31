@@ -1,0 +1,204 @@
+// Appium packages/appium/lib/schema/{arg-spec,cli-args,cli-transformers,keywords}.ts.
+namespace hemium.schema
+
+pub fn ArgSpec.ignored(spec: ArgSpec) -> bool {
+    spec.arg == "driver" || spec.arg == "plugin" || hemium.field(spec.definition, "appiumCliIgnored") == "true"
+}
+
+pub fn ArgSpec.help(spec: ArgSpec) -> str {
+    let description = hemium.text(spec.definition, "appiumCliDescription")
+    if description.is_empty() { description = hemium.text(spec.definition, "description") }
+    if hemium.field(spec.definition, "appiumDeprecated") == "true" { return "[DEPRECATED] $description" }
+    description
+}
+
+pub fn ArgSpec.choices(spec: ArgSpec) -> Vec<str> {
+    std.json.decode<Vec<str>>(hemium.field(spec.definition, "enum")) ?? []
+}
+
+pub fn ArgSpec.to_text(spec: ArgSpec) -> str {
+    let text = "[ArgSpec] ${spec.name} (${spec.reference})"
+    if !spec.group.is_empty() { text.push(" (ext: ${spec.group.replace(".", "/")})") }
+    text
+}
+
+priv fn cli_flag(group: str, name: str) -> str {
+    let short = hemium.support.utf8_char_count(name) < 3
+    let key = if short { name.clone() } else { hemium.objects.kebab_case(name) }
+    if (try group.split_once(".")) is .Ok(ext) {
+        return "--${ext.before}-${hemium.objects.kebab_case(ext.after)}-$key"
+    }
+    if short { "-$key" } else { "--$key" }
+}
+
+/// Extension aliases are always scoped, even when the alias is one character.
+pub fn ArgSpec.flags(spec: ArgSpec) -> Vec<str> {
+    let flags = Vec.new<str>()
+    if spec.ignored() { return flags }
+    flags.push(cli_flag(spec.group, spec.name))
+    for alias in hemium.array(hemium.field(spec.definition, "appiumCliAliases")) {
+        flags.push(cli_flag(spec.group, hemium.string(alias)))
+    }
+    flags
+}
+
+pub fn Schema.to_parser_args(schema: Schema) -> Result<Vec<ArgSpec>,str> {
+    if !schema.ready { return .Err("Schema not yet finalized") }
+    let specs = Vec.new<ArgSpec>()
+    for key in schema.args.keys_view() {
+        let .Some(spec) = schema.args.lookup(key) else { continue }
+        if !spec.ignored() { specs.push(move spec) }
+    }
+    .Ok(move specs)
+}
+
+pub struct ParsedArgument {
+    /// JSON value consumed by the caller.
+    pub value: str
+    /// A deferred warning and a version suitable for sinks that cannot apply filters.
+    pub warning: str = ""
+    pub fallback: str = ""
+}
+
+priv fn safe_warning_value(text: str) -> bool {
+    let units: u64 = 0
+    for ch in text.chars() {
+        let c: u32 = ch
+        units += if c > 65535 { 2 } else { 1 }
+        if units > 100 || c <= 31 || (c >= 127 && c <= 159) || (c >= 8203 && c <= 8207) ||
+           (c >= 8232 && c <= 8238) || (c >= 8294 && c <= 8297) { return false }
+    }
+    true
+}
+
+// Appium's argparse hooks use base-ten parseInt or parseFloat. Scan only the
+// decimal prefix, including an exponent only when it has its own digits.
+priv fn decimal_prefix(value: str, integer: bool) -> u64 {
+    let i: u64 = if value.starts_with("-") || value.starts_with("+") { 1 } else { 0 }
+    let start = i
+    while i < value.len() && std.text.is_ascii_digit(value.byte(i)) { i += 1 }
+    let digits = i - start
+    if !integer && i < value.len() && value.byte(i) == 46 {
+        i += 1
+        let fraction = i
+        while i < value.len() && std.text.is_ascii_digit(value.byte(i)) { i += 1 }
+        digits += i - fraction
+    }
+    if digits == 0 { return 0 }
+    if !integer && i < value.len() && (value.byte(i) == 69 || value.byte(i) == 101) {
+        let exponent = i
+        i += 1
+        if i < value.len() && (value.byte(i) == 43 || value.byte(i) == 45) { i += 1 }
+        let first = i
+        while i < value.len() && std.text.is_ascii_digit(value.byte(i)) { i += 1 }
+        if first == i { return exponent }
+    }
+    i
+}
+
+priv fn cli_number(spec: ArgSpec, input: str) -> Result<ParsedArgument,str> {
+    let text = input.trim()
+    let integer = spec.field_type == "integer"
+    let end = decimal_prefix(text, integer)
+    if end == 0 { return .Err("Expected a numeric value") }
+    let prefix = text[0..end].clone()
+    let signed = prefix.strip_prefix("+") ?? prefix.clone()
+    let .Ok(value) = try std.num.parse_f64(signed) else { return .Err("Expected a numeric value") }
+    if !std.f64.is_finite(value) { return .Err("Expected a finite number") }
+    let raw = if value >= -9007199254740991.0 && value <= 9007199254740991.0 && std.f64.trunc(value) == value {
+        std.text.show(value.to_i64())
+    } else { std.json.encode(value) }
+    let reason = validate(spec, raw)
+    if !reason.is_empty() { return .Err(format_error(spec, reason, false)) }
+    let parsed = ParsedArgument { value: move raw }
+    if end < text.len() {
+        let whole = text.strip_prefix("+") ?? text.clone()
+        if (try std.num.parse_f64(whole)) is .Ok(n) {
+            if n == value { return .Ok(move parsed) }
+        }
+        let flag = cli_flag(spec.group, spec.name)
+        parsed.fallback = "The value of $flag was coerced"
+        parsed.warning = if safe_warning_value(input) { "The value '$input' of $flag was coerced" }
+                         else { parsed.fallback.clone() }
+    }
+    .Ok(move parsed)
+}
+
+pub fn parse_csv_line(text: str) -> Vec<str> {
+    let values = Vec.new<str>()
+    for token in text.split(",") {
+        let item = token.trim()
+        if !item.is_empty() { values.push(move item) }
+    }
+    values
+}
+
+/// The files map contains only regular files already read by the CLI host.
+pub fn transform_cli(transformer: str, arg: str, files: Map<str,str> = Map.new()) -> Result<str,str> {
+    let file = arg.len() <= 4096 && files.contains(arg)
+    if arg.len() > 2097152 { return .Err("Argument exceeds 2 MiB") }
+    let input = if file { hemium.read(files, arg) } else { arg.clone() }
+    if input.len() > 2097152 { return .Err("Option file exceeds 2 MiB") }
+    if transformer == "csv" {
+        if file { return .Ok(std.json.encode(parse_csv_line(input.replace("\n", ",")))) }
+        return .Ok(std.json.encode(parse_csv_line(input)))
+    }
+    if transformer != "json" { return .Err("Unknown CLI transformer") }
+    if hemium.kind(input).is_empty() {
+        if file { return .Err("'$arg' must be a valid JSON") }
+        return .Err("The provided value must be a valid JSON")
+    }
+    .Ok(input.trim())
+}
+
+priv fn cli_array(spec: ArgSpec, input: str, files: Map<str,str>) -> Result<str,str> {
+    let custom = hemium.text(spec.definition, "appiumCliTransformer")
+    let items = parse_csv_line(input)
+    if custom.is_empty() { return .Ok(std.json.encode(items)) }
+    let flattened = Vec.new<str>()
+    let size: u64 = 0
+    for token in items {
+        match transform_cli(custom, token, files) {
+            .Err(message) => { return .Err(move message) },
+            .Ok(raw) => {
+                size += raw.len()
+                if size > 2097152 { return .Err("Transformed list exceeds 2 MiB") }
+                if hemium.kind(raw) == "array" {
+                    for item in hemium.array(raw) { flattened.push(item.clone()) }
+                } else { flattened.push(move raw) }
+            },
+        }
+    }
+    .Ok(hemium.list(flattened))
+}
+
+/// Convert one parser token. Hemium's startup parser deliberately keeps strict integer input.
+pub fn parse_argument(spec: ArgSpec, input: str, files: Map<str,str> = Map.new()) -> Result<ParsedArgument,str> {
+    if input.len() > 2097152 { return .Err("Argument exceeds 2 MiB") }
+    if spec.ignored() { return .Err("Option is not available on the command line") }
+    if spec.field_type == "integer" || spec.field_type == "number" { return cli_number(spec, input) }
+    let raw = ""
+    if spec.field_type == "boolean" { raw = "true" }
+    else if spec.field_type == "object" {
+        match transform_cli("json", input, files) {
+            .Err(message) => { return .Err(move message) },
+            .Ok(value) => { raw = move value },
+        }
+        if hemium.kind(raw) != "object" { return .Err("The provided value must be a plain object") }
+    } else if spec.field_type == "array" {
+        match cli_array(spec, input, files) {
+            .Err(message) => { return .Err(move message) },
+            .Ok(value) => { raw = move value },
+        }
+    } else if spec.field_type == "string" { raw = hemium.quote(input) }
+    else { return .Err("Schema property type unknown or disallowed") }
+    let reason = validate(spec, raw)
+    if !reason.is_empty() { return .Err(format_error(spec, reason, false)) }
+    if spec.field_type == "string" && spec.transformer != "string" {
+        match transform_cli(spec.transformer, input, files) {
+            .Err(message) => { return .Err(move message) },
+            .Ok(value) => { raw = move value },
+        }
+    }
+    .Ok(ParsedArgument { value: move raw })
+}

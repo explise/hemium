@@ -84,3 +84,284 @@ test "schema formats option errors with the field path in JSON or plain text" {
     assert hemium.text(raw, "message") == message
     assert hemium.text(raw, "path") == spec.reference
 }
+
+// Appium packages/appium/test/unit/schema/schema.spec.ts.
+priv const ANSWER_SCHEMA: str = """
+    {"type":"object","required":["answer"],"properties":{
+        "answer":{"type":"number","minimum":0,"maximum":100,"default":50}},"$$id":"driver.json"}
+    """
+
+test "schemaport rejects invalid extension documents and unsupported schema file types" {
+    let schema = Schema {}
+    assert schema.register_extension("", "", "").is_err()
+    assert schema.register_extension("driver", "", "{}").is_err()
+    assert schema.register_extension("plugin", "x", "").is_err()
+    assert schema.register_extension("other", "x", "{}").is_err()
+    for doc in ["[]", "true", "false", "null", r#"{"$async":true}"#, r#"{"type":"array"}"#,
+                r#"{"properties":[]}"#, r#"{"required":"foo"}"#] {
+        assert schema.register_extension("driver", "x", doc).is_err()
+    }
+    assert schema.sections.is_empty() && schema.args.is_empty()
+    assert is_schema_file("schema.json") && is_schema_file("driver.js") && is_schema_file("plugin.cjs")
+    assert !is_schema_file("schema.ts") && !is_schema_file("driver.mjs") && !is_schema_file("x.json.bak")
+}
+
+test "schemaport reloads deep equal extension documents after finalization without changing the original" {
+    let schema = Schema {}
+    assert schema.register("", "", SERVER)
+    assert schema.register_extension("driver", "myStuff", ANSWER_SCHEMA).is_ok()
+    assert schema.register_extension("driver", "my-stuff", ANSWER_SCHEMA).is_ok()
+    assert schema.register_extension("plugin", "myStuff", r#"{"title":"a different schema"}"#).is_ok()
+    assert schema.register_extension("driver", "my-stuff", r#"{"title":"different"}"#).is_err()
+    assert schema.finalize()
+    let reordered = """
+        {"$$id":"driver.json","required":["answer"],"type":"object",
+         "properties":{"answer":{"maximum":100,"default":50,"type":"number","minimum":0}}}
+        """
+    assert schema.register_extension("driver", "myStuff", reordered).is_ok()
+    assert schema.register_extension("driver", "another", reordered).is_err()
+    let .Ok(doc) = schema.get_schema("driver-my-stuff.json") else { assert false; return }
+    assert hemium.text(doc, "$$id") == "driver-my-stuff.json" && hemium.field(doc, "additionalProperties") == "false"
+    assert hemium.text(ANSWER_SCHEMA, "$$id") == "driver.json" && hemium.field(ANSWER_SCHEMA, "additionalProperties").is_empty()
+    let .Ok(ref) = schema.get_schema("appium.json#/properties/server/properties/driver/properties/my-stuff") else {
+        assert false; return
+    }
+    assert hemium.text(ref, "$$ref") == "driver-my-stuff.json" && hemium.text(ref, "$$comment") == "my-stuff"
+}
+
+test "schemaport schema lookup and flat defaults require a finalized registry" {
+    let schema = Schema {}
+    assert schema.register("", "", SERVER)
+    assert schema.register_extension("driver", "stuff", ANSWER_SCHEMA).is_ok()
+    assert schema.get_schema().is_err() && schema.flatten().is_err() && schema.to_parser_args().is_err()
+    assert schema.flat_defaults().is_empty() && schema.extension_defaults("driver", "stuff").is_empty()
+    assert schema.finalize()
+    let .Ok(address) = schema.get_schema("appium.json#/properties/server/properties/address") else { assert false; return }
+    assert hemium.text(address, "default") == "0.0.0.0" && hemium.text(address, "type") == "string"
+    assert schema.get_schema("schema-the-clown").is_err()
+    assert schema.get_schema("appium.json#/properties/server/properties/missing").is_err()
+    let .Ok(flat) = schema.flatten() else { assert false; return }
+    assert flat.len() == 37
+    let defaults = schema.flat_defaults()
+    assert hemium.field(defaults, "driver.stuff.answer") == "50"
+    assert hemium.objects.get_path(schema.defaults(), "driver.stuff.answer", "") == "50"
+    assert schema.extension_defaults("driver", "stuff") == r#"{"answer":50}"#
+    assert schema.extension_defaults("plugin", "stuff") == "{}"
+    assert hemium.field(defaults, "tmpDir").is_empty() && hemium.field(defaults, "loglevel") == "\"info\""
+    assert hemium.obj(defaults).len() == 29
+}
+
+test "schemaport extension aliases are namespaced and cannot shadow other parser flags" {
+    let schema = Schema {}
+    assert schema.register("", "", SERVER)
+    let props = r#"{"foo":{"type":"string","appiumCliAliases":["fooooo","F","p"]}}"#
+    assert schema.register("driver", "myBlob", props)
+    assert schema.register("plugin", "myBlob", props)
+    assert schema.finalize()
+    assert schema.resolve("-p") == "port" && schema.resolve("-F").is_empty()
+    for flag in ["--driver-my-blob-F","--driver-my-blob-fooooo","--driver-my-blob-p"] {
+        assert schema.resolve(flag) == "driver-my-blob-foo"
+    }
+    assert schema.resolve("--plugin-my-blob-p") == "plugin-my-blob-foo"
+}
+
+test "schemaport option collisions reject the entire attempted section" {
+    for props in [
+        r#"{"newKey":{"type":"string"},"new-key":{"type":"integer"}}"#,
+        r#"{"newKey":{"type":"string","appiumCliAliases":["another"]},"another":{"type":"string"}}"#,
+        r#"{"another":{"type":"string"},"newKey":{"type":"string","appiumCliAliases":["another"]}}"#,
+        r#"{"one":{"type":"string","appiumCliDest":"same"},"two":{"type":"integer","appiumCliDest":"same"}}"#,
+        r#"{"one":{"type":"string","appiumCliAliases":["sameName","same-name"]}}"#,
+    ] {
+        let schema = Schema {}
+        assert schema.register("", "", SERVER)
+        assert !schema.register("driver", "blob", props)
+        assert schema.args.len() == 38 && !schema.sections.contains("driver-blob.json")
+        assert schema.register("driver", "blob", r#"{"one":{"type":"string"}}"#)
+        assert schema.finalize() && schema.resolve("--driver-blob-one") == "driver-blob-one"
+    }
+}
+
+test "schemaport long server aliases, ignored options and reserved extension groups" {
+    let schema = Schema {}
+    assert schema.register("", "", """
+        {"option":{"type":"string","appiumCliAliases":["OPT","otherAlias","O"]},
+         "hidden":{"type":"string","appiumCliIgnored":true,"default":"retained"},
+         "plugin":{"type":"object"},"driver":{"type":"object"}}
+        """)
+    assert schema.finalize()
+    assert schema.resolve("--other-alias") == "option" && schema.resolve("--opt") == "option"
+    assert schema.resolve("-O") == "option" && schema.resolve("-OPT").is_empty()
+    assert schema.resolve("--hidden").is_empty() && schema.resolve("--driver").is_empty()
+    let .Ok(args) = schema.to_parser_args() else { assert false; return }
+    assert args.len() == 1 && args[0].name == "option"
+    assert hemium.text(schema.defaults(), "hidden") == "retained"
+}
+
+test "schemaport checks complete documents and reference values including strict driver schemas" {
+    let schema = Schema {}
+    assert schema.validate_value("{}").is_err()
+    assert schema.register("", "", SERVER)
+    assert schema.register_extension("driver", "stuff", ANSWER_SCHEMA).is_ok()
+    assert schema.finalize()
+    assert schema.validate_value("{}", "bar").is_err()
+    for valid in [r#"{"server":{"address":"127.0.0.1"}}"#, r#"{"server":{"address":"::1"}}"#,
+                  r#"{"server":{"driver":{"stuff":{"answer":99}}}}"#] {
+        let .Ok(errors) = schema.validate_value(valid) else { assert false; return }
+        assert errors.is_empty()
+    }
+    let ref = "driver-stuff.json#/properties/answer"
+    for valid in ["0","50.5","99","100"] {
+        let .Ok(errors) = schema.validate_value(valid, ref) else { assert false; return }
+        assert errors.is_empty()
+    }
+    for invalid in ["-1","101","false","\"99\""] {
+        let .Ok(errors) = schema.validate_value(invalid, ref) else { assert false; return }
+        assert errors.len() == 1 && errors[0].reference == ref
+    }
+    let .Ok(unknown) = schema.validate_value(r#"{"address":"127.0.0.1"}"#) else { assert false; return }
+    assert unknown[0].keyword == "additionalProperties" && unknown[0].path == "/address"
+    let .Ok(violations) = schema.validate_value(r#"{"server":{"driver":{"stuff":{"answer":101,"typo":0}}}}"#)
+        else { assert false; return }
+    assert violations.len() == 2 && violations[0].path == "/server/driver/stuff/answer"
+    assert violations[0].keyword == "maximum" && violations[0].reference == ref
+    assert violations[1].keyword == "additionalProperties"
+    let .Ok(required) = schema.validate_value("{}", "driver-stuff.json") else { assert false; return }
+    assert required.len() == 1 && required[0].keyword == "required"
+}
+
+test "schemaport generated server references validate format, array items and URL rule values" {
+    let schema = server_schema()
+    let base = "appium.json#/properties/server/properties/"
+    let .Ok(valid) = schema.validate_value("\"127.0.0.1\"", "${base}address") else { assert false; return }
+    assert valid.is_empty()
+    let .Ok(invalid) = schema.validate_value("\"127.0.0.1\"", "${base}port") else { assert false; return }
+    assert invalid.len() == 1 && invalid[0].keyword == "type"
+    let .Ok(fields) = schema.validate_value("""
+        {"server":{"allow-insecure":[""],"use-drivers":[true],"address":"bad host",
+                   "app-url-rules":{"maxRedirects":-1,"unknown":1}}}
+        """) else { assert false; return }
+    assert fields.len() == 5
+    assert fields[0].path == "/server/allow-insecure/0" && fields[0].keyword == "minLength"
+    assert fields[1].path == "/server/use-drivers/0" && fields[1].keyword == "type"
+    assert fields[2].keyword == "format" && fields[3].keyword == "minimum"
+}
+
+test "schemaport enforces numeric bounds, Unicode lengths and structural array uniqueness" {
+    let number = argument("score", r#"{"type":"number","minimum":-1,"exclusiveMaximum":2.5}"#)
+    assert validate(number, "-1").is_empty() && validate(number, "2.4").is_empty()
+    assert !validate(number, "-1.1").is_empty() && !validate(number, "2.5").is_empty()
+    let string = argument("name", r#"{"type":"string","minLength":2,"maxLength":3}"#)
+    assert validate(string, "\"βγ\"").is_empty()
+    assert !validate(string, "\"β\"").is_empty() && !validate(string, "\"abcd\"").is_empty()
+    let list = argument("items", r#"{"type":"array","minItems":1,"maxItems":2,"uniqueItems":true}"#)
+    assert validate(list, "[1,2]").is_empty()
+    assert !validate(list, "[]").is_empty() && !validate(list, "[1,2,3]").is_empty()
+    assert !validate(list, r#"[{"x":2,"y":1},{"y":1.0,"x":2}]"#).is_empty()
+}
+
+test "schemaport startup continues to reject partial integer tokens and keeps explicit option names" {
+    assert hemium.config.parse(["--port", "4723abc"], "{}").status == 400
+    assert hemium.config.parse(["-p", "10.5"], "{}").status == 400
+    let .Ok(parsed) = parse_argument(argument("port", r#"{"type":"integer"}"#), "4723abc") else { assert false; return }
+    assert parsed.value == "4723" && !parsed.warning.is_empty()
+    let output = hemium.config.parse(["-p", "4724", "-G", "http://localhost/", "-g", "my.log"], "{}")
+    assert output.status == 200 && hemium.field(output.body, "port") == "4724"
+    assert hemium.text(output.body, "webhook") == "http://localhost/" && hemium.text(output.body, "logFile") == "my.log"
+}
+
+// Appium packages/appium/test/unit/schema/format-errors.spec.ts.
+test "schemaport format errors requires errors and emits CLI or structured output at JSON positions" {
+    let .Err(reason) = format_errors() else { assert false; return }
+    assert reason == "Array of errors must be non-empty" && format_errors([]).is_err()
+    let raw = """
+        {
+          "server": {
+            "port": 99999,
+            "use-drivers": ["fake", false]
+          }
+        }
+        """
+    let schema = server_schema()
+    let .Ok(errors) = schema.validate_value(raw) else { assert false; return }
+    assert errors.len() == 2
+    let .Ok(text) = format_errors(errors) else { assert false; return }
+    assert text.starts_with("/server/port: ") && text.contains("\n/server/use-drivers/1: ")
+    let .Ok(annotated) = format_errors(errors, true, raw) else { assert false; return }
+    assert annotated.starts_with("3:13 /server/port: ")
+    let .Ok(json) = format_errors(errors, false, raw) else { assert false; return }
+    let items = hemium.array(json)
+    assert items.len() == 2 && hemium.text(items[0], "error").contains("65535")
+    assert hemium.text(items[1], "path") == "/server/use-drivers/1" && hemium.field(items[1], "line") == "4"
+    assert hemium.text(items[1], "keyword") == "type"
+}
+
+test "schemaport error paths escape literal slash and tilde in nested property names" {
+    let schema = Schema {}
+    assert schema.register("", "", SERVER)
+    assert schema.register_extension("plugin", "blob", """
+        {"type":"object","properties":{"foo":{"type":"object","properties":{"a/b~c":{"type":"integer"}}}}}
+        """).is_ok()
+    assert schema.finalize()
+    let raw = r#"{"foo":{"a/b~c":false}}"#
+    let .Ok(errors) = schema.validate_value(raw, "plugin-blob.json") else { assert false; return }
+    assert errors.len() == 1 && errors[0].path == "/foo/a~1b~0c"
+    let .Ok(field) = schema.get_schema(errors[0].reference) else { assert false; return }
+    assert hemium.text(field, "type") == "integer"
+    let .Ok(output) = format_errors(errors, false, raw) else { assert false; return }
+    assert hemium.field(hemium.array(output)[0], "line") == "1"
+}
+
+test "schemaport generated defaults match the upstream Appium defaults fixture exactly" {
+    let schema = Schema {}
+    assert schema.register("", "", SERVER)
+    assert schema.finalize()
+    let expected = """
+        {"address":"0.0.0.0","allowInsecure":[],"allowUnknownArgs":false,"basePath":"",
+         "bidiHeartbeatInterval":15,"bidiMaxBufferedBytes":33554432,"bidiMaxBufferedMs":30000,
+         "denyForeignHosts":false,"denyInsecure":[],"driversImportChunkSize":3,"keepAliveTimeout":600,
+         "requestTimeout":3600,"localTimezone":false,"logFormat":"text","loglevel":"info","logNoColors":false,
+         "logTimestamp":false,"longStacktrace":false,"maxIpcDataSize":1048576,"maxIpcTopics":1000,
+         "noPermsCheck":false,"pluginsImportChunkSize":7,"port":4723,"relaxedSecurityEnabled":false,
+         "sessionOverride":false,"shutdownTimeout":5000,"useDrivers":[],"usePlugins":[]}
+        """
+    let actual = hemium.obj(schema.flat_defaults())
+    let fixture = hemium.obj(expected)
+    assert actual.len() == fixture.len() && actual.len() == 28
+    for key in fixture.keys_view() { assert hemium.read(actual, key) == hemium.read(fixture, key) }
+}
+
+test "schemaport normalized extension names cannot collide with previously registered server or alias flags" {
+    let schema = Schema {}
+    assert schema.register("", "", r#"{"driver-blob-foo":{"type":"string"},"bar":{"type":"string","appiumCliAliases":["plugin-blob-shadow"]}}"#)
+    assert !schema.register("driver", "blob", r#"{"foo":{"type":"number"}}"#)
+    assert !schema.register("plugin", "blob", r#"{"custom":{"type":"string","appiumCliAliases":["shadow"]}}"#)
+    assert !schema.sections.contains("plugin-blob.json") && !schema.args.contains("plugin-blob-custom")
+    assert schema.finalize()
+    assert schema.resolve("--driver-blob-foo") == "driver-blob-foo" && schema.resolve("--plugin-blob-shadow") == "bar"
+}
+
+test "schemaport schema log filters require exactly one selector and comma-separated flags" {
+    let schema = server_schema()
+    let reference = "appium.json#/properties/server/properties/log-filters"
+    let .Ok(valid) = schema.validate_value(r#"[{"text":"secret"},{"pattern":"abc","flags":"i,g","replacer":"x"}]"#, reference)
+        else { assert false; return }
+    assert valid.is_empty()
+    let .Ok(errors) = schema.validate_value(r#"[{},{"text":"a","pattern":"b"},{"pattern":"c","flags":"ig"},{"text":4}]"#, reference)
+        else { assert false; return }
+    assert errors.len() == 4 && errors[0].keyword == "anyOf" && errors[1].keyword == "anyOf"
+    assert errors[2].path == "/2/flags" && errors[3].path == "/3/text"
+}
+
+test "schemaport extension defaults and parser lookups stay local to each startup" {
+    let outer = Schema {}
+    assert outer.register("", "", SERVER)
+    assert outer.register_extension("driver", "outer", ANSWER_SCHEMA).is_ok()
+    let nested = server_schema()
+    assert !outer.ready && nested.ready && nested.get_schema("driver-outer.json").is_err()
+    assert outer.finalize() && outer.get_schema("driver-outer.json").is_ok()
+    assert outer.resolve("--driver-fake-silly-web-server-port").is_empty()
+    assert nested.resolve("--driver-outer-answer").is_empty()
+    assert outer.extension_defaults("driver", "outer") == r#"{"answer":50}"#
+    assert nested.extension_defaults("driver", "outer") == "{}"
+}
