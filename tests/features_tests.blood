@@ -1,0 +1,32 @@
+namespace hemium.features
+
+test "driver_features global validation and scope reporting preserve nested names" {
+    let .Ok(features) = configure(["demo:one", "*:two:extra"], ["foo:denied"], false) else { assert false; return }
+    assert features.info.len() == 2 && features.info[1].trim() == "*:two:extra"
+    assert features.enabled("two:extra", "other")
+    assert features.enabled("one", "DEMO") && !features.enabled("ONE", "demo")
+    for bad in ["foo", "demo:", ":bar", ":"] {
+        assert configure([bad.clone()], [], false).is_err()
+        assert configure([], [bad.clone()], true).is_err()
+    }
+}
+
+test "driver_features distinguish install aliases from automation names and preserve explicit denials" {
+    let .Ok(features) = configure(["ignored:one"], ["device:foo", "real:foo", "*:bar"], true) else { assert false; return }
+    let installed = r#"{"device":{"automationName":"Real"}}"#
+    let selected = features.driver(installed, "device")
+    assert selected.allowed.is_empty() && selected.denied.len() == 2
+    assert selected.relaxed && selected.warnings.len() == 1
+    assert selected.warnings[0].contains("--deny-insecure")
+    assert !selected.enabled("foo", "Real") && !selected.enabled("bar", "Real")
+    assert selected.enabled("unlisted", "Real")
+    let other = r#"{"device":{"automationName":"Real"},"second":{"automationName":"DEVICE"}}"#
+    assert features.driver(other, "device").warnings.is_empty()
+    assert features.driver(installed, "unknown").denied.len() == 1
+}
+
+test "driver_features normalize BiDi hosts and base paths when advertising sessions" {
+    assert hemium.driver_lifecycle.websocket_url("::1", 4723, "wd/hub/", true, "a") == "wss://[::1]:4723/wd/hub/bidi/a"
+    assert hemium.driver_lifecycle.websocket_url("[2001:db8::1]", 4700, "/", false, "a") == "ws://[2001:db8::1]:4700/bidi/a"
+    assert hemium.driver_lifecycle.websocket_url("localhost", 9000, "", false, "b") == "ws://localhost:9000/bidi/b"
+}

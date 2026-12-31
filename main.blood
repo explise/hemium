@@ -106,10 +106,11 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     }
     let allow = string_list(raw, "allowInsecure")
     let deny = string_list(raw, "denyInsecure")
-    if !hemium.policy.validate_insecure_features(allow) || !hemium.policy.validate_insecure_features(deny) {
-        return diagnostic("Feature names must be scoped, e.g. *:session_discovery")
+    let features = match hemium.features.configure(allow, deny, field(raw, "relaxedSecurity") == "true") {
+        .Ok(configured) => configured,
+        .Err(problem) => return diagnostic(problem),
     }
-    let permissions = server_features(allow, deny, field(raw, "relaxedSecurity") == "true", field(raw, "allowCors") == "true")
+    let permissions = server_features(features.allowed, features.denied, features.relaxed, field(raw, "allowCors") == "true")
     let drivers = Vec.new<str>()
     for name in string_list(raw, "useDrivers") { drivers.push(lower(name)) }
     let level = text(raw, "logLevel")

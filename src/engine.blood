@@ -22,11 +22,11 @@ priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
             return err("invalid argument", "Unknown appium:app fixture name")
         }
     }
-    let fields = obj(chosen.body)
-    let settings = hemium.caps.pull_settings(mut fields)
-    let initial = hemium.timeouts.update_settings_reply("{}", settings, hemium.timeouts.max_settings_size_bytes())
-    if initial.status != 200 { return initial }
-    let caps = pack(fields)
+    let input = match hemium.driver_lifecycle.session_input(chosen.body) {
+        .Ok(data) => data,
+        .Err(reply) => return reply,
+    }
+    let caps = move input.caps
     if server.options.override_sessions {
         let ids = server.sessions.keys()
         server.release_sessions(ids)
@@ -46,7 +46,7 @@ priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
     let initialized = hemium.timeouts.init(mut session.state, caps)
     if initialized.status != 200 { return initialized }
     if driver == "fake" {
-        session.state.insert("settings", initial.body.clone())
+        session.state.insert("settings", input.settings.clone())
         let ws = field(caps, "webSocketUrl")
         if ws != "" && kind(ws) != "boolean" {
             return err("invalid argument", "webSocketUrl must be a boolean")
@@ -59,7 +59,7 @@ priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
         let port = server.options.backends.get(driver) ?? server.options.backend
         let attached = session.attach_backend(port, hemium.caps.downstream_request(caps))
         if attached.status != 200 { return attached }
-        let applied = hemium.driver_lifecycle.apply_driver_settings(session, initial.body)
+        let applied = hemium.driver_lifecycle.apply_driver_settings(session, input.settings)
         if applied.status != 200 { return applied }
         session.advertise_bidi(server.options)
     }

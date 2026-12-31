@@ -49,3 +49,24 @@ pub fn apply_driver_settings(session: hemium.Session, settings: str) -> hemium.R
     }
     result
 }
+
+// Split the selected candidate exactly once. Drivers receive their W3C
+// capabilities without exposing settings in the returned session metadata.
+pub struct SessionInput {
+    pub caps: str
+    pub settings: str
+}
+
+pub fn session_input(selected: str) -> Result<SessionInput,hemium.Reply> {
+    let fields = hemium.obj(selected)
+    let settings = hemium.caps.pull_settings(mut fields)
+    let checked = hemium.timeouts.update_settings_reply("{}", settings, hemium.timeouts.max_settings_size_bytes())
+    if checked.status != 200 { return .Err(move checked) }
+    .Ok(SessionInput { caps: hemium.pack(fields), settings: move checked.body })
+}
+
+pub fn websocket_url(address: str, port: u16, base: str, secure: bool, session: str) -> str {
+    let host = if address.contains(":") && !address.starts_with("[") { "[$address]" } else { address.clone() }
+    let scheme = if secure { "wss" } else { "ws" }
+    "$scheme://$host:$port${hemium.routes.normalize_base(base)}/bidi/$session"
+}

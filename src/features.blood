@@ -1,0 +1,73 @@
+// Appium lib/insecure-features.ts. Decisions are scoped to the automation
+// name in the manifest. A package's install alias is only a diagnostic hint.
+namespace hemium.features
+
+pub struct Decision {
+    pub allowed: Vec<str> = []
+    pub denied: Vec<str> = []
+    pub relaxed: bool = false
+    pub info: Vec<str> = []
+    pub warnings: Vec<str> = []
+}
+
+priv fn report(mut decision: Decision, entries: Vec<str>, action: str, session: bool) {
+    if entries.is_empty() { return }
+    let qualifier = if session { " for this session as per the server configuration" } else { "" }
+    decision.info.push("Explicitly $action insecure features$qualifier:")
+    for entry in entries { decision.info.push("    $entry") }
+}
+
+pub fn configure(allowed: Vec<str>, denied: Vec<str>, relaxed: bool) -> Result<Decision,str> {
+    let chosen = Decision { relaxed, denied: denied.clone() }
+    if relaxed {
+        chosen.info.push("Enabling relaxed security. All insecure features will be enabled unless explicitly disabled by --deny-insecure")
+    } else { chosen.allowed = allowed.clone() }
+    for entries in [chosen.allowed.clone(), chosen.denied.clone()] {
+        for name in entries {
+            if !hemium.policy.feature_name_valid(name) {
+                return .Err("The full feature name must include both the destination automation name or the '*' wildcard to apply the feature to all installed drivers, and the feature name split by a colon. Got '$name' instead")
+            }
+        }
+    }
+    let allow = hemium.policy.filter_features_for_driver(chosen.allowed, "")
+    let deny = hemium.policy.filter_features_for_driver(chosen.denied, "")
+    report(mut chosen, allow, "enabling", false)
+    report(mut chosen, deny, "disabling", false)
+    .Ok(move chosen)
+}
+
+pub fn Decision.driver(features: Decision, installed: str, name: str) -> Decision {
+    let records = hemium.obj(installed)
+    let automation = hemium.text(hemium.read(records, name), "automationName")
+    let result = Decision { relaxed: features.relaxed }
+    if !automation.is_empty() {
+        let known = Vec.new<str>()
+        for key in records.keys_view() {
+            let other = hemium.text(hemium.read(records, key), "automationName")
+            if !other.is_empty() { known.push(move other) }
+        }
+        for denied in [false, true] {
+            let flag = if denied { "--deny-insecure" } else { "--allow-insecure" }
+            let entries = if denied { features.denied.clone() } else { features.allowed.clone() }
+            for feature in entries {
+                if hemium.policy.feature_uses_install_name([feature.clone()], name, known) {
+                    result.warnings.push("Ignoring $flag entry '$feature': '$name' is an install name. Use the automationName '$automation' as the prefix instead.")
+                }
+            }
+        }
+    }
+    if features.relaxed {
+        result.info.push("Enabling relaxed security for this session as per the server configuration. All insecure features will be enabled unless explicitly disabled by --deny-insecure")
+    }
+    let allow = hemium.policy.filter_features_for_driver(features.allowed, automation)
+    let deny = hemium.policy.filter_features_for_driver(features.denied, automation)
+    report(mut result, allow, "enabling", true)
+    report(mut result, deny, "disabling", true)
+    result.allowed = move allow
+    result.denied = move deny
+    result
+}
+
+pub fn Decision.enabled(features: Decision, feature: str, automation: str) -> bool {
+    hemium.fake.is_feature_enabled(feature, automation, features.allowed, features.denied, features.relaxed).body == "true"
+}
