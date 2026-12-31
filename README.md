@@ -1,8 +1,8 @@
 # Hemium
 
-Hemium is an experimental [Blood](https://github.com/anomalyco/blood) port of the [Appium 4.2.0 server](https://github.com/appium/appium/tree/2d6de5e09b2faf968e8ff7f733388845f205b5c7). Run a native WebDriver server and a simulated application in one process. Use a regular WebDriver client to test sessions, element interactions, alerts, frames, settings and BiDi events. The executable runs without Node.js.
+Hemium is an experimental [Blood](https://github.com/anomalyco/blood) port of the [Appium 4.2.0 server](https://github.com/appium/appium/tree/2d6de5e09b2faf968e8ff7f733388845f205b5c7). Use a standard WebDriver client to control an Android app or run a simulated app. The native server runs without Node.js.
 
-**Android has been tested on an Android 17 emulator** with the Appium Python client and UiAutomator2. Physical devices and iOS remain unverified. The Blood server can connect to a local WebDriver endpoint. An optional Node helper runs an installed Appium driver in a separate process.
+**[Control Android over ADB](docs/android.md)** with `./hemium --android-device emulator-5554` and the matching UiAutomator2 APKs. The Blood server runs on the desktop. UiAutomator2 runs on the device. The [emulator check](CONTRIBUTING.md#android-emulator) uses Android 15, the Appium Python client, Android Settings and a small test app. Physical phones and iOS remain unverified. For other drivers, connect to a local WebDriver endpoint or use the optional Node host.
 
 The [compatibility guide](docs/compatibility.md) describes the supported commands, plugins, limits and remaining gaps. The [original test results](docs/unit-results.md) show which TypeScript cases ran against Blood. The [unit-test scope report](docs/unit-scope.md) counts original declarations and links to gaps. The [test inventory](docs/upstream-tests.md) separately maps upstream files to related native tests. The [HTTP comparison](docs/fake-http.md) and [BiDi comparison](docs/fake-bidi.md) show how each Fake driver responded to the same requests, including shared errors and differences.
 
@@ -48,7 +48,7 @@ finally:
 
 ## Configure a test
 
-The default [XML application](src/fixture.blood) and one-pixel screenshot are built in. To supply your own files, use `--fixture app.xml --screenshot screen.png`. For a collection, use `--fixtures '{"signup":"signup.xml","cart":"cart.zip"}'`. Select a named fixture with the `appium:app` capability. The server loads those files at startup.
+The default [XML application](src/fixture.blood) and one-pixel screenshot are built in. To supply your own files, use `--fixture app.xml --screenshot screen.png`. For a collection, use `--fixtures '{"signup":"signup.xml","cart":"cart.zip"}'`. Select a named fixture with the `appium:app` capability. The server loads those files at startup. Set `appium:strictFake` to `true` to match the published Fake driver's responses more closely, including unsupported-command errors. The default simulator provides extra commands.
 
 Save the following as `server.yaml` to mount the server at `/wd/hub` and enable two of the built-in plugins.
 
@@ -91,6 +91,8 @@ node tools/driver-host.mjs ./node-drivers appium-uiautomator2-driver 4724
 Then run `./hemium --driver-ports '{"UiAutomator2":4724}'`. Point your client at Hemium on port 4723 and request `platformName: Android`, `appium:automationName: UiAutomator2` and the intended emulator's `appium:udid`. End the session before stopping the processes. See the [Android check](CONTRIBUTING.md#android-emulator) for a complete client example.
 
 Choose a new directory for each driver. Hemium runs npm with package scripts disabled, pins the host dependencies and checks the installed driver metadata. Use `--dry-run` to see the npm arguments or `--offline` to install from a populated npm cache. To install a scoped driver by package name, use `--source=npm`. Run `./hemium driver list --prefix ./node-drivers` to inspect it. The doctor command checks package metadata and host versions. It does not run the driver's own checks or test the Android SDK.
+
+To refresh a Hemium-managed prefix, stop its driver host and run `./hemium driver update uiautomator2 --prefix ./node-drivers`. Use `driver uninstall uiautomator2 --prefix ./node-drivers` to remove that managed directory. Preview either operation with `--dry-run`. Keep unrelated files outside the prefix.
 
 The host runs the installed package with your account's permissions. Use only trusted packages. It binds to IPv4 loopback and creates a fresh driver instance for each session. For overlapping device sessions choose separate devices and driver-specific ports, such as `appium:systemPort` on Android. The operator manages the packages and devices. Node plugins are unsupported.
 

@@ -33,14 +33,14 @@ Use a clean, trusted [Appium checkout at the pinned commit](https://github.com/a
   python3 -m venv "$scratch/python"
   source "$scratch/python/bin/activate"
   python -m pip install Appium-Python-Client==6.8.8 selenium==4.55.0
-  npm install --prefix "$scratch/wdio" --ignore-scripts --no-save --no-audit --no-fund webdriverio@10.3.0 sharp@0.35.6
+  npm install --prefix "$scratch/wdio" --ignore-scripts --no-save --no-audit --no-fund webdriverio@10.3.0 sharp@0.35.6 typescript@6.0.3
   npm install --prefix "$scratch/reference" --ignore-scripts --no-save --no-audit --no-fund \
-    appium@4.2.0 @appium/fake-driver@7.1.1 @appium/base-driver@11.1.0 @appium/http-server@1.1.0
+    appium@4.2.0 @appium/fake-driver@7.1.1 @appium/base-driver@11.1.0 @appium/http-server@1.1.0 axios@1.23.0 ws@8.23.4 opencv-bindings@4.5.5
   bash tools/check.sh --release --clients "$scratch/appium" "$scratch/wdio" "$scratch/reference"
 )
 ```
 
-Omit the final prefix and its npm install to skip the published driver and server comparisons. The following runners exercise native functions and the server. The check runs one unit group at a time and verifies the [recorded results](docs/unit-results.md), including source ranges.
+To skip the published driver and server comparisons, omit the last argument to `check.sh` and install `axios@1.23.0 ws@8.23.4 opencv-bindings@4.5.5` in the WebdriverIO prefix instead of installing the Appium packages. The following runners exercise native functions and the server. The check runs one unit group at a time and verifies the [recorded results](docs/unit-results.md), including source ranges.
 
 | Runner | What it exercises |
 | --- | --- |
@@ -53,17 +53,19 @@ Omit the final prefix and its npm install to skip the published driver and serve
 
 The Fake suites follow the order in [Appium's driver test file](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/fake-driver/test/e2e/driver.e2e.spec.ts#L355-L361). A separate Hemium test leaves a dialog open while starting a second session, then replaces the first and checks the remaining session and its custom data. It runs against the native Fake driver and, when configured, the published driver through the host. The three marked skips belong to the upstream alerts suite.
 
-When the reference prefix is present the check also starts the published Appium server and the native Hemium server in turn. [HTTP](tools/compare-http.mjs) and [BiDi](tools/compare-bidi.mjs) compare their normalized responses and verify the committed [HTTP](docs/fake-http.md) and [BiDi](docs/fake-bidi.md) reports. To inspect a change, run either Node script with the Appium checkout, Hemium binary and reference prefix as arguments, followed by `--verbose`. Use `--write` only after reviewing each changed response. These scripts use an isolated Appium home and offline npm resolution.
+When the reference prefix is present the check also starts the published Appium server and the native Hemium server in turn. [HTTP](tools/compare-http.mjs) and [BiDi](tools/compare-bidi.mjs) compare their normalized responses and verify the committed [HTTP](docs/fake-http.md) and [BiDi](docs/fake-bidi.md) reports. To inspect a change, run either Node script with the Appium checkout, Hemium binary and reference prefix as arguments, followed by `--verbose`. Use `--write` only after reviewing each changed response. These scripts use an isolated Appium home and offline npm resolution. Both run again with `--strict-fake` to require a match for every sampled command, including shared unsupported responses.
 
 ### Run just the original unit tests
 
-With the pinned Appium checkout available, set `APPIUM_CHECKOUT` to its directory. These tests need Node 24.22.1 and the Blood dependencies. No Appium npm installation or device is required. The adapters check each source file’s digest before importing selected lines. The entry point accepts one JSON call at a time and runs outside the HTTP server.
+With the pinned Appium checkout available, set `APPIUM_CHECKOUT` to its directory. These tests need Node 24.22.1 and the Blood dependencies. The standalone run uses pinned Axios, WebSocket and OpenCV test dependencies. It needs local loopback sockets for the upload checks. No emulator or Appium server is required. The adapters check each source file’s digest before importing selected lines. The entry point accepts one JSON call at a time and runs outside the HTTP server.
 
 ```sh
 (
   set -eu
   tmp=$(mktemp -d)
   trap 'rm -rf -- "$tmp"' EXIT
+  npm install --prefix "$tmp" --ignore-scripts --no-save --no-audit --no-fund axios@1.23.0 ws@8.23.4 opencv-bindings@4.5.5
+  export APPIUM_PREFIX="$tmp" OPENCV_PREFIX="$tmp"
   blood build hemium.unit_api.main --offline --frozen --dev -o "$tmp/unit-api"
   node tools/upstream-unit.mjs "$APPIUM_CHECKOUT" "$tmp/unit-api" caps
   node tools/unit-report.mjs "$APPIUM_CHECKOUT" "$tmp/unit-api" --check
@@ -90,16 +92,44 @@ Use `--print` to inspect a change and `--write` to regenerate the file. A loop c
 
 ## Android emulator
 
-This optional check launches Android Settings on a **disposable emulator** and installs the standard UiAutomator2 helper apps. It reads a visible label, compares the bounds reported by the native element and the image locator within two pixels, verifies a screenshot, scrolls and ends the session. Screenshots stay in memory. Use the [driver host instructions](README.md#use-an-installed-appium-driver) to start UiAutomator2 on port 4724. The check starts its own temporary Hemium listener. Use the serial of a booted, unlocked test emulator.
+Use a booted, unlocked **disposable emulator**. The native check installs two UiAutomator2 APKs and a small [test app](tools/android-fixture). It launches Android Settings, operates the form, changes orientation and opens the notification shade. Use the default AOSP keyboard and enable the on-screen keyboard. The reference emulator uses Android 15 on x86-64, API 35, 720 × 1280 at 320 dpi, with the hardware keyboard disabled. The [emulator command-line guide](https://developer.android.com/studio/run/emulator-commandline) covers headless boot.
 
-In a Python virtual environment, run the following commands.
+Build Hemium as described in the [quick start](README.md#run-a-session). Set `ANDROID_HOME`, add JDK 17 to your path and install SDK Platform 35, Build Tools 35.0.0, Platform Tools and `zip`. Run the following in Bash from the repository in a Python virtual environment. Replace `emulator-5554` with the serial shown by `adb devices`.
 
 ```sh
+export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/build-tools/35.0.0:$PATH"
 python3 -m pip install Appium-Python-Client==6.8.8 selenium==4.55.0
-python3 -B tools/android_client.py ./hemium emulator-5554 --driver-port 4724
+(
+  set -eu
+  scratch=$(mktemp -d)
+  trap 'rm -rf -- "$scratch"' EXIT
+  npm install --prefix "$scratch" --ignore-scripts --no-save --no-audit --no-fund appium-uiautomator2-server@11.10.10
+  bash tools/android-fixture/build.sh "$scratch/form.apk"
+  python3 -B tools/android_client.py ./hemium emulator-5554 --native \
+    --apks "$scratch/node_modules/appium-uiautomator2-server/apks" --fixture-apk "$scratch/form.apk"
+)
 ```
 
-`--adb-port` defaults to 5037 and `--system-port` to 8200. Supply separate free ports for isolated test environments. The tested setup used an Android 17 x86-64 emulator, SDK 37, JDK 17 and UiAutomator2 10.13.4. The [Android emulator documentation](https://developer.android.com/studio/run/emulator-commandline) covers headless boot and temporary profiles.
+Each build signs the fixture with a new disposable key. Use a fresh emulator when rebuilding, or remove only `org.hemium.fixture` from your test profile before installing the new build. Omit `--fixture-apk` for the Settings-only check. If the helper APKs are already installed, omit `--apks`. The test starts its own Hemium listener. `--adb-port` defaults to 5037 and `--system-port` to 8200. No screenshots or XML dumps are saved. The check deliberately leaves the APKs installed for the benchmark. Discard the disposable emulator when finished.
+
+To exercise the [optional npm driver host](README.md#use-an-installed-appium-driver), start the host on port 4724 and run `python3 -B tools/android_client.py ./hemium emulator-5554 --driver-port 4724`. This separate path covers Settings, native element bounds, an image lookup within two pixels, screenshots and scrolling.
+
+### Android benchmark
+
+The [Linux benchmark](tools/android_benchmark.py) uses the installed fixture and helpers from the native check. Set `ANDROID_HOME` and `JAVA_HOME` and use Node 24.22.1. Keep the emulator idle and stop all other automation servers first. Choose a fresh output path.
+
+```sh
+(
+  set -eu
+  scratch=$(mktemp -d)
+  trap 'rm -rf -- "$scratch"' EXIT
+  npm install --prefix "$scratch" --ignore-scripts --no-save --no-audit --no-fund \
+    appium@4.2.0 appium-uiautomator2-driver@10.13.4
+  python3 -B tools/android_benchmark.py ./hemium "$scratch" emulator-5554 --out android.json
+)
+```
+
+The script starts one server at a time, reverses order in round two, discards a warmup workflow per launch and checks all typed values and results. It disables optional device initialization, logcat capture, unlocking and helper installation for both servers. RSS comes from the desktop server's Linux process after each run. It excludes the client, ADB, Android instrumentation and the emulator.
 
 ## Upstream snapshots
 

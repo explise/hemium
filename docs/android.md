@@ -1,0 +1,103 @@
+# Android automation with Hemium
+
+Hemium runs the WebDriver listener, session logic, command translation, and ADB orchestration in Blood. The Android device still runs Appium's UiAutomator2 instrumentation. This mode needs no Node process or separate Appium listener. For WebViews or other driver-specific features, use the [external driver host](../README.md#use-an-installed-appium-driver).
+
+## Start a server
+
+Build [Hemium](../README.md#run-a-session) and start a disposable, unlocked test emulator. Add the Android SDK platform tools to your path. Use the serial listed by `adb devices`. The examples use `emulator-5554`.
+
+Obtain the matching server and instrumentation APKs from [appium-uiautomator2-server 11.10.10](https://www.npmjs.com/package/appium-uiautomator2-server/v/11.10.10). One way to unpack them is to run npm once. It isn't required on the machine running Hemium if you already have the APKs.
+
+```sh
+export PATH="$ANDROID_HOME/platform-tools:$PATH"
+adb devices
+npm install --prefix ./android-tools --no-save --ignore-scripts --no-fund --no-audit appium-uiautomator2-server@11.10.10
+apks=./android-tools/node_modules/appium-uiautomator2-server/apks
+./hemium --android-device emulator-5554 \
+  --android-server-apk "$apks/appium-uiautomator2-server-v11.10.10.apk" \
+  --android-test-apk "$apks/appium-uiautomator2-server-debug-androidTest.apk"
+```
+
+This installs the two helper packages. On subsequent starts, use `./hemium --android-device emulator-5554`. The helpers remain installed after the server exits. Hemium checks for an installed instrumentation runner at startup. Keep the two packages at matching versions.
+
+## Drive an installed app
+
+Install `Appium-Python-Client==6.8.8` and `selenium==4.55.0` in a virtual environment. The following example opens Android Settings and reads a visible label.
+
+```python
+from appium import webdriver
+from appium.options.android import UiAutomator2Options
+from appium.webdriver.common.appiumby import AppiumBy
+
+options = UiAutomator2Options().load_capabilities({
+    "platformName": "Android",
+    "appium:automationName": "UiAutomator2",
+    "appium:udid": "emulator-5554",
+    "appium:appPackage": "com.android.settings",
+    "appium:appActivity": ".Settings",
+    "appium:noReset": True,
+    "appium:forceAppLaunch": True,
+    "appium:shouldTerminateApp": True,
+})
+with webdriver.Remote("http://127.0.0.1:4723", options=options) as driver:
+    assert driver.current_package == "com.android.settings"
+    labels = driver.find_elements(AppiumBy.CLASS_NAME, "android.widget.TextView")
+    print(next(label.text for label in labels if label.is_displayed() and label.text))
+```
+
+Without an app package or APK name the session attaches to the current native UI. With a package and no activity, Hemium asks Android to resolve its launcher activity. Use `appium:autoLaunch: false` to suppress launch. `appium:noReset: true` preserves a running app unless `forceAppLaunch` is true. `shouldTerminateApp: true` stops the selected package at the end. This host does not clear application data.
+
+## Use a local APK
+
+Add the directory containing `aapt2` to the server's path and map a name to a trusted APK. The server inspects its manifest at startup. Choose a single signed APK with a launchable activity.
+
+```sh
+export PATH="$ANDROID_HOME/build-tools/35.0.0:$PATH"
+./hemium --android-device emulator-5554 --android-apps '{"form":"./form.apk"}'
+```
+
+In the example above, replace `appium:appPackage` and `appium:appActivity` with `"appium:app": "form"`. Hemium installs the selected APK at session creation and infers the package and launcher activity. `appium:otherApps` accepts an array of names for supporting packages. With `noReset` true, an already installed package is reused unless `appium:enforceAppInstall` is true. The Python client's `driver.install_app("form")` can reinstall an entry while a session is open. Names must match the catalog. A client cannot supply an arbitrary host path or download URL. Keep the mapped files unchanged while the server runs.
+
+## Common app and device commands
+
+With an open Appium Python client session, these commands use the device's package manager, clock and current foreground app.
+
+```python
+packages = driver.execute_script("mobile: listApps", {"user": "current"})
+print(packages["com.android.settings"]["versionCode"])
+print(driver.get_device_time("YYYY-MM-DD HH:mm:ss Z"))
+driver.background_app(1)
+```
+
+`mobile: listApps` returns a map keyed by package name. Version codes can be null. Omit `user` for the package manager's default or pass `current` or a numeric ID. `mobile: getDeviceTime` reads Android local time with its UTC offset. Its default is ISO 8601. The formatter supports common Day.js date, time, English weekday, month, zone and bracketed literal tokens. Resolution is one second. `mobile: backgroundApp` sends the foreground app to the background. A nonnegative delay up to 180 seconds restores it using the launcher. Omit the delay or pass a negative value to leave it in the background.
+
+## What ran on the emulator
+
+The [release check](../tools/android_client.py) used the standard Appium Python client on an Android 15 AOSP x86-64 emulator, API 35, 720 × 1280 at 320 dpi, with UiAutomator2 11.10.10. It ran Android Settings and a [permission-free test app](../tools/android-fixture). The client records each successful `mobile:` call and compares the set with the driver methods in the live Inspector response. It also compares the additional HTTP routes it used with the advertised route and verb pairs.
+
+**All 42 advertised native mobile methods and all 16 additional Android HTTP routes passed.** Each was exercised with at least one set of inputs. These counts describe Hemium’s advertised Android subset. They exclude the base WebDriver registry, optional external drivers and plugins.
+
+| Area | Methods after `mobile:` | Observable checks |
+| --- | --- | --- |
+| App lifecycle | `installApp`, `isAppInstalled`, `listApps`, `activateApp`, `terminateApp`, `queryAppState`, `backgroundApp`, `getCurrentActivity`, `getCurrentPackage` | Installed the named APK, checked package versions and the current activity, observed background, foreground and stopped states, then reinstalled and reopened the form. |
+| Text and keyboard | `type`, `replaceElementValue`, `pressKey`, `isKeyboardShown`, `hideKeyboard` | Typed, replaced and cleared text, read the result of a keypress and showed and dismissed the on-screen keyboard. |
+| Taps and movement | `clickGesture`, `longClickGesture`, `doubleClickGesture`, `dragGesture`, `swipeGesture`, `pinchOpenGesture`, `pinchCloseGesture` | Submitted form text, opened a native dialog and checked the direction, tap count and two-pointer span reported by the Android view. |
+| Scrolling | `scroll`, `scrollBackTo`, `scrollGesture`, `flingGesture` | Located row 21, returned to the original element, scrolled away and flung back to row 0. |
+| Dialogs and system controls | `acceptAlert`, `dismissAlert`, `openNotifications`, `resetAccessibilityCache` | Checked both dialog outcomes, found the notification shade, returned with Back and located a row after resetting the cache. |
+| Screen and device | `deviceInfo`, `batteryInfo`, `getDeviceTime`, `getDeclaredOrientation`, `getDisplayDensity`, `getSystemBars`, `listDisplays`, `listWindows`, `viewportRect`, `viewportScreenshot` | Checked the device model, API level, battery fields, local time and offset, window and display lists, system bars, screen density and the dimensions of the cropped PNG. |
+| Scheduled actions | `scheduleAction`, `getActionHistory`, `unscheduleAction` | Captured one XML tree, found the Submit button in the recorded result and checked the history returned on removal. |
+
+The 16 driver-specific HTTP routes cover window and element dimensions, two location endpoints, focused keys, immediate and replacement text, three key-event endpoints, current package and activity, system bars, density, notifications and backgrounding. See the [exact route list](../src/android_inspector.blood).
+
+The same check covers W3C touch and release, alerts, rotation and restoration, context, implicit waits, event history, session settings, XML source and screenshots. It searches by ID, accessibility ID, class, XPath, CSS, UiSelector, Android predicate and class chain, including a nested search. The image plugin finds an element crop in a fresh Settings screenshot within two pixels of the native bounds.
+
+The server rejected an unknown APK name and a second session on the occupied device. Explicit quit, idle expiry and orderly server shutdown left no UiAutomator2 process or ADB forward on the configured port.
+
+## Device ownership and limits
+
+- One Hemium listener owns one configured Android serial and serves one native Android session at a time. An external driver or another Hemium process can use a different device and different ports.
+- The server binds on IPv4 loopback at port 4723. `--android-adb-port` defaults to 5037. `--android-system-port` defaults to 8200 and forwards to instrumentation port 6790 on the device. Set matching `appium:adbPort` and `appium:systemPort` if your client sends those capabilities.
+- Hemium refuses to replace an existing forward or a running UiAutomator2 process. Explicit quit, idle expiry and orderly shutdown stop the runner and remove the forward. Keep ADB and the device connected through shutdown.
+- The native context supports element searches, element actions, source, screenshots, settings, W3C pointer actions, device information, app lifecycle commands, and a subset of mobile gestures. Query `GET /session/{id}/appium/extensions` for the native mobile methods and `GET /session/{id}/appium/commands` for route metadata. The base registry can include methods a device does not implement.
+- WebViews, browser automation, Android BiDi, full reset, arbitrary shell commands, automatic permission grants, split APKs, and remote ADB hosts are outside this mode. Some optional capabilities may be ignored. CSS translation covers a subset of selectors. The focused text command uses the UiAutomator2 keys endpoint.
+- The [emulator check](../CONTRIBUTING.md#android-emulator) uses the standard Python client and a permission-free test app. Physical phones and iOS remain unverified.
