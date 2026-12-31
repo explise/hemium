@@ -1,0 +1,234 @@
+namespace hemium.proxy
+
+test "target proxies status without session" {
+    let u = target("http://localhost:4444/wd/hub", "sess-1", "/status")
+    assert u == "http://localhost:4444/wd/hub/status"
+}
+
+test "target replaces session id in full URL and keeps query" {
+    let u = target("http://localhost:4444/wd/hub", "new-id", "http://remote:9000/wd/hub/session/old-id/url?x=1&y=a%20b")
+    assert u == "http://localhost:4444/wd/hub/session/new-id/url?x=1&y=a%20b"
+}
+
+test "target builds session command without /session prefix" {
+    let u = target("http://127.0.0.1:4723", "abc", "/url?x=1")
+    assert u == "http://127.0.0.1:4723/session/abc/url?x=1"
+}
+
+test "target strips legacy wd hub and request base" {
+    let u = target("http://localhost:4444", "s", "/wd/hub/session/old/timeouts")
+    assert u == "http://localhost:4444/session/s/timeouts"
+    let v = target("http://localhost:4444/wd/hub/", "s", "/wd/hub/status")
+    assert v == "http://localhost:4444/wd/hub/status"
+}
+
+test "target leaves session creation and sessions commands alone" {
+    assert target("http://localhost:4444/wd/hub", "", "/session") == "http://localhost:4444/wd/hub/session"
+    assert target("http://localhost:4444/wd/hub", "", "/sessions") == "http://localhost:4444/wd/hub/sessions"
+}
+
+test "target delete session and missing session handling" {
+    assert target("http://localhost:4444/wd/hub", "s", "/session/old") == "http://localhost:4444/wd/hub/session/s"
+    assert target("http://localhost:4444/wd/hub", "", "/url") == ""
+    assert target("http://localhost:4444/wd/hub", "", "/status") == "http://localhost:4444/wd/hub/status"
+}
+
+test "target preserves percent encoding" {
+    let u = target("http://localhost:4444", "s", "/session/old/element/http%3A%2F%2Fx%20y")
+    assert u == "http://localhost:4444/session/s/element/http%3A%2F%2Fx%20y"
+}
+
+test "target root returns base" {
+    assert target("http://localhost:4444/wd/hub/", "s", "/") == "http://localhost:4444/wd/hub"
+}
+
+test "format host brackets IPv6 once" {
+    assert format_host("::1") == "[::1]"
+    assert format_host("[::1]") == "[::1]"
+    assert format_host("localhost") == "localhost"
+    assert origin_url("HTTP", "::1", 4444) == "http://[::1]:4444"
+}
+
+test "normalize pathname strips session id and base" {
+    assert normalize_pathname("/wd/hub/session/abc/url", "/wd/hub") == "/url"
+    assert normalize_pathname("/wd/hub/status", "/wd/hub") == "/status"
+    assert normalize_pathname("http://x/wd/hub/session/abc/element/1/click", "/wd/hub") == "/element/1/click"
+    assert normalize_path("/wd/hub/session/abc") == ""
+}
+
+test "requires session mirrors route rules" {
+    assert !requires_session("/status")
+    assert !requires_session("/session")
+    assert !requires_session("/sessions")
+    assert requires_session("/url")
+    assert requires_session("/session/abc/url")
+    assert requires_session("/session/abc")
+    assert !requires_session("/")
+}
+
+test "route to command name recognizes common appium routes" {
+    assert route_to_command_name("/status", "GET") == "getStatus"
+    assert route_to_command_name("/session", "POST") == "createSession"
+    assert route_to_command_name("/sessions", "GET") == "getSessions"
+    assert route_to_command_name("/session/abc/url", "GET") == "getUrl"
+    assert route_to_command_name("/url", "POST") == "setUrl"
+    assert route_to_command_name("/session/abc/timeouts", "POST") == "timeouts"
+    assert route_to_command_name("/session/abc/element/1/click", "POST") == "click"
+    assert route_to_command_name("/session/abc/element/1/text", "GET") == "getElementText"
+    assert route_to_command_name("/session/abc/element/1/attribute/id", "GET") == "getElementAttribute"
+    assert route_to_command_name("/nope", "GET") == ""
+}
+
+test "session command classification" {
+    assert !is_session_command("getStatus")
+    assert !is_session_command("createSession")
+    assert !is_session_command("getSessions")
+    assert is_session_command("setUrl")
+    assert is_session_command("")
+}
+
+test "session id from path preserves encoding" {
+    assert session_id_from_path("/session/abc%20def/url") == "abc%20def"
+    assert session_id_from_path("http://x/session/abc/url?x=1") == "abc"
+    assert session_id_from_path("/foo/session/abc/url") == "abc"
+    assert session_id_from_path("/session") == ""
+    assert session_id_from_path("/session//url") == ""
+    assert session_id_from_path("/status") == ""
+}
+
+test "protocol session extraction from params and paths" {
+    assert get_session_id("[\"abc\",\"def\"]") == "abc"
+    assert get_session_id("\"abc\"") == "abc"
+    assert get_session_id("{\"sessionId\":\"abc\"}") == "abc"
+    assert get_session_id("/session/abc/url") == "abc"
+    assert get_session_id("http://x/session/abc/url?x=1") == "abc"
+    assert get_session_id("plain-id") == "plain-id"
+    assert get_session_id("") == ""
+}
+
+test "session creation extraction coerces values" {
+    assert session_from_creation("{\"value\":{\"sessionId\":\"abc\"}}") == "abc"
+    assert session_from_creation("{\"value\":{\"sessionId\":123}}") == "123"
+    assert session_from_creation("{\"value\":{\"sessionId\":true}}") == "true"
+    assert session_from_creation("{\"value\":{\"sessionId\":null}}") == ""
+    assert session_from_creation("{\"value\":{},\"sessionId\":\"legacy\"}") == "legacy"
+    let obj = session_from_creation("{\"value\":{\"sessionId\":{\"x\":1}}}")
+    assert obj.contains("\"x\":1")
+    assert session_from_creation("not-json") == ""
+}
+
+test "timeouts legacy body is reshaped" {
+    assert get_timeouts_request_body("{\"type\":\"page load\",\"ms\":30000}") == "{\"pageLoad\":30000}"
+    assert get_timeouts_request_body("{\"type\":\"implicit\",\"ms\":500}") == "{\"implicit\":500}"
+    assert timeouts_body("{\"implicit\":500}") == "{\"implicit\":500}"
+    assert timeouts_body("{\"ms\":500}") == "{\"ms\":500}"
+}
+
+test "proxy command body applies timeouts transform" {
+    let b = proxy_command_body("/session/abc/timeouts", "POST", "{\"type\":\"page load\",\"ms\":1000}")
+    assert b == "{\"pageLoad\":1000}"
+    let u = proxy_command_body("/session/abc/url", "GET", "{\"x\":1}")
+    assert u == "{\"x\":1}"
+}
+
+test "rewrite changes JSON session ids and embedded paths" {
+    let raw = "{\"value\":{\"sessionId\":\"down-1\",\"url\":\"http://x/session/down-1/url\"}}"
+    let out = rewrite(raw, "down-1", "client-9")
+    assert out.contains("\"sessionId\":\"client-9\"")
+    assert out.contains("http://x/session/client-9/url")
+}
+
+test "rewrite handles URLs and no-ops" {
+    assert rewrite("http://remote/session/down-1/url", "down-1", "client-9") == "http://remote/session/client-9/url"
+    assert rewrite("plain text", "down-1", "client-9") == "plain text"
+    assert rewrite("{\"sessionId\":\"same\"}", "same", "same") == "{\"sessionId\":\"same\"}"
+    assert rewrite("{\"sessionId\":\"down\"}", "", "client") == "{\"sessionId\":\"down\"}"
+}
+
+test "ensure W3C response strips stray fields" {
+    let out = ensure_w3c_response("{\"value\":{\"x\":1},\"status\":0,\"sessionId\":\"abc\"}")
+    assert out == "{\"value\":{\"x\":1}}"
+    assert ensure_w3c_response("[1,2]") == "{\"value\":[1,2]}"
+    assert ensure_w3c_response("{\"status\":0}") == "{\"value\":null}"
+    assert ensure_w3c_response("") == "{\"value\":null}"
+}
+
+test "ensure W3C response converts top level error" {
+    let out = ensure_w3c_response("{\"error\":\"invalid argument\",\"message\":\"bad\"}")
+    assert out == "{\"value\":{\"error\":\"invalid argument\",\"message\":\"bad\",\"stacktrace\":\"\"}}"
+}
+
+test "normalize response combines w3c and rewrite" {
+    let raw = "{\"value\":{\"sessionId\":\"down\"},\"status\":0,\"sessionId\":\"outer\"}"
+    let out = normalize_response(raw, "down", "client")
+    assert out == "{\"value\":{\"sessionId\":\"client\"}}"
+}
+
+test "command reply unwraps success values" {
+    let r = command_reply("{\"value\":{\"ok\":true}}", 200)
+    assert r.status == 200
+    assert r.body == "{\"ok\":true}"
+    let n = command_reply("{\"value\":null}", 204)
+    assert n.status == 200
+    assert n.body == "null"
+}
+
+test "command reply preserves downstream error data" {
+    let raw = "{\"value\":{\"error\":\"no such element\",\"message\":\"missing\",\"stacktrace\":\"trace\",\"data\":{\"id\":7}}}"
+    let r = command_reply(raw, 404)
+    assert r.status == 404
+    assert r.body.contains("\"error\":\"no such element\"")
+    assert r.body.contains("\"data\":{\"id\":7}")
+}
+
+test "command reply turns non error response into W3C error" {
+    let r = command_reply("{\"value\":\"weird\"}", 404)
+    assert r.status == 404
+    assert r.body.contains("not a valid W3C error")
+}
+
+test "proxy response strips stray fields and rewrites ids" {
+    let raw = "{\"value\":{\"sessionId\":\"down\"},\"status\":0,\"sessionId\":\"outer\"}"
+    let out = proxy_response(raw, 200, "down", "client")
+    assert out == "{\"value\":{\"sessionId\":\"client\"}}"
+}
+
+test "proxy response preserves W3C error and data" {
+    let raw = "{\"value\":{\"error\":\"no such element\",\"message\":\"missing\",\"data\":{\"id\":7}}}"
+    let out = proxy_response(raw, 404, "down", "client")
+    assert out.contains("\"value\":{\"error\":\"no such element\"")
+    assert out.contains("\"data\":{\"id\":7}")
+}
+
+test "proxy response turns non object success into unknown error" {
+    let out = proxy_response("\"strange\"", 200, "down", "client")
+    assert out.contains("\"error\":\"unknown error\"")
+    assert out.contains("not a valid JSON object")
+}
+
+test "proxy reply sets downstream status and errors" {
+    let r = proxy_reply("{\"value\":{\"sessionId\":\"down\"}}", 201, "down", "client")
+    assert r.status == 201
+    assert r.body.contains("\"sessionId\":\"client\"")
+    let bad = proxy_reply("\"strange\"", 200, "down", "client")
+    assert bad.status == 500
+    assert bad.body.contains("unknown error")
+}
+
+test "error mapping and replies" {
+    assert w3c_status_for_error("no such element") == 404
+    assert w3c_status_for_error("invalid argument") == 400
+    assert w3c_status_for_error("unknown method") == 405
+    assert w3c_error_for_status(405) == "unknown method"
+    let r = error_reply("invalid argument", "bad")
+    assert r.status == 400
+    let d = error_reply_with_data("unknown error", "oops", "trace", "{\"x\":1}")
+    assert d.status == 500
+    assert d.body.contains("\"data\":{\"x\":1}")
+}
+
+test "downstream error reply handles unknown shape" {
+    let r = downstream_error_reply("{\"value\":\"weird\"}", 502)
+    assert r.status == 500
+    assert r.body.contains("unknown error")
+}

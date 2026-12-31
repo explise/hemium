@@ -1,0 +1,755 @@
+namespace hemium.proxy
+
+// Pure ports of Appium wd-proxy URL, route, session and W3C response helpers.
+// No network code: every operation is a deterministic string/JSON transform.
+
+pub fn find_byte_from(s: str, needle: u8, from: u64) -> u64 {
+    let i: u64 = from
+    while (i < s.len()) {
+        if (s.byte(i) == needle) { return i }
+        i += 1
+    }
+    return std.u64.MAX
+}
+
+pub fn find_byte(s: str, needle: u8) -> u64 {
+    return find_byte_from(s, needle, 0)
+}
+
+pub fn count_byte(s: str, needle: u8) -> u64 {
+    let total: u64 = 0
+    let i: u64 = 0
+    while (i < s.len()) {
+        if (s.byte(i) == needle) { total += 1 }
+        i += 1
+    }
+    return total
+}
+
+pub fn find_text(s: str, needle: str) -> u64 {
+    if (needle.is_empty()) { return 0 }
+    if (s.len() < needle.len()) { return std.u64.MAX }
+    let limit: u64 = s.len() - needle.len()
+    let i: u64 = 0
+    while (i <= limit) {
+        let j: u64 = 0
+        let same = true
+        while (j < needle.len() && same) {
+            if (s.byte(i + j) != needle.byte(j)) {
+                same = false
+            } else {
+                j += 1
+            }
+        }
+        if (same) { return i }
+        i += 1
+    }
+    return std.u64.MAX
+}
+
+pub fn cut_fragment(s: str) -> str {
+    let p = find_text(s, "#")
+    if (p == std.u64.MAX) { return s.clone() }
+    return s[0..p].clone()
+}
+
+pub fn strip_trailing_slashes(s: str) -> str {
+    let end: u64 = s.len()
+    while (end > 0 && s.byte(end - 1) == 47) {
+        end -= 1
+    }
+    if (end == s.len()) { return s.clone() }
+    return s[0..end].clone()
+}
+
+pub fn path_only(raw_path_and_query: str) -> str {
+    let q = find_byte(raw_path_and_query, 63)
+    if (q == std.u64.MAX) { return raw_path_and_query.clone() }
+    return raw_path_and_query[0..q].clone()
+}
+
+pub fn query_of_path(raw_path_and_query: str) -> str {
+    let q = find_byte(raw_path_and_query, 63)
+    if (q == std.u64.MAX) { return "" }
+    return raw_path_and_query[q..raw_path_and_query.len()].clone()
+}
+
+pub fn scheme_of(raw: str) -> str {
+    let p = find_text(raw, "://")
+    if (p == std.u64.MAX) { return "" }
+    let slash = find_byte(raw, 47)
+    if (slash != std.u64.MAX && p > slash) { return "" }
+    return raw[0..p].clone()
+}
+
+pub fn parse_request_path(raw: str) -> str {
+    let trimmed = raw.trim()
+    let input = if (trimmed.is_empty()) { "/" } else { trimmed.clone() }
+    let nofrag = cut_fragment(input)
+    let scheme = scheme_of(nofrag)
+    if (!scheme.is_empty()) {
+        let marker = find_text(nofrag, "://")
+        let auth_start = marker + 3
+        let slash = find_byte_from(nofrag, 47, auth_start)
+        let question = find_byte_from(nofrag, 63, auth_start)
+        if (slash != std.u64.MAX && (question == std.u64.MAX || slash < question)) {
+            return nofrag[slash..nofrag.len()].clone()
+        }
+        if (question != std.u64.MAX) {
+            let qpart = nofrag[question..nofrag.len()].clone()
+            return "/${qpart}"
+        }
+        return "/"
+    }
+    if (nofrag.starts_with("/")) { return nofrag }
+    return "/${nofrag}"
+}
+
+pub fn strip_path_prefix(path: str, prefix: str) -> str {
+    if (prefix.is_empty()) { return path.clone() }
+    if (path == prefix) { return "" }
+    if (path.starts_with(prefix)) {
+        let next = prefix.len()
+        if (next < path.len() && path.byte(next) == 47) {
+            return path[next..path.len()].clone()
+        }
+    }
+    return path.clone()
+}
+
+pub fn strip_legacy_base(path: str) -> str {
+    let p = strip_trailing_slashes(path)
+    if (p == "/wd/hub") { return "" }
+    if (p.starts_with("/wd/hub/")) {
+        return p[7..p.len()].clone()
+    }
+    return p
+}
+
+pub fn base_path_of(base: str) -> str {
+    let cleaned = cut_fragment(base.trim())
+    let scheme = scheme_of(cleaned)
+    let start = if (scheme.is_empty()) { 0 } else { find_text(cleaned, "://") + 3 }
+    let slash = find_byte_from(cleaned, 47, start)
+    if (slash == std.u64.MAX) { return "" }
+    let raw_path = cleaned[slash..cleaned.len()].clone()
+    let q = find_byte(raw_path, 63)
+    let pn = if (q == std.u64.MAX) { raw_path.clone() } else { raw_path[0..q].clone() }
+    return strip_trailing_slashes(pn)
+}
+
+pub fn clean_base(base: str) -> str {
+    let t = cut_fragment(base.trim())
+    let q = find_byte(t, 63)
+    let noq = if (q == std.u64.MAX) { t.clone() } else { t[0..q].clone() }
+    return strip_trailing_slashes(noq)
+}
+
+pub fn format_host(host: str) -> str {
+    let h = host.trim()
+    if (h.is_empty()) { return "" }
+    if (h.starts_with("[")) { return h.clone() }
+    if (count_byte(h, 58) > 1) { return "[${h}]" }
+    return h.clone()
+}
+
+pub fn origin_url(scheme: str, host: str, port: u64) -> str {
+    let low = hemium.lower(scheme.trim())
+    let sch = if (low.is_empty()) { "http" } else { low.clone() }
+    let h = format_host(host)
+    if (port == 0) { return "${sch}://${h}" }
+    return "${sch}://${h}:${port}"
+}
+
+pub fn base_url(scheme: str, host: str, port: u64, base: str) -> str {
+    let o = origin_url(scheme, host, port)
+    let b = clean_base(base)
+    if (b.is_empty()) { return o }
+    if (b.starts_with("http://") || b.starts_with("https://")) { return b }
+    if (b.starts_with("/")) { return "${o}${b}" }
+    return "${o}/${b}"
+}
+
+pub fn is_proxyable_url(raw: str) -> bool {
+    let scheme = scheme_of(raw.trim())
+    if (scheme.is_empty()) { return true }
+    let low = hemium.lower(scheme)
+    return low == "http" || low == "https"
+}
+
+pub fn route_suffix_from_path(path: str) -> str {
+    let idx = find_text(path, "/session/")
+    if (idx == std.u64.MAX) { return strip_trailing_slashes(path) }
+    let after = idx + 9
+    if (after >= path.len()) { return "/session" }
+    if (path.byte(after) == 47) {
+        let suffix = strip_trailing_slashes(path[after..path.len()].clone())
+        if (suffix.is_empty()) { return "/session" }
+        return suffix
+    }
+    let next = find_byte_from(path, 47, after)
+    if (next == std.u64.MAX) { return "" }
+    return strip_trailing_slashes(path[next..path.len()].clone())
+}
+
+pub fn has_session_marker(path: str) -> bool {
+    let idx = find_text(path, "/session/")
+    if (idx == std.u64.MAX) { return false }
+    let after = idx + 9
+    if (after >= path.len()) { return false }
+    if (path.byte(after) == 47) { return false }
+    return true
+}
+
+pub fn normalize_pathname(raw: str, base_path: str) -> str {
+    let parsed = parse_request_path(raw)
+    let p0 = path_only(parsed)
+    let p1 = strip_trailing_slashes(p0)
+    let p2 = strip_path_prefix(p1, base_path)
+    let p3 = strip_legacy_base(p2)
+    let p4 = strip_trailing_slashes(p3)
+    return route_suffix_from_path(p4)
+}
+
+pub fn normalize_path(raw: str) -> str {
+    return normalize_pathname(raw, "/wd/hub")
+}
+
+pub fn normalize_route(raw: str) -> str {
+    let parsed = parse_request_path(raw)
+    let p0 = path_only(parsed)
+    let p1 = strip_trailing_slashes(p0)
+    let p2 = strip_legacy_base(p1)
+    let p3 = strip_trailing_slashes(p2)
+    return route_suffix_from_path(p3)
+}
+
+pub fn path_needs_session(route: str, had_marker: bool) -> bool {
+    if (route == "/status" || route == "/session" || route == "/sessions") { return false }
+    if (route.is_empty()) { return had_marker }
+    return true
+}
+
+pub fn target(base: str, session_id: str, path: str) -> str {
+    if (!is_proxyable_url(path)) { return "" }
+    let cleaned_base = clean_base(base)
+    let base_path = base_path_of(cleaned_base)
+    let parsed = parse_request_path(path)
+    let p0 = path_only(parsed)
+    let p1 = strip_trailing_slashes(p0)
+    let p2 = strip_path_prefix(p1, base_path)
+    let p3 = strip_legacy_base(p2)
+    let p4 = strip_trailing_slashes(p3)
+    let marker = has_session_marker(p4)
+    let route = route_suffix_from_path(p4)
+    let query = query_of_path(parsed)
+    if (!path_needs_session(route, marker)) {
+        if (route.is_empty()) { return "${cleaned_base}${query}" }
+        return "${cleaned_base}${route}${query}"
+    }
+    if (session_id.is_empty()) { return "" }
+    if (route.is_empty()) {
+        return "${cleaned_base}/session/${session_id}${query}"
+    }
+    return "${cleaned_base}/session/${session_id}${route}${query}"
+}
+
+pub fn get_url_for_proxy(base: str, session_id: str, path: str) -> str {
+    return target(base, session_id, path)
+}
+
+pub fn requires_session(raw: str) -> bool {
+    let parsed = parse_request_path(raw)
+    let p0 = path_only(parsed)
+    let p1 = strip_trailing_slashes(p0)
+    let p2 = strip_legacy_base(p1)
+    let p3 = strip_trailing_slashes(p2)
+    let marker = has_session_marker(p3)
+    let route = route_suffix_from_path(p3)
+    return path_needs_session(route, marker)
+}
+
+pub fn element_action(route: str) -> str {
+    if (!route.starts_with("/element/")) { return "" }
+    let next = find_byte_from(route, 47, 9)
+    if (next == std.u64.MAX) { return "" }
+    let action = route[next..route.len()].clone()
+    if (action == "/click") { return "click" }
+    if (action == "/clear") { return "clear" }
+    if (action == "/value") { return "sendKeys" }
+    if (action == "/text") { return "getElementText" }
+    if (action == "/name") { return "getElementTagName" }
+    if (action == "/rect") { return "getElementRect" }
+    if (action == "/location") { return "getElementLocation" }
+    if (action == "/size") { return "getElementSize" }
+    if (action == "/displayed") { return "isElementDisplayed" }
+    if (action == "/enabled") { return "isElementEnabled" }
+    if (action == "/selected") { return "isElementSelected" }
+    if (action == "/screenshot") { return "getElementScreenshot" }
+    if (action == "/submit") { return "submit" }
+    if (action == "/shadow") { return "getElementShadowRoot" }
+    if (action == "/element") { return "findElementFromElement" }
+    if (action == "/elements") { return "findElementsFromElement" }
+    if (action.starts_with("/attribute/")) { return "getElementAttribute" }
+    if (action.starts_with("/property/")) { return "getElementProperty" }
+    if (action.starts_with("/css/")) { return "getElementCssValue" }
+    return ""
+}
+
+pub fn route_to_command_name(path: str, method: str) -> str {
+    let route = normalize_route(path)
+    let m = hemium.lower(method.trim())
+    if (route == "/status") { return "getStatus" }
+    if (route == "/sessions") { return "getSessions" }
+    if (route == "/session") { return "createSession" }
+    if (route.is_empty()) {
+        if (m == "delete") { return "deleteSession" }
+        return ""
+    }
+    if (route == "/url") {
+        if (m == "get") { return "getUrl" }
+        return "setUrl"
+    }
+    if (route == "/back") { return "back" }
+    if (route == "/forward") { return "forward" }
+    if (route == "/refresh") { return "refresh" }
+    if (route == "/title") { return "getTitle" }
+    if (route == "/source") { return "getPageSource" }
+    if (route == "/screenshot") { return "getScreenshot" }
+    if (route == "/timeouts") { return "timeouts" }
+    if (route == "/timeouts/async_script") { return "asyncScriptTimeout" }
+    if (route == "/timeouts/implicit_wait") { return "implicitWait" }
+    if (route == "/window/handles") { return "getWindowHandles" }
+    if (route == "/window") {
+        if (m == "post") { return "setWindow" }
+        if (m == "delete") { return "closeWindow" }
+        return "getWindowHandle"
+    }
+    if (route == "/window/rect") {
+        if (m == "post") { return "setWindowRect" }
+        return "getWindowRect"
+    }
+    if (route == "/window/maximize") { return "maximizeWindow" }
+    if (route == "/window/minimize") { return "minimizeWindow" }
+    if (route == "/window/fullscreen") { return "fullscreenWindow" }
+    if (route == "/element" || route == "/elements") {
+        if (m == "post") {
+            if (route == "/element") { return "findElement" }
+            return "findElements"
+        }
+    }
+    if (route == "/element/active") { return "getActiveElement" }
+    if (route == "/execute" || route == "/execute/sync") { return "executeScript" }
+    if (route == "/execute/async") { return "executeAsyncScript" }
+    if (route == "/actions") {
+        if (m == "delete") { return "releaseActions" }
+        return "performActions"
+    }
+    if (route == "/cookie") {
+        if (m == "get") { return "getCookies" }
+        if (m == "delete") { return "deleteCookies" }
+        return "setCookie"
+    }
+    if (route == "/cookie/name") {
+        if (m == "delete") { return "deleteCookie" }
+        return "getCookie"
+    }
+    if (route == "/alert/dismiss") { return "dismissAlert" }
+    if (route == "/alert/accept") { return "acceptAlert" }
+    if (route == "/alert/text") {
+        if (m == "post") { return "setAlertText" }
+        return "getAlertText"
+    }
+    let elem = element_action(route)
+    if (!elem.is_empty()) { return elem }
+    return ""
+}
+
+pub fn is_session_command(command: str) -> bool {
+    if (command == "getStatus" || command == "createSession" || command == "getSessions") {
+        return false
+    }
+    return true
+}
+
+pub fn get_timeouts_request_body(body: str) -> str {
+    if (hemium.kind(body) != "object") { return body.clone() }
+    let ms_raw = hemium.field(body, "ms")
+    let type_raw = hemium.field(body, "type")
+    if (ms_raw.is_empty() || type_raw.is_empty()) { return body.clone() }
+    if (hemium.kind(type_raw) != "string") { return body.clone() }
+    let typ = hemium.text(body, "type")
+    if (typ.is_empty()) { return body.clone() }
+    let key = if (typ == "page load") { "pageLoad" } else { typ }
+    let kq = hemium.quote(key)
+    return "{${kq}:${ms_raw}}"
+}
+
+pub fn timeouts_body(body: str) -> str {
+    return get_timeouts_request_body(body)
+}
+
+pub fn proxy_command_body(url: str, method: str, body: str) -> str {
+    let command = route_to_command_name(url, method)
+    if (command == "timeouts") { return get_timeouts_request_body(body) }
+    return body.clone()
+}
+
+pub fn session_id_from_path(raw: str) -> str {
+    let parsed = parse_request_path(raw)
+    let path = path_only(parsed)
+    let idx = find_text(path, "/session/")
+    if (idx == std.u64.MAX) { return "" }
+    let after = idx + 9
+    if (after >= path.len()) { return "" }
+    if (path.byte(after) == 47) { return "" }
+    let next = find_byte_from(path, 47, after)
+    let end = if (next == std.u64.MAX) { path.len() } else { next }
+    return path[after..end].clone()
+}
+
+pub fn session_from_value(raw: str) -> str {
+    let t = raw.trim()
+    let k = hemium.kind(t)
+    if (k == "string") { return hemium.string(t) }
+    if (k == "array") { return session_from_array(t) }
+    if (k == "number" || k == "boolean") { return t.clone() }
+    if (k == "object") { return t.clone() }
+    if (k == "null") { return "" }
+    return t.clone()
+}
+
+pub fn session_from_array(raw: str) -> str {
+    let items = hemium.array(raw)
+    if (items.len() == 0) { return "" }
+    let first = items[0].clone()
+    return session_from_value(first)
+}
+
+pub fn get_session_id(raw: str) -> str {
+    let t = raw.trim()
+    if (t.is_empty()) { return "" }
+    let k = hemium.kind(t)
+    if (k == "array") { return session_from_array(t) }
+    if (k == "object") {
+        let v = hemium.field(t, "sessionId")
+        if (v.is_empty()) { return "" }
+        return session_from_value(v)
+    }
+    if (k == "string") { return hemium.string(t) }
+    if (k == "number" || k == "boolean") { return t.clone() }
+    if (k == "null") { return "" }
+    if (t.contains("/session/") || t.starts_with("/") || t.contains("://")) {
+        return session_id_from_path(t)
+    }
+    return t.clone()
+}
+
+pub fn session_from_creation(raw: str) -> str {
+    if (hemium.kind(raw) != "object") { return "" }
+    let value = hemium.field(raw, "value")
+    let nested = if (hemium.kind(value) == "object") {
+        hemium.field(value, "sessionId")
+    } else {
+        ""
+    }
+    let id_raw = if (!nested.is_empty()) { nested } else { hemium.field(raw, "sessionId") }
+    if (id_raw.is_empty()) { return "" }
+    return session_from_value(id_raw)
+}
+
+pub fn rewrite_url(raw: str, downstream_id: str, client_id: str) -> str {
+    if (downstream_id.is_empty() || downstream_id == client_id) { return raw.clone() }
+    if (raw.contains(downstream_id)) { return raw.replace(downstream_id, client_id) }
+    return raw.clone()
+}
+
+pub fn rewrite(raw: str, downstream_id: str, client_id: str) -> str {
+    if (downstream_id.is_empty() || downstream_id == client_id) { return raw.clone() }
+    let k = hemium.kind(raw)
+    let is_json = k == "object" || k == "array" || k == "string" || k == "number" || k == "boolean" || k == "null"
+    if (!is_json) { return rewrite_url(raw, downstream_id, client_id) }
+    let token_old = hemium.quote(downstream_id)
+    let token_new = hemium.quote(client_id)
+    let out = raw.clone()
+    if (out.contains(token_old)) { out = out.replace(token_old, token_new) }
+    let simple = !downstream_id.contains("\"") && !downstream_id.contains("\\") && !client_id.contains("\"") && !client_id.contains("\\")
+    if (simple && !client_id.contains(downstream_id)) {
+        if (out.contains(downstream_id)) { out = out.replace(downstream_id, client_id) }
+    }
+    return out
+}
+
+pub fn rewrite_session(raw: str, downstream_id: str, client_id: str) -> str {
+    return rewrite(raw, downstream_id, client_id)
+}
+
+pub fn w3c_status_for_error(code: str) -> u64 {
+    let c = hemium.lower(code.trim())
+    if (c == "invalid argument" || c == "invalid selector" || c == "element click intercepted" || c == "element not interactable" || c == "insecure certificate") { return 400 }
+    if (c == "no such alert" || c == "no such cookie" || c == "no such element" || c == "no such frame" || c == "no such window" || c == "no such shadow root" || c == "stale element reference" || c == "detached shadow root" || c == "unknown command" || c == "no such session" || c == "invalid session id" || c == "no such driver") { return 404 }
+    if (c == "unknown method") { return 405 }
+    return 500
+}
+
+pub fn w3c_error_for_status(status: u64) -> str {
+    if (status == 400) { return "invalid argument" }
+    if (status == 404) { return "unknown command" }
+    if (status == 405) { return "unknown method" }
+    if (status == 408) { return "timeout" }
+    if (status == 501) { return "unsupported operation" }
+    return "unknown error"
+}
+
+pub fn w3c_error_body(code: str, message: str, stacktrace: str, data: str) -> str {
+    if (data.is_empty()) {
+        return "{\"error\":${hemium.quote(code)},\"message\":${hemium.quote(message)},\"stacktrace\":${hemium.quote(stacktrace)}}"
+    }
+    return "{\"error\":${hemium.quote(code)},\"message\":${hemium.quote(message)},\"stacktrace\":${hemium.quote(stacktrace)},\"data\":${data}}"
+}
+
+pub fn error_reply(code: str, message: str) -> hemium.Reply {
+    return hemium.err(code, message)
+}
+
+pub fn error_reply_with_data(code: str, message: str, stacktrace: str, data: str) -> hemium.Reply {
+    let r = hemium.err(code, message)
+    if (!stacktrace.is_empty() || !data.is_empty()) {
+        r.body = w3c_error_body(code, message, stacktrace, data)
+    }
+    return r
+}
+
+pub fn format_response_value(raw: str) -> str {
+    if (raw.is_empty()) { return "null" }
+    if (hemium.kind(raw).is_empty()) { return "null" }
+    return raw.clone()
+}
+
+pub fn ensure_w3c_response(raw: str) -> str {
+    let k = hemium.kind(raw)
+    if (k == "object") {
+        let value = hemium.field(raw, "value")
+        if (value.is_empty()) {
+            let top_error = hemium.text(raw, "error")
+            if (!top_error.is_empty()) {
+                let msg = hemium.text(raw, "message")
+                let body = w3c_error_body(top_error, msg, "", "")
+                return "{\"value\":${body}}"
+            }
+        }
+        let formatted = format_response_value(value)
+        return "{\"value\":${formatted}}"
+    }
+    if (k.is_empty()) { return "{\"value\":null}" }
+    let formatted = format_response_value(raw)
+    return "{\"value\":${formatted}}"
+}
+
+pub fn strip_stray_fields(raw: str) -> str {
+    return ensure_w3c_response(raw)
+}
+
+pub fn error_code_of(raw: str) -> str {
+    if (hemium.kind(raw) != "object") { return "" }
+    let value = hemium.field(raw, "value")
+    if (hemium.kind(value) == "object") {
+        let c = hemium.text(value, "error")
+        if (!c.is_empty()) { return c }
+    }
+    let c2 = hemium.text(raw, "error")
+    if (!c2.is_empty()) { return c2 }
+    return ""
+}
+
+pub fn error_message_of(raw: str) -> str {
+    if (hemium.kind(raw) != "object") { return "" }
+    let value = hemium.field(raw, "value")
+    if (hemium.kind(value) == "object") {
+        let m = hemium.text(value, "message")
+        if (!m.is_empty()) { return m }
+    }
+    return hemium.text(raw, "message")
+}
+
+pub fn error_stack_of(raw: str) -> str {
+    if (hemium.kind(raw) != "object") { return "" }
+    let value = hemium.field(raw, "value")
+    if (hemium.kind(value) == "object") {
+        let s = hemium.text(value, "stacktrace")
+        if (!s.is_empty()) { return s }
+    }
+    return hemium.text(raw, "stacktrace")
+}
+
+pub fn error_data_of(raw: str) -> str {
+    if (hemium.kind(raw) != "object") { return "" }
+    let value = hemium.field(raw, "value")
+    if (hemium.kind(value) == "object") {
+        let d = hemium.field(value, "data")
+        if (!d.is_empty()) { return d }
+    }
+    return hemium.field(raw, "data")
+}
+
+pub fn error_body_from_raw(raw: str, status: u64) -> str {
+    let code = error_code_of(raw)
+    if (!code.is_empty()) {
+        return w3c_error_body(code, error_message_of(raw), error_stack_of(raw), error_data_of(raw))
+    }
+    let mapped = w3c_error_for_status(status)
+    return w3c_error_body(mapped, "The downstream server response with the status code ${status} is not a valid W3C error", "", "")
+}
+
+pub fn downstream_error_reply(raw: str, status: u64) -> hemium.Reply {
+    let code = error_code_of(raw)
+    if (!code.is_empty()) {
+        return error_reply_with_data(code, error_message_of(raw), error_stack_of(raw), error_data_of(raw))
+    }
+    return hemium.err(w3c_error_for_status(status), "The downstream server response with the status code ${status} is not a valid W3C error")
+}
+
+pub fn command_reply(raw: str, status: u64) -> hemium.Reply {
+    if (status >= 200 && status < 300) {
+        if (hemium.kind(raw) == "object") {
+            let value = hemium.field(raw, "value")
+            if (value.is_empty()) { return hemium.ok("null") }
+            return hemium.ok(format_response_value(value))
+        }
+        return hemium.ok(format_response_value(raw))
+    }
+    return downstream_error_reply(raw, status)
+}
+
+pub fn command_reply_rewritten(raw: str, status: u64, downstream_id: str, client_id: str) -> hemium.Reply {
+    return command_reply(rewrite(raw, downstream_id, client_id), status)
+}
+
+pub fn normalize_response(raw: str, downstream_id: str, client_id: str) -> str {
+    return rewrite(ensure_w3c_response(raw), downstream_id, client_id)
+}
+
+pub fn proxy_response(raw: str, status: u64, downstream_id: str, client_id: str) -> str {
+    if (status >= 200 && status < 300) {
+        if (hemium.kind(raw) != "object") {
+            let msg = "The downstream server response with the status code ${status} is not a valid JSON object"
+            let eb = w3c_error_body("unknown error", msg, "", "")
+            return "{\"value\":${eb}}"
+        }
+        return rewrite(ensure_w3c_response(raw), downstream_id, client_id)
+    }
+    let rewritten = rewrite(raw, downstream_id, client_id)
+    let eb = error_body_from_raw(rewritten, status)
+    return "{\"value\":${eb}}"
+}
+
+pub fn proxy_reply(raw: str, status: u64, downstream_id: str, client_id: str) -> hemium.Reply {
+    if (status >= 200 && status < 300) {
+        if (hemium.kind(raw) != "object") {
+            return hemium.err("unknown error", "The downstream server response with the status code ${status} is not a valid JSON object")
+        }
+        let body = rewrite(ensure_w3c_response(raw), downstream_id, client_id)
+        let r = hemium.ok(body)
+        r.status = status
+        return r
+    }
+    return downstream_error_reply(rewrite(raw, downstream_id, client_id), status)
+}
+
+pub fn bool_json(value: bool) -> str {
+    if (value) { return "true" }
+    return "false"
+}
+
+pub fn pick_setting(state: Map<str,str>, params: Map<str,str>, first: str, second: str, fallback: str) -> str {
+    let p1 = hemium.read(params, first)
+    if (!p1.is_empty()) { return p1 }
+    let s1 = hemium.read(state, first)
+    if (!s1.is_empty()) { return s1 }
+    let p2 = hemium.read(params, second)
+    if (!p2.is_empty()) { return p2 }
+    let s2 = hemium.read(state, second)
+    if (!s2.is_empty()) { return s2 }
+    return fallback.clone()
+}
+
+pub fn handle(mut state: Map<str,str>, cmd: str, params: Map<str,str>, body: str) -> hemium.Reply {
+    if (cmd == "target" || cmd == "getUrlForProxy" || cmd == "get_url_for_proxy") {
+        let base = pick_setting(state, params, "base", "targetBase", "http://localhost:4444/wd/hub")
+        let sid = pick_setting(state, params, "sessionId", "session_id", "")
+        let path = pick_setting(state, params, "path", "url", "/")
+        let out = target(base, sid, path)
+        if (out.is_empty()) {
+            return hemium.err("invalid argument", "Unable to build downstream URL; check sessionId and URL")
+        }
+        return hemium.ok(hemium.quote(out))
+    }
+    if (cmd == "rewrite" || cmd == "rewriteSession" || cmd == "rewrite_session") {
+        let down = pick_setting(state, params, "downstreamId", "downstream_id", "")
+        let client = pick_setting(state, params, "clientId", "client_id", "")
+        let out = rewrite(body, down, client)
+        if (hemium.kind(out).is_empty()) { return hemium.ok(hemium.quote(out)) }
+        return hemium.ok(out)
+    }
+    if (cmd == "getSessionId" || cmd == "get_session_id") {
+        let raw = if (!body.is_empty()) { body.clone() } else { pick_setting(state, params, "sessionId", "value", "") }
+        let out = get_session_id(raw)
+        return hemium.ok(hemium.quote(out))
+    }
+    if (cmd == "sessionIdFromPath" || cmd == "session_id_from_path") {
+        let raw = if (!body.is_empty()) { body.clone() } else { pick_setting(state, params, "path", "url", "") }
+        let out = session_id_from_path(raw)
+        return hemium.ok(hemium.quote(out))
+    }
+    if (cmd == "sessionFromCreation" || cmd == "session_from_creation") {
+        let out = session_from_creation(body)
+        return hemium.ok(hemium.quote(out))
+    }
+    if (cmd == "timeouts" || cmd == "getTimeoutsRequestBody" || cmd == "get_timeouts_request_body") {
+        let out = get_timeouts_request_body(body)
+        if (out.is_empty()) { return hemium.ok("null") }
+        return hemium.ok(out)
+    }
+    if (cmd == "ensureW3cResponse" || cmd == "ensure_w3c_response") {
+        let out = ensure_w3c_response(body)
+        return hemium.ok(out)
+    }
+    if (cmd == "normalizeResponse" || cmd == "normalize_response") {
+        let down = pick_setting(state, params, "downstreamId", "downstream_id", "")
+        let client = pick_setting(state, params, "clientId", "client_id", "")
+        let out = normalize_response(body, down, client)
+        return hemium.ok(out)
+    }
+    if (cmd == "proxyCommandBody" || cmd == "proxy_command_body") {
+        let url = pick_setting(state, params, "url", "path", "/")
+        let method = pick_setting(state, params, "method", "httpMethod", "POST")
+        let out = proxy_command_body(url, method, body)
+        if (out.is_empty()) { return hemium.ok("null") }
+        return hemium.ok(out)
+    }
+    if (cmd == "routeToCommandName" || cmd == "route_to_command_name") {
+        let path = pick_setting(state, params, "path", "url", "/")
+        let method = pick_setting(state, params, "method", "httpMethod", "GET")
+        let out = route_to_command_name(path, method)
+        return hemium.ok(hemium.quote(out))
+    }
+    if (cmd == "isSessionCommand" || cmd == "is_session_command") {
+        let command = pick_setting(state, params, "command", "name", "")
+        return hemium.ok(bool_json(is_session_command(command)))
+    }
+    if (cmd == "requiresSession" || cmd == "requires_session") {
+        let path = pick_setting(state, params, "path", "url", "/")
+        return hemium.ok(bool_json(requires_session(path)))
+    }
+    if (cmd == "normalizePath" || cmd == "normalize_path") {
+        let raw = if (!body.is_empty()) { body.clone() } else { pick_setting(state, params, "path", "url", "/") }
+        let out = normalize_path(raw)
+        return hemium.ok(hemium.quote(out))
+    }
+    if (cmd == "error") {
+        let code = pick_setting(state, params, "code", "error", "unknown error")
+        let msg = pick_setting(state, params, "message", "detail", "")
+        return hemium.err(code, msg)
+    }
+    return hemium.err("unknown command", cmd)
+}
