@@ -43,3 +43,63 @@ test "config accepts every logger level including silent and rejects unknown nam
     }
     assert parse(["--log-level", "bogus"], "{}").status == 400
 }
+
+test "config normalizes Appium JSON file fixtures, delimited security options and CLI aliases" {
+    let fixture = """
+    {"server":{"address":"0.0.0.0","allow-insecure":"*:foo,*:bar,*:baz","base-path":"/",
+     "default-capabilities":{},"deny-insecure":[],"keep-alive-timeout":600,"local-timezone":false,
+     "log":"/tmp/appium.log","log-level":"info","log-no-colors":false,"log-timestamp":false,
+     "long-stacktrace":false,"no-perms-check":false,"port":31337,"relaxed-security":true,
+     "session-override":false,"tmp":"/tmp","use-drivers":[],"use-plugins":["all"],"webhook":"http://localhost/hook"}}
+    """
+    let result = parse(["-ka", "32", "-pa", "/wd/hub"], fixture)
+    assert result.status == 200
+    assert hemium.field(result.body, "port") == "31337"
+    assert hemium.field(result.body, "allowInsecure") == "[\"*:foo\",\"*:bar\",\"*:baz\"]"
+    assert hemium.field(result.body, "keepAliveTimeout") == "32"
+    assert hemium.text(result.body, "basePath") == "/wd/hub"
+    assert hemium.text(result.body, "logFile") == "/tmp/appium.log"
+    assert hemium.text(result.body, "tmpDir") == "/tmp"
+    assert hemium.field(result.body, "relaxedSecurity") == "true"
+}
+
+test "config rejects unknown fields, bad plugin properties and invalid startup limits" {
+    for cfg in ["{\"appium-home\":\"foo\"}", "{\"server\":{\"use-drivers\":[true]}}",
+                "{\"server\":{\"driver\":{\"fake\":{\"typo\":1}}}}", "{\"port\":\"31337\"}"] {
+        assert parse([], cfg).status == 400
+    }
+    assert parse(["--bidi-max-buffered-ms", "-1"], "{}").status == 400
+    assert parse(["--driver-fake-silly-web-server-port", "65536"], "{}").status == 400
+    assert parse(["--app-url-rules", "{\"unknown\":true}"], "{}").status == 400
+    assert parse(["--log-format", "invalid"], "{}").status == 400
+    assert parse(["--port", "42", "--port", "43"], "{}").status == 200
+}
+
+test "config respects allow-unknown-args and repeated CSV flags without hiding invalid known options" {
+    let result = parse(["--unrecognized", "value", "--allow-unknown-args", "--use-plugins=fake", "--use-plugins", "images,storage"], "{\"usePlugins\":[\"relaxed-caps\"]}")
+    assert result.status == 200
+    assert hemium.field(result.body, "usePlugins") == "[\"fake\",\"images\",\"storage\"]"
+    assert parse(["--allow-unknown-args", "--port=0"], "{}").status == 400
+    assert parse(["--allow-unknown-args", "--use-drivers=fake,fake"], "{}").status == 400
+}
+
+test "config keeps extension defaults separate from nested overrides and failure paths" {
+    let first = parse(["--plugin-fake-host", "alpha"], "{\"server\":{\"driver\":{\"fake\":{\"sillyWebServerHost\":\"hey\",\"sillyWebServerPort\":1234}}}}")
+    assert first.status == 200
+    assert hemium.objects.get_path(first.body, "driver.fake.sillyWebServerHost", "") == "\"hey\""
+    assert hemium.objects.get_path(first.body, "driver.fake.sillyWebServerPort", "") == "1234"
+    assert hemium.objects.get_path(first.body, "plugin.fake.host", "") == "\"alpha\""
+    assert parse(["--driver-fake-silly-web-server-port=0"], "{}").status != 200
+    let second = parse([], "{}")
+    assert hemium.objects.get_path(second.body, "driver.fake.sillyWebServerHost", "") == "\"sillyhost\""
+    assert hemium.objects.get_path(second.body, "plugin.fake.host", "").is_empty()
+    assert hemium.objects.get_path(first.body, "plugin.fake.host", "") == "\"alpha\""
+}
+
+test "config applies reset flags only when capability defaults are absent" {
+    let a = parse(["--no-reset"], "{}")
+    assert hemium.objects.get_path(a.body, "defaultCapabilities.noReset", "") == "true"
+    let b = parse(["--no-reset", "-dc", "{\"appium:noReset\":false}"], "{}")
+    let defaults = hemium.field(b.body, "defaultCapabilities")
+    assert defaults == "{\"appium:noReset\":false}"
+}
