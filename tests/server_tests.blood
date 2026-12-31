@@ -141,3 +141,26 @@ test "startup_features extension, HEAD and preflight responses honor the configu
         assert forbidden.status == 403 && forbidden.header("Access-Control-Allow-Origin").is_none()
     }
 }
+
+test "httpboundary rejects nonobject and zero-length command bodies after session lookup" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+              std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig {}), Ingress.None, WebDriver(Options { plugins: ["fake"] }) } {
+        let caps = r#"{"capabilities":{"alwaysMatch":{"platformName":"Fake","appium:automationName":"Fake"}}}"#
+        let created = http.call_exchange(http.TestReq.post("/session").body_json(caps))
+        let id = text(field(created.body_text() ?? "", "value"), "sessionId")
+        assert !id.is_empty()
+        let path = "/session/$id/back"
+        for request in [http.TestReq.post(path).body_json("[]"), http.TestReq.post(path).header("Content-Length", "0")] {
+            let result = http.call_exchange(request)
+            let value = field(result.body_text() ?? "", "value")
+            assert result.status == 400 && text(value, "error") == "invalid argument"
+            assert text(value, "message").contains("JSON object")
+        }
+        let missing = http.call_exchange(http.TestReq.post("/session/missing/back").body_json("[]"))
+        assert missing.status == 404
+        assert text(field(missing.body_text() ?? "", "value"), "error") == "invalid session id"
+        let genuine = http.call_exchange(http.TestReq.post("/session/$id/url").body_json("{\"url\":\"about:blank\"}"))
+        assert genuine.status == 200
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}

@@ -94,6 +94,9 @@ priv fn Server.accept_request(mut server: Server, req: http.Request, mut lane: I
     } else { "" }
     let info = RequestInfo { method: method.clone(), path: path.clone(), start: now, wall, context: move context, plan: move plan }
     let wait = ImageWait { enabled: client.is_some() }
+    // The parser normalizes empty inputs to {} for bodyless methods. A
+    // zero-length POST must still be distinguishable from a literal "{}".
+    if method == "POST" && (req.header("Content-Length") ?? "") == "0" { parsed.body = "" }
     let reply = server.start_command(method, path, parsed.body, now, wall, query, mut wait)
     if client is .Some(conn) {
         if !wait.id.is_empty() {

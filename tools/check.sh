@@ -42,6 +42,7 @@ if [[ "$clients" == 1 ]]; then
     python3 -B tools/appium_client.py "$temp_dir/hemium"
     node tools/upstream-fake.mjs "$upstream" "$temp_dir/hemium" "$webdriverio_prefix"
     node tools/upstream-server.mjs "$upstream" "$temp_dir/hemium" "$webdriverio_prefix"
+    node tools/upstream-navigation.mjs "$upstream" "$temp_dir/hemium"
     node tools/upstream-plugins.mjs "$upstream" "$temp_dir/hemium" "$webdriverio_prefix"
     if [[ -n "$reference" ]]; then
         node tools/upstream-fake.mjs "$upstream" "$temp_dir/hemium" "$webdriverio_prefix" "$reference"

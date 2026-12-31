@@ -37,13 +37,14 @@ Use a clean, trusted [Appium checkout at the pinned commit](https://github.com/a
 )
 ```
 
-Omit the final prefix and its npm install to skip the published driver comparison. The four client runners cover different parts of the server.
+Omit the final prefix and its npm install to skip the published driver comparison. The five client runners cover different parts of the server.
 
 | Runner | What it exercises |
 | --- | --- |
 | [Appium Python client](tools/appium_client.py) | Session creation, timeouts, settings, interactions, alerts, frames and isolation across overlapping and replacement sessions. The timeout check reads the wire value directly because Appium includes `command` alongside standard W3C fields. |
 | [Fake driver suites](tools/upstream-fake.mjs) | Five SHA-256-checked TypeScript suites from Appium with their original fixtures, assertions and skip markers. A session helper connects WebdriverIO to Hemium. The same cases can be rerun through the published Fake driver. |
 | [Server and plugin suites](tools/upstream-server.mjs) | HTTP-facing sections from Appium's driver and plugin suites, pinned by file digest and line ranges. The adapter starts the compiled server and uses a local HTTP client. It omits a Node prototype stub and uses a wire-level driver clock check in place of one class metadata assertion. |
+| [Navigation and element lookup](tools/upstream-navigation.mjs) | Appium's synthetic downstream server and wire assertions, with and without the images plugin. Native cases check local validation and dispatch. Internal Node plugin counters and proxy avoidance lists are outside this harness. |
 | [Image and storage suites](tools/upstream-plugins.mjs) | Original image element and storage assertions, plus the OpenCV suite over `compare_images`. The adapter maps HTTP errors to the expected exception classes and wraps arrays in the helper's `multiple` field. Sharp is used only by the upstream test harness. |
 
 The Fake suites follow the order in [Appium's driver test file](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/fake-driver/test/e2e/driver.e2e.spec.ts#L355-L361). The published standalone driver reuses an instance, and an open dialog after the alerts suite can affect later interactions if the files are reordered. The Python integration checks alert isolation on Hemium's native driver independently. The three marked skips belong to the upstream alerts suite.
