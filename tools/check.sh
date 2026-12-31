@@ -46,5 +46,7 @@ if [[ "$clients" == 1 ]]; then
     node tools/upstream-plugins.mjs "$upstream" "$temp_dir/hemium" "$webdriverio_prefix"
     if [[ -n "$reference" ]]; then
         node tools/upstream-fake.mjs "$upstream" "$temp_dir/hemium" "$webdriverio_prefix" "$reference"
+        node tools/compare-http.mjs "$upstream" "$temp_dir/hemium" "$reference"
+        node tools/compare-bidi.mjs "$upstream" "$temp_dir/hemium" "$reference"
     fi
 fi

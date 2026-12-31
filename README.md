@@ -4,7 +4,7 @@ Hemium is an experimental [Blood](https://github.com/anomalyco/blood) port of th
 
 **Android has been tested on an Android 17 emulator** with the Appium Python client and UiAutomator2. Physical devices and iOS remain unverified. The Blood server can connect to a local WebDriver endpoint. An optional Node helper runs an installed Appium driver in a separate process.
 
-The [compatibility guide](docs/compatibility.md) describes the supported commands, plugins, limits and remaining gaps. The [test inventory](docs/upstream-tests.md) links individual Appium suites to related Blood tests.
+The [compatibility guide](docs/compatibility.md) describes the supported commands, plugins, limits and remaining gaps. The [test inventory](docs/upstream-tests.md) links individual Appium suites to related Blood tests. The [HTTP comparison](docs/fake-http.md) and [BiDi comparison](docs/fake-bidi.md) show how each Fake driver responded to the same requests, including shared errors and differences.
 
 ## Run a session
 

@@ -2,6 +2,10 @@
 
 Hemium targets [this Appium revision](https://github.com/appium/appium/tree/2d6de5e09b2faf968e8ff7f733388845f205b5c7). The generated registry describes 131 core HTTP routes, five additional Fake driver routes and 67 core BiDi commands. A registry entry describes a protocol operation. Execution depends on the selected driver and enabled plugins.
 
+## Direct comparisons
+
+The [HTTP report](fake-http.md) and [BiDi report](fake-bidi.md) compare one sample per command with the published Appium server. Read the matching successes and shared unsupported responses separately. Where the native simulator offers extra behavior, such as local tab creation, the report records a difference. A client expecting Appium’s exact Fake behavior should review those entries first.
+
 ## What a session can do
 
 | Area | Runtime behavior |

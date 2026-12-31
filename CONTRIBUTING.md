@@ -37,7 +37,7 @@ Use a clean, trusted [Appium checkout at the pinned commit](https://github.com/a
 )
 ```
 
-Omit the final prefix and its npm install to skip the published driver comparison. The five client runners cover different parts of the server.
+Omit the final prefix and its npm install to skip the published driver and server comparisons. The five client runners cover different parts of the server.
 
 | Runner | What it exercises |
 | --- | --- |
@@ -48,6 +48,8 @@ Omit the final prefix and its npm install to skip the published driver compariso
 | [Image and storage suites](tools/upstream-plugins.mjs) | Original image element and storage assertions, plus the OpenCV suite over `compare_images`. The adapter maps HTTP errors to the expected exception classes and wraps arrays in the helper's `multiple` field. Sharp is used only by the upstream test harness. |
 
 The Fake suites follow the order in [Appium's driver test file](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/fake-driver/test/e2e/driver.e2e.spec.ts#L355-L361). The published standalone driver reuses an instance, and an open dialog after the alerts suite can affect later interactions if the files are reordered. The Python integration checks alert isolation on Hemium's native driver independently. The three marked skips belong to the upstream alerts suite.
+
+When the reference prefix is present the check also starts the published Appium server and the native Hemium server in turn. [HTTP](tools/compare-http.mjs) and [BiDi](tools/compare-bidi.mjs) compare their normalized responses and verify the committed [HTTP](docs/fake-http.md) and [BiDi](docs/fake-bidi.md) reports. To inspect a change, run either Node script with the Appium checkout, Hemium binary and reference prefix as arguments, followed by `--verbose`. Use `--write` only after reviewing each changed response. These scripts use an isolated Appium home and offline npm resolution.
 
 ## Android emulator
 
