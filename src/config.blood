@@ -240,6 +240,10 @@ priv fn parse_options(args: Vec<str>, config: str) -> hemium.Reply needs { Argum
     if !error.is_empty() { return hemium.err("invalid argument", error) }
     error = command_line(mut state, schema, args)
     if !error.is_empty() { return hemium.err("invalid argument", error) }
+    let plugins = hemium.array(hemium.read(state, "usePlugins"))
+    if plugins.len() > 1 && plugins.contains("\"all\"") {
+        return hemium.err("invalid argument", "The reserved plugin name 'all' must be used alone")
+    }
     let defaults = hemium.obj(hemium.read(state, "defaultCapabilities"))
     for key in ["noReset", "fullReset"] {
         if state.contains(key) && !defaults.contains(key) && !defaults.contains("appium:$key") {

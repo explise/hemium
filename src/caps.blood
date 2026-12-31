@@ -289,7 +289,9 @@ pub fn inject_defaults(caps_raw: str, defaults_raw: str) -> hemium.Reply {
         if hemium.kind(defaults_raw) != "object" {
             return hemium.err("invalid argument", "defaults must be a JSON object")
         }
-        defs = hemium.obj(defaults_raw)
+        let promoted = promote_appium_options(defaults_raw)
+        if promoted.status != 200 { return promoted }
+        defs = hemium.obj(promoted.body)
     }
     if defs.len() == 0 { return hemium.ok(caps_raw.clone()) }
     let caps = hemium.obj(caps_raw)

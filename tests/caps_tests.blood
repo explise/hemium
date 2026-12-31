@@ -100,3 +100,16 @@ test "pull settings ignores non-object settings and malformed keys" {
     assert pull_settings(mut caps) == "{}"
     assert caps.len() == 3
 }
+
+test "startup_options expands default appium options and gives explicit capabilities precedence" {
+    let defaults = r#"{"platformName":"Fake","appium:options":{"automationName":"Fake","deviceName":"Fake","app":"app.xml"}}"#
+    let a = negotiate_for(r#"{"capabilities":{"alwaysMatch":{},"firstMatch":[{}]}}"#, defaults, false, true, false)
+    assert a.status == 200
+    assert hemium.text(a.body, "platformName") == "Fake" && hemium.text(a.body, "automationName") == "Fake"
+    assert hemium.text(a.body, "deviceName") == "Fake" && hemium.text(a.body, "app") == "app.xml"
+    assert hemium.obj(a.body).len() == 4
+    let b = negotiate_for(r#"{"capabilities":{"alwaysMatch":{"appium:app":"explicit"},"firstMatch":[{"appium:deviceName":"phone"}]}}"#, defaults, false, true, false)
+    assert b.status == 200
+    assert hemium.text(b.body, "app") == "explicit" && hemium.text(b.body, "deviceName") == "phone"
+    assert inject_defaults("{}", r#"{"appium:options":{"platformName":"invalid"}}"#).status != 200
+}

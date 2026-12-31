@@ -138,3 +138,10 @@ test "config_files preserve directories as tokens, reject bad files and concaten
         assert hemium.field(parsed.body, "useDrivers") == "[\"/folder\"]"
     }
 }
+
+test "startup_options rejects mixing the reserved plugin name all with specific names" {
+    assert parse(["--use-plugins", "all"], "{}").status == 200
+    assert parse(["--use-plugins=fake,all"], "{}").status == 400
+    assert parse(["--use-plugins", "all", "--use-plugins", "fake"], "{}").status == 400
+    assert parse([], r#"{"server":{"usePlugins":["all","storage"]}}"#).status == 400
+}

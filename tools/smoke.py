@@ -313,7 +313,7 @@ def check_configuration(binary):
         config = root / "server.yaml"
         config.write_text("server:\n  base-path: /test\n  log-format: json\n", encoding="utf-8")
         caps = root / "caps.json"
-        caps.write_text(json.dumps({"platformName": "Fake", "appium:automationName": "Fake"}))
+        caps.write_text(json.dumps({"platformName": "Fake", "appium:options": {"automationName": "Fake"}}))
         features = root / "features.csv"
         features.write_bytes(b"*:session_discovery\r\n")
         archive = root / "archive.zip"
