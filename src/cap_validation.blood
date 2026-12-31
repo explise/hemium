@@ -1,4 +1,4 @@
-// Adapted from packages/base-driver/lib/basedriver/{validation,capabilities}.ts
+// Adapted from packages/base-driver/lib/basedriver/{validation,capabilities,driver}.ts
 // and packages/base-driver/lib/helpers/capabilities.ts.
 namespace hemium.caps
 
@@ -135,6 +135,11 @@ pub fn fix_caps(raw: str, constraints_raw: str) -> str {
 // Driver.logExtraCaps emits one line per unknown capability. Restrict spelling
 // hints to short near-matches and keep capability values out of diagnostics.
 pub fn capability_warnings(caps_raw: str, constraints_raw: str) -> Vec<str> {
+    let deprecated = Vec.new<str>()
+    collect_warnings(caps_raw, constraints_raw, mut deprecated)
+}
+
+priv fn collect_warnings(caps_raw: str, constraints_raw: str, mut deprecated: Vec<str>) -> Vec<str> {
     let caps = hemium.obj(caps_raw)
     let constraints = hemium.obj(constraints_raw)
     let known = constraints.keys()
@@ -146,8 +151,15 @@ pub fn capability_warnings(caps_raw: str, constraints_raw: str) -> Vec<str> {
         let escaped = hemium.quote(key)
         let shown = escaped[1..escaped.len() - 1].clone()
         if constraints.contains(key) {
-            if hemium.field(hemium.read(constraints, key), "deprecated") == "true" {
+            let rules = hemium.read(constraints, key)
+            if hemium.field(rules, "deprecated") == "true" {
+                deprecated.push(key.clone())
                 warnings.push("The '$shown' capability has been deprecated and must not be used anymore.")
+            }
+            if hemium.kind(hemium.read(caps, key)) == "string" {
+                if hemium.field(rules, "isBoolean") == "true" || hemium.field(rules, "isNumber") == "true" {
+                    warnings.push("Capability '$shown' was supplied as a string. This may cause unexpected behavior")
+                }
             }
             continue
         }
@@ -169,4 +181,67 @@ pub fn capability_warnings(caps_raw: str, constraints_raw: str) -> Vec<str> {
         warnings.push("  $shown$hint")
     }
     warnings
+}
+
+/// Reset flags and driver options are local to the driver. They must not
+/// add derived values to the capabilities returned to the client.
+pub fn configure_session_options(initial: str, caps: str) -> hemium.Reply {
+    let options = hemium.obj(initial)
+    let requested = hemium.obj(caps)
+    for key in requested.keys_view() {
+        options.insert(key.clone(), hemium.read(requested, key))
+    }
+    let full = hemium.read(options, "fullReset") == "true"
+    let keep = hemium.read(options, "noReset") == "true"
+    if full && keep {
+        return hemium.err("session not created", "The 'noReset' and 'fullReset' capabilities are mutually exclusive and should not both be set to true. You probably meant to just use 'fullReset' on its own")
+    }
+    if full { options.insert("noReset", "false") }
+    if keep { options.insert("fullReset", "false") }
+    options.insert("fastReset", std.json.encode(!full && !keep))
+    options.insert("skipUninstall", std.json.encode(!full))
+    let app = hemium.read(options, "app")
+    if hemium.kind(app) == "string" && hemium.string(app).trim().is_empty() {
+        let _ = options.remove("app")
+    }
+    hemium.ok(hemium.pack(options))
+}
+
+/// Start a concrete driver from W3C capabilities that the umbrella server
+/// has already selected. Standalone drivers can supply additional constraints.
+/// Commit the ID, timeouts and options only after all checks have passed.
+pub fn create_base_session(mut state: Map<str,str>, request: str, extra_constraints: str = "{}",
+        initial_options: str = "{}") -> hemium.Reply needs { std.sys.Random } {
+    if hemium.timeouts.session_is_active(state) {
+        return hemium.err("session not created", "Cannot create a new session while one is in progress")
+    }
+    if !is_w3c_caps(request) {
+        return hemium.err("invalid argument", "Appium only supports W3C-style capability objects. Your client is sending an older capabilities format. Please update your client library.")
+    }
+    let constraints = hemium.objects.merge_plain_objects(hemium.inspector.BASE_CONSTRAINTS, [extra_constraints.clone()])
+    let selected = process_capabilities(request, constraints)
+    if selected.status != 200 { return selected }
+    let caps = fix_caps(selected.body, constraints)
+    let validated = validate_caps(caps, constraints)
+    if validated.status != 200 {
+        let reason = hemium.text(validated.body, "message")
+        return hemium.err("session not created", "Session capabilities were not valid for the following reason(s): $reason")
+    }
+    let options = configure_session_options(initial_options, caps)
+    if options.status != 200 { return options }
+    let prepared = Map.new<str,str>()
+    let initialized = hemium.timeouts.init(mut prepared, caps)
+    if initialized.status != 200 { return initialized }
+    let .Ok(uuid) = try std.Uuid.v4() else { return hemium.err("session not created", "Session ID unavailable") }
+    let id = uuid.text()
+    let deprecated = Vec.new<str>()
+    let warnings = collect_warnings(selected.body, constraints, mut deprecated)
+    if hemium.timeouts.command_timeout_warning(prepared) is .Some(warning) { warnings.push(move warning) }
+    prepared.insert("capabilityWarnings", std.json.encode(warnings))
+    prepared.insert("deprecatedCapabilities", std.json.encode(deprecated))
+    prepared.insert("sessionId", id.clone())
+    prepared.insert("caps", caps.clone())
+    prepared.insert("opts", options.body.clone())
+    for key in prepared.keys_view() { state.insert(key.clone(), hemium.read(prepared, key)) }
+    hemium.ok("[${hemium.quote(id)},$caps]")
 }

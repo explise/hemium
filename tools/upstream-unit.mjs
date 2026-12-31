@@ -10,7 +10,17 @@ import {loadSuite, pinFiles} from './suites.mjs';
 const [checkout, binary, selected] = process.argv.slice(2);
 if (!binary) throw new Error('usage: node tools/upstream-unit.mjs APPIUM_CHECKOUT UNIT_API [GROUP]');
 const packages = resolve(checkout, 'packages');
-const pinned = pinFiles(packages);
+const pin = pinFiles(packages);
+const sources = new Map();
+async function pinned(file, digest) {
+  const slice = await pin(file, digest);
+  if (!file.endsWith('.spec.ts')) return slice;
+  return (first, last) => {
+    if (!sources.has(file)) sources.set(file, []);
+    sources.get(file).push([first, last]);
+    return slice(first, last);
+  };
+}
 const params = await pinned('base-driver/test/unit/protocol/params.spec.ts',
   'a16c255f792bc1bc15a51ddc89a13092f6e2c756980b559f5d14530614ccfe7e');
 const validators = await pinned('base-driver/test/unit/protocol/validators.spec.ts',
@@ -111,14 +121,20 @@ export default function register({invoke, TEST_FAKE_APP, errors}) {
   ${opencv(6, 42)}
 }
 `);
-after(() => { if (transportError) throw transportError; });
+after(() => {
+  if (transportError) throw transportError;
+  if (process.argv.includes('--sources')) {
+    process.stderr.write('hemium-sources ' + JSON.stringify(Object.fromEntries(sources)) + '\n');
+  }
+});
+if (selected && selected !== 'core') sources.clear();
 if (!selected || selected === 'core') {
   register({
     invoke: call.bind(null, 'core'), TEST_FAKE_APP: resolve(packages, 'fake-driver/test/fixtures/app.xml'),
     errors,
   });
 }
-const groups = ['docutils', 'logger', 'manifest', 'objects', 'proxy', 'timeouts', 'util', 'xml'];
+const groups = ['caps', 'docutils', 'logger', 'manifest', 'objects', 'proxy', 'timeouts', 'util', 'xml'];
 if (selected && selected !== 'core' && !groups.includes(selected)) throw new Error(`Unknown group ${selected}`);
 for (const group of groups) {
   if (selected && selected !== group) continue;

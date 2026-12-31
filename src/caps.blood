@@ -46,24 +46,49 @@ pub fn omit_null_caps(caps_raw: str) -> str {
     hemium.pack(out)
 }
 
-priv fn collect_non_prefixed(mut names: Vec<str>, raw: str) {
+priv const MAX_DIAGNOSTIC_INDICES: u64 = 256
+
+priv fn collect_non_prefixed(mut names: Map<str,bool>, raw: str) {
+    // The direct parser enumerates property names before validating each
+    // candidate. Object.keys exposes indices on arrays and UTF-16 strings.
+    // Bound both the number of reported indices and the decoding work.
+    let kind = hemium.kind(raw)
+    if kind == "array" {
+        let cursor = std.json.Cursor.new(raw)
+        for i in 0..MAX_DIAGNOSTIC_INDICES {
+            let .Some(_) = cursor.next_elem() ?? .None else { break }
+            names.insert("$i", true)
+        }
+        return
+    }
+    if kind == "string" {
+        // JSON escapes occupy at most six bytes per UTF-16 code unit.
+        let count = if raw.trim().len() > 6 * MAX_DIAGNOSTIC_INDICES + 2 {
+            MAX_DIAGNOSTIC_INDICES
+        } else {
+            std.num.min(MAX_DIAGNOSTIC_INDICES, std.utf16.utf8_to_utf16(hemium.string(raw)).len())
+        }
+        for i in 0..count { names.insert("$i", true) }
+        return
+    }
+    if kind != "object" { return }
     let caps = hemium.obj(raw)
     for name in caps.keys_view() {
-        if !name.contains(":") && !is_standard_cap(name) && !names.contains(name) {
-            names.push(name.clone())
+        if !name.contains(":") && !is_standard_cap(name) {
+            names.insert(name.clone(), true)
         }
     }
 }
 
-priv fn non_prefixed(always: str, first: Vec<str>) -> Vec<str> {
-    let names = Vec.new<str>()
+pub fn non_prefixed_names(always: str, first: Vec<str>) -> Vec<str> {
+    let names = Map.new<str,bool>()
     collect_non_prefixed(mut names, always)
     for entry in first { collect_non_prefixed(mut names, entry) }
-    names
+    names.keys()
 }
 
 pub fn find_non_prefixed_caps(always_raw: str, first_raw: str) -> str {
-    std.text.join(non_prefixed(always_raw, hemium.array(first_raw)), ", ")
+    std.text.join(non_prefixed_names(always_raw, hemium.array(first_raw)), ", ")
 }
 
 pub fn strip_appium_prefixes(caps_raw: str) -> str {
@@ -344,24 +369,26 @@ priv fn select_candidate(w3c_raw: str, constraints_raw: str, require_driver: boo
     let input = hemium.obj(w3c_raw)
     let always = input.get("alwaysMatch") ?? "{}"
     let first = input.get("firstMatch") ?? "[{}]"
-    if hemium.kind(always) != "object" {
-        return hemium.err("invalid argument", "The capabilities.alwaysMatch argument must be a JSON object")
-    }
     if hemium.kind(first) != "array" || hemium.array(first).is_empty() {
         return hemium.err("invalid argument", "The capabilities.firstMatch argument was not valid: capabilities.firstMatch must be a non-empty JSON array or undefined")
     }
     let required = omit_null_caps(always)
     let candidates = Vec.new<str>()
     for entry in hemium.array(first) {
-        if hemium.kind(entry) != "object" {
-            return hemium.err("invalid argument", "The capabilities.firstMatch argument must contain only JSON objects")
-        }
         candidates.push(omit_null_caps(entry))
     }
-    let bad_names = non_prefixed(required, candidates)
+    let bad_names = non_prefixed_names(required, candidates)
     if !bad_names.is_empty() {
         let names = std.text.join(bad_names, ", ")
         return hemium.err("invalid argument", "All non-standard capabilities should have a vendor prefix. The following capabilities did not have one: $names")
+    }
+    if hemium.kind(always) != "object" {
+        return hemium.err("invalid argument", "The capabilities.alwaysMatch argument must be a JSON object")
+    }
+    for entry in candidates {
+        if hemium.kind(entry) != "object" {
+            return hemium.err("invalid argument", "The capabilities.firstMatch argument must contain only JSON objects")
+        }
     }
     let normalized = strip_appium_prefixes(required)
     for candidate in mut candidates { candidate = strip_appium_prefixes(candidate) }

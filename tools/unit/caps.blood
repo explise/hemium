@@ -1,0 +1,48 @@
+// Native entry points for packages/base-driver/test/unit/basedriver/
+// {capabilities,capability,capability-timeouts}.spec.ts.
+namespace hemium.unit_api
+
+// The JS driver passes a JSON snapshot between invocations. Session IDs are
+// plain strings inside the driver, while timeout fields are JSON fragments.
+priv fn caps_session(name: str, args: Vec<str>) -> hemium.Reply needs { std.sys.Random } {
+    let state = hemium.obj(args.get(0) ?? "{}")
+    if name == "deleteSession" {
+        let _ = hemium.events.queue_delete_outside(mut state)
+        return hemium.ok(hemium.pack(state))
+    }
+    if state.contains("sessionId") {
+        let id = hemium.string(hemium.read(state, "sessionId"))
+        state.insert("sessionId", move id)
+    }
+    let result = hemium.caps.create_base_session(mut state, args.get(1) ?? "null",
+        args.get(2) ?? "{}", args.get(3) ?? "{}")
+    if result.status != 200 { return result }
+    let id = hemium.read(state, "sessionId")
+    state.insert("sessionId", hemium.quote(id))
+    hemium.ok("{\"state\":${hemium.pack(state)},\"result\":${result.body}}")
+}
+
+pub fn test_caps(name: str, args: Vec<str>) -> hemium.Reply needs { std.sys.Random } {
+    let input = args.get(0) ?? "null"
+    let constraints = args.get(1) ?? "{}"
+    let options = args.get(2) ?? "{}"
+    match name {
+        "createSession" | "deleteSession" => caps_session(name, args),
+        "isStandardCap" => hemium.ok(std.json.encode(hemium.caps.is_standard_cap(hemium.string(input)))),
+        "isW3cCaps" => hemium.ok(std.json.encode(hemium.caps.is_w3c_caps(input))),
+        "fixCapsIfW3C" => hemium.ok(hemium.caps.fix_relaxed_caps(input)),
+        "findNonPrefixedCaps" => {
+            let always = hemium.field(input, "alwaysMatch")
+            let first = hemium.array(hemium.field(input, "firstMatch"))
+            hemium.ok(std.json.encode(hemium.caps.non_prefixed_names(always, first)))
+        },
+        "mergeCaps" => hemium.caps.merge_caps(args.get(0) ?? "{}", constraints),
+        "parseCaps" => hemium.caps.parse_caps_details(input, constraints, options != "false"),
+        "processCapabilities" => hemium.caps.process_capabilities(input, constraints, options != "false"),
+        "promoteAppiumOptions" => hemium.caps.promote_w3c_options(input),
+        "stripAppiumPrefixes" => hemium.ok(hemium.caps.strip_appium_prefixes(input)),
+        "validateCaps" => hemium.caps.validate_caps(input, constraints,
+            hemium.field(options, "skipPresenceConstraint") == "true"),
+        _ => hemium.err("unknown command", name),
+    }
+}

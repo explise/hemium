@@ -17,6 +17,7 @@ priv fn run(raw: str) -> hemium.Reply needs { std.sys.Random } {
     let name = hemium.text(raw, "name")
     let args = hemium.array(hemium.field(raw, "args"))
     let group = hemium.text(raw, "group")
+    if group == "caps" { return test_caps(name, args) }
     if group == "util" { return test_util(name, args) }
     if group == "objects" { return test_objects(name, args) }
     if group == "xml" { return test_xml(name, args) }

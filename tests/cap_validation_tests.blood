@@ -227,3 +227,63 @@ test "capport driver warnings suggest only close names and honor deprecated flag
     assert capability_warnings(r#"{"supported":true}"#, constraints).is_empty()
     assert process_capabilities(r#"{"alwaysMatch":{"":1}}"#).status == 400
 }
+
+test "capport base session commits capabilities, options and timeouts together after driver-specific checks" {
+    provide { std.sys.Random.Fixed } {
+        let state = Map.new<str,str>()
+        assert hemium.timeouts.init(mut state, "{}").status == 200
+        let original = std.json.encode(state)
+        let rules = r#"{"platformName":{"inclusionCaseInsensitive":["iOS"]},"device":{"isString":true,"presence":true}}"#
+        for invalid in [
+            r#"{"firstMatch":[{"platformName":"iOS","appium:device":"phone"},{"timeouts":{"implicit":-1}}]}"#,
+            r#"{"alwaysMatch":{"appium:device":"phone"}}"#,
+            r#"{"alwaysMatch":{"platformName":"iOS"}}"#,
+            r#"{"alwaysMatch":{"platformName":"iOS","appium:device":"phone","appium:newCommandTimeout":-1}}"#,
+        ] {
+            let rejected = create_base_session(mut state, invalid, rules)
+            assert rejected.status == 400 && hemium.text(rejected.body, "error") == "invalid argument"
+            assert std.json.encode(state) == original
+        }
+        let caps = r#"{"platformName":"iOS","appium:device":"phone","appium:fullReset":true,"appium:newCommandTimeout":"0.25","timeouts":{"implicit":100}}"#
+        let request = "{\"alwaysMatch\":$caps}"
+        let conflict = create_base_session(mut state, request, rules, r#"{"noReset":true}"#)
+        assert hemium.text(conflict.body, "error") == "session not created"
+        assert std.json.encode(state) == original
+        let created = create_base_session(mut state, request, rules)
+        assert created.status == 200
+        let returned = hemium.array(created.body)
+        assert returned.len() == 2 && hemium.string(returned[0]) == hemium.read(state, "sessionId")
+        assert returned[1] == hemium.read(state, "caps")
+        assert hemium.field(returned[1], "fastReset").is_empty()
+        assert hemium.field(returned[1], "newCommandTimeout") == "0.25"
+        let options = hemium.read(state, "opts")
+        assert hemium.field(options, "fullReset") == "true" && hemium.field(options, "noReset") == "false"
+        assert hemium.field(options, "fastReset") == "false" && hemium.field(options, "skipUninstall") == "false"
+        assert hemium.timeouts.command_timeout_ms(state) == 250
+        assert hemium.timeouts.state_timeout_json(state, "implicit") == "100"
+        let snapshot = std.json.encode(state)
+        assert create_base_session(mut state, request, rules).status == 500
+        assert std.json.encode(state) == snapshot
+    }
+}
+
+test "capport driver option defaults and deprecation notices do not become returned capabilities" {
+    provide { std.sys.Random.Fixed } {
+        let state = Map.new<str,str>()
+        let rules = r#"{"oldSetting":{"deprecated":true},"current":{"deprecated":false}}"#
+        let request = r#"{"alwaysMatch":{"platformName":"iOS","appium:app":"  ","appium:oldSetting":5,"appium:current":true,"appium:noReset":"true"}}"#
+        let result = create_base_session(mut state, request, rules, r#"{"driverOption":42}"#)
+        assert result.status == 200
+        let opts = hemium.read(state, "opts")
+        assert hemium.field(opts, "driverOption") == "42" && hemium.field(opts, "app").is_empty()
+        assert hemium.field(opts, "noReset") == "true" && hemium.field(opts, "fullReset") == "false"
+        assert hemium.field(opts, "fastReset") == "false" && hemium.field(opts, "skipUninstall") == "true"
+        let caps = hemium.read(state, "caps")
+        assert hemium.text(caps, "app") == "  " && hemium.field(caps, "noReset") == "true"
+        assert hemium.field(caps, "driverOption").is_empty() && hemium.field(caps, "deprecatedCapabilities").is_empty()
+        assert hemium.read(state, "deprecatedCapabilities") == r#"["oldSetting"]"#
+        assert hemium.array(hemium.read(state, "capabilityWarnings")).len() == 2
+        let defaults = configure_session_options("{}", "{}")
+        assert hemium.field(defaults.body, "fastReset") == "true" && hemium.field(defaults.body, "skipUninstall") == "true"
+    }
+}

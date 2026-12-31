@@ -206,3 +206,26 @@ test "capport settings support object values while preserving malformed whitespa
     assert hemium.field(settings, "b") == "false"
     assert caps.len() == 2 && caps.contains("setting[x]")
 }
+
+test "capport raw parser reports enumerable candidate keys before shape errors while session negotiation stays strict" {
+    let raw = r#"{"alwaysMatch":{"appium:foo":1},"firstMatch":[{"appium:bar":true},"x🙂"]}"#
+    let result = parse_caps_details(raw)
+    assert result.status == 400 && hemium.text(result.body, "error") == "invalid argument"
+    let message = hemium.text(result.body, "message")
+    assert message.contains("All non-standard capabilities should have a vendor prefix")
+    assert message.ends_with("0, 1, 2")
+    let names = non_prefixed_names(r#"{"0":"key","one, two":1}"#, ["[false,true]", "\"abc\"", r#"{"one, two":2}"#])
+    assert std.json.encode(names) == r#"["0","one, two","1","2"]"#
+    assert !is_w3c_caps(raw)
+    let rejected = negotiate_for("{\"capabilities\":$raw}", "{}", false, true, true)
+    assert rejected.status == 400 && hemium.text(rejected.body, "message").contains("W3C standard")
+    assert process_capabilities(r#"{"firstMatch":[{},false]}"#).status == 400
+}
+
+test "capport malformed strings and arrays contribute at most 256 diagnostic indices" {
+    let array = "[${std.text.repeat("0,", 4096)}0]"
+    for candidate in [array, hemium.quote(std.text.repeat("x", 4096)), hemium.quote(std.text.repeat("🙂", 129))] {
+        let names = non_prefixed_names("{}", [candidate.clone()])
+        assert names.len() == 256 && names[0] == "0" && names[255] == "255"
+    }
+}
