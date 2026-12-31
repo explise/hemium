@@ -1,0 +1,233 @@
+// Adapted from packages/fake-driver/test/e2e/{context,general,alert,driver}.e2e.spec.ts
+// and packages/fake-driver/lib/{commands/general,driver}.ts.
+namespace hemium.fake
+
+priv fn run_fake(mut state: Map<str,str>, command: str, body: str = "{}") -> hemium.Reply {
+    handle(mut state, command, Map.new(), body)
+}
+
+priv fn execute_fake(mut state: Map<str,str>, name: str, args: str = "[]") -> hemium.Reply {
+    run_fake(mut state, "execute", "{\"script\":${hemium.quote(name)},\"args\":$args}")
+}
+
+test "fakedriver counts real webview documents and scopes iframe ids to the active document" {
+    let state = fresh_state()
+    let source = """
+    <app>
+      <MockWebView/>
+      <MockWebView>
+        <html><title>A &amp; B</title><p id="8"/>
+          <iframe id="1"><title>Outer</title>
+            <iframe id="2"><title>Nested</title></iframe>
+          </iframe>
+        </html>
+      </MockWebView>
+      <MockWebView>
+        <html><title>Second</title>
+          <iframe id="1"><title>Second child</title></iframe>
+          <iframe id="8"><title>Only here</title></iframe>
+        </html>
+      </MockWebView>
+    </app>
+    """
+    state.insert("source", hemium.elements.app_source(source))
+    assert run_fake(mut state, "getContexts").body == "[\"NATIVE_APP\",\"PROXY\",\"WEBVIEW_1\",\"WEBVIEW_2\"]"
+    assert run_fake(mut state, "setContext", "{\"name\":\"WEBVIEW_1\"}").status == 200
+    assert run_fake(mut state, "title").body == "\"A & B\""
+    for name in ["WEBVIEW_01", "WEBVIEW_0", "WEBVIEW_WEBVIEW_1", "WEBVIEW_3"] {
+        assert run_fake(mut state, "setContext", "{\"name\":\"$name\"}").status == 500
+    }
+    assert run_fake(mut state, "getCurrentContext").body == "\"WEBVIEW_1\""
+    assert run_fake(mut state, "setFrame", "{\"id\":8}").status == 404
+    assert run_fake(mut state, "setFrame", "{\"id\":1}").status == 200
+    assert run_fake(mut state, "title").body == "\"Outer\""
+    assert run_fake(mut state, "setFrame", "{\"id\":2}").status == 200
+    assert run_fake(mut state, "title").body == "\"Nested\""
+    assert run_fake(mut state, "switchToParentFrame").status == 200
+    assert run_fake(mut state, "title").body == "\"Outer\""
+    assert run_fake(mut state, "setContext", "{\"name\":\"WEBVIEW_2\"}").status == 200
+    assert run_fake(mut state, "title").body == "\"Second\""
+    assert run_fake(mut state, "setFrame", "{\"id\":1}").status == 200
+    assert run_fake(mut state, "title").body == "\"Second child\""
+    assert run_fake(mut state, "setFrame", "{\"id\":8}").status == 404
+    assert run_fake(mut state, "title").body == "\"Second child\""
+    assert run_fake(mut state, "setFrame", "{\"id\":null}").status == 200
+    assert run_fake(mut state, "title").body == "\"Second\""
+}
+
+test "fakedriver distinguishes absent and empty titles and missing contexts" {
+    let state = fresh_state()
+    state.insert("source", "<app><MockWebView/></app>")
+    assert run_fake(mut state, "getContexts").body == "[\"NATIVE_APP\",\"PROXY\"]"
+    assert run_fake(mut state, "setContext", "{\"name\":\"WEBVIEW_1\"}").status == 500
+    state.insert("source", "<app><MockWebView><html><title/></html></MockWebView></app>")
+    assert run_fake(mut state, "setContext", "{\"name\":\"WEBVIEW_1\"}").status == 200
+    assert run_fake(mut state, "title").body == "\"\""
+    state.insert("source", "<app><MockWebView><html/></MockWebView></app>")
+    assert hemium.text(run_fake(mut state, "title").body, "message") == "No title!"
+}
+
+test "fakedriver prompt text is scoped to each alert opened from the XML app" {
+    let state = fresh_state()
+    let _ = click_element(mut state, "AlertButton")
+    assert run_fake(mut state, "getAlertText").body == "\"Fake Alert\""
+    assert run_fake(mut state, "setAlertText", "{\"text\":\"foo\"}").status == 200
+    assert run_fake(mut state, "getAlertText").body == "\"foo\""
+    assert run_fake(mut state, "setAlertText", "{\"text\":\"\"}").status == 200
+    assert run_fake(mut state, "getAlertText").body == "\"Fake Alert\""
+    assert run_fake(mut state, "postAcceptAlert").status == 200
+    let _ = click_element(mut state, "AlertButton2")
+    let rejected = run_fake(mut state, "setAlertText", "{\"text\":\"ignored\"}")
+    assert hemium.text(rejected.body, "error") == "invalid element state"
+    assert run_fake(mut state, "getAlertText").body == "\"Fake Alert 2\""
+    assert run_fake(mut state, "postDismissAlert").status == 200
+    assert run_fake(mut state, "getAlertText").status == 404
+    assert !state.contains("alertId")
+}
+
+test "fakedriver validates every registered execute overload before mutating state" {
+    let state = fresh_state()
+    for args in ["[4,5]", "[4]", "[{},{}]", "{}", "true"] {
+        assert execute_fake(mut state, "fake: getThing", args).status == 400
+        assert execute_fake(mut state, "fake: startClock", args).status == 400
+    }
+    assert run_fake(mut state, "getClockStatus").body == "{\"running\":false}"
+    assert execute_fake(mut state, "fake: startClock", "[null]").status == 200
+    assert run_fake(mut state, "getClockStatus").body == "{\"running\":true}"
+    assert execute_fake(mut state, "fake: stopClock").status == 200
+    assert run_fake(mut state, "getClockStatus").body == "{\"running\":false}"
+    assert execute_fake(mut state, "fake: setThing", "[{\"thing\":{\"nested\":[false,0]}}]").status == 200
+    assert run_fake(mut state, "getFakeThing").body == "{\"nested\":[false,0]}"
+    assert execute_fake(mut state, "fake: setThing", "[{}]").status == 400
+    assert execute_fake(mut state, "fake: getThing").body == "{\"nested\":[false,0]}"
+    assert run_fake(mut state, "setFakeThing", "{\"thing\":null}").status == 200
+    assert execute_fake(mut state, "fake: getThing").body == "null"
+    let missing = execute_fake(mut state, "fake: addition", "[{\"num3\":4}]")
+    assert missing.status == 400 && missing.body.contains("required parameters are missing")
+    let sum = execute_fake(mut state, "fake: addition", "[{\"num2\":3.5,\"num1\":-1,\"num3\":null,\"extra\":90}]")
+    assert sum.body == "2.5"
+    assert execute_fake(mut state, "fake: addition", "[{\"num1\":1},{\"extra\":\"bad\"}]").status == 400
+    assert execute_fake(mut state, "fake: addition", "[{\"num1\":1e308,\"num2\":1e308}]").status == 400
+    let unknown = execute_fake(mut state, "fake: additon")
+    assert hemium.text(unknown.body, "error") == "unsupported operation"
+    assert unknown.body.contains("did you mean 'fake: addition'")
+    let math = "{\"pluginName\":\"fake\",\"result\":42}"
+    assert run_fake(mut state, "setLastPluginMath", math).status == 200
+    assert execute_fake(mut state, "fake: getLastPluginMath").body == math
+}
+
+test "fakedriver action log stores sequences in order without consuming them" {
+    let state = fresh_state()
+    let query = "{\"type\":\"actions\"}"
+    assert run_fake(mut state, "getLog", query).body == "[]"
+    let pointer = "[{\"type\":\"pointer\",\"id\":\"finger1\",\"parameters\":{\"pointerType\":\"touch\"},\"actions\":[{\"type\":\"pointerDown\",\"button\":0},{\"type\":\"pointerUp\",\"button\":0}]}]"
+    assert run_fake(mut state, "performActions", "{\"actions\":$pointer}").status == 200
+    assert run_fake(mut state, "releaseActions").status == 200
+    assert run_fake(mut state, "performActions", "{\"actions\":42}").status == 400
+    assert run_fake(mut state, "performActions", "{\"actions\":[]}").status == 200
+    let log = run_fake(mut state, "getLog", query)
+    assert log.body == "[$pointer,[]]"
+    assert run_fake(mut state, "getLog", query).body == log.body
+    let unsupported = run_fake(mut state, "getLog", "{\"type\":\"missing\"}")
+    assert unsupported.status == 400 && unsupported.body.contains("Log of all actions performed")
+}
+
+test "fakedriver HTTP routes share URL, deprecated call history and execute results" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = hemium.Server.new(hemium.Options {})
+        let caps = "{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"Fake\",\"appium:automationName\":\"Fake\"}}}"
+        let created = server.dispatch("POST", "/session", caps, 0, 1)
+        assert created.status == 200
+        let base = "/session/${hemium.text(created.body, "sessionId")}"
+        assert server.dispatch("GET", "$base/window", "{}", 1, 2).body == "\"1\""
+        assert server.dispatch("GET", "$base/window/handles", "{}", 2, 3).body == "[\"1\"]"
+        assert server.dispatch("POST", "$base/url", "{\"url\":\"https://example.test/\"}", 3, 4).status == 200
+        assert server.dispatch("POST", "$base/url", "{\"url\":\"bad\"}", 4, 5).status == 400
+        assert server.dispatch("GET", "$base/url", "{}", 5, 6).body == "\"https://example.test/\""
+        assert server.dispatch("POST", "$base/deprecated", "{}", 6, 7).status == 200
+        assert server.dispatch("POST", "$base/deprecated", "{}", 7, 8).status == 200
+        let body = "{\"script\":\"fake: getDeprecatedCommandsCalled\",\"args\":[]}"
+        let calls = server.dispatch("POST", "$base/execute/sync", body, 8, 9)
+        assert calls.body == "[\"callDeprecatedCommand\",\"callDeprecatedCommand\"]"
+        assert server.dispatch("DELETE", base, "{}", 9, 10).status == 200
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+// packages/fake-driver/test/unit/command-timeout.spec.ts
+priv enum PostProcessError { Rejected }
+
+priv fn handle_post_process(mut session: hemium.Session, value: str) needs { std.sys.Clock.TestControl } fails { PostProcessError } {
+    assert value == "1"
+    hemium.timeouts.begin_command(mut session.state)
+    hemium.timeouts.finish_command(mut session.state, 0, true)
+    std.sys.Clock.Test.advance(std.time.millis(2000))
+    assert !session.expired(2000)
+    assert !hemium.timeouts.command_timeout_expired(session.state, 2000)
+    if session.state.contains("reject") { fail .Rejected }
+}
+
+test "fakedriver post processing shields overlapping commands and resumes idle expiry on success and failure" {
+    provide { std.sys.Clock.Test } {
+        for reject in [false, true] {
+            std.sys.Clock.Test.reset()
+            let session = hemium.Session { id: "session", created: 0, last: 0 }
+            session.state.insert("sessionId", "session")
+            hemium.timeouts.set_new_command_timeout_ms(mut session.state, 1000)
+            hemium.timeouts.start_new_command_timeout(mut session.state, 0)
+            if reject { session.state.insert("reject", "true") }
+            let result = try get_window_handle_with_post_processing(mut session, handle_post_process)
+            assert result.is_err() == reject
+            assert session.in_flight == 0
+            assert session.last >= 2000
+            assert !session.expired(session.last + 999)
+            assert session.expired(session.last + 1000)
+            assert !hemium.timeouts.command_timeout_expired(session.state, session.last + 999)
+            assert hemium.timeouts.command_timeout_expired(session.state, session.last + 1000)
+        }
+    }
+}
+
+// packages/appium/test/e2e/plugin.e2e.spec.ts
+test "fakedriver plugin wraps a proxied window handle and can switch back to native" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = hemium.Server.new(hemium.Options { plugins: ["fake"] })
+        let caps = "{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"Fake\",\"appium:automationName\":\"Fake\"}}}"
+        let created = server.dispatch("POST", "/session", caps, 0, 1)
+        assert created.status == 200
+        let base = "/session/${hemium.text(created.body, "sessionId")}"
+        assert server.dispatch("POST", "$base/context", "{\"name\":\"PROXY\"}", 1, 2).status == 200
+        let proxied = server.dispatch("GET", "$base/window", "{}", 2, 3)
+        assert hemium.string(proxied.body) == "<<proxied via proxyCommand>>"
+        assert server.dispatch("POST", "$base/context", "{\"name\":\"NATIVE_APP\"}", 3, 4).status == 200
+        assert hemium.string(server.dispatch("GET", "$base/window", "{}", 4, 5).body) == "<<1>>"
+        assert server.dispatch("DELETE", base, "{}", 5, 6).status == 200
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "fakedriver HTTP session uses XML screen dimensions, active frame title and clock capability" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let xml = "<AppiumAUT><app width='641.5' height='900'><MockWebView><html><title>Root</title><iframe id='3'><title>Inner</title></iframe></html></MockWebView></app></AppiumAUT>"
+        let server = hemium.Server.new(hemium.Options { source: xml.clone() })
+        let caps = "{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"Fake\",\"appium:automationName\":\"Fake\",\"appium:runClock\":true}}}"
+        let created = server.dispatch("POST", "/session", caps, 0, 1)
+        assert created.status == 200
+        let id = hemium.text(created.body, "sessionId")
+        let base = "/session/$id"
+        let rect = server.dispatch("GET", "$base/window/rect", "{}", 1, 2)
+        assert rect.body == "{\"x\":0,\"y\":0,\"width\":641,\"height\":900}"
+        assert server.dispatch("POST", "$base/appium/context", "{\"name\":\"WEBVIEW_1\"}", 2, 3).status == 200
+        assert server.dispatch("GET", "$base/title", "{}", 3, 4).body == "\"Root\""
+        assert server.dispatch("POST", "$base/frame", "{\"id\":3}", 4, 5).status == 200
+        assert server.dispatch("GET", "$base/title", "{}", 5, 6).body == "\"Inner\""
+        assert hemium.string(server.dispatch("GET", "$base/source", "{}", 6, 7).body) == xml
+        let .Some(session) = server.sessions.get_view(id) else { assert false; return }
+        assert hemium.read(session.state, "clockRunning") == "true"
+        let stop = "{\"script\":\"fake: stopClock\",\"args\":[]}"
+        assert server.dispatch("POST", "$base/execute/sync", stop, 7, 8).status == 200
+        let .Some(stopped) = server.sessions.get_view(id) else { assert false; return }
+        assert hemium.read(stopped.state, "clockRunning") == "false"
+        assert server.dispatch("DELETE", base, "{}", 8, 9).status == 200
+    }
+}

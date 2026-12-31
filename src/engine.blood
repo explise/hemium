@@ -42,12 +42,14 @@ priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
         let source = server.options.source.clone()
         let nodes = hemium.elements.parse_xml(source)
         if nodes.is_empty() { return err("session not created", "The XML fixture is empty") }
-        let views: u64 = 0
-        for node in nodes { if node.tag == "MockWebView" { views += 1 } }
+        let views = hemium.elements.count_webviews(nodes)
+        let root: u64 = 0
+        for i in 0..nodes.len() { if nodes[i].tag == "app" { root = i; break } }
         session.state.insert("webviewCount", "$views")
-        session.state.insert("width", hemium.elements.attr_or(nodes, 0, "width", "400"))
-        session.state.insert("height", hemium.elements.attr_or(nodes, 0, "height", "852"))
-        session.state.insert("source", move source)
+        session.state.insert("width", hemium.elements.attr_or(nodes, root, "width", "400"))
+        session.state.insert("height", hemium.elements.attr_or(nodes, root, "height", "852"))
+        session.state.insert("source", hemium.elements.app_source(source))
+        if field(caps, "runClock") == "true" { session.state.insert("clockRunning", "true") }
         session.state.insert("context", "NATIVE_APP")
         session.state.insert("screenshot", server.options.screenshot.clone())
         session.state.insert("orientation", "PORTRAIT")

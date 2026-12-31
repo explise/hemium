@@ -1,3 +1,4 @@
+// Port of packages/fake-driver/lib/{fake-app,fake-element,commands/element,commands/find}.ts.
 namespace hemium.elements
 
 pub struct Attr {
@@ -11,31 +12,6 @@ pub struct XmlNode {
   pub text: str
   pub depth: u64
   pub parent: u64
-}
-
-pub struct XSeg {
-  pub desc: bool
-  pub tag: str
-  pub has_attr: bool
-  pub attr: str
-  pub attr_val: str
-  pub pos: u64
-}
-
-pub struct XPathParsed {
-  pub valid: bool
-  pub segs: Vec<XSeg>
-}
-
-pub fn empty_seg() -> XSeg {
-  return XSeg {
-    desc: false
-    tag: ""
-    has_attr: false
-    attr: ""
-    attr_val: ""
-    pos: 0
-  }
 }
 
 pub fn param(params: Map<str,str>, key: str) -> str {
@@ -61,11 +37,6 @@ pub fn is_name_end(b: u8) -> bool {
   return false
 }
 
-pub fn is_attr_special(b: u8) -> bool {
-  if b == 38 || b == 34 || b == 60 || b == 62 { return true }
-  return false
-}
-
 pub fn starts_with_at(s: str, at: u64, pat: str) -> bool {
   if at + pat.len() > s.len() { return false }
   let i: u64 = 0
@@ -76,26 +47,25 @@ pub fn starts_with_at(s: str, at: u64, pat: str) -> bool {
   return true
 }
 
-pub fn find_byte(s: str, from: u64, target: u8) -> u64 {
-  let n = s.len()
-  let i = from
-  while i < n {
-    if s.byte(i) == target { return i }
-    i += 1
-  }
-  return n
+priv fn find_byte(s: str, from: u64, target: u8) -> u64 {
+  if from >= s.len() { return s.len() }
+  std.text.find_byte_in(s, from, s.len(), target)
 }
 
-pub fn find_sub(s: str, from: u64, pat: str) -> u64 {
-  let n = s.len()
-  let m = pat.len()
-  if m == 0 { return from }
-  let i = from
-  while i + m <= n {
-    if starts_with_at(s, i, pat) { return i }
-    i += 1
+priv fn find_sub(s: str, from: u64, pat: str) -> u64 {
+  s.find_from(pat, from) ?? s.len()
+}
+
+priv fn numeric_entity(mut out: str, entity: str) -> bool {
+  if !entity.starts_with("#") { return false }
+  let code = if entity.starts_with("#x") {
+    std.num.parse_u64_radix(entity[2..entity.len()], 16) ?? 0
+  } else {
+    std.num.parse_u64(entity[1..entity.len()]) ?? 0
   }
-  return n
+  if code == 0 || code > 1114111 || (code >= 55296 && code <= 57343) { return false }
+  std.text.push_scalar(mut out, code.to_u32())
+  return true
 }
 
 pub fn decode_entities(s: str) -> str {
@@ -105,8 +75,9 @@ pub fn decode_entities(s: str) -> str {
   let i: u64 = 0
   while i < n {
     if s.byte(i) == 38 {
-      let semi = find_byte(s, i + 1, 59)
-      if semi < n && semi - i <= 10 {
+      let limit = std.num.min(n, i + 12)
+      let semi = std.text.find_byte_in(s, i + 1, limit, 59)
+      if semi < limit {
         let ent = s[i + 1..semi]
         if ent == "amp" { out.push("&") }
         else if ent == "lt" { out.push("<") }
@@ -114,7 +85,7 @@ pub fn decode_entities(s: str) -> str {
         else if ent == "quot" { out.push("\"") }
         else if ent == "apos" { out.push("'") }
         else if ent == "nbsp" { out.push(" ") }
-        else { out.push(s[i..semi + 1]) }
+        else if !numeric_entity(mut out, ent) { out.push(s[i..semi + 1]) }
         i = semi + 1
       } else {
         out.push("&")
@@ -123,25 +94,6 @@ pub fn decode_entities(s: str) -> str {
     } else {
       let start = i
       while i < n && s.byte(i) != 38 { i += 1 }
-      out.push(s[start..i])
-    }
-  }
-  return out
-}
-
-pub fn escape_attr(s: str) -> str {
-  let n = s.len()
-  let out: str = ""
-  let i: u64 = 0
-  while i < n {
-    let b = s.byte(i)
-    if b == 38 { out.push("&amp;"); i += 1 }
-    else if b == 34 { out.push("&quot;"); i += 1 }
-    else if b == 60 { out.push("&lt;"); i += 1 }
-    else if b == 62 { out.push("&gt;"); i += 1 }
-    else {
-      let start = i
-      while i < n && !is_attr_special(s.byte(i)) { i += 1 }
       out.push(s[start..i])
     }
   }
@@ -199,10 +151,7 @@ pub fn parse_xml(src: str) -> Vec<XmlNode> {
       if end >= n {
         i = n
       } else {
-        if stack.len() > 0 {
-          let nl = stack.len() - 1
-          stack = stack.slice(0, nl)
-        }
+        stack.pop() ?? 0
         i = end + 1
       }
     } else {
@@ -253,7 +202,7 @@ pub fn parse_xml(src: str) -> Vec<XmlNode> {
           if aname.len() > 0 {
             attrs.push(Attr {
               name: aname.clone()
-              value: aval.clone()
+              value: move aval
             })
           }
         }
@@ -261,7 +210,7 @@ pub fn parse_xml(src: str) -> Vec<XmlNode> {
       let idx = nodes.len()
       nodes.push(XmlNode {
         tag: tag.clone()
-        attrs: attrs.clone()
+        attrs: move attrs
         text: ""
         depth: depth
         parent: parent
@@ -284,74 +233,10 @@ pub fn node_attr(nodes: Vec<XmlNode>, idx: u64, name: str) -> str {
   return ""
 }
 
-pub fn set_node_attr(mut nodes: Vec<XmlNode>, idx: u64, name: str, value: str) {
-  if idx >= nodes.len() { return }
-  let i: u64 = 0
-  while i < nodes[idx].attrs.len() {
-    if nodes[idx].attrs[i].name == name {
-      nodes[idx].attrs[i].value = value.clone()
-      return
-    }
-    i += 1
-  }
-  nodes[idx].attrs.push(Attr {
-    name: name.clone()
-    value: value.clone()
-  })
-}
-
 pub fn attr_or(nodes: Vec<XmlNode>, idx: u64, name: str, def: str) -> str {
   let v = node_attr(nodes, idx, name)
   if v.len() == 0 { return def.clone() }
   return v
-}
-
-pub fn serialize_doc(nodes: Vec<XmlNode>) -> str {
-  let n = nodes.len()
-  if n == 0 { return "" }
-  let base = nodes[0].depth
-  let out: str = ""
-  let stack: Vec<str> = Vec.new<str>()
-  let i: u64 = 0
-  while i < n {
-    let rel = nodes[i].depth - base
-    while stack.len() > rel {
-      let top = stack.len() - 1
-      let ctag = stack[top].clone()
-      stack = stack.slice(0, top)
-      out.push("</")
-      out.push(ctag)
-      out.push(">")
-    }
-    out.push("<")
-    out.push(nodes[i].tag.clone())
-    let ac = nodes[i].attrs.len()
-    let j: u64 = 0
-    while j < ac {
-      let an = nodes[i].attrs[j].name.clone()
-      let av = nodes[i].attrs[j].value.clone()
-      out.push(" ")
-      out.push(an)
-      out.push("=\"")
-      out.push(escape_attr(av))
-      out.push("\"")
-      j += 1
-    }
-    out.push(">")
-    let txt = nodes[i].text.clone()
-    if txt.len() > 0 { out.push(escape_attr(txt)) }
-    stack.push(nodes[i].tag.clone())
-    i += 1
-  }
-  while stack.len() > 0 {
-    let top = stack.len() - 1
-    let ctag = stack[top].clone()
-    stack = stack.slice(0, top)
-    out.push("</")
-    out.push(ctag)
-    out.push(">")
-  }
-  return out
 }
 
 pub fn subtree_end(nodes: Vec<XmlNode>, ctx: u64) -> u64 {
@@ -366,26 +251,52 @@ pub fn subtree_end(nodes: Vec<XmlNode>, ctx: u64) -> u64 {
   return n
 }
 
-pub fn webview_root(nodes: Vec<XmlNode>) -> u64 {
-  let n = nodes.len()
-  let i: u64 = 0
-  while i < n {
-    if nodes[i].tag == "MockWebView" {
-      if i + 1 < n && nodes[i + 1].parent == i { return i + 1 }
-      return i
+// Preserve the XML declaration, comments, formatting and the fixture itself.
+// FakeApp.loadApp wraps the app element before querying or returning the source.
+pub fn app_source(src: str) -> str {
+  let start: u64 = 0
+  loop {
+    start = find_byte(src, start, 60)
+    if start >= src.len() { return src.clone() }
+    if starts_with_at(src, start, "<!--") {
+      let end = find_sub(src, start + 4, "-->")
+      if end == src.len() { return src.clone() }
+      start = end + 3
+    } else if starts_with_at(src, start, "<?") || starts_with_at(src, start, "<!") {
+      let end = find_byte(src, start + 2, 62)
+      if end == src.len() { return src.clone() }
+      start = end + 1
+    } else { break }
+  }
+  if !starts_with_at(src, start, "<app") || start + 4 >= src.len() { return src.clone() }
+  let next = src.byte(start + 4)
+  if next != 62 && !is_space(next) { return src.clone() }
+  let end = std.text.rfind(src, "</app>") ?? 0
+  if end <= start { return src.clone() }
+  let after = end + 6
+  return "${src[0..start]}<AppiumAUT>${src[start..after]}</AppiumAUT>${src[after..src.len()]}"
+}
+
+// The webview documents are //MockWebView/*[1], skipping empty containers.
+priv fn is_webview_root(nodes: Vec<XmlNode>, i: u64) -> bool {
+  i > 0 && nodes[i - 1].tag == "MockWebView" && nodes[i].parent == i - 1
+}
+
+pub fn webview_root(nodes: Vec<XmlNode>, number: u64 = 1) -> u64 {
+  let count: u64 = 0
+  for i in 0..nodes.len() {
+    if is_webview_root(nodes, i) {
+      count += 1
+      if count == number { return i }
     }
-    i += 1
   }
   return std.u64.MAX
 }
 
 pub fn count_webviews(nodes: Vec<XmlNode>) -> u64 {
-  let n = nodes.len()
   let count: u64 = 0
-  let i: u64 = 0
-  while i < n {
-    if nodes[i].tag == "MockWebView" { count += 1 }
-    i += 1
+  for i in 0..nodes.len() {
+    if is_webview_root(nodes, i) { count += 1 }
   }
   return count
 }
@@ -398,229 +309,12 @@ pub fn context_name(state: Map<str,str>) -> str {
 
 pub fn active_root(nodes: Vec<XmlNode>, state: Map<str,str>) -> u64 {
   let c = context_name(state)
-  if c.starts_with("WEBVIEW_") { return webview_root(nodes) }
-  return std.u64.MAX
-}
-
-pub fn seg_match(nodes: Vec<XmlNode>, idx: u64, seg: XSeg) -> bool {
-  if seg.tag != "*" {
-    if nodes[idx].tag != seg.tag { return false }
-  }
-  if seg.has_attr {
-    if node_attr(nodes, idx, seg.attr) != seg.attr_val { return false }
-  }
-  return true
-}
-
-pub fn parse_u64_ascii(s: str) -> u64 {
-  let n = s.len()
-  if n == 0 { return 0 }
-  let i: u64 = 0
-  let v: u64 = 0
-  while i < n {
-    let b = s.byte(i)
-    if b < 48 || b > 57 { return 0 }
-    v = v * 10 + (b - 48).to_u64()
-    i += 1
-  }
-  return v
-}
-
-pub fn include_strategy(s: str) -> bool {
-  if s == "xpath" || s == "id" || s == "accessibility id" || s == "accessibility" { return true }
-  if s == "class name" || s == "tag name" || s == "class" || s == "tag" { return true }
-  if s == "css selector" || s == "css" { return true }
-  if s == "link text" || s == "partial link text" { return true }
-  return false
-}
-
-pub fn simple_query(nodes: Vec<XmlNode>, ctx: u64, strategy: str, selector: str) -> Vec<u64> {
-  let out: Vec<u64> = Vec.new<u64>()
-  let start = if ctx == std.u64.MAX { 0 } else { ctx }
-  let end = subtree_end(nodes, ctx)
-  let lookup = strategy.clone()
-  let sel = selector.clone()
-  if strategy == "css selector" || strategy == "css" {
-    if selector.starts_with("#") {
-      lookup = "id"
-      sel = selector[1..selector.len()].clone()
-    } else if selector.starts_with(".") {
-      lookup = "tag"
-      sel = selector[1..selector.len()].clone()
-    } else {
-      lookup = "tag"
-    }
-  } else if strategy == "class name" || strategy == "tag name" || strategy == "class" || strategy == "tag" {
-    lookup = "tag"
-  } else if strategy == "id" || strategy == "accessibility id" || strategy == "accessibility" {
-    lookup = "id"
-  } else if strategy == "link text" || strategy == "partial link text" {
-    lookup = "text"
-  }
-  let i = start
-  while i < end {
-    let hit = false
-    if lookup == "id" {
-      hit = node_attr(nodes, i, "id") == sel
-    } else if lookup == "tag" {
-      hit = nodes[i].tag == sel
-    } else if lookup == "text" {
-      if nodes[i].text.contains(sel) { hit = true }
-      if !hit && node_attr(nodes, i, "value").contains(sel) { hit = true }
-    }
-    if hit { out.push(i) }
-    i += 1
-  }
-  return out
-}
-
-pub fn parse_xpath(sel: str) -> XPathParsed {
-  let segs: Vec<XSeg> = Vec.new<XSeg>()
-  let n = sel.len()
-  let valid = n > 0
-  let i: u64 = 0
-  while i < n && valid {
-    let desc = false
-    if i + 1 < n && sel.byte(i) == 47 && sel.byte(i + 1) == 47 {
-      desc = true
-      i += 2
-    } else if sel.byte(i) == 47 {
-      desc = false
-      i += 1
-    } else {
-      i = n
-    }
-    if i < n {
-      let ts = i
-      while i < n && sel.byte(i) != 47 && sel.byte(i) != 91 { i += 1 }
-      if i == ts {
-        i = n
-      } else {
-        let tag = sel[ts..i]
-        let has_attr = false
-        let attr = ""
-        let attr_val = ""
-        let pos: u64 = 0
-        if i < n && sel.byte(i) == 91 {
-          i += 1
-          let ps = i
-          let pe = find_byte(sel, ps, 93)
-          if pe >= n {
-            i = n
-          } else {
-            let pred = sel[ps..pe]
-            if pred.len() > 0 && pred.byte(0) == 64 {
-              let rest = pred[1..pred.len()]
-              let eq = find_byte(rest, 0, 61)
-              if eq >= rest.len() {
-                i = n
-              } else {
-                has_attr = true
-                attr = rest[0..eq].trim().clone()
-                let vp = rest[eq + 1..rest.len()].trim()
-                if vp.len() >= 2 {
-                  let q = vp.byte(0)
-                  if q == 34 || q == 39 {
-                    if vp.byte(vp.len() - 1) == q {
-                      attr_val = decode_entities(vp[1..vp.len() - 1])
-                    } else {
-                      attr_val = decode_entities(vp)
-                    }
-                  } else {
-                    attr_val = decode_entities(vp)
-                  }
-                } else {
-                  attr_val = decode_entities(vp)
-                }
-              }
-            } else {
-              pos = parse_u64_ascii(pred)
-              if pos == 0 { i = n }
-            }
-            if i < n { i = pe + 1 }
-          }
-        }
-        if i < n || (i == n && valid) {
-          segs.push(XSeg {
-            desc: desc
-            tag: tag.clone()
-            has_attr: has_attr
-            attr: attr.clone()
-            attr_val: attr_val.clone()
-            pos: pos
-          })
-        }
-      }
-    }
-  }
-  let parsed = valid && segs.len() > 0
-  return XPathParsed {
-    valid: parsed
-    segs: segs.clone()
-  }
-}
-
-pub fn xpath_run(nodes: Vec<XmlNode>, ctx: u64, segs: Vec<XSeg>) -> Vec<u64> {
-  let cur: Vec<u64> = Vec.new<u64>()
-  if segs.len() == 0 { return cur }
-  let start = if ctx == std.u64.MAX { 0 } else { ctx }
-  let end = subtree_end(nodes, ctx)
-  let first = segs.get_cloned(0) ?? empty_seg()
-  let i = start
-  let count: u64 = 0
-  while i < end {
-    let ok = if first.desc {
-      true
-    } else {
-      if ctx == std.u64.MAX { nodes[i].parent == std.u64.MAX } else { nodes[i].parent == ctx }
-    }
-    if ok && seg_match(nodes, i, first) {
-      if first.pos == 0 {
-        cur.push(i)
-      } else {
-        count += 1
-        if count == first.pos { cur.push(i) }
-      }
-    }
-    i += 1
-  }
-  let si: u64 = 1
-  while si < segs.len() {
-    let seg = segs.get_cloned(si) ?? empty_seg()
-    let prev_len = cur.len()
-    let nxt: Vec<u64> = Vec.new<u64>()
-    let pi: u64 = 0
-    while pi < prev_len {
-      let p = cur[pi]
-      let e2 = subtree_end(nodes, p)
-      let j = p + 1
-      let cnt: u64 = 0
-      while j < e2 {
-        let direct = nodes[j].parent == p
-        if (seg.desc || direct) && seg_match(nodes, j, seg) {
-          if seg.pos == 0 {
-            nxt.push(j)
-          } else {
-            cnt += 1
-            if cnt == seg.pos { nxt.push(j) }
-          }
-        }
-        j += 1
-      }
-      pi += 1
-    }
-    cur = nxt.clone()
-    si += 1
-  }
-  return cur
-}
-
-pub fn handle_of(idx: u64) -> str {
-  return "${idx + 1}"
-}
-
-pub fn parse_handle(h: str) -> u64 {
-    std.num.parse_u64(h) ?? 0
+  if !c.starts_with("WEBVIEW_") { return std.u64.MAX }
+  let number = std.num.parse_u64(c[8..c.len()]) ?? 0
+  let root = webview_root(nodes, number)
+  let frame = std.num.parse_u64(hemium.read(state, "frame")) ?? std.u64.MAX
+  if root < frame && frame < subtree_end(nodes, root) && nodes[frame].tag == "iframe" { return frame }
+  return root
 }
 
 pub fn element_json(id: str) -> str {
@@ -635,350 +329,220 @@ pub fn element_id(params: Map<str,str>, body: str) -> str {
   return hemium.text(body, "id")
 }
 
-pub fn find_cmd(state: Map<str,str>, params: Map<str,str>, body: str, multiple: bool, from_element: bool) -> hemium.Reply {
-  let strategy = first_param(params, "strategy", "using", "")
-  let using = hemium.lower(strategy)
-  if using.len() == 0 { using = hemium.lower(hemium.text(body, "using")) }
-  let selector = first_param(params, "selector", "value", "")
-  let sel = selector
-  if sel.len() == 0 { sel = hemium.text(body, "value") }
-  if sel == "badsel" {
-    return hemium.err("invalid selector", "invalid selector")
-  }
-  if !include_strategy(using) {
-    return hemium.err("unknown command", using)
-  }
-  let src = hemium.read(state, "source")
-  let nodes = parse_xml(src)
-  let ctx: u64 = std.u64.MAX
+// Like the upstream elMap, only an issued reference can address a node.
+// Element-scoped lookups reparse a fragment in FakeApp and get new identities.
+priv fn reference(mut state: Map<str,str>, root: u64, index: u64, fragment: bool) -> str {
+  let revision = if root == std.u64.MAX { "native" } else { hemium.read(state, "documentRevision") }
+  let key = "node:$revision:$root:$index"
+  if !fragment && state.contains(key) { return hemium.read(state, key) }
+  let last = std.num.parse_u64(hemium.read(state, "maxElId")) ?? 0
+  let id = "${last + 1}"
+  state.insert("maxElId", id.clone())
+  state.insert("element:$id", "$index")
+  if !fragment { state.insert(move key, id.clone()) }
+  return id
+}
+
+pub fn resolve_handle(state: Map<str,str>, id: str) -> u64 {
+  std.num.parse_u64(hemium.read(state, "element:$id")) ?? std.u64.MAX
+}
+
+priv fn stale() -> hemium.Reply {
+  hemium.err("stale element reference", "")
+}
+
+pub fn find_cmd(mut state: Map<str,str>, params: Map<str,str>, body: str, multiple: bool, from_element: bool) -> hemium.Reply {
+  let nodes = parse_xml(hemium.read(state, "source"))
+  let ctx = active_root(nodes, state)
   if from_element {
-    let elid = element_id(params, body)
-    let hv = parse_handle(elid)
-    if hv == 0 || hv - 1 >= nodes.len() {
-      return hemium.err("stale element reference", "element is not attached to the page document")
-    }
-    ctx = hv - 1
-  } else {
-    let context = context_name(state)
-    if context.starts_with("WEBVIEW_") {
-      let wr = webview_root(nodes)
-      if wr == std.u64.MAX {
-        return hemium.err("no such window", "no such webview")
-      }
-      ctx = wr
-    } else if context != "NATIVE_APP" {
-      return hemium.err("no such window", "unknown context")
-    }
+    ctx = resolve_handle(state, element_id(params, body))
+    if ctx >= nodes.len() { return stale() }
+  } else if context_name(state).starts_with("WEBVIEW_") && ctx == std.u64.MAX {
+    return hemium.err("no such window", "no such webview")
   }
-  let results: Vec<u64> = Vec.new<u64>()
+  let using = first_param(params, "strategy", "using", "")
+  if using.is_empty() { using = hemium.text(body, "using") }
+  let sel = first_param(params, "selector", "value", "")
+  if sel.is_empty() { sel = hemium.text(body, "value") }
+  if !include_strategy(using) { return hemium.err("unknown command", using) }
+  if sel == "badsel" { return hemium.err("invalid selector", "") }
+  let results = Vec.new<u64>()
   if using == "xpath" {
     let parsed = parse_xpath(sel)
-    if !parsed.valid {
-      return hemium.err("invalid selector", "invalid selector")
-    }
+    if !parsed.valid { return hemium.err("invalid selector", "") }
     results = xpath_run(nodes, ctx, parsed.segs)
   } else {
     results = simple_query(nodes, ctx, using, sel)
   }
-  let count = results.len()
-  if multiple {
-    let vals: Vec<str> = Vec.new<str>()
-    let i: u64 = 0
-    while i < count {
-      vals.push(element_json(handle_of(results[i])))
-      i += 1
-    }
-    return hemium.ok(hemium.list(vals))
+  if !multiple {
+    if results.is_empty() { return hemium.err("no such element", "") }
+    return hemium.ok(element_json(reference(mut state, ctx, results[0], from_element)))
   }
-  if count == 0 {
-    return hemium.err("no such element", "no such element")
-  }
-  return hemium.ok(element_json(handle_of(results[0])))
+  let vals = Vec.new<str>()
+  for idx in results { vals.push(element_json(reference(mut state, ctx, idx, from_element))) }
+  return hemium.ok(hemium.list(vals))
 }
 
 pub fn style_value(style: str, prop: str) -> str {
-  let segs = style.split(";")
-  let i: u64 = 0
-  while i < segs.len() {
-    let seg = segs.get_cloned(i) ?? ""
-    let parts = seg.split(":")
-    if parts.len() >= 2 {
-      let k = parts.get_cloned(0) ?? ""
-      if k.trim() == prop {
-        let v = parts.get_cloned(1) ?? ""
-        return v.trim().clone()
-      }
+  let value = ""
+  for segment in style.split(";") {
+    let colon = find_byte(segment, 0, 58)
+    if colon < segment.len() && segment[0..colon].trim() == prop {
+      value = segment[colon + 1..segment.len()].trim()
     }
-    i += 1
   }
-  return ""
+  return value
+}
+
+// FakeElement uses parseFloat. Read a numeric prefix and encode the resulting
+// number as JSON, even when a custom fixture has units or malformed dimensions.
+priv fn dimension(raw: str) -> str {
+  if raw.is_empty() { return "0" }
+  let s = raw.trim()
+  let i: u64 = if s.starts_with("+") || s.starts_with("-") { 1 } else { 0 }
+  let start = i
+  while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+  let whole = i > start
+  if i < s.len() && s.byte(i) == 46 {
+    i += 1
+    let fraction = i
+    while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+    if !whole && i == fraction { return "null" }
+  } else if !whole { return "null" }
+  if i < s.len() && (s.byte(i) == 69 || s.byte(i) == 101) {
+    let exponent = i
+    i += 1
+    if i < s.len() && (s.byte(i) == 43 || s.byte(i) == 45) { i += 1 }
+    let digits = i
+    while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+    if i == digits { i = exponent }
+  }
+  let sign = if s.starts_with("-") { "-" } else { "" }
+  let prefix = if whole { "" } else { "0" }
+  let number = "$sign$prefix${s[start..i]}"
+  let value = std.num.parse_f64(number) ?? 0.0
+  if !std.f64.is_finite(value) { return "null" }
+  if value == 0.0 { return "0" }
+  let encoded = std.json.encode(value)
+  if encoded.ends_with(".0") { return encoded[0..encoded.len() - 2].clone() }
+  return encoded
 }
 
 pub fn element_info(state: Map<str,str>, params: Map<str,str>, body: str, mode: str) -> hemium.Reply {
+  if mode == "css" && context_name(state) == "NATIVE_APP" {
+    return hemium.err("unknown error", "That command could not be executed in the current context.")
+  }
   let elid = element_id(params, body)
-  let hv = parse_handle(elid)
-  let src = hemium.read(state, "source")
-  let nodes = parse_xml(src)
-  if hv == 0 || hv - 1 >= nodes.len() {
-    return hemium.err("stale element reference", "element is not attached to the page document")
+  let idx = resolve_handle(state, elid)
+  let nodes = parse_xml(hemium.read(state, "source"))
+  if idx >= nodes.len() { return stale() }
+  if mode == "name" { return hemium.ok(hemium.quote(nodes[idx].tag)) }
+  if mode == "displayed" { return hemium.ok(std.json.encode(node_attr(nodes, idx, "visible") != "false")) }
+  if mode == "enabled" { return hemium.ok(std.json.encode(node_attr(nodes, idx, "enabled") != "false")) }
+  if mode == "selected" { return hemium.ok(std.json.encode(node_attr(nodes, idx, "selected") == "true")) }
+  if mode == "text" || mode == "attribute" {
+    // FakeElement.attrs is separate from the static XML nodeAttrs.
+    let name = "value"
+    if mode == "attribute" {
+      name = first_param(params, "attributeName", "name", "attribute")
+      if name.is_empty() { name = hemium.text(body, "name") }
+    }
+    return hemium.ok(hemium.quote(hemium.read(state, "attribute:$elid:$name")))
   }
-  let idx = hv - 1
-  if mode == "name" {
-    return hemium.ok(hemium.quote(nodes[idx].tag.clone()))
-  }
-  if mode == "displayed" {
-    if node_attr(nodes, idx, "visible") == "false" { return hemium.ok("false") }
-    return hemium.ok("true")
-  }
-  if mode == "enabled" {
-    if node_attr(nodes, idx, "enabled") == "false" { return hemium.ok("false") }
-    return hemium.ok("true")
-  }
-  if mode == "selected" {
-    if node_attr(nodes, idx, "selected") == "true" { return hemium.ok("true") }
-    return hemium.ok("false")
-  }
-  if mode == "text" {
-    return hemium.ok(hemium.quote(node_attr(nodes, idx, "value")))
-  }
-  if mode == "attribute" {
-    let aname = first_param(params, "attributeName", "name", "attribute")
-    if aname.len() == 0 { aname = hemium.text(body, "name") }
-    return hemium.ok(hemium.quote(node_attr(nodes, idx, aname)))
-  }
-  if mode == "rect" {
-    let x = attr_or(nodes, idx, "left", "0")
-    let y = attr_or(nodes, idx, "top", "0")
-    let w = attr_or(nodes, idx, "width", "0")
-    let h = attr_or(nodes, idx, "height", "0")
-    return hemium.ok("{\"x\":${x},\"y\":${y},\"width\":${w},\"height\":${h}}")
-  }
-  if mode == "size" {
-    let w = attr_or(nodes, idx, "width", "0")
-    let h = attr_or(nodes, idx, "height", "0")
-    return hemium.ok("{\"width\":${w},\"height\":${h}}")
-  }
-  if mode == "location" {
-    let x = attr_or(nodes, idx, "left", "0")
-    let y = attr_or(nodes, idx, "top", "0")
-    return hemium.ok("{\"x\":${x},\"y\":${y}}")
+  if mode == "rect" || mode == "size" || mode == "location" {
+    let x = dimension(node_attr(nodes, idx, "left"))
+    let y = dimension(node_attr(nodes, idx, "top"))
+    let w = dimension(node_attr(nodes, idx, "width"))
+    let h = dimension(node_attr(nodes, idx, "height"))
+    if mode == "size" { return hemium.ok("{\"width\":$w,\"height\":$h}") }
+    if mode == "location" { return hemium.ok("{\"x\":$x,\"y\":$y}") }
+    return hemium.ok("{\"x\":$x,\"y\":$y,\"width\":$w,\"height\":$h}")
   }
   if mode == "css" {
-    let ctx = context_name(state)
-    if !ctx.starts_with("WEBVIEW_") {
-      return hemium.err("invalid argument", "CSS property could not be executed in native context")
-    }
-    let pname = first_param(params, "propertyName", "property", "name")
-    if pname.len() == 0 { pname = hemium.text(body, "propertyName") }
-    let style = node_attr(nodes, idx, "style")
-    let val = style_value(style, pname)
-    return hemium.ok(hemium.quote(val))
+    let prop = first_param(params, "propertyName", "property", "name")
+    if prop.is_empty() { prop = hemium.text(body, "propertyName") }
+    return hemium.ok(hemium.quote(style_value(node_attr(nodes, idx, "style"), prop)))
   }
   return hemium.err("unknown command", mode)
 }
 
+priv fn text_input(params: Map<str,str>, body: str) -> str {
+  let raw = hemium.field(body, "text")
+  if raw.is_empty() { raw = hemium.field(body, "value") }
+  if raw.is_empty() { return first_param(params, "text", "value", "") }
+  if hemium.kind(raw) != "array" { return hemium.string(raw) }
+  let joined = ""
+  for part in hemium.array(raw) { joined.push(hemium.string(part)) }
+  return joined
+}
+
 pub fn set_value_cmd(mut state: Map<str,str>, params: Map<str,str>, body: str, clear_only: bool) -> hemium.Reply {
   let elid = element_id(params, body)
-  let hv = parse_handle(elid)
-  let src = hemium.read(state, "source")
-  let nodes = parse_xml(src)
-  if hv == 0 || hv - 1 >= nodes.len() {
-    return hemium.err("stale element reference", "element is not attached to the page document")
-  }
-  let idx = hv - 1
-  if nodes[idx].tag != "MockInputField" {
-    return hemium.err("invalid element state", "invalid state: element cannot accept text")
-  }
-  let val = ""
-  if !clear_only {
-    val = hemium.text(body, "text")
-    if val.len() == 0 { val = hemium.text(body, "value") }
-    if val.len() == 0 { val = param(params, "text") }
-    if val.len() == 0 {
-      let rawv = hemium.field(body, "value")
-      if hemium.kind(rawv) == "array" {
-        let arr = hemium.array(rawv)
-        let joined: str = ""
-        let i: u64 = 0
-        while i < arr.len() {
-          let part = arr.get_cloned(i) ?? ""
-          joined.push(hemium.string(part))
-          i += 1
-        }
-        val = joined
-      } else if hemium.kind(rawv) == "string" {
-        val = hemium.string(rawv)
-      }
-    }
-  }
-  set_node_attr(mut nodes, idx, "value", val)
-  let updated = serialize_doc(nodes)
-  state.insert("source", move updated)
+  let idx = resolve_handle(state, elid)
+  let nodes = parse_xml(hemium.read(state, "source"))
+  if idx >= nodes.len() { return stale() }
+  if nodes[idx].tag != "MockInputField" { return hemium.err("invalid element state", "") }
+  let val = if clear_only { "" } else { text_input(params, body) }
+  state.insert("attribute:$elid:value", move val)
   return hemium.ok("null")
 }
 
-pub fn alert_message(nodes: Vec<XmlNode>, alert_id: str) -> str {
-  let n = nodes.len()
-  let i: u64 = 0
-  while i < n {
-    if nodes[i].tag == "alert" && node_attr(nodes, i, "id") == alert_id {
-      let prompt = node_attr(nodes, i, "prompt")
-      if prompt.len() > 0 { return prompt }
-      let text = node_attr(nodes, i, "text")
-      if text.len() > 0 { return text }
-      return nodes[i].text.clone()
-    }
-    i += 1
-  }
-  return ""
-}
-
 pub fn click_cmd(mut state: Map<str,str>, params: Map<str,str>, body: str) -> hemium.Reply {
-  if hemium.read(state, "alert").len() > 0 {
-    return hemium.err("unexpected alert open", "alert is open")
+  if hemium.read(state, "alertOpen") == "true" || !hemium.read(state, "alert").is_empty() {
+    return hemium.err("unexpected alert open", "")
   }
   let elid = element_id(params, body)
-  let hv = parse_handle(elid)
-  let src = hemium.read(state, "source")
-  let nodes = parse_xml(src)
-  if hv == 0 || hv - 1 >= nodes.len() {
-    return hemium.err("stale element reference", "element is not attached to the page document")
-  }
-  let idx = hv - 1
-  if node_attr(nodes, idx, "visible") == "false" {
-    return hemium.err("invalid element state", "invalid state: element is not visible")
-  }
-  let clicks = parse_u64_ascii(node_attr(nodes, idx, "clicks"))
-  set_node_attr(mut nodes, idx, "clicks", "${clicks + 1}")
+  let idx = resolve_handle(state, elid)
+  let nodes = parse_xml(hemium.read(state, "source"))
+  if idx >= nodes.len() { return stale() }
+  if node_attr(nodes, idx, "visible") == "false" { return hemium.err("invalid element state", "") }
+  let key = "attribute:$elid:clicks"
+  let clicks = std.num.parse_u64(hemium.read(state, key)) ?? 0
+  state.insert(move key, "${clicks + 1}")
   let show_id = node_attr(nodes, idx, "showAlert")
-  if show_id.len() > 0 {
-    let msg = alert_message(nodes, show_id)
-    state.insert("alert", move msg)
+  if !show_id.is_empty() {
+    let alerts = simple_query(nodes, active_root(nodes, state), "tag name", "alert")
+    let found = false
+    for alert in alerts {
+      if node_attr(nodes, alert, "id") == show_id {
+        state.insert("alert", node_attr(nodes, alert, "text"))
+        state.insert("alertId", show_id.clone())
+        state.insert("alertOpen", "true")
+        found = true
+        break
+      }
+    }
+    if !found { return hemium.err("unknown error", "Alert $show_id doesn't exist!") }
   }
   state.insert("focus", move elid)
-  let updated = serialize_doc(nodes)
-  state.insert("source", move updated)
   return hemium.ok("null")
 }
 
 pub fn equals_cmd(state: Map<str,str>, params: Map<str,str>, body: str) -> hemium.Reply {
-  let ida = first_param(params, "elementId", "element", "id")
-  if ida.len() == 0 { ida = hemium.text(body, "elementId") }
+  let ida = element_id(params, body)
   let idb = first_param(params, "otherElementId", "other", "elementId2")
-  if idb.len() == 0 { idb = hemium.text(body, "otherElementId") }
-  let src = hemium.read(state, "source")
-  let nodes = parse_xml(src)
-  let ha = parse_handle(ida)
-  let hb = parse_handle(idb)
-  if ha == 0 || hb == 0 || ha - 1 >= nodes.len() || hb - 1 >= nodes.len() {
-    return hemium.err("stale element reference", "element is not attached to the page document")
-  }
-  if ha == hb { return hemium.ok("true") }
-  return hemium.ok("false")
+  if idb.is_empty() { idb = hemium.text(body, "otherElementId") }
+  let nodes = parse_xml(hemium.read(state, "source"))
+  if resolve_handle(state, ida) >= nodes.len() || resolve_handle(state, idb) >= nodes.len() { return stale() }
+  return hemium.ok(std.json.encode(ida == idb))
 }
 
 pub fn active_cmd(state: Map<str,str>) -> hemium.Reply {
   let focus = hemium.read(state, "focus")
-  if focus.len() == 0 {
-    return hemium.err("no such element", "no active element")
-  }
-  let hv = parse_handle(focus)
-  let src = hemium.read(state, "source")
-  let nodes = parse_xml(src)
-  if hv == 0 || hv - 1 >= nodes.len() {
-    return hemium.err("stale element reference", "active element is stale")
-  }
-  return hemium.ok(element_json(handle_of(hv - 1)))
+  if focus.is_empty() { return hemium.err("no such element", "no active element") }
+  if resolve_handle(state, focus) >= parse_xml(hemium.read(state, "source")).len() { return stale() }
+  return hemium.ok(element_json(focus))
 }
 
 pub fn page_source_cmd(state: Map<str,str>) -> hemium.Reply {
-  let src = hemium.read(state, "source")
-  let nodes = parse_xml(src)
-  let ctx = context_name(state)
-  if ctx.starts_with("WEBVIEW_") {
-    let root = webview_root(nodes)
-    if root == std.u64.MAX {
-      return hemium.err("no such window", "no such webview")
-    }
-    let end = subtree_end(nodes, root)
-    let part = nodes.slice(root, end)
-    let rendered = serialize_doc(part)
-    return hemium.ok(hemium.quote(rendered))
-  }
-  let rendered = serialize_doc(nodes)
-  return hemium.ok(hemium.quote(rendered))
-}
-
-pub fn contexts_cmd(state: Map<str,str>) -> hemium.Reply {
-  let src = hemium.read(state, "source")
-  let nodes = parse_xml(src)
-  let vals: Vec<str> = Vec.new<str>()
-  vals.push(hemium.quote("NATIVE_APP"))
-  let count = count_webviews(nodes)
-  let i: u64 = 1
-  while i <= count {
-    vals.push(hemium.quote("WEBVIEW_${i}"))
-    i += 1
-  }
-  return hemium.ok(hemium.list(vals))
-}
-
-pub fn switch_context_cmd(mut state: Map<str,str>, params: Map<str,str>, body: str) -> hemium.Reply {
-  let nc = hemium.text(body, "name")
-  if nc.len() == 0 { nc = hemium.text(body, "context") }
-  if nc.len() == 0 { nc = param(params, "context") }
-  if nc.len() == 0 { nc = param(params, "name") }
-  if nc.len() == 0 {
-    return hemium.err("invalid argument", "context name is required")
-  }
-  if nc != "NATIVE_APP" {
-    if !nc.starts_with("WEBVIEW_") {
-      return hemium.err("no such window", "no such context")
-    }
-    let src = hemium.read(state, "source")
-    let nodes = parse_xml(src)
-    let suffix = nc[8..nc.len()]
-    let num = parse_u64_ascii(suffix)
-    if num == 0 || num > count_webviews(nodes) {
-      return hemium.err("no such window", "no such context")
-    }
-  }
-  state.insert("context", move nc)
-  return hemium.ok("null")
-}
-
-pub fn alert_text_cmd(state: Map<str,str>) -> hemium.Reply {
-  let msg = hemium.read(state, "alert")
-  if msg.len() == 0 {
-    return hemium.err("no such alert", "no such alert")
-  }
-  return hemium.ok(hemium.quote(msg))
-}
-
-pub fn set_alert_text_cmd(mut state: Map<str,str>, params: Map<str,str>, body: str) -> hemium.Reply {
-  if hemium.read(state, "alert").len() == 0 {
-    return hemium.err("no such alert", "no such alert")
-  }
-  let txt = hemium.text(body, "text")
-  if txt.len() == 0 { txt = hemium.text(body, "value") }
-  if txt.len() == 0 { txt = param(params, "text") }
-  state.insert("alert", move txt)
-  return hemium.ok("null")
-}
-
-pub fn dismiss_alert_cmd(mut state: Map<str,str>) -> hemium.Reply {
-  if hemium.read(state, "alert").len() == 0 {
-    return hemium.err("no such alert", "no such alert")
-  }
-  state.insert("alert", "")
-  return hemium.ok("null")
+  hemium.ok(hemium.quote(hemium.read(state, "source")))
 }
 
 pub fn handle(mut state: Map<str,str>, cmd: str, params: Map<str,str>, body: str) -> hemium.Reply {
-  if cmd == "findElement" { return find_cmd(state, params, body, false, false) }
-  if cmd == "findElements" { return find_cmd(state, params, body, true, false) }
-  if cmd == "findElementFromElement" { return find_cmd(state, params, body, false, true) }
-  if cmd == "findElementsFromElement" { return find_cmd(state, params, body, true, true) }
+  if cmd == "findElement" { return find_cmd(mut state, params, body, false, false) }
+  if cmd == "findElements" { return find_cmd(mut state, params, body, true, false) }
+  if cmd == "findElementFromElement" { return find_cmd(mut state, params, body, false, true) }
+  if cmd == "findElementsFromElement" { return find_cmd(mut state, params, body, true, true) }
   if cmd == "getName" { return element_info(state, params, body, "name") }
   if cmd == "elementDisplayed" || cmd == "isDisplayed" { return element_info(state, params, body, "displayed") }
   if cmd == "elementEnabled" || cmd == "isEnabled" { return element_info(state, params, body, "enabled") }
@@ -995,11 +559,11 @@ pub fn handle(mut state: Map<str,str>, cmd: str, params: Map<str,str>, body: str
   if cmd == "equalsElement" || cmd == "isEqual" { return equals_cmd(state, params, body) }
   if cmd == "getPageSource" { return page_source_cmd(state) }
   if cmd == "active" || cmd == "getActiveElement" { return active_cmd(state) }
-  if cmd == "getAlertText" { return alert_text_cmd(state) }
-  if cmd == "setAlertText" { return set_alert_text_cmd(mut state, params, body) }
-  if cmd == "acceptAlert" || cmd == "dismissAlert" { return dismiss_alert_cmd(mut state) }
-  if cmd == "getContext" || cmd == "getCurrentContext" { return hemium.ok(hemium.quote(context_name(state))) }
-  if cmd == "switchContext" || cmd == "setContext" { return switch_context_cmd(mut state, params, body) }
-  if cmd == "getContexts" || cmd == "getAvailableContexts" { return contexts_cmd(state) }
+  if cmd == "getContext" || cmd == "switchContext" || cmd == "getAvailableContexts" ||
+      cmd == "getCurrentContext" || cmd == "getContexts" || cmd == "setContext" ||
+      cmd == "getAlertText" || cmd == "setAlertText" || cmd == "acceptAlert" || cmd == "dismissAlert" ||
+      cmd == "postAcceptAlert" || cmd == "postDismissAlert" {
+    return hemium.fake.handle(mut state, cmd, params, body)
+  }
   return hemium.err("unknown command", cmd)
 }

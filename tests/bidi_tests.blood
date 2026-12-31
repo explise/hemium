@@ -96,6 +96,10 @@ test "bidi event dictionaries handle names inherited from JavaScript object prot
 test "bidi unsupported user contexts cannot broaden an existing subscription" {
   let s = Map.new<str,str>()
   let _ = subscribe(mut s, "{\"events\":[\"one\"],\"contexts\":[\"a\"]}")
+  for value in ["[]", "[\"\"]", "\"user-1\"", "[null]"] {
+    let malformed = call(mut s, "session.subscribe", "{\"events\":[\"one\"],\"userContexts\":$value}")
+    assert hemium.text(malformed, "error") == "invalid argument"
+  }
   let bad = call(mut s, "session.subscribe", "{\"events\":[\"one\"],\"userContexts\":[\"default\"]}")
   assert hemium.text(bad, "error") == "unsupported operation"
   let both = call(mut s, "session.subscribe", "{\"events\":[\"one\"],\"userContexts\":[\"u\"],\"contexts\":[\"b\"]}")
@@ -151,4 +155,7 @@ test "bidi fake commands share element data with the HTTP driver" {
   s.insert("fakePlugin", "true")
   let product = call(mut s, "appium:fake.doSomeMath2", "{\"num1\":2,\"num2\":3}")
   assert (std.num.parse_f64(hemium.field(product, "result")) ?? 0.0) == 6.0
+  let published = hemium.fake.handle(mut s, "getLastPluginMath", Map.new(), "{}").body
+  assert hemium.text(published, "pluginName").contains("FakePlugin")
+  assert hemium.field(published, "result") == hemium.field(product, "result")
 }

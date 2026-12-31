@@ -1,37 +1,37 @@
-// Fake driver unit equivalents of find-element and element-interaction.e2e.spec.ts.
+// Adapted from packages/fake-driver/test/e2e/{find-element,element-interaction,alert,context}.e2e.spec.ts.
 namespace hemium.elements
 
 priv fn fixture_state() -> Map<str,str> {
     let state = Map.new<str,str>()
-    state.insert("source", hemium.fixture.XML.clone())
+    state.insert("source", app_source(hemium.fixture.XML))
     state.insert("context", "NATIVE_APP")
     state
 }
 
-priv fn find_id(state: Map<str,str>, value: str) -> str {
-    let reply = find_cmd(state, Map.new(), "{\"using\":\"id\",\"value\":${hemium.quote(value)}}", false, false)
+priv fn find_id(mut state: Map<str,str>, value: str) -> str {
+    let reply = find_cmd(mut state, Map.new(), "{\"using\":\"id\",\"value\":${hemium.quote(value)}}", false, false)
     assert reply.status == 200
     let id = hemium.text(reply.body, "element-6066-11e4-a52e-4f735466cecf")
     assert id != ""
     id
 }
 
-test "find returns stable handles and distinguishes singular and plural misses" {
+test "elements find returns stable handles and distinguishes singular and plural misses" {
     let s = fixture_state()
-    let id = find_id(s, "input")
-    let hit = find_cmd(s, Map.new(), "{\"using\":\"xpath\",\"value\":\"//MockInputField[@id='input']\"}", false, false)
+    let id = find_id(mut s, "input")
+    let hit = find_cmd(mut s, Map.new(), "{\"using\":\"xpath\",\"value\":\"//MockInputField[@id='input']\"}", false, false)
     assert hit.body == element_json(id)
     let missing = "{\"using\":\"id\",\"value\":\"absent\"}"
-    assert find_cmd(s, Map.new(), missing, false, false).status == 404
-    assert find_cmd(s, Map.new(), missing, true, false).body == "[]"
-    let items = find_cmd(s, Map.new(), "{\"using\":\"class name\",\"value\":\"MockListItem\"}", true, false)
+    assert find_cmd(mut s, Map.new(), missing, false, false).status == 404
+    assert find_cmd(mut s, Map.new(), missing, true, false).body == "[]"
+    let items = find_cmd(mut s, Map.new(), "{\"using\":\"class name\",\"value\":\"MockListItem\"}", true, false)
     assert hemium.array(items.body).len() == 3
 }
 
-test "click, type, read, clear, and query stale handles" {
+test "elements click, type, read, clear, and query stale handles" {
     let state = fixture_state()
     let params = Map.new<str,str>()
-    let id = find_id(state, "input")
+    let id = find_id(mut state, "input")
     params.insert("elementId", id.clone())
     assert handle(mut state, "click", params, "{}").status == 200
     assert hemium.read(state, "focus") == id
@@ -44,17 +44,198 @@ test "click, type, read, clear, and query stale handles" {
     assert handle(mut state, "getText", params, "{}").status == 404
 }
 
-test "disabled button, selected state and modal alert" {
+test "elements disabled button, selected state and modal alert" {
     let s = fixture_state()
     let p = Map.new<str,str>()
-    p.insert("elementId", find_id(s, "Button1"))
+    p.insert("elementId", find_id(mut s, "Button1"))
     assert handle(mut s, "elementEnabled", p, "{}").body == "false"
     assert handle(mut s, "elementDisplayed", p, "{}").body == "false"
     assert handle(mut s, "click", p, "{}").status == 400
-    p.insert("elementId", find_id(s, "Button2"))
+    p.insert("elementId", find_id(mut s, "Button2"))
     assert handle(mut s, "elementSelected", p, "{}").body == "true"
-    p.insert("elementId", find_id(s, "AlertButton"))
+    p.insert("elementId", find_id(mut s, "AlertButton"))
     assert handle(mut s, "click", p, "{}").status == 200
     assert hemium.read(s, "alert") == "Fake Alert"
     assert handle(mut s, "click", p, "{}").status == 500
+}
+
+priv fn target(id: str) -> Map<str,str> {
+    let p = Map.new<str,str>()
+    p.insert("elementId", id.clone())
+    p
+}
+
+test "elements reject unissued handles, including valid indexes and handles from a different session" {
+    let first = fixture_state()
+    let second = fixture_state()
+    let input = find_id(mut first, "input")
+    let p = target(input)
+    for command in ["getName", "getText", "getAttribute", "setValue", "clear", "click", "elementDisplayed"] {
+        let result = handle(mut second, command, p, "{}")
+        assert hemium.text(result.body, "error") == "stale element reference"
+    }
+    assert handle(mut second, "active", p, "{}").status == 404
+    p.insert("elementId", "01")
+    assert handle(mut first, "getName", p, "{}").status == 404
+    p.insert("elementId", "2")
+    assert handle(mut first, "findElementsFromElement", p, "{\"using\":\"xpath\",\"value\":\"//*\"}").status == 404
+}
+
+test "elements keep click counts and input values on the wrapper, preserving the original XML" {
+    let s = fixture_state()
+    let original = hemium.string(page_source_cmd(s).body)
+    assert original.contains("<AppiumAUT><app width=\"400\"")
+    assert original.contains("<MockNavBar id=\"nav\"")
+    let btn = target(find_id(mut s, "Button2"))
+    btn.insert("name", "clicks")
+    for i in 1..=3 {
+        assert handle(mut s, "click", btn, "{}").status == 200
+        assert handle(mut s, "getAttribute", btn, "{}").body == hemium.quote("$i")
+    }
+    assert handle(mut s, "active", btn, "{}").body == element_json(hemium.read(btn, "elementId"))
+    let input = target(find_id(mut s, "input"))
+    assert handle(mut s, "setValue", input, "{\"value\":[\"A\",\"&\",\"λ\"]}").status == 200
+    assert handle(mut s, "getText", input, "{}").body == hemium.quote("A&λ")
+    input.insert("name", "value")
+    assert handle(mut s, "getAttribute", input, "{}").body == hemium.quote("A&λ")
+    assert handle(mut s, "setValue", input, "{\"text\":\"\",\"value\":\"ignored\"}").status == 200
+    assert handle(mut s, "getText", input, "{}").body == "\"\""
+    assert hemium.string(page_source_cmd(s).body) == original
+    assert hemium.read(s, "source") == original
+    assert handle(mut s, "getAttribute", btn, "{}").body == "\"3\""
+}
+
+test "elements reject clear and type on non-input nodes and preserve focus after an invisible click" {
+    let s = fixture_state()
+    let item = target(find_id(mut s, "li"))
+    for command in ["setValue", "clear"] {
+        let result = handle(mut s, command, item, "{\"text\":\"test value\"}")
+        assert result.status == 400
+        assert hemium.text(result.body, "error") == "invalid element state"
+        assert result.body.contains("invalid state")
+    }
+    let selected = target(find_id(mut s, "Button2"))
+    assert handle(mut s, "elementDisplayed", selected, "{}").body == "true"
+    assert handle(mut s, "elementEnabled", selected, "{}").body == "true"
+    assert handle(mut s, "click", selected, "{}").status == 200
+    let hidden = target(find_id(mut s, "Button1"))
+    assert handle(mut s, "elementSelected", hidden, "{}").body == "false"
+    assert handle(mut s, "click", hidden, "{}").status == 400
+    assert handle(mut s, "active", hidden, "{}").body == element_json(hemium.read(selected, "elementId"))
+}
+
+test "elements compare reference identity and expose tag names" {
+    let s = fixture_state()
+    let wv = target(find_id(mut s, "wv"))
+    assert handle(mut s, "getName", wv, "{}").body == "\"MockWebView\""
+    wv.insert("otherElementId", find_id(mut s, "wv"))
+    assert handle(mut s, "equalsElement", wv, "{}").body == "true"
+    wv.insert("otherElementId", find_id(mut s, "lv"))
+    assert handle(mut s, "equalsElement", wv, "{}").body == "false"
+    wv.insert("otherElementId", "unknown")
+    assert handle(mut s, "equalsElement", wv, "{}").status == 404
+    let input = target(find_id(mut s, "input"))
+    assert handle(mut s, "getName", input, "{}").body == "\"MockInputField\""
+}
+
+test "elements return integral and fractional rectangles, sizes and locations" {
+    let s = fixture_state()
+    let nav = target(find_id(mut s, "nav"))
+    assert handle(mut s, "getElementRect", nav, "{}").body == "{\"x\":1,\"y\":1,\"width\":100,\"height\":100}"
+    let list = target(find_id(mut s, "lv"))
+    assert handle(mut s, "getElementRect", list, "{}").body == "{\"x\":20.8,\"y\":15.3,\"width\":30.5,\"height\":2}"
+    assert handle(mut s, "getSize", list, "{}").body == "{\"width\":30.5,\"height\":2}"
+    assert handle(mut s, "getLocation", list, "{}").body == "{\"x\":20.8,\"y\":15.3}"
+    assert handle(mut s, "getLocationInView", list, "{}").body == "{\"x\":20.8,\"y\":15.3}"
+    let item = target(find_id(mut s, "li"))
+    assert handle(mut s, "getElementRect", item, "{}").body == "{\"x\":0,\"y\":0,\"width\":0,\"height\":0}"
+}
+
+test "elements parse geometry like parseFloat and never emit XML attributes as raw JSON" {
+    let s = fixture_state()
+    s.insert("source", "<view id='v' left=' -2.5px' top='+.25' width='1.25e2px' height='invalid'/>")
+    let v = target(find_id(mut s, "v"))
+    let rect = handle(mut s, "getElementRect", v, "{}")
+    assert rect.body == "{\"x\":-2.5,\"y\":0.25,\"width\":125,\"height\":null}"
+}
+
+test "elements get CSS properties in webviews and keep page source independent of active context" {
+    let s = fixture_state()
+    let native = target(find_id(mut s, "Button1"))
+    native.insert("propertyName", "height")
+    let result = handle(mut s, "getCssProperty", native, "{}")
+    assert result.status == 500 && hemium.text(result.body, "error") == "unknown error"
+    assert hemium.text(result.body, "message") == "That command could not be executed in the current context."
+    let source = page_source_cmd(s).body
+    assert handle(mut s, "setContext", Map.new(), "{\"name\":\"WEBVIEW_1\"}").status == 200
+    let body = handle(mut s, "findElement", Map.new(), "{\"using\":\"tag name\",\"value\":\"body\"}")
+    let p = target(hemium.text(body.body, "ELEMENT"))
+    p.insert("propertyName", "background-color")
+    assert handle(mut s, "getCssProperty", p, "{}").body == "\"#000\""
+    p.insert("propertyName", "font-size")
+    assert handle(mut s, "getCssProperty", p, "{}").body == "\"\""
+    assert page_source_cmd(s).body == source
+}
+
+test "elements track empty alerts and fail missing alert references without changing focus" {
+    let s = fixture_state()
+    s.insert("source", "<app><button id='open' showAlert='blank'/><button id='bad' showAlert='missing'/><alert id='blank'/></app>")
+    let bad = target(find_id(mut s, "bad"))
+    let result = handle(mut s, "click", bad, "{}")
+    assert result.status == 500 && result.body.contains("missing")
+    assert hemium.read(s, "focus").is_empty()
+    let empty = target(find_id(mut s, "open"))
+    assert handle(mut s, "click", empty, "{}").status == 200
+    assert hemium.read(s, "alertOpen") == "true" && hemium.read(s, "alertId") == "blank"
+    assert handle(mut s, "getAlertText", empty, "{}").body == "\"\""
+    let blocked = handle(mut s, "click", bad, "{}")
+    assert hemium.text(blocked.body, "error") == "unexpected alert open"
+    assert blocked.body.contains("modal dialog was open, blocking this operation")
+    assert handle(mut s, "dismissAlert", empty, "{}").status == 200
+    assert handle(mut s, "click", empty, "{}").status == 200
+}
+
+// Exercise the same route, parameter and state transitions as the upstream
+// find-element, element-interaction, context and alert WebDriver suites.
+test "elements dispatch from native app to webview and frame and back through WebDriver routes" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = hemium.Server.new(hemium.Options {})
+        let caps = "{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"Fake\",\"appium:automationName\":\"Fake\"}}}"
+        let created = server.dispatch("POST", "/session", caps, 0, 1)
+        assert created.status == 200
+        let base = "/session/${hemium.text(created.body, "sessionId")}"
+        let xml = server.dispatch("GET", "$base/source", "{}", 1, 2)
+        assert hemium.string(xml.body) == app_source(hemium.fixture.XML)
+        let first = "{\"using\":\"xpath\",\"value\":\"//*\"}"
+        let root = server.dispatch("POST", "$base/element", first, 2, 3)
+        let root_id = hemium.text(root.body, "ELEMENT")
+        assert server.dispatch("GET", "$base/element/$root_id/name", "{}", 3, 4).body == "\"AppiumAUT\""
+        let web = server.dispatch("POST", "$base/appium/context", "{\"name\":\"WEBVIEW_1\"}", 4, 5)
+        assert web.status == 200
+        let page = server.dispatch("POST", "$base/element", first, 5, 6)
+        let html = hemium.text(page.body, "ELEMENT")
+        assert server.dispatch("GET", "$base/element/$html/name", "{}", 6, 7).body == "\"html\""
+        let titles = "{\"using\":\"tag name\",\"value\":\"title\"}"
+        let in_page = server.dispatch("POST", "$base/element/$html/elements", titles, 7, 8)
+        assert hemium.array(in_page.body).len() == 2
+        assert server.dispatch("POST", "$base/frame", "{\"id\":1}", 8, 9).status == 200
+        assert server.dispatch("GET", "$base/title", "{}", 9, 10).body == "\"Test iFrame\""
+        let in_frame = server.dispatch("POST", "$base/elements", titles, 10, 11)
+        assert hemium.array(in_frame.body).len() == 1
+        assert server.dispatch("POST", "$base/frame", "{\"id\":null}", 11, 12).status == 200
+        assert server.dispatch("GET", "$base/title", "{}", 12, 13).body == "\"Test Webview\""
+        assert server.dispatch("POST", "$base/appium/context", "{\"name\":\"NATIVE_APP\"}", 13, 14).status == 200
+        let alert = server.dispatch("POST", "$base/element", "{\"using\":\"id\",\"value\":\"AlertButton\"}", 14, 15)
+        let button = hemium.text(alert.body, "ELEMENT")
+        assert server.dispatch("POST", "$base/element/$button/click", "{}", 15, 16).status == 200
+        assert server.dispatch("GET", "$base/alert/text", "{}", 16, 17).body == "\"Fake Alert\""
+        assert server.dispatch("POST", "$base/alert/text", "{\"text\":\"ok\"}", 17, 18).status == 200
+        assert server.dispatch("GET", "$base/alert/text", "{}", 18, 19).body == "\"ok\""
+        assert server.dispatch("POST", "$base/alert/accept", "{}", 19, 20).status == 200
+        assert server.dispatch("GET", "$base/element/$button/attribute/clicks", "{}", 20, 21).body == "\"1\""
+        assert server.dispatch("GET", "$base/source", "{}", 21, 22).body == xml.body
+        assert server.dispatch("DELETE", base, "{}", 22, 23).status == 200
+        assert server.sessions.is_empty()
+        assert http.ClientStubCtrl.request_count() == 0
+    }
 }

@@ -1,0 +1,337 @@
+// Appium base-driver/lib/protocol/bidi-commands/{browser,browsing-context}.ts
+// and appium/test/e2e/driver.e2e.spec.ts exercised through the BiDi envelope.
+namespace hemium.contexts
+
+test "bidi contexts preserve the HTTP URL and the fixture dimensions" {
+  let state = Map.new<str,str>()
+  state.insert("width", "384")
+  state.insert("height", "854")
+  assert hemium.fake.handle(mut state, "setUrl", Map.new(), "{\"url\":\"https://example.test/\"}").status == 200
+  assert set_url(mut state, "data:text/plain,a").status == 200
+  assert hemium.read(state, "url") == "data:text/plain,a"
+  assert hemium.read(state, "width") == "384"
+  assert hemium.read(state, "height") == "854"
+  let tabs = tabs_of(state)
+  assert tabs.len() == 1
+  assert tabs[0].history.len() == 2
+  assert tabs[0].history[0] == "https://example.test/"
+}
+
+priv fn command(mut state: Map<str,str>, method: str, params: str) -> str {
+  let raw = "{\"id\":19,\"method\":\"$method\",\"params\":$params}"
+  let response = hemium.bidi.dispatch(mut state, raw)
+  assert hemium.field(response, "id") == "19"
+  response
+}
+
+priv fn result(mut state: Map<str,str>, method: str, params: str) -> str {
+  let response = command(mut state, method, params)
+  assert hemium.text(response, "type") == "success"
+  hemium.field(response, "result")
+}
+
+priv fn error_code(mut state: Map<str,str>, method: str, params: str) -> str {
+  hemium.text(command(mut state, method, params), "error")
+}
+
+priv fn tree(mut state: Map<str,str>, params: str) -> Vec<str> {
+  hemium.array(hemium.field(result(mut state, "browsingContext.getTree", params), "contexts"))
+}
+
+priv fn open_tab(mut state: Map<str,str>, params: str) -> str {
+  let context = hemium.text(result(mut state, "browsingContext.create", params), "context")
+  assert !context.is_empty()
+  context
+}
+
+priv fn visit(mut state: Map<str,str>, context: str, url: str) -> str {
+  let params = "{\"context\":\"$context\",\"url\":\"$url\",\"wait\":\"complete\"}"
+  let response = result(mut state, "browsingContext.navigate", params)
+  assert hemium.text(response, "url") == url
+  let navigation = hemium.text(response, "navigation")
+  assert !navigation.is_empty()
+  navigation
+}
+
+priv fn activate(mut state: Map<str,str>, context: str) {
+  assert result(mut state, "browsingContext.activate", "{\"context\":\"$context\"}") == "{}"
+  assert hemium.read(state, "contextId") == context
+}
+
+test "bidi contexts bind the first Fake navigation name and expose that URL through HTTP" {
+  let state = Map.new<str,str>()
+  assert hemium.fake.handle(mut state, "getUrl", Map.new(), "{}").body == "\"\""
+  let _ = visit(mut state, "foo", "https://appium.io")
+  assert hemium.fake.handle(mut state, "getUrl", Map.new(), "{}").body == "\"https://appium.io\""
+  let all = tree(mut state, "{}")
+  assert all.len() == 1 && hemium.text(all[0], "context") == "foo"
+  let unknown = "{\"context\":\"other\",\"url\":\"about:blank\"}"
+  assert error_code(mut state, "browsingContext.navigate", unknown) == "no such frame"
+  let _ = result(mut state, "browsingContext.close", "{\"context\":\"foo\"}")
+  assert error_code(mut state, "browsingContext.navigate", unknown) == "no such frame"
+}
+
+test "bidi contexts creation preserves tabs and reports roots, client windows and depth" {
+  let state = Map.new<str,str>()
+  let initial = tree(mut state, "{}")
+  assert initial.len() == 1
+  assert hemium.text(initial[0], "context") == "main"
+  assert hemium.text(initial[0], "userContext") == "default"
+  assert hemium.text(initial[0], "url") == "about:blank"
+  assert hemium.field(initial[0], "parent") == "null"
+  assert hemium.field(initial[0], "children") == "[]"
+  let tab = open_tab(mut state, "{\"type\":\"tab\",\"background\":true,\"referenceContext\":\"main\"}")
+  assert hemium.read(state, "contextId") == "main"
+  let window = open_tab(mut state, "{\"type\":\"window\"}")
+  assert tab != window
+  assert hemium.read(state, "contextId") == window
+  let all = tree(mut state, "{}")
+  assert all.len() == 3
+  assert hemium.text(all[1], "context") == tab
+  assert hemium.text(all[2], "context") == window
+  assert hemium.text(all[1], "clientWindow") == hemium.text(initial[0], "clientWindow")
+  assert hemium.text(all[2], "clientWindow") != hemium.text(initial[0], "clientWindow")
+  let root = tree(mut state, "{\"root\":\"$tab\",\"maxDepth\":0}")
+  assert root.len() == 1
+  assert hemium.field(root[0], "children") == "null"
+  assert hemium.text(root[0], "context") == tab
+  assert info(state, tab) == all[1]
+}
+
+test "bidi contexts background navigation, reload and activation share only the foreground URL with HTTP" {
+  let state = Map.new<str,str>()
+  let first = visit(mut state, "main", "https://example.test/first")
+  let tab = open_tab(mut state, "{\"type\":\"tab\",\"background\":true}")
+  let second = visit(mut state, tab, "https://example.test/second")
+  assert first != second
+  let reload = result(mut state, "browsingContext.reload", "{\"context\":\"$tab\",\"ignoreCache\":true}")
+  assert hemium.text(reload, "navigation") != second
+  assert hemium.text(reload, "url") == "https://example.test/second"
+  assert hemium.read(state, "navigation") == first
+  assert hemium.fake.handle(mut state, "getUrl", Map.new(), "{}").body == "\"https://example.test/first\""
+  activate(mut state, tab)
+  assert hemium.read(state, "navigation") == hemium.text(reload, "navigation")
+  assert hemium.fake.handle(mut state, "getUrl", Map.new(), "{}").body == "\"https://example.test/second\""
+  assert set_url(mut state, "about:blank").status == 200
+  activate(mut state, "main")
+  assert hemium.read(state, "url") == "https://example.test/first"
+  assert hemium.text(info(state, tab), "url") == "about:blank"
+}
+
+test "bidi contexts traversal handles both directions, boundaries, reload and a new history branch" {
+  let state = Map.new<str,str>()
+  let method = "browsingContext.traverseHistory"
+  let back = "{\"context\":\"main\",\"delta\":-1}"
+  let forward = "{\"context\":\"main\",\"delta\":1}"
+  let _ = visit(mut state, "main", "https://example.test/a")
+  assert error_code(mut state, method, back) == "no such history entry"
+  assert set_url(mut state, "https://example.test/b").status == 200
+  let _ = visit(mut state, "main", "https://example.test/c")
+  assert result(mut state, method, "{\"context\":\"main\",\"delta\":-2}") == "{}"
+  assert hemium.read(state, "url") == "https://example.test/a"
+  let _ = result(mut state, "browsingContext.reload", "{\"context\":\"main\"}")
+  assert result(mut state, method, forward) == "{}"
+  assert hemium.read(state, "url") == "https://example.test/b"
+  let before = hemium.read(state, "navigation")
+  assert result(mut state, method, "{\"context\":\"main\",\"delta\":0}") == "{}"
+  assert hemium.read(state, "navigation") == before
+  let _ = visit(mut state, "main", "https://example.test/d")
+  assert error_code(mut state, method, forward) == "no such history entry"
+  assert hemium.read(state, "url") == "https://example.test/d"
+  assert result(mut state, method, back) == "{}"
+  assert hemium.read(state, "url") == "https://example.test/b"
+}
+
+test "bidi contexts closing tabs removes their state and never resurrects a closed root" {
+  let state = Map.new<str,str>()
+  let _ = visit(mut state, "main", "https://example.test/main")
+  let a = open_tab(mut state, "{\"type\":\"tab\"}")
+  let b = open_tab(mut state, "{\"type\":\"tab\"}")
+  let close = "browsingContext.close"
+  assert result(mut state, close, "{\"context\":\"$a\"}") == "{}"
+  assert hemium.read(state, "contextId") == b
+  assert info(state, a).is_empty()
+  assert error_code(mut state, close, "{\"context\":\"$a\"}") == "no such frame"
+  assert result(mut state, close, "{\"context\":\"$b\",\"promptUnload\":false}") == "{}"
+  assert hemium.read(state, "url") == "https://example.test/main"
+  assert result(mut state, close, "{\"context\":\"main\"}") == "{}"
+  assert tree(mut state, "{}").is_empty()
+  assert !state.contains("url") && !state.contains("contextId")
+  assert set_url(mut state, "about:blank").status == 404
+  let c = open_tab(mut state, "{\"type\":\"window\",\"background\":true}")
+  assert c != a && c != b
+  assert hemium.read(state, "contextId") == c
+  assert tree(mut state, "{}").len() == 1
+}
+
+test "bidi contexts invalid creation, lookup and navigation never mutate state" {
+  let state = Map.new<str,str>()
+  for params in ["{}", "{\"type\":\"popup\"}", "{\"type\":4}", "{\"type\":\"tab\",\"userContext\":null}",
+                 "{\"type\":\"tab\",\"referenceContext\":false}", "{\"type\":\"tab\",\"background\":1}"] {
+    assert error_code(mut state, "browsingContext.create", params) == "invalid argument"
+  }
+  assert error_code(mut state, "browsingContext.create", "{\"type\":\"tab\",\"referenceContext\":\"gone\"}") == "no such frame"
+  assert error_code(mut state, "browsingContext.create", "{\"type\":\"tab\",\"userContext\":\"gone\"}") == "no such user context"
+  assert error_code(mut state, "browsingContext.getTree", "{\"root\":\"gone\"}") == "no such frame"
+  for params in ["{\"root\":4}", "{\"maxDepth\":-1}", "{\"maxDepth\":0.5}", "{\"maxDepth\":9007199254740992}"] {
+    assert error_code(mut state, "browsingContext.getTree", params) == "invalid argument"
+  }
+  for method in ["close", "activate", "navigate", "reload", "traverseHistory", "setViewport"] {
+    assert error_code(mut state, "browsingContext.$method", "{}") == "invalid argument"
+    assert error_code(mut state, "browsingContext.$method", "{\"context\":\"gone\"}") == "no such frame"
+  }
+  for params in ["{\"context\":\"main\"}", "{\"context\":\"main\",\"url\":\"bad\"}",
+                 "{\"context\":\"main\",\"url\":\"about:blank\",\"wait\":\"later\"}"] {
+    assert error_code(mut state, "browsingContext.navigate", params) == "invalid argument"
+  }
+  for delta in ["null", "1.5", "\"2\"", "9007199254740992", "-9007199254740992"] {
+    assert error_code(mut state, "browsingContext.traverseHistory", "{\"context\":\"main\",\"delta\":$delta}") == "invalid argument"
+  }
+  assert error_code(mut state, "browsingContext.reload", "{\"context\":\"main\",\"ignoreCache\":0}") == "invalid argument"
+  assert error_code(mut state, "browsingContext.close", "{\"context\":\"main\",\"promptUnload\":1}") == "invalid argument"
+  assert error_code(mut state, "browsingContext.missing", "{}") == "unknown command"
+  assert state.is_empty()
+  state.insert("alertOpen", "true")
+  let nav = "{\"context\":\"main\",\"url\":\"https://example.test/\"}"
+  assert error_code(mut state, "browsingContext.navigate", nav) == "unexpected alert open"
+  assert !state.contains("bidiTabs") && !state.contains("navSeq")
+}
+
+test "bidi contexts viewport changes are per-tab and independently reset size and scale" {
+  let state = Map.new<str,str>()
+  state.insert("width", "411")
+  state.insert("height", "823")
+  let tab = open_tab(mut state, "{\"type\":\"tab\",\"background\":true}")
+  let method = "browsingContext.setViewport"
+  let params = "{\"context\":\"$tab\",\"viewport\":{\"width\":800,\"height\":600},\"devicePixelRatio\":1.5}"
+  assert result(mut state, method, params) == "{}"
+  assert hemium.read(state, "width") == "411"
+  activate(mut state, tab)
+  let rect = hemium.fake.handle(mut state, "getWindowRect", Map.new(), "{}").body
+  assert hemium.field(rect, "width") == "800" && hemium.field(rect, "height") == "600"
+  assert hemium.read(state, "devicePixelRatio") == "1.5"
+  assert result(mut state, method, "{\"context\":\"$tab\",\"viewport\":null}") == "{}"
+  assert hemium.read(state, "width") == "411" && hemium.read(state, "height") == "823"
+  assert hemium.read(state, "devicePixelRatio") == "1.5"
+  assert result(mut state, method, "{\"context\":\"$tab\",\"devicePixelRatio\":null}") == "{}"
+  assert !state.contains("devicePixelRatio")
+}
+
+test "bidi contexts viewport defaults affect current and future tabs and validate every user first" {
+  let state = Map.new<str,str>()
+  let method = "browsingContext.setViewport"
+  let params = "{\"userContexts\":[\"default\"],\"viewport\":{\"width\":640,\"height\":480}}"
+  assert result(mut state, method, params) == "{}"
+  assert hemium.read(state, "width") == "640"
+  let invalid = "{\"userContexts\":[\"default\",\"missing\"],\"viewport\":null}"
+  assert error_code(mut state, method, invalid) == "no such user context"
+  assert hemium.read(state, "width") == "640"
+  let tab = open_tab(mut state, "{\"type\":\"tab\"}")
+  assert hemium.read(state, "height") == "480"
+  assert result(mut state, method, "{\"userContexts\":[\"default\"],\"devicePixelRatio\":2}") == "{}"
+  assert hemium.read(state, "devicePixelRatio") == "2"
+  activate(mut state, "main")
+  assert hemium.read(state, "devicePixelRatio") == "2"
+  assert result(mut state, method, "{\"context\":\"main\",\"viewport\":null}") == "{}"
+  assert !state.contains("width")
+  activate(mut state, tab)
+  assert hemium.read(state, "width") == "640"
+}
+
+test "bidi contexts viewport validation rejects malformed selectors, dimensions and scales atomically" {
+  let state = Map.new<str,str>()
+  let method = "browsingContext.setViewport"
+  for params in ["{\"context\":\"main\"}", "{\"userContexts\":[],\"viewport\":null}",
+                 "{\"userContexts\":[false],\"viewport\":null}", "{\"viewport\":null}",
+                 "{\"context\":\"main\",\"userContexts\":[\"default\"],\"viewport\":null}"] {
+    assert error_code(mut state, method, params) == "invalid argument"
+  }
+  for size in ["[]", "1", "{}", "{\"width\":320}", "{\"height\":0,\"width\":1}",
+               "{\"width\":1.5,\"height\":3}", "{\"width\":1,\"height\":4294967296}"] {
+    assert error_code(mut state, method, "{\"context\":\"main\",\"viewport\":$size}") == "invalid argument"
+  }
+  for ratio in ["\"2\"", "false", "0", "-1", "[]"] {
+    let invalid = "{\"context\":\"main\",\"viewport\":{\"width\":320,\"height\":240},\"devicePixelRatio\":$ratio}"
+    assert error_code(mut state, method, invalid) == "invalid argument"
+  }
+  assert state.is_empty()
+}
+
+test "bidi contexts removal closes all tabs and clears user defaults while preserving other users" {
+  let state = Map.new<str,str>()
+  let _ = visit(mut state, "main", "https://example.test/first")
+  let create_user = "browser.createUserContext"
+  let user = hemium.text(result(mut state, create_user, "{}"), "userContext")
+  let other = hemium.text(result(mut state, create_user, "{}"), "userContext")
+  assert user != other
+  let users = hemium.array(hemium.field(result(mut state, "browser.getUserContexts", "{}"), "userContexts"))
+  assert users.len() == 3
+  assert hemium.text(users[0], "userContext") == "default"
+  assert hemium.text(users[1], "userContext") == user
+  let viewport = "{\"userContexts\":[\"$user\"],\"viewport\":{\"width\":420,\"height\":892}}"
+  assert result(mut state, "browsingContext.setViewport", viewport) == "{}"
+  let retained = open_tab(mut state, "{\"type\":\"tab\",\"userContext\":\"$other\"}")
+  assert !state.contains("width")
+  let a = open_tab(mut state, "{\"type\":\"window\",\"userContext\":\"$user\"}")
+  let b = open_tab(mut state, "{\"type\":\"tab\",\"referenceContext\":\"$a\"}")
+  assert hemium.read(state, "width") == "420"
+  assert hemium.text(info(state, b), "userContext") == user
+  let conflict = "{\"type\":\"tab\",\"referenceContext\":\"$a\",\"userContext\":\"$other\"}"
+  assert error_code(mut state, "browsingContext.create", conflict) == "invalid argument"
+  let remove = "browser.removeUserContext"
+  assert error_code(mut state, remove, "{\"userContext\":\"default\"}") == "invalid argument"
+  assert error_code(mut state, remove, "{\"userContext\":2}") == "invalid argument"
+  assert result(mut state, remove, "{\"userContext\":\"$user\"}") == "{}"
+  assert error_code(mut state, remove, "{\"userContext\":\"$user\"}") == "no such user context"
+  assert !state.contains("bidiViewport:$user")
+  assert info(state, a).is_empty() && info(state, b).is_empty()
+  assert tree(mut state, "{}").len() == 2
+  assert hemium.read(state, "contextId") == retained
+  assert hemium.read(state, "userContext") == other
+  assert !state.contains("width")
+  activate(mut state, "main")
+  assert hemium.read(state, "url") == "https://example.test/first"
+  let next = hemium.text(result(mut state, create_user, "{}"), "userContext")
+  assert user != next && other != next
+}
+
+test "bidi contexts reject malformed or unsupported browser policies before allocating IDs" {
+  let state = Map.new<str,str>()
+  let method = "browser.createUserContext"
+  for params in ["{\"acceptInsecureCerts\":\"yes\"}", "{\"proxy\":12}", "{\"unhandledPromptBehavior\":false}"] {
+    assert error_code(mut state, method, params) == "invalid argument"
+  }
+  for params in ["{\"acceptInsecureCerts\":true}", "{\"proxy\":{\"proxyType\":\"system\"}}",
+                 "{\"unhandledPromptBehavior\":{\"default\":\"dismiss\"}}"] {
+    assert error_code(mut state, method, params) == "unsupported operation"
+  }
+  assert state.is_empty()
+  assert hemium.text(result(mut state, method, "{\"acceptInsecureCerts\":false}"), "userContext") == "user-context-1"
+}
+
+test "bidi contexts history discards the oldest URLs and preserves the new traversal branch" {
+  let state = Map.new<str,str>()
+  let tabs = tabs_of(state)
+  for i in 0..130 { append_url(mut tabs[0], "https://example.test/$i") }
+  assert tabs[0].history.len() == 128
+  assert current_url(tabs[0]) == "https://example.test/129"
+  assert tabs[0].history[0] == "https://example.test/2"
+  tabs[0].cursor = 1
+  append_url(mut tabs[0], "https://example.test/new")
+  assert tabs[0].history.len() == 3
+  assert current_url(tabs[0]) == "https://example.test/new"
+}
+
+test "bidi contexts changing a user without tabs preserves an untouched Fake session" {
+  let state = Map.new<str,str>()
+  let user = hemium.text(result(mut state, "browser.createUserContext", "{}"), "userContext")
+  let params = "{\"userContexts\":[\"$user\",\"$user\"],\"devicePixelRatio\":1.25}"
+  assert result(mut state, "browsingContext.setViewport", params) == "{}"
+  assert state.contains("bidiViewport:$user")
+  assert result(mut state, "browser.removeUserContext", "{\"userContext\":\"$user\"}") == "{}"
+  assert !state.contains("bidiViewport:$user")
+  assert !state.contains("bidiTabs")
+  assert hemium.fake.handle(mut state, "getUrl", Map.new(), "{}").body == "\"\""
+  let _ = visit(mut state, "custom", "https://example.test/first")
+  assert hemium.read(state, "contextId") == "custom"
+}

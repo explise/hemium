@@ -1,0 +1,209 @@
+// XML locator strategies from packages/fake-driver/lib/{commands/find,fake-app}.ts.
+namespace hemium.elements
+
+// Predicates are evaluated in order, independently for each parent in a step.
+pub struct Predicate {
+  pub attr: str = ""
+  pub value: str = ""
+  pub op: str = ""
+  pub position: u64 = 0
+}
+
+pub struct XSeg {
+  pub desc: bool = false
+  pub tag: str = ""
+  pub filters: Vec<Predicate> = []
+}
+
+pub struct XPathParsed {
+  pub valid: bool = false
+  pub segs: Vec<XSeg> = []
+}
+
+priv fn valid_name(name: str) -> bool {
+  if name.is_empty() { return false }
+  for i in 0..name.len() {
+    let b = name.byte(i)
+    if b >= 128 || b == 95 || std.text.is_ascii_alpha(b) { continue }
+    if i > 0 && (std.text.is_ascii_digit(b) || b == 46 || b == 45 || b == 58) { continue }
+    return false
+  }
+  return true
+}
+
+priv fn predicate(raw: str) -> Option<Predicate> {
+  let expr = raw.trim()
+  if expr == "last()" { return .Some(Predicate { op: "last" }) }
+  if expr.is_empty() { return .None }
+  if std.text.is_ascii_digit(expr.byte(0)) {
+    let index = std.num.parse_u64(expr) ?? std.u64.MAX
+    if index == std.u64.MAX { return .None }
+    return .Some(Predicate { op: "index", position: index })
+  }
+  let op = "equal"
+  let divider: u8 = 61
+  if expr.starts_with("contains(") || expr.starts_with("starts-with(") {
+    if !expr.ends_with(")") { return .None }
+    let open = find_byte(expr, 0, 40)
+    op = expr[0..open].clone()
+    expr = expr[open + 1..expr.len() - 1].trim()
+    divider = 44
+  }
+  let split = find_byte(expr, 0, divider)
+  let lhs = expr[0..split].trim()
+  if lhs.starts_with("@") {
+    if !valid_name(lhs[1..lhs.len()]) { return .None }
+  } else if lhs != "text()" && lhs != "." { return .None }
+  if split == expr.len() {
+    if op != "equal" { return .None }
+    return .Some(Predicate { attr: lhs.clone(), op: "exists" })
+  }
+  let literal = expr[split + 1..expr.len()].trim()
+  if literal.len() < 2 { return .None }
+  let q = literal.byte(0)
+  if (q != 34 && q != 39) || find_byte(literal, 1, q) != literal.len() - 1 { return .None }
+  let value = literal[1..literal.len() - 1].clone()
+  return .Some(Predicate { attr: lhs.clone(), op: move op, value: move value })
+}
+
+priv fn predicate_end(sel: str, start: u64) -> u64 {
+  let quote: u8 = 0
+  for i in start..sel.len() {
+    let b = sel.byte(i)
+    if quote != 0 {
+      if b == quote { quote = 0 }
+    } else if b == 93 { return i }
+    else if b == 34 || b == 39 { quote = b }
+  }
+  return sel.len()
+}
+
+pub fn parse_xpath(selector: str) -> XPathParsed {
+  let sel = selector.trim()
+  let n = sel.len()
+  let parsed = XPathParsed {}
+  let i: u64 = if sel.starts_with("./") { 1 } else { 0 }
+  while i < n {
+    if sel.byte(i) != 47 { return XPathParsed {} }
+    i += 1
+    let desc = i < n && sel.byte(i) == 47
+    if desc { i += 1 }
+    let start = i
+    while i < n && sel.byte(i) != 47 && sel.byte(i) != 91 { i += 1 }
+    let tag = sel[start..i].trim()
+    if tag != "*" && !valid_name(tag) { return XPathParsed {} }
+    let seg = XSeg { desc: desc, tag: tag.clone() }
+    while i < n && sel.byte(i) == 91 {
+      let end = predicate_end(sel, i + 1)
+      if end == n { return XPathParsed {} }
+      let .Some(filter) = predicate(sel[i + 1..end]) else { return XPathParsed {} }
+      seg.filters.push(move filter)
+      i = end + 1
+      while i < n && is_space(sel.byte(i)) { i += 1 }
+    }
+    parsed.segs.push(move seg)
+  }
+  parsed.valid = !parsed.segs.is_empty()
+  return parsed
+}
+
+priv fn matches_value(value: str, filter: Predicate) -> bool {
+  match filter.op {
+    "exists" => true,
+    "contains" => value.contains(filter.value),
+    "starts-with" => value.starts_with(filter.value),
+    _ => value == filter.value,
+  }
+}
+
+priv fn matches_node(nodes: Vec<XmlNode>, idx: u64, filter: Predicate) -> bool {
+  if filter.attr == "text()" || filter.attr == "." {
+    if filter.op == "exists" { return !nodes[idx].text.is_empty() }
+    return matches_value(nodes[idx].text, filter)
+  }
+  let attr = filter.attr[1..filter.attr.len()]
+  for pair in nodes[idx].attrs {
+    if pair.name == attr { return matches_value(pair.value, filter) }
+  }
+  return false
+}
+
+priv fn apply_filter(nodes: Vec<XmlNode>, candidates: Vec<u64>, filter: Predicate) -> Vec<u64> {
+  let out = Vec.new<u64>()
+  if filter.op == "last" || filter.op == "index" {
+    let counts = Map.new<u64,u64>()
+    for idx in candidates {
+      let parent = nodes[idx].parent
+      if filter.op == "last" {
+        counts.insert(parent, idx)
+      } else {
+        let next = (counts.get(parent) ?? 0) + 1
+        counts.insert(parent, next)
+        if next == filter.position { out.push(idx) }
+      }
+    }
+    if filter.op == "last" {
+      for idx in candidates {
+        if (counts.get(nodes[idx].parent) ?? std.u64.MAX) == idx { out.push(idx) }
+      }
+    }
+  } else {
+    for idx in candidates {
+      if matches_node(nodes, idx, filter) { out.push(idx) }
+    }
+  }
+  return out
+}
+
+// A context is a document fragment, so / addresses its root element. Walk each
+// step once in document order, even if two selected ancestors overlap.
+pub fn xpath_run(nodes: Vec<XmlNode>, ctx: u64, segs: Vec<XSeg>) -> Vec<u64> {
+  let start = if ctx == std.u64.MAX { 0 } else { ctx }
+  let end = subtree_end(nodes, ctx)
+  let current = Vec.new<u64>()
+  if start >= end { return current }
+  let first = true
+  for seg in segs {
+    let selected = Vec.filled<bool>(end - start, false)
+    for idx in current { selected[idx - start] = true }
+    let candidates = Vec.new<u64>()
+    for idx in start..end {
+      let parent = nodes[idx].parent
+      let is_root = idx == ctx || parent == std.u64.MAX
+      let eligible = if first { seg.desc || is_root } else { !is_root && selected[parent - start] }
+      if eligible {
+        if seg.desc { selected[idx - start] = true }
+        if seg.tag == "*" || seg.tag == nodes[idx].tag { candidates.push(idx) }
+      }
+    }
+    for filter in seg.filters { candidates = apply_filter(nodes, candidates, filter) }
+    if candidates.is_empty() { return candidates }
+    current = move candidates
+    first = false
+  }
+  return current
+}
+
+pub fn include_strategy(strategy: str) -> bool {
+  match strategy {
+    "xpath" | "id" | "accessibility id" | "class name" | "tag name" | "css selector" => true,
+    _ => false,
+  }
+}
+
+pub fn simple_query(nodes: Vec<XmlNode>, ctx: u64, strategy: str, selector: str) -> Vec<u64> {
+  let css = strategy == "css selector"
+  let by_id = strategy == "id" || strategy == "accessibility id" || (css && selector.starts_with("#"))
+  let strip = css && (selector.starts_with("#") || selector.starts_with("."))
+  let sel = if strip { selector[1..selector.len()].clone() } else { selector.clone() }
+  let out = Vec.new<u64>()
+  let start = if ctx == std.u64.MAX { 0 } else { ctx }
+  let end = subtree_end(nodes, ctx)
+  let filter = Predicate { op: "equal", attr: "@id", value: sel.clone() }
+  for i in start..end {
+    if by_id {
+      if matches_node(nodes, i, filter) { out.push(i) }
+    } else if sel == "*" || nodes[i].tag == sel { out.push(i) }
+  }
+  return out
+}

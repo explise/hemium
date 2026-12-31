@@ -126,26 +126,8 @@ priv fn dispatch_command(mut state: Map<str,str>, id: str, method: str, params: 
   if method == "browser.removeUserContext" {
     return handle_remove_user_context(mut state, id, params)
   }
-  if method == "browsingContext.getTree" {
-    return handle_get_tree(state, id, params)
-  }
-  if method == "browsingContext.create" {
-    return handle_create_context(mut state, id, params)
-  }
-  if method == "browsingContext.close" {
-    return handle_close_context(state, id, params)
-  }
-  if method == "browsingContext.activate" {
-    return handle_close_context(state, id, params)
-  }
-  if method == "browsingContext.navigate" {
-    return handle_navigate(mut state, id, params)
-  }
-  if method == "browsingContext.reload" {
-    return handle_reload(mut state, id, params)
-  }
-  if method == "browsingContext.setViewport" {
-    return handle_set_viewport(state, id, params)
+  if method.starts_with("browsingContext.") {
+    return hemium.contexts.dispatch(mut state, id, method, params)
   }
   if method.starts_with("appium:fake.") {
     return fake_command(mut state, id, method[12..method.len()], params)
@@ -288,6 +270,22 @@ priv fn handle_unsubscribe(mut state: Map<str,str>, id: str, params: Map<str,str
 }
 
 priv fn handle_create_user_context(mut state: Map<str,str>, id: str, params: Map<str,str>) -> str {
+  if params.contains("acceptInsecureCerts") && hemium.kind(pval(params, "acceptInsecureCerts")) != "boolean" {
+    return error_response(id, "invalid argument", "acceptInsecureCerts must be a boolean")
+  }
+  if params.contains("proxy") && hemium.kind(pval(params, "proxy")) != "object" {
+    return error_response(id, "invalid argument", "proxy must be an object")
+  }
+  if params.contains("unhandledPromptBehavior") {
+    let prompt = hemium.kind(pval(params, "unhandledPromptBehavior"))
+    if prompt != "object" && prompt != "string" {
+      return error_response(id, "invalid argument", "unhandledPromptBehavior must be a string or object")
+    }
+  }
+  if params.contains("proxy") || pval(params, "acceptInsecureCerts") == "true" ||
+     params.contains("unhandledPromptBehavior") {
+    return error_response(id, "unsupported operation", "Fake browser contexts do not implement network or prompt policies")
+  }
   let ids: Vec<str> = user_contexts(state)
   if ids.len() >= 128 { return error_response(id, "invalid argument", "Too many user contexts") }
   let seq: u64 = next_seq(mut state, "userContextSeq")
@@ -320,7 +318,7 @@ priv fn handle_remove_user_context(mut state: Map<str,str>, id: str, params: Map
   }
   let ids: Vec<str> = user_contexts(state)
   if !contains_plain(ids, uc.clone()) {
-    return error_response(id, "invalid argument", "Unknown user context: $uc")
+    return error_response(id, "no such user context", "Unknown user context: $uc")
   }
   let remaining: Vec<str> = Vec.new<str>()
   for i in 0..ids.len() {
@@ -329,97 +327,8 @@ priv fn handle_remove_user_context(mut state: Map<str,str>, id: str, params: Map
       remaining.push(current.clone())
     }
   }
+  hemium.contexts.remove_user(mut state, uc)
   state.insert("userContexts", quote_list(remaining))
-  success_response(id, "{}")
-}
-
-priv fn handle_get_tree(state: Map<str,str>, id: str, params: Map<str,str>) -> str {
-  let cid: str = current_context_id(state)
-  let url: str = current_url(state)
-  let uc: str = current_user_context(state)
-  let raw: str = "{\"context\":${hemium.quote(cid)},\"url\":${hemium.quote(url)},\"children\":[],\"parent\":null,\"userContext\":${hemium.quote(uc)}}"
-  let contexts: Vec<str> = Vec.new<str>()
-  contexts.push(raw.clone())
-  success_response(id, "{\"contexts\":${hemium.list(contexts)}}")
-}
-
-priv fn handle_create_context(mut state: Map<str,str>, id: str, params: Map<str,str>) -> str {
-  let typeRaw: str = pval(params, "type")
-  if typeRaw.len() > 0 {
-    if hemium.kind(typeRaw) != "string" {
-      return error_response(id, "invalid argument", "type must be a string")
-    }
-    let typ: str = hemium.string(typeRaw)
-    if typ != "tab" && typ != "window" {
-      return error_response(id, "invalid argument", "type must be either tab or window")
-    }
-  }
-  let uc: str = current_user_context(state)
-  if params.contains("userContext") {
-    let givenUc: str = param_string(params, "userContext")
-    if givenUc.len() == 0 {
-      return error_response(id, "invalid argument", "userContext must be a non-empty string")
-    }
-    let known: Vec<str> = user_contexts(state)
-    if !contains_plain(known, givenUc.clone()) {
-      return error_response(id, "invalid argument", "Unknown user context: $givenUc")
-    }
-    uc = givenUc
-  }
-  let seq: u64 = next_seq(mut state, "contextSeq")
-  let cid: str = "context-$seq"
-  state.insert("contextId", cid.clone())
-  state.insert("url", "about:blank")
-  state.insert("userContext", uc.clone())
-  success_response(id, "{\"context\":${hemium.quote(cid)}}")
-}
-
-priv fn handle_close_context(state: Map<str,str>, id: str, params: Map<str,str>) -> str {
-  let ctx: str = param_string(params, "context")
-  if ctx.len() == 0 {
-    return error_response(id, "invalid argument", "context must be a non-empty string")
-  }
-  success_response(id, "{}")
-}
-
-priv fn handle_navigate(mut state: Map<str,str>, id: str, params: Map<str,str>) -> str {
-  let ctx: str = param_string(params, "context")
-  if ctx.len() == 0 {
-    return error_response(id, "invalid argument", "context must be a non-empty string")
-  }
-  let url: str = param_string(params, "url")
-  if url.len() == 0 {
-    return error_response(id, "invalid argument", "url must be a non-empty string")
-  }
-  let seq: u64 = next_seq(mut state, "navSeq")
-  let nav: str = "nav-$seq"
-  state.insert("contextId", ctx.clone())
-  state.insert("url", url.clone())
-  state.insert("navigation", nav.clone())
-  success_response(id, "{\"navigation\":${hemium.quote(nav)},\"url\":${hemium.quote(url)}}")
-}
-
-priv fn handle_reload(mut state: Map<str,str>, id: str, params: Map<str,str>) -> str {
-  let ctx: str = param_string(params, "context")
-  if ctx.len() == 0 {
-    return error_response(id, "invalid argument", "context must be a non-empty string")
-  }
-  let url: str = current_url(state)
-  let seq: u64 = next_seq(mut state, "navSeq")
-  let nav: str = "nav-$seq"
-  state.insert("contextId", ctx.clone())
-  state.insert("url", url.clone())
-  state.insert("navigation", nav.clone())
-  success_response(id, "{\"navigation\":${hemium.quote(nav)},\"url\":${hemium.quote(url)}}")
-}
-
-priv fn handle_set_viewport(state: Map<str,str>, id: str, params: Map<str,str>) -> str {
-  if params.contains("context") {
-    let ctx: str = param_string(params, "context")
-    if ctx.len() == 0 {
-      return error_response(id, "invalid argument", "context must be a non-empty string")
-    }
-  }
   success_response(id, "{}")
 }
 
@@ -446,7 +355,9 @@ priv fn fake_command(mut state: Map<str,str>, id: str, command: str, params: Map
     let n = if !plugin { a + b } else if command == "doSomeMath2" { a * b } else { a * b + a + b }
     if !n.is_finite() { return error_response(id, "invalid argument", "Result out of range") }
     let encoded = std.json.encode(n)
-    if plugin && command == "doSomeMath2" { state.insert("lastPluginMath", encoded.clone()) }
+    if plugin && command == "doSomeMath2" {
+      state.insert("lastPluginMath", "{\"pluginName\":\"FakePlugin\",\"result\":$encoded}")
+    }
     return success_response(id, encoded)
   }
   if command == "getFakeThing" {
@@ -618,30 +529,6 @@ priv fn is_w3c_module(moduleName: str) -> bool {
     return true
   }
   false
-}
-
-priv fn current_context_id(state: Map<str,str>) -> str {
-  let cid: str = hemium.read(state, "contextId")
-  if cid.len() == 0 {
-    return "main"
-  }
-  cid
-}
-
-priv fn current_url(state: Map<str,str>) -> str {
-  let url: str = hemium.read(state, "url")
-  if url.len() == 0 {
-    return "about:blank"
-  }
-  url
-}
-
-priv fn current_user_context(state: Map<str,str>) -> str {
-  let uc: str = hemium.read(state, "userContext")
-  if uc.len() == 0 {
-    return "default"
-  }
-  uc
 }
 
 priv fn pval(params: Map<str,str>, key: str) -> str {

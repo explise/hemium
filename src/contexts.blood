@@ -1,0 +1,362 @@
+// Fake browser for base-driver/lib/protocol/bidi-commands/{browser,browsing-context}.ts
+// and the shared URL used by fake-driver/lib/commands/general.ts.
+namespace hemium.contexts
+
+@derive(std.Json)
+priv struct Viewport {
+  width: str = ""
+  height: str = ""
+  ratio: str = ""
+}
+
+@derive(std.Json)
+priv struct Tab {
+  id: str
+  user: str
+  window: str
+  viewport: Viewport
+  history: Vec<str>
+  cursor: u64 = 0
+  navigation: str = ""
+}
+
+// An absent collection is an untouched Fake session. An empty one means the
+// last tab was closed, so no later command should bring "main" back to life.
+priv fn tabs_of(state: Map<str,str>) -> Vec<Tab> {
+  if state.contains("bidiTabs") {
+    return std.json.decode<Vec<Tab>>(hemium.read(state, "bidiTabs")) ?? []
+  }
+  let id = state.get("contextId") ?? "main"
+  let user = state.get("userContext") ?? "default"
+  let history = Vec.new<str>()
+  let url = hemium.read(state, "url")
+  if !url.is_empty() { history.push(url.clone()) }
+  [Tab { id: move id, user: move user, window: "window-0", viewport: Viewport {}, history: move history }]
+}
+
+priv fn active_id(state: Map<str,str>) -> str {
+  state.get("contextId") ?? "main"
+}
+
+priv fn index_of(tabs: Vec<Tab>, id: str) -> Option<u64> {
+  for i in 0..tabs.len() { if tabs[i].id == id { return .Some(i) } }
+  .None
+}
+
+priv fn current_url(tab: Tab) -> str {
+  tab.history.get_cloned(tab.cursor) ?? "about:blank"
+}
+
+priv fn project_dimension(mut state: Map<str,str>, key: str, value: str) {
+  let base = "bidiBase:$key"
+  if !state.contains(base) {
+    let initial = hemium.read(state, key)
+    state.insert(base.clone(), move initial)
+  }
+  let effective = if value.is_empty() { hemium.read(state, base) } else { value.clone() }
+  if effective.is_empty() { let _ = state.remove(key) }
+  else { state.insert(key.clone(), move effective) }
+}
+
+// The HTTP driver reads its URL and window size from the active tab only.
+priv fn save(mut state: Map<str,str>, tabs: Vec<Tab>, active: str) {
+  state.insert("bidiTabs", std.json.encode(tabs))
+  let view = Viewport {}
+  if index_of(tabs, active) is .Some(i) {
+    state.insert("contextId", active.clone())
+    state.insert("userContext", tabs[i].user.clone())
+    state.insert("url", current_url(tabs[i]))
+    state.insert("navigation", tabs[i].navigation.clone())
+    view = tabs[i].viewport.clone()
+  } else {
+    for key in ["contextId", "userContext", "url", "navigation"] { let _ = state.remove(key) }
+  }
+  project_dimension(mut state, "width", view.width)
+  project_dimension(mut state, "height", view.height)
+  project_dimension(mut state, "devicePixelRatio", view.ratio)
+}
+
+priv fn append_url(mut tab: Tab, url: str) {
+  // A Fake tab stores URLs, including inline data documents, in memory.
+  // Drop the forward branch and retain at most 128 entries or 1 MiB of URLs.
+  let end = std.num.min(tab.cursor + 1, tab.history.len())
+  let start = end
+  let bytes = url.len()
+  while start > 0 && end - start < 127 {
+    bytes += tab.history[start - 1].len()
+    if bytes > 1048576 { break }
+    start -= 1
+  }
+  if start > 0 || end != tab.history.len() {
+    tab.history = tab.history.slice(start, end)
+  }
+  tab.history.push(url.clone())
+  tab.cursor = tab.history.len() - 1
+}
+
+pub fn set_url(mut state: Map<str,str>, url: str) -> hemium.Reply {
+  let active = active_id(state)
+  let tabs = tabs_of(state)
+  let .Some(i) = index_of(tabs, active) else {
+    return hemium.err("no such window", "No active browsing context")
+  }
+  if !hemium.payload.is_valid_url(url) { return hemium.err("invalid argument", "Invalid URL") }
+  append_url(mut tabs[i], url)
+  tabs[i].navigation = ""
+  save(mut state, tabs, active)
+  hemium.ok("null")
+}
+
+priv fn invalid(id: str, message: str) -> str {
+  hemium.bidi.error_response(id, "invalid argument", message)
+}
+
+priv fn no_context(id: str, context: str) -> str {
+  hemium.bidi.error_response(id, "no such frame", "Unknown browsing context: $context")
+}
+
+priv fn no_user(id: str, user: str) -> str {
+  hemium.bidi.error_response(id, "no such user context", "Unknown user context: $user")
+}
+
+priv fn node(tab: Tab, shallow: bool) -> str {
+  let children = if shallow { "null" } else { "[]" }
+  "{\"context\":${hemium.quote(tab.id)},\"url\":${hemium.quote(current_url(tab))},\"userContext\":${hemium.quote(tab.user)},\"clientWindow\":${hemium.quote(tab.window)},\"originalOpener\":null,\"parent\":null,\"children\":$children}"
+}
+
+pub fn info(state: Map<str,str>, context: str) -> str {
+  let tabs = tabs_of(state)
+  let .Some(i) = index_of(tabs, context) else { return "" }
+  node(tabs[i], false)
+}
+
+priv fn get_tree(tabs: Vec<Tab>, id: str, params: Map<str,str>) -> str {
+  let root = hemium.string(hemium.read(params, "root"))
+  if params.contains("root") {
+    if root.is_empty() { return invalid(id, "root must be a non-empty string") }
+    if index_of(tabs, root).is_none() { return no_context(id, root) }
+  }
+  let depth = params.get("maxDepth") ?? "1"
+  let .Some(max_depth) = hemium.support.parse_u64_strict(depth) else {
+    return invalid(id, "maxDepth must be a non-negative integer")
+  }
+  if max_depth > 9007199254740991 { return invalid(id, "maxDepth out of range") }
+  let nodes = Vec.new<str>()
+  for tab in tabs {
+    if root.is_empty() || tab.id == root {
+      nodes.push(node(tab, max_depth == 0))
+    }
+  }
+  hemium.bidi.success_response(id, "{\"contexts\":${hemium.list(nodes)}}")
+}
+
+priv fn user_viewport(state: Map<str,str>, user: str) -> Viewport {
+  std.json.decode<Viewport>(hemium.read(state, "bidiViewport:$user")) ?? Viewport {}
+}
+
+priv fn create(mut state: Map<str,str>, mut tabs: Vec<Tab>, id: str, params: Map<str,str>) -> str {
+  let kind = hemium.string(hemium.read(params, "type"))
+  if kind != "tab" && kind != "window" {
+    return invalid(id, "type must be either tab or window")
+  }
+  let background = params.get("background") ?? "false"
+  if hemium.kind(background) != "boolean" { return invalid(id, "background must be a boolean") }
+  let reference = hemium.string(hemium.read(params, "referenceContext"))
+  let active = active_id(state)
+  let target = index_of(tabs, active)
+  let user = "default"
+  if params.contains("referenceContext") {
+    if reference.is_empty() { return invalid(id, "referenceContext must be a non-empty string") }
+    let .Some(i) = index_of(tabs, reference) else { return no_context(id, reference) }
+    target = .Some(i)
+    user = tabs[i].user.clone()
+  }
+  if params.contains("userContext") {
+    let given = hemium.string(hemium.read(params, "userContext"))
+    if given.is_empty() { return invalid(id, "userContext must be a non-empty string") }
+    if !hemium.bidi.user_contexts(state).contains(given) { return no_user(id, given) }
+    if !reference.is_empty() && user != given {
+      return invalid(id, "referenceContext belongs to a different user context")
+    }
+    user = given.clone()
+  }
+  if tabs.len() >= 128 { return hemium.bidi.error_response(id, "unable to create new window", "Too many browsing contexts") }
+  let seq = (std.num.parse_u64(hemium.read(state, "contextSeq")) ?? 0) + 1
+  while index_of(tabs, "context-$seq").is_some() { seq += 1 }
+  let context = "context-$seq"
+  let window = "window-$seq"
+  if kind == "tab" {
+    if target is .Some(i) {
+      if tabs[i].user == user { window = tabs[i].window.clone() }
+    }
+  }
+  let viewport = user_viewport(state, user)
+  if tabs.is_empty() || background == "false" { active = context.clone() }
+  tabs.push(Tab { id: context.clone(), user: move user, window: move window, viewport: move viewport, history: [] })
+  state.insert("contextSeq", "$seq")
+  save(mut state, tabs, active)
+  hemium.bidi.success_response(id, "{\"context\":${hemium.quote(context)}}")
+}
+
+priv fn close_matching(mut state: Map<str,str>, tabs: Vec<Tab>, context: str, user: str) {
+  let kept = Vec.new<Tab>()
+  let active = active_id(state)
+  for tab in tabs {
+    if tab.id != context && tab.user != user { kept.push(tab.clone()) }
+  }
+  if kept.len() == tabs.len() { return }
+  if index_of(kept, active).is_none() && !kept.is_empty() {
+    active = kept[kept.len() - 1].id.clone()
+  }
+  save(mut state, kept, active)
+}
+
+pub fn remove_user(mut state: Map<str,str>, user: str) {
+  let tabs = tabs_of(state)
+  let _ = state.remove("bidiViewport:$user")
+  close_matching(mut state, tabs, "", user)
+}
+
+priv fn navigate(mut state: Map<str,str>, mut tabs: Vec<Tab>, i: u64,
+                 id: str, method: str, params: Map<str,str>) -> str {
+  let active = state.get("contextId") ?? tabs[i].id.clone()
+  let traversal = method == "browsingContext.traverseHistory"
+  if traversal {
+    let parsed: Option<i64> = try std.num.parse_i64(hemium.read(params, "delta"))
+    let .Some(delta) = parsed else {
+      return invalid(id, "delta must be a signed integer")
+    }
+    if delta < -9007199254740991 || delta > 9007199254740991 { return invalid(id, "delta out of range") }
+    if delta == 0 { return hemium.bidi.success_response(id, "{}") }
+    let destination = tabs[i].cursor.to_i64() + delta
+    if destination < 0 || destination >= tabs[i].history.len().to_i64() {
+      return hemium.bidi.error_response(id, "no such history entry", "History entry does not exist")
+    }
+    tabs[i].cursor = destination.to_u64()
+  } else {
+    let wait = params.get("wait") ?? "\"none\""
+    let readiness = hemium.string(wait)
+    if readiness != "none" && readiness != "interactive" && readiness != "complete" {
+      return invalid(id, "wait must be none, interactive or complete")
+    }
+    if method == "browsingContext.navigate" {
+      let url = hemium.string(hemium.read(params, "url"))
+      if !hemium.payload.is_valid_url(url) { return invalid(id, "url must be a valid absolute URL") }
+      append_url(mut tabs[i], url)
+    } else if params.contains("ignoreCache") && hemium.kind(hemium.read(params, "ignoreCache")) != "boolean" {
+      return invalid(id, "ignoreCache must be a boolean")
+    }
+  }
+  if !hemium.read(state, "alert").is_empty() || hemium.read(state, "alertOpen") == "true" {
+    return hemium.bidi.error_response(id, "unexpected alert open", "A modal dialog is open")
+  }
+  let seq = (std.num.parse_u64(hemium.read(state, "navSeq")) ?? 0) + 1
+  state.insert("navSeq", "$seq")
+  tabs[i].navigation = "nav-$seq"
+  save(mut state, tabs, active)
+  if traversal { return hemium.bidi.success_response(id, "{}") }
+  hemium.bidi.success_response(id, "{\"navigation\":\"nav-$seq\",\"url\":${hemium.quote(current_url(tabs[i]))}}")
+}
+
+priv fn update_viewport(mut current: Viewport, change: Viewport, size: bool, ratio: bool) {
+  if size {
+    current.width = change.width.clone()
+    current.height = change.height.clone()
+  }
+  if ratio { current.ratio = change.ratio.clone() }
+}
+
+priv fn set_viewport(mut state: Map<str,str>, mut tabs: Vec<Tab>, id: str, params: Map<str,str>) -> str {
+  if params.contains("context") == params.contains("userContexts") {
+    return invalid(id, "Specify exactly one of context and userContexts")
+  }
+  let context = hemium.string(hemium.read(params, "context"))
+  let users = Vec.new<str>()
+  if params.contains("context") {
+    if context.is_empty() { return invalid(id, "context must be a non-empty string") }
+    if index_of(tabs, context).is_none() { return no_context(id, context) }
+  } else {
+    let raw = hemium.read(params, "userContexts")
+    let requested = std.json.decode<Vec<str>>(raw) ?? []
+    if requested.is_empty() || requested.contains("") { return invalid(id, "userContexts must contain non-empty strings") }
+    let known = hemium.bidi.user_contexts(state)
+    for user in requested {
+      if !known.contains(user) { return no_user(id, user) }
+      if !users.contains(user) { users.push(user.clone()) }
+    }
+  }
+  let has_size = params.contains("viewport")
+  let has_ratio = params.contains("devicePixelRatio")
+  if !has_size && !has_ratio { return invalid(id, "Specify viewport or devicePixelRatio") }
+  let change = Viewport {}
+  let size = hemium.read(params, "viewport")
+  if has_size && size != "null" {
+    for key in ["width", "height"] {
+      let value = hemium.field(size, key)
+      let n = hemium.support.parse_u64_strict(value) ?? 0
+      if n == 0 || n > 4294967295 { return invalid(id, "$key must be a positive unsigned integer") }
+      if key == "width" { change.width = value.clone() } else { change.height = value.clone() }
+    }
+  }
+  let ratio = hemium.read(params, "devicePixelRatio")
+  if has_ratio && ratio != "null" {
+    let n = std.num.parse_f64(ratio) ?? 0.0
+    if n <= 0.0 || !n.is_finite() { return invalid(id, "devicePixelRatio must be a positive number") }
+    let encoded = std.json.encode(n)
+    change.ratio = if encoded.ends_with(".0") { encoded[0..encoded.len() - 2].clone() } else { encoded.clone() }
+  }
+  // Validate the whole selection before changing existing or future tabs.
+  for user in users {
+    let defaults = user_viewport(state, user)
+    update_viewport(mut defaults, change, has_size, has_ratio)
+    if defaults.width.is_empty() && defaults.ratio.is_empty() {
+      let _ = state.remove("bidiViewport:$user")
+    } else {
+      state.insert("bidiViewport:$user", std.json.encode(defaults))
+    }
+  }
+  let changed = false
+  for tab in mut tabs {
+    if context == tab.id || users.contains(tab.user) {
+      update_viewport(mut tab.viewport, change, has_size, has_ratio)
+      changed = true
+    }
+  }
+  if changed {
+    let active = active_id(state)
+    save(mut state, tabs, active)
+  }
+  hemium.bidi.success_response(id, "{}")
+}
+
+pub fn dispatch(mut state: Map<str,str>, id: str, method: str, params: Map<str,str>) -> str {
+  let tabs = tabs_of(state)
+  if method == "browsingContext.getTree" { return get_tree(tabs, id, params) }
+  if method == "browsingContext.create" { return create(mut state, mut tabs, id, params) }
+  if method == "browsingContext.setViewport" { return set_viewport(mut state, mut tabs, id, params) }
+  if method != "browsingContext.close" && method != "browsingContext.activate" &&
+     method != "browsingContext.navigate" && method != "browsingContext.reload" &&
+     method != "browsingContext.traverseHistory" {
+    return hemium.bidi.error_response(id, "unknown command", method)
+  }
+  let context = hemium.string(hemium.read(params, "context"))
+  if context.is_empty() { return invalid(id, "context must be a non-empty string") }
+  // Appium's FakeDriver accepts a caller-supplied name on first navigation.
+  // Bind only the untouched placeholder, never a closed or existing tab.
+  if method == "browsingContext.navigate" && params.contains("url") &&
+     !state.contains("bidiTabs") && !state.contains("contextId") && !state.contains("url") {
+    tabs[0].id = context.clone()
+  }
+  let .Some(i) = index_of(tabs, context) else { return no_context(id, context) }
+  if method == "browsingContext.close" {
+    if params.contains("promptUnload") && hemium.kind(hemium.read(params, "promptUnload")) != "boolean" {
+      return invalid(id, "promptUnload must be a boolean")
+    }
+    close_matching(mut state, tabs, context, "")
+  } else if method == "browsingContext.activate" {
+    save(mut state, tabs, context)
+  } else {
+    return navigate(mut state, mut tabs, i, id, method, params)
+  }
+  hemium.bidi.success_response(id, "{}")
+}

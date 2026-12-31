@@ -1,0 +1,158 @@
+// Adapted from packages/fake-driver/test/e2e/{find-element,context}.e2e.spec.ts.
+namespace hemium.elements
+
+priv fn locate(mut s: Map<str,str>, using: str, value: str, multiple: bool = false, parent: str = "") -> hemium.Reply {
+    let params = Map.new<str,str>()
+    let command = if multiple { "findElements" } else { "findElement" }
+    if !parent.is_empty() {
+        params.insert("elementId", parent.clone())
+        command.push("FromElement")
+    }
+    handle(mut s, command, params, "{\"using\":${hemium.quote(using)},\"value\":${hemium.quote(value)}}")
+}
+
+priv fn locate_id(mut s: Map<str,str>, using: str, value: str, parent: str = "") -> str {
+    let result = locate(mut s, using, value, false, parent)
+    assert result.status == 200
+    let id = hemium.text(result.body, "ELEMENT")
+    assert !id.is_empty() && id == hemium.text(result.body, "element-6066-11e4-a52e-4f735466cecf")
+    id
+}
+
+test "selectors locate a node by XPath, CSS class or id, tag, class name and accessibility id" {
+    let s = fixture_state()
+    let wv = locate_id(mut s, "xpath", "//MockWebView")
+    assert locate_id(mut s, "css selector", ".MockWebView") == wv
+    assert locate_id(mut s, "css selector", "#wv") == wv
+    assert locate_id(mut s, "css selector", "MockWebView") == wv
+    assert locate_id(mut s, "class name", "MockWebView") == wv
+    assert locate_id(mut s, "tag name", "MockWebView") == wv
+    assert locate_id(mut s, "accessibility id", "wv") == wv
+    assert locate(mut s, "xpath", "//dontexist", true).body == "[]"
+    assert locate(mut s, "css selector", ".dontexist", true).body == "[]"
+    let items = locate(mut s, "xpath", "//MockListItem", true)
+    assert hemium.array(items.body).len() == 3
+    let duplicate = locate(mut s, "id", "li", true)
+    assert hemium.array(duplicate.body).len() == 2
+    assert locate(mut s, "id", "", true).body == "[]"
+}
+
+test "selectors scope descendant queries to the supplied element and return separate fragment references" {
+    let s = fixture_state()
+    let frame = locate_id(mut s, "css selector", "#1")
+    let title = locate_id(mut s, "tag name", "title", frame)
+    let earlier = locate_id(mut s, "tag name", "title")
+    assert earlier != title
+    assert locate_id(mut s, "xpath", "//iframe//title") != title
+    assert locate(mut s, "tag name", "marquee", true, frame).body == "[]"
+    assert locate(mut s, "id", "nav", false, frame).status == 404
+    let html = locate_id(mut s, "tag name", "html")
+    let titles = locate(mut s, "tag name", "title", true, html)
+    assert hemium.array(titles.body).len() == 2
+    let inner = locate(mut s, "xpath", "/iframe/html/head/title", true, frame)
+    assert hemium.array(inner.body).len() == 1
+    let missing = locate(mut s, "tag name", "body", false, "absent")
+    assert hemium.text(missing.body, "error") == "stale element reference"
+}
+
+test "selectors reject unsupported strategies and malformed predicates for singular and plural searches" {
+    let s = fixture_state()
+    for multiple in [true, false] {
+        let unknown = locate(mut s, "unsupported", "nav", multiple)
+        assert hemium.text(unknown.body, "error") == "unknown command"
+        let bad = locate(mut s, "css selector", "badsel", multiple)
+        assert hemium.text(bad.body, "error") == "invalid selector"
+        for path in ["", "//", "///body", "//body/", "//body[", "//body[]", "//body[@id=]", "//body[1]oops",
+                     "//body[@id='bad]", "//body[184467440737095516160]", "//body[unknown()]"] {
+            let invalid = locate(mut s, "xpath", path, multiple)
+            assert hemium.text(invalid.body, "error") == "invalid selector"
+        }
+    }
+}
+
+test "selectors positional filters count per parent, preserve document order and suppress overlapping matches" {
+    let s = fixture_state()
+    let xml = "<app><a><b id='one'/><b/><a><b id='two'/><b id='three'/></a><b id='four'/></a></app>"
+    s.insert("source", app_source(xml))
+    let one = locate_id(mut s, "id", "one")
+    let two = locate_id(mut s, "id", "two")
+    let three = locate_id(mut s, "id", "three")
+    let four = locate_id(mut s, "id", "four")
+    let first = locate(mut s, "xpath", "//b[1]", true)
+    assert first.body == hemium.list([element_json(one), element_json(two)])
+    let last = locate(mut s, "xpath", "//a//b[last()]", true)
+    assert last.body == hemium.list([element_json(three), element_json(four)])
+    let second = locate(mut s, "xpath", "//b[@id][2]", true)
+    assert second.body == last.body
+    assert locate(mut s, "xpath", "//b[0]", true).body == "[]"
+    assert hemium.array(locate(mut s, "xpath", "//*//b", true).body).len() == 5
+    assert locate_id(mut s, "xpath", "/AppiumAUT/app/a/a/b[2]") == three
+    assert locate(mut s, "xpath", "/AppiumAUT/app/b", true).body == "[]"
+}
+
+test "selectors evaluate literal id and text predicates with punctuation and entity decoding" {
+    let s = fixture_state()
+    s.insert("source", "<app><a id='foo]bar/β'>A &amp; B</a><a id=''/><a/></app>")
+    let id = locate_id(mut s, "id", "foo]bar/β")
+    assert locate_id(mut s, "xpath", "//a[@id = 'foo]bar/β']") == id
+    assert locate_id(mut s, "xpath", "//a[starts-with(@id, 'foo')]") == id
+    assert locate_id(mut s, "xpath", "//a[contains(@id, '/β')]") == id
+    assert locate_id(mut s, "xpath", "//a[text() = 'A & B']") == id
+    assert hemium.array(locate(mut s, "xpath", "//a[@id='']", true).body).len() == 1
+    assert hemium.array(locate(mut s, "xpath", "//a[@id]", true).body).len() == 2
+}
+
+test "selectors search only the selected webview and frame and restore the native app root" {
+    let s = fixture_state()
+    let xml = "<app><MockWebView/><MockWebView><html id='a'/></MockWebView><MockWebView><html id='b'><iframe id='1'><body id='inner'/></iframe></html><extra/></MockWebView></app>"
+    s.insert("source", app_source(xml))
+    assert handle(mut s, "getContexts", Map.new(), "{}").body == "[\"NATIVE_APP\",\"PROXY\",\"WEBVIEW_1\",\"WEBVIEW_2\"]"
+    assert handle(mut s, "setContext", Map.new(), "{\"name\":\"WEBVIEW_2\"}").status == 200
+    let b = locate_id(mut s, "id", "b")
+    assert locate_id(mut s, "xpath", "//*") == b
+    assert locate_id(mut s, "xpath", "/html") == b
+    assert locate(mut s, "id", "a", true).body == "[]"
+    assert locate(mut s, "xpath", "//extra", true).body == "[]"
+    assert hemium.fake.handle(mut s, "setFrame", Map.new(), "{\"id\":1}").status == 200
+    assert locate(mut s, "id", "b", true).body == "[]"
+    let inner = locate_id(mut s, "id", "inner")
+    assert locate_id(mut s, "xpath", "/iframe/body") == inner
+    assert hemium.fake.handle(mut s, "setFrame", Map.new(), "{\"id\":null}").status == 200
+    let restored = locate_id(mut s, "xpath", "//*")
+    assert restored != b
+    assert restored == locate_id(mut s, "id", "b")
+    assert handle(mut s, "setContext", Map.new(), "{\"name\":\"NATIVE_APP\"}").status == 200
+    let app = locate_id(mut s, "xpath", "//*")
+    assert handle(mut s, "getName", target(app), "{}").body == "\"AppiumAUT\""
+}
+
+test "selectors preserve XML comments, declarations and an existing wrapper exactly once" {
+    let raw = "<?xml version='1.0'?>\n<!-- <app> -->\n<app><view/></app>\n"
+    let wrapped = "<?xml version='1.0'?>\n<!-- <app> -->\n<AppiumAUT><app><view/></app></AppiumAUT>\n"
+    assert app_source(raw) == wrapped
+    assert app_source(wrapped) == wrapped
+    assert app_source("<other><app></app></other>") == "<other><app></app></other>"
+}
+
+test "selectors decode numeric XML entities in attributes and text, leaving CDATA intact" {
+    let s = fixture_state()
+    s.insert("source", "<app><a id='&#946;&#x1F680;'>&#x3B2;</a><a><![CDATA[&amp;]]></a></app>")
+    let id = locate_id(mut s, "id", "β🚀")
+    assert locate_id(mut s, "xpath", "//a[text()='β']") == id
+    assert locate_id(mut s, "xpath", "//a[text()='&amp;']") != id
+    assert decode_entities("&#xD800; and &#x110000;") == "&#xD800; and &#x110000;"
+}
+
+test "selectors refresh webview identities on successful activation and preserve the native document" {
+    let s = fixture_state()
+    let native = locate_id(mut s, "id", "wv")
+    let switch = "{\"name\":\"WEBVIEW_1\"}"
+    assert handle(mut s, "setContext", Map.new(), switch).status == 200
+    let initial = locate_id(mut s, "tag name", "body")
+    assert hemium.fake.handle(mut s, "setFrame", Map.new(), "{\"id\":99}").status == 404
+    assert locate_id(mut s, "tag name", "body") == initial
+    assert handle(mut s, "setContext", Map.new(), switch).status == 200
+    assert locate_id(mut s, "tag name", "body") != initial
+    assert handle(mut s, "setContext", Map.new(), "{\"name\":\"NATIVE_APP\"}").status == 200
+    assert locate_id(mut s, "id", "wv") == native
+}

@@ -1,10 +1,11 @@
+// Adapted from packages/fake-driver/test/e2e/{general,context,alert}.e2e.spec.ts.
 namespace hemium.fake
 
 priv fn fresh_state() -> Map<str,str> {
     let s = Map.new<str,str>()
     s.insert("caps", "{}")
     s.insert("sessionId", "fake-session")
-    s.insert("source", "<AppiumAUT><MockNavBar id=\"nav\"/><AlertButton id=\"AlertButton\"/><iframe id=\"1\"/></AppiumAUT>")
+    s.insert("source", hemium.elements.app_source(hemium.fixture.XML))
     s.insert("screenshot", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
     s.insert("context", "NATIVE_APP")
     s.insert("orientation", "PORTRAIT")
@@ -13,11 +14,21 @@ priv fn fresh_state() -> Map<str,str> {
     s
 }
 
+priv fn click_element(mut state: Map<str,str>, id: str) -> Map<str,str> {
+    let body = "{\"using\":\"id\",\"value\":${hemium.quote(id)}}"
+    let found = hemium.elements.handle(mut state, "findElement", Map.new(), body)
+    assert found.status == 200
+    let params = Map.new<str,str>()
+    params.insert("elementId", hemium.payload.element_id(found.body))
+    assert hemium.elements.handle(mut state, "click", params, "{}").status == 200
+    params
+}
+
 priv fn no_params() -> Map<str,str> {
     Map.new<str,str>()
 }
 
-test "general orientation window screenshot keys" {
+test "fakedriver general orientation window screenshot keys" {
     let state = fresh_state()
     let r = handle(mut state, "getOrientation", no_params(), "")
     assert r.status == 200
@@ -45,16 +56,19 @@ test "general orientation window screenshot keys" {
     r = handle(mut state, "keys", no_params(), "{\"value\":\"abc\"}")
     assert r.status != 200
     assert r.body.contains("not focused")
-    state.insert("focus", "el1")
+    let input = click_element(mut state, "input")
     r = handle(mut state, "keys", no_params(), "{\"value\":[\"a\",\"b\"]}")
     assert r.status == 200
     assert hemium.read(state, "value") == "ab"
     assert hemium.read(state, "focusedValue") == "ab"
     r = handle(mut state, "keys", no_params(), "{\"value\":\"xyz\"}")
     assert hemium.read(state, "value") == "xyz"
+    assert hemium.elements.handle(mut state, "getText", input, "{}").body == "\"xyz\""
+    let _ = click_element(mut state, "Button2")
+    assert handle(mut state, "keys", no_params(), "{\"value\":\"abc\"}").status == 400
 }
 
-test "actions logs and alert blocking" {
+test "fakedriver actions logs and alert blocking" {
     let state = fresh_state()
     let r = handle(mut state, "performActions", no_params(), "{\"actions\":[{\"type\":\"pointer\",\"id\":\"finger1\",\"actions\":[{\"type\":\"pointerDown\",\"button\":0},{\"type\":\"pointerUp\",\"button\":0}]}]}")
     assert r.status == 200
@@ -73,7 +87,7 @@ test "actions logs and alert blocking" {
     assert r.body.contains("modal dialog was open, blocking this operation")
 }
 
-test "execute overloads and extension commands" {
+test "fakedriver execute overloads and extension commands" {
     let state = fresh_state()
     let r = handle(mut state, "execute", no_params(), "{\"script\":\"fake: getThing\",\"args\":[]}")
     assert r.status == 200
@@ -142,7 +156,7 @@ test "execute overloads and extension commands" {
     assert r.body.contains("false")
 }
 
-test "navigation url and window handles" {
+test "fakedriver navigation url and window handles" {
     let state = fresh_state()
     let r = handle(mut state, "getUrl", no_params(), "")
     assert r.status == 200
@@ -160,7 +174,7 @@ test "navigation url and window handles" {
     assert r.body.contains("1")
 }
 
-test "contexts webviews frames and title" {
+test "fakedriver contexts webviews frames and title" {
     let state = fresh_state()
     let r = handle(mut state, "getCurrentContext", no_params(), "")
     assert r.body.contains("NATIVE_APP")
@@ -209,7 +223,7 @@ test "contexts webviews frames and title" {
     assert hemium.read(state, "proxyActive") == "true"
 }
 
-test "alerts lifecycle and errors" {
+test "fakedriver alerts lifecycle and errors" {
     let state = fresh_state()
     let r = handle(mut state, "getAlertText", no_params(), "")
     assert r.status != 200
@@ -255,7 +269,7 @@ test "alerts lifecycle and errors" {
     assert r.status == 200
 }
 
-test "e2e session flow and excluded commands" {
+test "fakedriver e2e session flow and excluded commands" {
     let state = fresh_state()
     assert hemium.read(state, "sessionId") == "fake-session"
     let r = handle(mut state, "getOrientation", no_params(), "")
@@ -271,8 +285,8 @@ test "e2e session flow and excluded commands" {
     r = handle(mut state, "getLog", no_params(), "{\"type\":\"actions\"}")
     assert r.body.contains("finger1")
     r = handle(mut state, "getPageSource", no_params(), "")
-    assert r.status != 200
-    assert r.body.contains("unknown command")
+    assert r.status == 200
+    assert hemium.string(r.body).contains("<MockNavBar id=\"nav\"")
     r = handle(mut state, "click", no_params(), "{\"elementId\":\"el1\"}")
     assert r.status != 200
     assert r.body.contains("unknown command")

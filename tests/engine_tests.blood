@@ -84,3 +84,19 @@ test "engine exposes initial device settings on the Fake session and keeps them 
         assert field(server.dispatch("GET", route, "{}", 3, 3).body, "limit") == "4"
     }
 }
+
+test "engine initializes a wrapped app, clock and nonempty webviews from the fixture" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let xml = "<app width=\"380\" height=\"720\"><MockWebView/><MockWebView><html/></MockWebView></app>"
+        let server = Server.new(Options { source: xml.clone() })
+        let caps = "{\"platformName\":\"Fake\",\"appium:automationName\":\"Fake\",\"appium:runClock\":true}"
+        let result = server.dispatch("POST", "/session", "{\"capabilities\":{\"alwaysMatch\":$caps}}", 0, 0)
+        assert result.status == 200
+        let id = text(result.body, "sessionId")
+        let .Some(s) = server.sessions.get_view(id) else { assert false; return }
+        assert read(s.state, "clockRunning") == "true"
+        assert read(s.state, "webviewCount") == "1"
+        assert read(s.state, "width") == "380" && read(s.state, "height") == "720"
+        assert read(s.state, "source") == "<AppiumAUT>$xml</AppiumAUT>"
+    }
+}
