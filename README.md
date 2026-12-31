@@ -4,7 +4,7 @@ Hemium is an experimental [Blood](https://github.com/anomalyco/blood) port of th
 
 **Android has been tested on an Android 17 emulator** with the Appium Python client and UiAutomator2. Physical devices and iOS remain unverified. The Blood server can connect to a local WebDriver endpoint. An optional Node helper runs an installed Appium driver in a separate process.
 
-The [compatibility guide](docs/compatibility.md) describes the supported commands, plugins, limits and remaining gaps. The [original test results](docs/unit-results.md) show which TypeScript cases ran against Blood. The [test inventory](docs/upstream-tests.md) separately maps upstream files to related native tests. The [HTTP comparison](docs/fake-http.md) and [BiDi comparison](docs/fake-bidi.md) show how each Fake driver responded to the same requests, including shared errors and differences.
+The [compatibility guide](docs/compatibility.md) describes the supported commands, plugins, limits and remaining gaps. The [original test results](docs/unit-results.md) show which TypeScript cases ran against Blood. The [unit-test scope report](docs/unit-scope.md) counts original declarations and links to gaps. The [test inventory](docs/upstream-tests.md) separately maps upstream files to related native tests. The [HTTP comparison](docs/fake-http.md) and [BiDi comparison](docs/fake-bidi.md) show how each Fake driver responded to the same requests, including shared errors and differences.
 
 ## Run a session
 
@@ -13,7 +13,8 @@ Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28),
 ```sh
 git clone https://github.com/explise/hemium.git
 cd hemium
-blood pkg fetch --frozen
+blood pkg fetch
+git diff --exit-code -- package.lock
 BLOOD_CPU=generic blood build --release --offline --frozen -o hemium
 ./hemium
 ```

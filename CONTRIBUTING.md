@@ -7,7 +7,8 @@ Start from an observable behavior in the [upstream inventory](docs/upstream-test
 The manifest pins Blood 0.0.28 and the lockfile pins all dependencies. On Linux x86-64, the [compiler archive](https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz) has SHA-256 `6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b`. Keep the compiler, standard library store and bundled tools together. Install Clang 16 or newer, Git and Python 3.9+.
 
 ```sh
-blood pkg fetch --frozen
+blood pkg fetch
+git diff --exit-code -- package.lock
 blood check --offline --frozen
 blood test --offline --frozen -k subscriptions
 bash tools/check.sh
@@ -70,6 +71,22 @@ With the pinned Appium checkout available, set `APPIUM_CHECKOUT` to its director
 ```
 
 Replace `caps` with any adapter name in the report for individual case output. After changing the selection, review `--print` and regenerate the results with `--write`. A failed, empty or cancelled group stops generation. Keep original assertions unchanged and translate missing behavior in Blood.
+
+### Unit-test scope
+
+The [scope report](docs/unit-scope.md) compares the ranges in the [runtime report](docs/unit-results.md) with direct test declarations in all 170 pinned upstream unit files. Run it after updating the runtime report. Keep the same `APPIUM_CHECKOUT` as above.
+
+```sh
+(
+  set -eu
+  tmp=$(mktemp -d)
+  trap 'rm -rf -- "$tmp"' EXIT
+  npm install --prefix "$tmp" --ignore-scripts --no-save --no-audit --no-fund typescript@6.0.3
+  node tools/unit-scope.mjs "$APPIUM_CHECKOUT" "$tmp" --check
+)
+```
+
+Use `--print` to inspect a change and `--write` to regenerate the file. A loop can produce many cases from one declaration. A selected declaration can also be skipped or inside a conditional branch.
 
 ## Android emulator
 
