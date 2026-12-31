@@ -1,0 +1,89 @@
+// JSON conversion for caller-provided object snapshots. No host callbacks
+// are evaluated. Shared references serialize once per occurrence, while a
+// reference to an active ancestor invalidates the entire result.
+namespace hemium.execute
+
+priv struct ValueWriter {
+    output: str = ""
+    active: Set<u64> = Set.new()
+    limit: u64
+}
+
+priv fn ValueWriter.append(mut writer: ValueWriter, text: str) -> bool {
+    if text.len() > writer.limit - writer.output.len() { return false }
+    writer.output.push(text)
+    true
+}
+
+priv fn omitted(kind: str) -> bool {
+    kind == "undefined" || kind == "symbol" || kind == "function"
+}
+
+priv fn ValueWriter.array_value(mut writer: ValueWriter, nodes: Vec<hemium.system.ObjectNode>, id: u64) -> bool {
+    let indexed = Map.new<u64,u64>()
+    let count: u64 = 0
+    for field in nodes[id].properties {
+        if field.symbol { continue }
+        if field.name == "length" {
+            if field.target >= nodes.len() { return false }
+            let .Some(length) = hemium.support.parse_u64_strict(nodes[field.target].text) else { return false }
+            count = std.num.max(count, length)
+            continue
+        }
+        let .Some(index) = hemium.support.parse_u64_strict(field.name) else { continue }
+        if index >= 4294967295 || "$index" != field.name { continue }
+        indexed.insert(index, field.target)
+        count = std.num.max(count, index + 1)
+    }
+    if count > writer.limit - writer.output.len() || !writer.append("[") { return false }
+    for index in 0..count {
+        if index > 0 && !writer.append(",") { return false }
+        if indexed.lookup(index) is .Some(target) {
+            if !writer.value(nodes, target) { return false }
+        } else if !writer.append("null") { return false }
+    }
+    writer.append("]")
+}
+
+priv fn ValueWriter.object_value(mut writer: ValueWriter, nodes: Vec<hemium.system.ObjectNode>, id: u64) -> bool {
+    if !writer.append("{") { return false }
+    let first = true
+    for field in nodes[id].properties {
+        if field.symbol || !field.enumerable { continue }
+        if field.target >= nodes.len() { return false }
+        if omitted(nodes[field.target].kind) { continue }
+        if !first && !writer.append(",") { return false }
+        first = false
+        if !writer.append(hemium.quote(field.name)) || !writer.append(":") { return false }
+        if !writer.value(nodes, field.target) { return false }
+    }
+    writer.append("}")
+}
+
+priv fn ValueWriter.value(mut writer: ValueWriter, nodes: Vec<hemium.system.ObjectNode>, id: u64) -> bool {
+    if id >= nodes.len() || writer.active.len() > 64 || !writer.active.insert(id) { return false }
+    defer { let _ = writer.active.remove(id) }
+    let kind = nodes[id].kind.clone()
+    match kind {
+        "object" => writer.object_value(nodes, id),
+        "array" => writer.array_value(nodes, id),
+        "string" => writer.append(hemium.quote(nodes[id].text)),
+        "number" | "boolean" => {
+            let text = nodes[id].text.clone()
+            // The host's JSON serializer represents non-finite numbers as null.
+            if kind == "number" && text == "null" { return writer.append("null") }
+            if hemium.kind(text) != kind { return false }
+            writer.append(text)
+        },
+        "null" | "symbol" | "undefined" | "function" => writer.append("null"),
+        _ => false,
+    }
+}
+
+/// Bound the expanded JSON before applying element-key projection. Even
+/// fields discarded from an element participate in cycle detection.
+pub fn coerce_result_graph(nodes: Vec<hemium.system.ObjectNode>, root: u64 = 0, max_bytes: u64 = 4194304) -> str {
+    let writer = ValueWriter { limit: max_bytes }
+    if !writer.value(nodes, root) { return "null" }
+    coerce_script_result(writer.output)
+}

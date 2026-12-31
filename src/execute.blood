@@ -54,13 +54,40 @@ pub fn is_local_server_host(raw: str) -> bool {
     ip == 0 || ip / 16777216 == 127
 }
 
-pub fn connect_host(host: str, bound_address: str = "") -> str {
-    if hemium.lower(host) == "localhost" && !bound_address.is_empty() { return bound_address.clone() }
+/// A bound address provider is consulted only for a localhost name.
+pub fn connect_host_with(host: str, bound_address: () -> str) -> str {
+    if hemium.lower(host) == "localhost" {
+        let address = bound_address()
+        if !address.is_empty() { return address.clone() }
+    }
     host.clone()
 }
 
+pub fn connect_host(host: str, bound_address: str = "") -> str {
+    connect_host_with(host, { => bound_address.clone() })
+}
+
+/// The WebDriver client accepts an already formatted hostname. This is
+/// endpoint metadata only, with no socket, session or configuration lookup.
+@derive(std.Json)
+pub struct ListenerOptions {
+    pub protocol: str
+    pub hostname: str
+    pub port: u16
+    pub path: str
+}
+
+pub fn listener_options(host: str, port: u16, path: str, secure: bool) -> ListenerOptions {
+    ListenerOptions {
+        protocol: if secure { "https" } else { "http" },
+        hostname: hemium.network.format_hostname_for_url(host),
+        port, path: path.clone(),
+    }
+}
+
 priv fn proxy_flag(token: str) -> bool {
-    token.replace("\\", "").replace("\"", "").replace("_", "-") == "--use-env-proxy"
+    let flag = token.replace("\\", "").replace("\"", "")
+    flag.starts_with("--") && flag.replace("_", "-") == "--use-env-proxy"
 }
 
 // Tokenize only for filtering. Retain the exact quoting of every other option.
@@ -105,7 +132,7 @@ pub fn child_options(host: str, env: Map<str,str>, args: Vec<str>, windows: bool
             if existing.is_empty() { existing = value.clone() }
             continue
         }
-        if name == (if windows { "node_options" } else { "NODE_OPTIONS" }) {
+        if name == (if windows { "node_options" } else { "NODE_OPTIONS" }) && !value.is_empty() {
             value = filter_options(value)
             if value.is_empty() { continue }
         }
@@ -116,6 +143,16 @@ pub fn child_options(host: str, env: Map<str,str>, args: Vec<str>, windows: bool
         if !proxy_flag(arg) { result.args.push(arg.clone()) }
     }
     .Ok(move result)
+}
+
+priv fn element_value(raw: str) -> bool {
+    match hemium.kind(raw) {
+        "string" => !hemium.string(raw).is_empty(),
+        "boolean" => raw == "true",
+        "number" => (std.num.parse_f64(raw) ?? 0.0) != 0.0,
+        "array" | "object" => true,
+        _ => false,
+    }
 }
 
 priv fn project(raw: str, depth: u64) -> str {
@@ -132,7 +169,7 @@ priv fn project(raw: str, depth: u64) -> str {
     let out = Map.new<str,str>()
     for key in ["ELEMENT", hemium.support.w3c_element_id()] {
         let id = hemium.read(obj, key)
-        if !hemium.string(id).is_empty() { out.insert(key.clone(), id.clone()) }
+        if element_value(id) { out.insert(key.clone(), id.clone()) }
     }
     if out.is_empty() {
         for key in obj.keys_view() { out.insert(key.clone(), project(hemium.read(obj, key), depth+1)) }
@@ -142,6 +179,15 @@ priv fn project(raw: str, depth: u64) -> str {
 
 /// Unserializable values (including cycles in a JS host) have no JSON representation.
 pub fn coerce_script_result(serialized: str) -> str { project(serialized, 0) }
+
+/// Translate a terminal notification received before a result. A clean exit
+/// has no success value. A signal or nonzero exit code supplies a diagnostic.
+pub fn exit_without_result(code: Option<i64>, signal: Option<str>) -> hemium.Reply {
+    if code == .Some(0) { return hemium.ok("{}") }
+    let status = std.json.encode(code)
+    let cause = signal ?? "null"
+    hemium.err("unknown error", "The driver script process ended without returning a result (exit code: $status, signal: $cause)")
+}
 
 pub struct ScriptLogs {
     log: Vec<str> = Vec.new<str>()
