@@ -1,0 +1,29 @@
+// Appium driver-test-support URL builder and http-server connection hints.
+namespace hemium.network
+
+pub const TEST_HOST: str = "127.0.0.1"
+
+/// Format a root endpoint or session command. Keep each session ID opaque.
+pub fn appium_url(address: str, port: u16, session: str, pathname: str) -> str {
+    let scheme = if address.starts_with("https://") { "https" } else { "http" }
+    let host = address.clone()
+    if address.starts_with("http://") || address.starts_with("https://") {
+        host = address[scheme.len()+3..address.len()].clone()
+    }
+    let origin = hemium.proxy.origin_url(scheme, host, port.to_u64())
+    let path = pathname.clone()
+    if !path.is_empty() && !path.starts_with("/") { path = "/$path" }
+    if !session.is_empty() { path = hemium.backend.session_path(session, path) }
+    if path.is_empty() { path = "/" }
+    "$origin$path"
+}
+
+pub fn is_broadcast_ip(host: str) -> bool {
+    host == "0.0.0.0" || host == "::" || host == "[::]"
+}
+
+pub fn connection_hint(address: str, port: u16, base: str, internal: bool) -> str {
+    let url = appium_url(address, port, "", base)
+    if internal { return "$url (only accessible from the same host)" }
+    url
+}

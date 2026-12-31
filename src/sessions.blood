@@ -110,7 +110,7 @@ pub fn Session.attach_backend(mut s: Session, port: u16, body: str) -> Reply nee
 
 pub fn Session.forward(s: Session, port: u16, method: str, path: str, body: str) -> Reply needs { http.Client } {
     let prefix = "/session/${s.id}"
-    if path != prefix && !path.starts_with("$prefix/") { return err("invalid session id", "") }
+    if path != prefix && !path.starts_with("$prefix/") && !path.starts_with("$prefix?") { return err("invalid session id", "") }
     let target = hemium.backend.session_path(s.remote, path[prefix.len()..path.len()])
     hemium.backend.request(port, method, target, body)
 }

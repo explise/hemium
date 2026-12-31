@@ -1,0 +1,31 @@
+// From driver-test-support/index, support/net and http-server/network.
+namespace hemium.network
+
+test "network formats IPv6 literals once and preserves names and IPv4" {
+    for host in ["::", "::1", "2001:db8::1", "::ffff:192.0.2.1"] {
+        let bracketed = "[$host]"
+        assert hemium.proxy.format_host(host) == bracketed
+        assert hemium.proxy.format_host(bracketed) == bracketed
+    }
+    for host in ["127.0.0.1", "localhost", "example.com", ""] {
+        assert hemium.proxy.format_host(host) == host
+    }
+}
+
+test "network constructs new and existing session URLs" {
+    assert TEST_HOST == "127.0.0.1"
+    assert appium_url(TEST_HOST, 31337, "", "session") == "http://127.0.0.1:31337/session"
+    assert appium_url(TEST_HOST, 31337, "12345", "session") == "http://127.0.0.1:31337/session/12345/session"
+    assert appium_url(TEST_HOST, 31337, "12345", "/moocow") == "http://127.0.0.1:31337/session/12345/moocow"
+    assert appium_url(TEST_HOST, 31337, "a/b", "") == "http://127.0.0.1:31337/session/a%2Fb"
+    assert appium_url("::1", 4723, "abc", "url") == "http://[::1]:4723/session/abc/url"
+    assert appium_url("https://[::1]", 4723, "", "status") == "https://[::1]:4723/status"
+}
+
+test "network brackets IPv6 in local connection hints" {
+    assert is_broadcast_ip("::") && is_broadcast_ip("[::]") && is_broadcast_ip("0.0.0.0")
+    assert !is_broadcast_ip("::1") && !is_broadcast_ip(TEST_HOST)
+    let hint = connection_hint("https://[::1]", 4723, "/wd/hub", true)
+    assert hint == "https://[::1]:4723/wd/hub (only accessible from the same host)"
+    assert connection_hint(TEST_HOST, 4723, "", false) == "http://127.0.0.1:4723/"
+}

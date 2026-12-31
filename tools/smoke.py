@@ -182,6 +182,7 @@ def check_backend(binary):
                 ("GET", "/session/remote-1/appium/context"): "NATIVE_APP",
                 ("POST", "/session/remote-1/element"): {ELEMENT: "button-1"},
                 ("POST", "/session/remote-1/custom/echo"): payload,
+                ("GET", "/session/remote-1/custom/list?q=a%2Fb&n=2"): ["a/b", 2],
                 ("DELETE", "/session/remote-1"): None,
             }
             key = (self.command, self.path)
@@ -220,6 +221,7 @@ def check_backend(binary):
                 call(port, "POST", base + "/execute/sync", change)
                 assert call(port, "GET", base + "/source") == source
                 assert call(port, "POST", base + "/custom/echo", {"a": 2}) == {"a": 2}
+                assert call(port, "GET", base + "/custom/list?q=a%2Fb&n=2") == ["a/b", 2]
                 error = call(port, "GET", base + "/element/lost/text", status=404)
                 assert error["error"] == "no such element" and error["message"] == "gone"
                 call(port, "DELETE", base)

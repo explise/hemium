@@ -181,7 +181,7 @@ priv fn resolve(server: Server, method: str, path: str) -> hemium.routes.Hit {
     hit
 }
 
-pub fn Server.dispatch(mut server: Server, method: str, path: str, body: str, now: u64, wall: u64)
+pub fn Server.dispatch(mut server: Server, method: str, path: str, body: str, now: u64, wall: u64, query: str = "")
     -> Reply needs { std.sys.Random, std.sys.Clock, http.Client } {
     if method == "GET" && path == "/status" {
         return ok("{\"ready\":true,\"message\":\"Hemium is ready\",\"build\":{\"version\":${quote(VERSION)}}}")
@@ -200,7 +200,8 @@ pub fn Server.dispatch(mut server: Server, method: str, path: str, body: str, no
     let id = read(hit.params, "sessionId")
     let .Some(s) = server.sessions.remove(id) else { return err("invalid session id", "") }
     s.state.insert("now", "$wall")
-    let reply = session_command(mut s, server, hit, method, path, body)
+    let target = if s.remote.is_empty() || query.is_empty() { path.clone() } else { "$path?$query" }
+    let reply = session_command(mut s, server, hit, method, target, body)
     if hit.command != "deleteSession" {
         let finish = std.sys.Clock.now() / 1000000
         s.last = finish

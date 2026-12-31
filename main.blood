@@ -115,7 +115,8 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
         options.screenshot = std.enc.base64_str(data, .Standard)
     }
     if hemium.logging.should_log("info", level) {
-        std.sys.Stdio.eprintln("Hemium $VERSION • http://127.0.0.1:$port$base")
+        let hint = hemium.network.connection_hint(hemium.network.TEST_HOST, options.port, base, true)
+        std.sys.Stdio.eprintln("Hemium $VERSION • $hint")
     }
     let served: Option<()> = try serve(move options)
     if served.is_none() { return diagnostic("HTTP server failed. Check the port and listener permissions.") }

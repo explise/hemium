@@ -16,7 +16,7 @@ pub fn response(reply: Reply, cors: bool) -> http.Response {
         .with_header("Cache-Control", "no-cache")
     if cors {
         return res.with_header("Access-Control-Allow-Origin", "*")
-            .with_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+            .with_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
             .with_header("Access-Control-Allow-Headers", "Content-Type, X-Idempotency-Key")
     }
     res
@@ -45,13 +45,14 @@ pub fn Server.serve_request(mut server: Server, req: http.Request) -> http.Respo
     let wall = std.time.wall_ns().to_u64() / 1000000
     let key = req.header("X-Idempotency-Key") ?? ""
     let cacheable = !key.is_empty() && key.len() <= 512 && (method == "POST" || method == "PATCH")
-    let cache_key = "$method $path $key"
+    let query = std.text.from_utf8_slice(req.query()) ?? ""
+    let cache_key = "$method $path?$query $key"
     if cacheable {
         if hemium.middleware.lookup(mut server.cache, cache_key, now) is .Some(hit) {
             return response(hit, cors)
         }
     }
-    let reply = server.dispatch(method, path, body, now, wall)
+    let reply = server.dispatch(method, path, body, now, wall, query)
     if hemium.logging.sink_accepts(server.logger, "http") {
         let command = hemium.routes.lookup(server.routes, method, path).command
         let operation = if command.is_empty() { "extension" } else { command.clone() }
