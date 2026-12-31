@@ -34,6 +34,7 @@ pub struct Options {
     pub buffered_bytes: u64 = 33554432
     pub defaults: str = "{}"
     pub plugins: Vec<str> = []
+    pub requested_plugins: Vec<str> = []
     pub source: str = hemium.fixture.XML
     pub fixtures: Map<str,str> = Map.new()
     pub screenshot: str = hemium.fixture.PNG
@@ -77,7 +78,13 @@ pub fn Server.new(move options: Options) -> Server {
     args.insert("maxRecordSize", "0")
     let logger = hemium.logging.init(args)
     let plugin = hemium.plugins.new_fake_plugin("fake", obj(options.fake_plugin_args))
-    if options.plugins.contains("fake") { let _ = hemium.plugins.fake_update_server(mut plugin) }
+    if options.plugins.contains("fake") {
+        // The server hook sees the CLI value ("all" or explicit names). The
+        // per-session /fakepluginargs route receives only plugin arguments.
+        let names = if options.requested_plugins.is_empty() { options.plugins } else { options.requested_plugins }
+        plugin.base.cli_args.insert("usePlugins", std.json.encode(names))
+        let _ = hemium.plugins.fake_update_server(mut plugin)
+    }
     Server { options: move options, routes: hemium.routes.compile(), logger: move logger, fake_plugin: move plugin }
 }
 
@@ -121,7 +128,15 @@ pub fn Server.expire(mut server: Server, now: u64) needs { http.Client } {
     let expired = Vec.new<str>()
     for id in server.sessions.keys_view() {
         if server.sessions.get_view(id) is .Some(s) {
-            if s.expired(now) { expired.push(id.clone()) }
+            if s.expired(now) {
+                expired.push(id.clone())
+                if server.options.plugins.contains("fake") {
+                    let ms = hemium.timeouts.effective_command_timeout_ms(s.state)
+                    let sec = hemium.timeouts.milliseconds_to_seconds_text(if ms > 0 { ms } else { 60000 })
+                    hemium.plugins.fake_on_unexpected_shutdown(mut server.fake_plugin,
+                        "Error: New Command Timeout of $sec seconds expired. Try customizing the timeout using the 'newCommandTimeout' desired capability")
+                }
+            }
         }
     }
     server.release_sessions(expired)

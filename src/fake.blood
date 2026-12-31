@@ -241,7 +241,8 @@ pub fn handle(mut state: Map<str,str>, cmd: str, params: Map<str,str>, body: str
         return hemium.ok("null")
     }
 
-    if cmd == "execute" || cmd == "executeScript" || cmd == "executeAsync" || cmd == "executeMethod" {
+    if cmd == "executeAsync" { return hemium.err("unknown method", "Method has not yet been implemented") }
+    if cmd == "execute" || cmd == "executeScript" || cmd == "executeMethod" {
         let script = pick(body, params, "script")
         if script.is_empty() {
             return hemium.err("invalid argument", "script is required")

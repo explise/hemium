@@ -197,3 +197,17 @@ test "engine TLS only advertises BiDi for a requesting Fake client" {
         assert !id.is_empty() && text(caps, "webSocketUrl") == "wss://127.0.0.1:4723/bidi/$id"
     }
 }
+
+test "umbrella unsupported asynchronous scripts return 405 and never run a synchronous command" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options {})
+        let session = server.dispatch("POST", "/session", FAKE_SESSION, 1, 1)
+        let path = "/session/${text(session.body, "sessionId")}/execute"
+        for body in [r#"{"script":"","args":["a"]}"#, r#"{"script":"fake: setThing","args":[{"thing":"abc"}]}"#] {
+            let reply = server.dispatch("POST", "$path/async", body, 2, 2)
+            assert reply.status == 405 && text(reply.body, "error") == "unknown method"
+        }
+        let r = server.dispatch("POST", "$path/sync", r#"{"script":"fake: getThing","args":[]}"#, 3, 3)
+        assert r.status == 200 && r.body == "null"
+    }
+}

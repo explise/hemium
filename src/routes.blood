@@ -35,6 +35,16 @@ pub fn compile() -> Vec<Route> {
     result
 }
 
+/// See normalizeBasePath in packages/http-server/lib/server.ts.
+pub fn normalize_base(raw: str) -> str {
+    let end = raw.len()
+    while end > 0 && raw.byte(end - 1) == 47 { end -= 1 }
+    if end == 0 { return "" }
+    let prefix = raw[0..end].clone()
+    if prefix.starts_with("/") { return prefix }
+    "/$prefix"
+}
+
 pub fn normalize(endpoint: str, base: str) -> str {
     let path = endpoint.split("?")[0].clone()
     let prefix = if base == "/" { "" } else { base.clone() }

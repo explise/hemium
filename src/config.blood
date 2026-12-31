@@ -119,8 +119,8 @@ priv fn apply(mut state: Map<str,str>, schema: hemium.schema.Schema, spec: hemiu
     }
     if spec.arg == "base-path" {
         let base = hemium.string(value)
-        if (!base.is_empty() && !base.starts_with("/")) || base.contains("?") || base.contains("#") || base.contains(" ") {
-            return "Expected a base path starting with '/' and no query or fragment"
+        if base.contains("?") || base.contains("#") || base.contains(" ") {
+            return "Expected a base path without spaces, query or fragment"
         }
     }
     if spec.arg == "app-url-rules" && !hemium.policy.validate_app_url_rules(value) {

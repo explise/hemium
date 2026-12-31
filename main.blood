@@ -95,8 +95,7 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
     let .Ok(backends) = hemium.backend.driver_ports(field(raw, "driverPorts"), port.to_u16()) else {
         return diagnostic("Invalid driver port mapping")
     }
-    let base = text(raw, "basePath")
-    if base.ends_with("/") { base = base[0..base.len()-1].clone() }
+    let base = hemium.routes.normalize_base(text(raw, "basePath"))
     let plugins = configured_plugins(string_list(raw, "usePlugins"))
     for name in plugins {
         if hemium.inspector.plugin_class(name).is_empty() {
@@ -123,6 +122,7 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
         ssl_certificate: cert.clone(), ssl_key: move key,
         port: port.to_u16(), backend: backend.to_u16(), backends: move backends, base: base.clone(), discover: permissions.discovery,
         cors: permissions.cors, relaxed: plugins.contains("relaxed-caps"),
+        requested_plugins: string_list(raw, "usePlugins"),
         plugins: move plugins, drivers: move drivers, override_sessions: field(raw, "sessionOverride") == "true",
         appium_home: std.sys.Env.var_non_empty("APPIUM_HOME") ?? "",
         fake_driver_args: hemium.objects.get_path(raw, "driver.fake", "{}"),

@@ -55,3 +55,32 @@ test "universal XML bypasses source translation outside the native app" {
         assert http.ClientStubCtrl.request_count() == 3
     }
 }
+
+test "umbrella Fake plugin receives one timeout report and no report for ordinary shutdown" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options { plugins: ["fake"] })
+        let s = Session { id: "short", created: 50, last: 50 }
+        hemium.timeouts.set_new_command_timeout_ms(mut s.state, 1000)
+        server.sessions.insert("short", move s)
+        server.expire(1049)
+        assert hemium.plugins.fake_serve_static(mut server.fake_plugin, "/unexpected").body == "null"
+        server.expire(1050)
+        let report = string(hemium.plugins.fake_serve_static(mut server.fake_plugin, "/unexpected").body)
+        assert report.contains("Session ended") && report.contains("1 seconds") && report.contains("timeout")
+        assert server.sessions.is_empty()
+        server.sessions.insert("normal", Session { id: "normal", created: 1000, last: 1000 })
+        server.release_sessions(["normal"])
+        assert hemium.plugins.fake_serve_static(mut server.fake_plugin, "/unexpected").body == "null"
+        assert server.fake_plugin.unexpected_shutdowns == 1
+    }
+}
+
+test "umbrella plugin startup receives the requested list without changing session arguments" {
+    for list in ["fake", "all"] {
+        let opts = Options { plugins: configured_plugins([list.clone()]), requested_plugins: [list.clone()], fake_plugin_args: r#"{"host":"test"}"# }
+        let server = Server.new(move opts)
+        let args = hemium.plugins.fake_serve_static(mut server.fake_plugin, "/cliArgs")
+        assert field(args.body, "usePlugins") == "[${quote(list)}]"
+        assert server.options.fake_plugin_args == r#"{"host":"test"}"#
+    }
+}

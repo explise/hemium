@@ -298,3 +298,15 @@ test "parserport transformed strings validate the token and repeated extension l
     assert parse_server_args(schema, ["--plugin-opts-params",r#"{"n":2}"#]).is_err()
     assert parse(["--log", "-p=1234"], "{}").status == 400
 }
+
+test "umbrella normalizes leading and trailing slashes for both HTTP and BiDi" {
+    for value in ["/wd/hub/", "wd/hub", "/wd/hub//", "wd/hub///", "/wd/hub"] {
+        let result = parse(["--base-path", value.clone()], "{}")
+        assert result.status == 200
+        assert hemium.routes.normalize_base(hemium.text(result.body, "basePath")) == "/wd/hub"
+    }
+    for value in ["", "/", "//"] { assert hemium.routes.normalize_base(value).is_empty() }
+    assert hemium.routes.normalize_base("foo") == "/foo"
+    for value in ["foo?bar", "/foo#bar", "a b"] { assert parse(["--base-path", value.clone()], "{}").status == 400 }
+    for value in ["null", "1"] { assert parse([], "{\"server\":{\"base-path\":$value}}").status == 400 }
+}
