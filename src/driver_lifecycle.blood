@@ -1,0 +1,51 @@
+// Adapted from packages/appium/lib/appium.ts, AppiumDriver.createSession.
+namespace hemium.driver_lifecycle
+
+priv fn overlay(mut settings: Map<str,str>, raw: str) {
+    let overrides = hemium.obj(raw)
+    for key in overrides.keys_view() {
+        settings.insert(key.clone(), hemium.read(overrides, key))
+    }
+}
+
+/// Settings are merged by name before W3C capability matching. A bracket
+/// setting wins within a group, and a later group wins over earlier groups.
+/// Keep one independent settings object on each candidate until selection.
+pub fn prepare_caps(promoted: str, defaults: str) -> hemium.Reply {
+    if !defaults.is_empty() && hemium.kind(defaults) != "object" {
+        return hemium.err("invalid argument", "defaults must be a JSON object")
+    }
+    let normalized = hemium.caps.promote_appium_options(defaults)
+    if normalized.status != 200 { return normalized }
+    let fallback = hemium.obj(normalized.body)
+    let request = hemium.obj(promoted)
+    let always = hemium.obj(hemium.read(request, "alwaysMatch"))
+    let shared = hemium.obj(hemium.caps.pull_settings(mut fallback))
+    overlay(mut shared, hemium.caps.pull_settings(mut always))
+    let candidates = hemium.array(request.get("firstMatch") ?? "[{}]")
+    for raw in mut candidates {
+        let candidate = hemium.obj(raw)
+        let selected = shared.clone()
+        overlay(mut selected, hemium.caps.pull_settings(mut candidate))
+        if !selected.is_empty() {
+            candidate.insert("appium:settings", hemium.pack(selected))
+        }
+        raw = hemium.pack(candidate)
+    }
+    request.insert("alwaysMatch", hemium.pack(always))
+    request.insert("firstMatch", hemium.list(candidates))
+    hemium.caps.inject_defaults(hemium.pack(request), hemium.pack(fallback))
+}
+
+/// A downstream session belongs to the creator until its initial settings
+/// succeed. Preserve the settings error even when teardown also fails.
+pub fn apply_driver_settings(session: hemium.Session, settings: str) -> hemium.Reply needs { http.Client } {
+    if hemium.obj(settings).is_empty() { return hemium.ok("null") }
+    let path = hemium.backend.session_path(session.remote, "")
+    let result = hemium.backend.request(session.driver_port, "POST", "$path/appium/settings",
+        "{\"settings\":$settings}")
+    if result.status != 200 {
+        let _ = hemium.backend.request(session.driver_port, "DELETE", path, "{}")
+    }
+    result
+}

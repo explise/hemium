@@ -100,3 +100,86 @@ test "engine initializes a wrapped app, clock and nonempty webviews from the fix
         assert read(s.state, "source") == "<AppiumAUT>$xml</AppiumAUT>"
     }
 }
+
+// packages/appium/test/unit/appiumdriver.spec.ts, executeCommand.
+test "lifecycleport HTTP preserves script results containing protocol and nested WebDriver errors as ordinary data" {
+    let opts = Options { backend: 8100, plugins: ["fake"], base: "/wd/hub" }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+              std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig {}), WebDriver(move opts) } {
+        http.ClientStubCtrl.on_post("/session", 200, r#"{"value":{"sessionId":"driver","capabilities":{}}}"#)
+        let input = r#"{"capabilities":{"alwaysMatch":{"platformName":"iOS","appium:automationName":"XCUITest"}}}"#
+        let created = http.call_exchange(http.TestReq.post("/wd/hub/session").body_json(input))
+        let id = text(field(created.body_text() ?? "", "value"), "sessionId")
+        assert created.status == 200 && !id.is_empty()
+        let base = "/wd/hub/session/$id"
+        for value in [r#"{"protocol":"W3C","value":{"error":"no such element","message":"ordinary script data"}}"#,
+                r#"{"href":"https://example.com/home","host":"example.com","protocol":"https:"}"#,
+                r#"{"protocol":"https:","value":"https://example.com/home"}"#, r#"{"protocol":"W3C","value":5}"#] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/session/driver/execute/sync", 200, "{\"value\":$value}")
+            let body = "{\"script\":\"return arguments[0]\",\"args\":[$value]}"
+            let result = http.call_exchange(http.TestReq.post("$base/execute/sync").body_json(body))
+            assert result.status == 200 && field(result.body_text() ?? "", "value") == value
+        }
+        http.ClientStubCtrl.on_delete("/session/driver", 204, "")
+        assert http.call_exchange(http.TestReq.delete(base)).status == 200
+        assert http.ClientStubCtrl.request_count() == 6 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "lifecycleport plugin interception and downstream routing preserve the selected session and request query" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options { backend: 8100, plugins: ["fake"] })
+        http.ClientStubCtrl.on_post("/session", 200, r#"{"value":{"sessionId":"remote","capabilities":{}}}"#)
+        http.ClientStubCtrl.on_post("/session/remote/element", 200,
+            r#"{"value":{"element-6066-11e4-a52e-4f735466cecf":"item","index":3}}"#)
+        http.ClientStubCtrl.on(.Get, .Target { target: "/session/remote/vendor/names?limit=8&lang=en" }, 200,
+            r#"{"value":["first","second"]}"#)
+        let input = r#"{"capabilities":{"alwaysMatch":{"platformName":"Android","appium:automationName":"UiAutomator2"}}}"#
+        let created = server.dispatch("POST", "/session", input, 0, 0)
+        assert created.status == 200
+        let id = text(created.body, "sessionId")
+        let path = "/session/$id"
+        let registered = r#"{"script":"fake: plugMeIn","args":[{"socket":"B"}]}"#
+        let plugin = server.dispatch("POST", "$path/execute/sync", registered, 1, 1)
+        assert plugin.status == 200 && string(plugin.body) == "Plugged in to B"
+        let wrong = server.dispatch("DELETE", "$path/fake_data", "{}", 2, 2)
+        assert wrong.status == 405 && text(wrong.body, "error") == "unknown method"
+        assert server.dispatch("GET", "$path/fake_data", "{}", 3, 3).body == "null"
+        assert http.ClientStubCtrl.request_count() == 1
+        let query = r#"{"using":"accessibility id","value":"Home"}"#
+        let find = server.dispatch("POST", "$path/element", query, 4, 4)
+        assert find.status == 200 && hemium.payload.element_id(find.body) == "item"
+        assert field(find.body, "fake") == "true" && field(find.body, "index") == "3"
+        let names = server.dispatch("GET", "$path/vendor/names", "{}", 5, 5, "limit=8&lang=en")
+        assert names.status == 200 && names.body == r#"["first","second"]"#
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 3
+        let .Json { data } = calls[1].body else { assert false; return }
+        assert data == query
+        assert calls[2].url == "http://127.0.0.1:8100/session/remote/vendor/names?limit=8&lang=en"
+    }
+}
+
+test "lifecycleport local BiDi advertisement and discovery agree on base path, listener and session ID" {
+    for base in ["", "/wd/hub"] {
+        provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+            let server = Server.new(Options { port: 4444, base: base.clone(), discover: true })
+            let caps = FAKE_SESSION.replace("\"platformName\"", "\"webSocketUrl\":true,\"platformName\"")
+            let reply = server.dispatch("POST", "/session", caps, 0, 42)
+            assert reply.status == 200
+            let id = text(reply.body, "sessionId")
+            let advertised = field(reply.body, "capabilities")
+            assert text(advertised, "webSocketUrl") == "ws://127.0.0.1:4444$base/bidi/$id"
+            let res = server.dispatch("GET", "/session/$id/appium/capabilities", "{}", 1, 43)
+            assert res.body == advertised
+            let discovery = server.dispatch("GET", "/appium/sessions", "{}", 2, 44)
+            let found = array(discovery.body)
+            assert found.len() == 1 && field(found[0], "capabilities") == advertised
+            assert server.dispatch("DELETE", "/session/$id", "{}", 3, 45).status == 200
+            let without = server.dispatch("POST", "/session", FAKE_SESSION, 4, 46)
+            assert without.status == 200 && field(field(without.body, "capabilities"), "webSocketUrl").is_empty()
+            assert http.ClientStubCtrl.request_count() == 0
+        }
+    }
+}

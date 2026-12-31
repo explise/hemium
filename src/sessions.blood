@@ -40,6 +40,7 @@ pub struct Options {
 pub struct Session {
     pub id: str
     pub created: u64
+    pub creation_order: u64 = 0
     pub last: u64
     pub remote: str = ""
     pub driver_port: u16 = 0
@@ -53,6 +54,7 @@ pub struct Server {
     pub logger: hemium.logging.LogSink
     pub fake_plugin: hemium.plugins.FakePlugin
     pub routes: Vec<hemium.routes.Route>
+    pub session_sequence: u64 = 0
     pub sessions: Map<str,Session> = Map.new()
     pub waiting: Map<u64,Handshake> = Map.new()
     pub cache: Map<str,str> = Map.new()
@@ -91,7 +93,13 @@ pub fn Server.discover(server: Server) -> Reply {
         return err("unknown error", "Session discovery is disabled")
     }
     let items = Vec.new<str>()
-    for key in server.sessions.keys_view() {
+    // Commands temporarily remove sessions. Keep discovery in creation order
+    // even if multiple drivers started in the same millisecond.
+    let ids = server.sessions.keys()
+    ids.sort_by_key { id =>
+        if server.sessions.get_view(id) is .Some(s) { s.creation_order } else { 0 }
+    }
+    for key in ids {
         if server.sessions.get_view(key) is .Some(s) {
             let caps = read(s.state, "caps")
             items.push("{\"id\":${quote(key)},\"created\":${s.created},\"capabilities\":$caps}")

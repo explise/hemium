@@ -485,7 +485,7 @@ pub fn negotiate_for(body: str, defaults: str, relaxed: bool, require_driver: bo
     let fixed: str = if relaxed { fix_relaxed_caps(caps_raw) } else { caps_raw.clone() }
     let promoted = promote_w3c_options(fixed)
     if promoted.status != 200 { return promoted }
-    let with_defaults = inject_defaults(promoted.body.clone(), defaults)
+    let with_defaults = hemium.driver_lifecycle.prepare_caps(promoted.body, defaults)
     if with_defaults.status != 200 { return with_defaults }
     let rules = server_constraints()
     let chosen = select_candidate(with_defaults.body, rules, require_driver, backend, enabled, backends)

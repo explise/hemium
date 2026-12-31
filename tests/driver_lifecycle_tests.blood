@@ -1,0 +1,385 @@
+// AppiumDriver.createSession and getAppiumSessions, adapted from
+// packages/appium/test/unit/appiumdriver.spec.ts.
+namespace hemium
+
+// Random.Fixed repeats the same UUID. These tests need distinct sessions
+// to stay live together while the dispatcher serves interleaved commands.
+priv layer LifecycleRandom: std.sys.Random {
+    let index: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.rand.stream_bytes(index.fetch_add(1, std.sync.Ordering.AcqRel), n)
+    }
+}
+
+priv const LIFE_FAKE: str = r#"{"capabilities":{"alwaysMatch":{"platformName":"Fake","appium:automationName":"Fake"}}}"#
+priv const LIFE_REMOTE: str = r#"{"capabilities":{"alwaysMatch":{"platformName":"iOS","appium:automationName":"XCUITest"}}}"#
+
+priv fn lifecycle_start(mut server: Server, payload: str, wall: u64 = 100) -> str
+        needs { std.sys.Random, std.sys.Clock, http.Client } {
+    let reply = server.dispatch("POST", "/session", payload, 0, wall)
+    assert reply.status == 200
+    let id = text(reply.body, "sessionId")
+    assert !id.is_empty() && server.sessions.contains(id)
+    id
+}
+
+test "lifecycleport malformed later candidates cannot invoke the driver or evict a live session" {
+    provide { LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options { backend: 8100, override_sessions: true })
+        let id = lifecycle_start(mut server, LIFE_FAKE)
+        let valid = r#"{"platformName":"iOS","appium:automationName":"XCUITest"}"#
+        for caps in [r#"{"alwaysMatch":[]}"#, r#"{"firstMatch":[]}"#, r#"{"firstMatch":[null]}"#,
+                "{\"alwaysMatch\":$valid,\"firstMatch\":[{},{\"platformName\":\"iOS\"}]}",
+                "{\"firstMatch\":[$valid,{\"platformName\":\"iOS\",\"appium:automationName\":42}]}",
+                "{\"firstMatch\":[{\"platformName\":\"iOS\",\"appium:automationName\":42},$valid]}"] {
+            let result = server.dispatch("POST", "/session", "{\"capabilities\":$caps}", 1, 101)
+            assert result.status == 400 && text(result.body, "error") == "invalid argument"
+            assert server.sessions.len() == 1 && server.sessions.contains(id)
+        }
+        assert server.dispatch("GET", "/session/$id/window", "{}", 2, 102).status == 200
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "lifecycleport initial settings merge by name from defaults, alwaysMatch and the selected firstMatch" {
+    provide { LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let defaults = r#"{"appium:options":{"settings":{"defaultOnly":true,"choice":"default","filter":"old"}}}"#
+        let server = Server.new(Options { defaults: defaults.clone() })
+        let always = r#"{"platformName":"Fake","appium:settings":{"shared":true,"choice":"always"},"appium:settings[filter]":"sheet"}"#
+        let unsupported = r#"{"appium:automationName":"Missing","appium:settings":{"rejected":true}}"#
+        let selected = r#"{"appium:automationName":"Fake","appium:settings":{"choice":"outer"},"appium:options":{"settings":{"choice":"nested","nested":{"value":1}},"settings[flag]":false}}"#
+        let unused = r#"{"appium:automationName":"Fake","appium:settings":{"choice":"last","unused":true}}"#
+        let payload = "{\"capabilities\":{\"alwaysMatch\":$always,\"firstMatch\":[$unsupported,$selected,$unused]}}"
+        let id = lifecycle_start(mut server, payload)
+        let path = "/session/$id/appium"
+        let initial = server.dispatch("GET", "$path/settings", "{}", 1, 101)
+        assert initial.status == 200 && obj(initial.body).len() == 6
+        assert text(initial.body, "choice") == "nested" && text(initial.body, "filter") == "sheet"
+        assert field(initial.body, "defaultOnly") == "true" && field(initial.body, "shared") == "true"
+        assert field(initial.body, "flag") == "false" && field(initial.body, "nested") == r#"{"value":1}"#
+        let caps = server.dispatch("GET", "$path/capabilities", "{}", 2, 102)
+        assert caps.status == 200 && !caps.body.contains("settings")
+        assert text(caps.body, "automationName") == "Fake"
+        let edit = r#"{"settings":{"choice":"edited","nested":{"value":2}}}"#
+        assert server.dispatch("POST", "$path/settings", edit, 3, 103).status == 200
+        let next = lifecycle_start(mut server, payload, 104)
+        assert next != id
+        let later = server.dispatch("GET", "/session/$next/appium/settings", "{}", 5, 105)
+        assert later.body == initial.body && server.options.defaults == defaults
+        let saved = server.dispatch("GET", "$path/settings", "{}", 6, 106)
+        assert text(saved.body, "choice") == "edited" && field(saved.body, "nested") == r#"{"value":2}"#
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "lifecycleport candidates override earlier bracket settings and leave unrelated duplicates invalid" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let defaults = r#"{"appium:settings[choice]":"default","appium:settings":{"fromDefaults":true}}"#
+        let server = Server.new(Options { defaults: defaults.clone() })
+        let always = r#"{"platformName":"Fake","appium:automationName":"Fake","appium:settings[choice]":"always"}"#
+        let first = r#"[{"appium:settings":{"choice":"first"}},{"appium:settings":{"choice":"last","unused":true}}]"#
+        let payload = "{\"capabilities\":{\"alwaysMatch\":$always,\"firstMatch\":$first}}"
+        let id = lifecycle_start(mut server, payload)
+        let settings = server.dispatch("GET", "/session/$id/appium/settings", "{}", 0, 0)
+        assert text(settings.body, "choice") == "first"
+        assert field(settings.body, "fromDefaults") == "true" && obj(settings.body).len() == 2
+        let bad = payload.replace("appium:settings[choice]", "appium:deviceName")
+            .replace("\"appium:settings\":{\"choice\":\"first\"}", "\"appium:deviceName\":\"duplicate\"")
+        assert server.dispatch("POST", "/session", bad, 0, 0).status == 400
+        assert server.sessions.len() == 1
+    }
+}
+
+test "lifecycleport session discovery exposes exactly the live sessions and their own negotiated capabilities" {
+    provide { LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options {})
+        let route = "/appium/sessions"
+        assert server.dispatch("GET", route, "{}", 0, 0).status == 500
+        server.options.discover = true
+        assert server.dispatch("GET", route, "{}", 0, 0).body == "[]"
+        let a = LIFE_FAKE.replace("\"platformName\"", "\"appium:cap\":\"first\",\"platformName\"")
+        let b = LIFE_FAKE.replace("\"platformName\"", "\"appium:cap\":\"second\",\"platformName\"")
+        let first = lifecycle_start(mut server, a, 1101)
+        // Both complete within the same clock tick. A timestamp sort cannot
+        // reconstruct insertion order after commands take ownership of a session.
+        let second = lifecycle_start(mut server, b, 1101)
+        assert first != second
+        let found = array(server.dispatch("GET", route, "{}", 1, 1303).body)
+        assert found.len() == 2
+        assert text(found[0], "id") == first && field(found[0], "created") == "1101"
+        assert text(found[1], "id") == second && field(found[1], "created") == "1101"
+        assert text(field(found[0], "capabilities"), "cap") == "first"
+        assert text(field(found[1], "capabilities"), "cap") == "second"
+        assert server.dispatch("GET", "/session/$first/window", "{}", 1, 1304).status == 200
+        let after = array(server.dispatch("GET", route, "{}", 1, 1305).body)
+        assert after.len() == 2 && after[0] == found[0] && after[1] == found[1]
+        assert server.dispatch("DELETE", "/session/$first", "{}", 2, 1404).status == 200
+        let live = array(server.dispatch("GET", route, "{}", 3, 1505).body)
+        assert live.len() == 1 && live[0] == found[1]
+        assert server.dispatch("DELETE", "/session/$second", "{}", 4, 1606).status == 200
+        assert server.dispatch("GET", route, "{}", 5, 1707).body == "[]"
+    }
+}
+
+test "lifecycleport interleaved sessions keep plugin data and driver clock status isolated through deletion" {
+    provide { LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options { plugins: ["fake"] })
+        let running = LIFE_FAKE.replace("\"platformName\"", "\"appium:runClock\":true,\"platformName\"")
+        let a = lifecycle_start(mut server, running)
+        let b = lifecycle_start(mut server, LIFE_FAKE)
+        let first = "/session/$a"
+        let second = "/session/$b"
+        let clock = r#"{"script":"fake: getFakeDriverClockStatus","args":[]}"#
+        let one = r#"{"data":{"device":"first","items":[0,false]}}"#
+        let two = r#"{"data":["second",null]}"#
+        assert server.dispatch("POST", "$first/fake_data", one, 1, 101).status == 200
+        assert server.dispatch("GET", "$second/fake_data", "{}", 2, 102).body == "null"
+        assert server.dispatch("POST", "$second/fake_data", two, 3, 103).status == 200
+        assert server.dispatch("POST", "$first/execute/sync", clock, 4, 104).body == "true"
+        assert server.dispatch("POST", "$second/execute/sync", clock, 5, 105).body == "false"
+        assert server.dispatch("GET", "$first/fake_data", "{}", 6, 106).body == field(one, "data")
+        assert server.dispatch("POST", "$second/fake_data", "{}", 7, 107).status == 400
+        assert server.dispatch("DELETE", first, "{}", 8, 108).status == 200
+        let deleted = server.dispatch("GET", "$first/fake_data", "{}", 9, 109)
+        assert deleted.status == 404 && text(deleted.body, "error") == "invalid session id"
+        assert server.dispatch("GET", "$second/fake_data", "{}", 10, 110).body == field(two, "data")
+        let next = lifecycle_start(mut server, LIFE_FAKE)
+        assert server.dispatch("GET", "/session/$next/fake_data", "{}", 11, 111).body == "null"
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "lifecycleport empty defaults preserve requests and invalid combined settings cannot override the running session" {
+    provide { LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options { defaults: "", override_sessions: true, backend: 8100 })
+        let id = lifecycle_start(mut server, LIFE_FAKE)
+        let live = "/session/$id/appium/settings"
+        assert server.dispatch("GET", live, "{}", 0, 0).body == "{}"
+        let always = r#"{"platformName":"iOS","appium:automationName":"XCUITest","appium:settings":{"shared":1}}"#
+        let candidate = r#"{"appium:settings":{"selected":2}}"#
+        let payload = "{\"capabilities\":{\"alwaysMatch\":$always,\"firstMatch\":[$candidate]}}"
+        for bad in [payload.replace("shared", "__proto__"), payload.replace("selected", "__proto__")] {
+            let rejected = server.dispatch("POST", "/session", bad, 1, 101)
+            assert rejected.status == 400 && text(rejected.body, "error") == "invalid argument"
+            assert server.sessions.contains(id)
+        }
+        server.options.defaults = r#"{"appium:options":{"settings[__proto__]":true}}"#
+        let invalid = server.dispatch("POST", "/session", payload, 2, 102)
+        assert invalid.status == 400 && text(invalid.body, "message").contains("__proto__")
+        assert server.sessions.len() == 1 && server.dispatch("GET", live, "{}", 3, 103).body == "{}"
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "lifecycleport only selected settings reach the downstream update after driver startup" {
+    provide { LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let defaults = r#"{"platformName":"default","appium:deviceName":"fallback","appium:options":{"settings":{"base":1,"choice":"default"}}}"#
+        let options = Options { defaults: defaults.clone(), backend: 8900 }
+        options.backends.insert("xcuitest", 8100)
+        let server = Server.new(move options)
+        http.ClientStubCtrl.on_post("/session", 200, r#"{"value":{"sessionId":"device","capabilities":{"platformName":"iOS","driverVersion":"2.1"}}}"#)
+        http.ClientStubCtrl.on_post("/session/device/appium/settings", 200, r#"{"value":null}"#)
+        let always = r#"{"platformName":"iOS","appium:automationName":"XCUITest","appium:settings[filter]":"sheet"}"#
+        let first = r#"[{"appium:options":{"settings":{"choice":"first","nested":{"value":1}}}},{"appium:settings":{"unused":true}}]"#
+        let payload = "{\"capabilities\":{\"alwaysMatch\":$always,\"firstMatch\":$first}}"
+        let id = lifecycle_start(mut server, payload)
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 2
+        assert calls[0].url == "http://127.0.0.1:8100/session"
+        let .Json { data } = calls[0].body else { assert false; return }
+        let caps = field(data, "capabilities")
+        let request = field(caps, "alwaysMatch")
+        assert field(caps, "firstMatch") == "[{}]" && !request.contains("settings")
+        assert text(request, "platformName") == "iOS" && text(request, "appium:deviceName") == "fallback"
+        assert text(request, "appium:automationName") == "XCUITest"
+        assert calls[1].url == "http://127.0.0.1:8100/session/device/appium/settings"
+        let .Json { data: body } = calls[1].body else { assert false; return }
+        let applied = field(body, "settings")
+        assert obj(applied).len() == 4 && field(applied, "base") == "1"
+        assert text(applied, "choice") == "first" && text(applied, "filter") == "sheet"
+        assert field(applied, "nested") == r#"{"value":1}"#
+        let actual = server.dispatch("GET", "/session/$id/appium/capabilities", "{}", 1, 101)
+        assert actual.status == 200 && text(actual.body, "driverVersion") == "2.1"
+        assert http.ClientStubCtrl.request_count() == 2 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "lifecycleport initial settings failure rolls back exactly once and preserves the initial error if cleanup fails" {
+    provide { LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options { backend: 8100, discover: true, plugins: ["fake"] })
+        let caps = LIFE_REMOTE.replace("\"platformName\"", "\"appium:settings[filter]\":42,\"platformName\"")
+        for fails in [false, true] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            http.ClientStubCtrl.on_post("/session", 200, r#"{"value":{"sessionId":"new","capabilities":{"webSocketUrl":"ws://localhost:8100/bidi/new"}}}"#)
+            http.ClientStubCtrl.on_post("/session/new/appium/settings", 400,
+                r#"{"value":{"error":"invalid argument","message":"unsupported initial setting","stacktrace":""}}"#)
+            if fails {
+                http.ClientStubCtrl.on_delete("/session/new", 500,
+                    r#"{"value":{"error":"unknown error","message":"cleanup failed","stacktrace":""}}"#)
+            } else {
+                http.ClientStubCtrl.on_delete("/session/new", 204, "")
+            }
+            let rejected = server.dispatch("POST", "/session", caps, 1, 101)
+            assert rejected.status == 400 && text(rejected.body, "error") == "invalid argument"
+            assert text(rejected.body, "message") == "unsupported initial setting"
+            assert server.sessions.is_empty() && server.discover().body == "[]"
+            server.expire(100000)
+            let requests = http.ClientStubCtrl.requests()
+            assert requests.len() == 3 && requests[2].url.ends_with("/session/new")
+            assert requests[2].method is .Delete
+            assert http.ClientStubCtrl.open_body_count() == 0
+        }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on_post("/session", 200, r#"{"value":{"sessionId":"new","capabilities":{}}}"#)
+        let id = lifecycle_start(mut server, LIFE_REMOTE)
+        assert server.dispatch("GET", "/session/$id/fake_data", "{}", 2, 102).body == "null"
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "lifecycleport a rejected startup cannot register a session or issue a settings update" {
+    provide { LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options { backend: 8100 })
+        let caps = LIFE_REMOTE.replace("\"platformName\"", "\"appium:settings[filter]\":42,\"platformName\"")
+        http.ClientStubCtrl.on_post("/session", 500, r#"{"value":{"error":"session not created","message":"startup failed"}}"#)
+        let failed = server.dispatch("POST", "/session", caps, 1, 101)
+        assert failed.status == 500 && text(failed.body, "error") == "session not created"
+        assert text(failed.body, "message").ends_with("startup failed")
+        assert server.sessions.is_empty() && http.ClientStubCtrl.request_count() == 1
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/session", 200, r#"{"value":{"capabilities":{"platformName":"iOS"}}}"#)
+        let missing = server.dispatch("POST", "/session", caps, 2, 102)
+        assert text(missing.body, "error") == "session not created"
+        assert server.sessions.is_empty() && http.ClientStubCtrl.request_count() == 2
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "lifecycleport override releases every old session before starting another even when one driver fails" {
+    provide { LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options { backend: 8100, discover: true })
+        let old = Vec.new<str>()
+        for remote in ["first", "second", "third"] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/session", 200, "{\"value\":{\"sessionId\":\"$remote\",\"capabilities\":{}}}")
+            old.push(lifecycle_start(mut server, LIFE_REMOTE))
+        }
+        old.push(lifecycle_start(mut server, LIFE_FAKE))
+        assert server.sessions.len() == 4
+        server.options.override_sessions = true
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on_delete("/session/first", 204, "")
+        http.ClientStubCtrl.on_delete("/session/second", 500, r#"{"value":{"error":"unknown error","message":"already shut down"}}"#)
+        http.ClientStubCtrl.on_delete("/session/third", 204, "")
+        http.ClientStubCtrl.on_post("/session", 200, r#"{"value":{"sessionId":"next","capabilities":{}}}"#)
+        let next = lifecycle_start(mut server, LIFE_REMOTE)
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 4 && calls[3].method is .Post
+        let targets = Vec.new<str>()
+        for i in 0..3 {
+            assert calls[i].method is .Delete
+            targets.push(calls[i].url.clone())
+        }
+        for remote in ["first", "second", "third"] {
+            assert targets.contains("http://127.0.0.1:8100/session/$remote")
+        }
+        for id in old {
+            let stale = server.dispatch("GET", "/session/$id/appium/capabilities", "{}", 1, 101)
+            assert stale.status == 404 && text(stale.body, "error") == "invalid session id"
+        }
+        assert server.sessions.len() == 1 && server.sessions.contains(next)
+        assert http.ClientStubCtrl.request_count() == 4 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "lifecycleport delete failure stops routing, drops plugin state and suppresses a second teardown" {
+    provide { LifecycleRandom, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options { backend: 8100, plugins: ["fake"], discover: true })
+        http.ClientStubCtrl.on_post("/session", 200, r#"{"value":{"sessionId":"broken","capabilities":{}}}"#)
+        http.ClientStubCtrl.on_delete("/session/broken", 500, r#"{"value":{"error":"unknown error","message":"teardown failed"}}"#)
+        let id = lifecycle_start(mut server, LIFE_REMOTE)
+        let path = "/session/$id"
+        assert server.dispatch("POST", "$path/fake_data", r#"{"data":"old"}"#, 0, 0).status == 200
+        let failed = server.dispatch("DELETE", path, "{}", 1, 101)
+        assert failed.status == 500 && text(failed.body, "message").ends_with("teardown failed")
+        assert server.discover().body == "[]"
+        for route in ["$path/source", "$path/fake_data", "$path/appium/capabilities"] {
+            let invalid = server.dispatch("GET", route, "{}", 2, 102)
+            assert invalid.status == 404 && text(invalid.body, "error") == "invalid session id"
+        }
+        assert server.dispatch("DELETE", path, "{}", 3, 103).status == 404
+        server.expire(100000)
+        assert http.ClientStubCtrl.request_count() == 2
+        let fresh = lifecycle_start(mut server, LIFE_REMOTE)
+        assert server.dispatch("GET", "/session/$fresh/fake_data", "{}", 4, 104).body == "null"
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "lifecycleport concurrent idle deadlines are independent of status, discovery and commands to other sessions" {
+    provide { LifecycleRandom, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options { plugins: ["fake"], discover: true })
+        let input = LIFE_FAKE.replace("\"platformName\"", "\"appium:newCommandTimeout\":0.25,\"platformName\"")
+        let first = lifecycle_start(mut server, input)
+        let second = lifecycle_start(mut server, input)
+        std.sys.Clock.Test.advance(std.time.millis(125))
+        let status = server.dispatch("GET", "/status", "{}", 125, 225)
+        assert field(status.body, "ready") == "true" && !text(field(status.body, "build"), "version").is_empty()
+        let discovery = server.dispatch("GET", "/appium/sessions", "{}", 125, 225)
+        assert array(discovery.body).len() == 2
+        let source = server.dispatch("GET", "/session/$second/source", "{}", 125, 225)
+        assert string(source.body) == "<Fake>[\"$second\"]</Fake>"
+        server.expire(249)
+        assert server.sessions.len() == 2
+        server.expire(250)
+        assert !server.sessions.contains(first) && server.sessions.contains(second)
+        server.expire(374)
+        assert server.sessions.contains(second)
+        server.expire(375)
+        assert server.sessions.is_empty() && http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "lifecycleport initial settings and proxied successes or failures restart the idle timer at completion" {
+    provide { LifecycleRandom, std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig {}) } {
+        let options = Options { backend: 8100, plugins: ["fake"] }
+        let server = Server.new(move options)
+        let input = LIFE_REMOTE.replace("\"platformName\"", "\"appium:newCommandTimeout\":1,\"appium:settings[enabled]\":true,\"platformName\"")
+        for fails in [false, true] {
+            std.sys.Clock.Test.reset()
+            http.ClientStubCtrl.clear_requests()
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/session", 200, r#"{"value":{"sessionId":"ios","capabilities":{}}}"#)
+            http.ClientStubCtrl.on_post("/session/ios/appium/settings", 200, r#"{"value":null}"#)
+            http.ClientStubCtrl.on_delete("/session/ios", 204, "")
+            if fails {
+                http.ClientStubCtrl.on_get("/session/ios/window", 404,
+                    r#"{"value":{"error":"no such window","message":"closed"}}"#)
+            } else {
+                http.ClientStubCtrl.on_get("/session/ios/window", 200, r#"{"value":"handle"}"#)
+            }
+            // The command began at time 0. Driver startup has taken two seconds.
+            std.sys.Clock.Test.advance(std.time.millis(2000))
+            let id = lifecycle_start(mut server, input)
+            server.expire(2999)
+            assert server.sessions.contains(id)
+            std.sys.Clock.Test.advance(std.time.millis(999))
+            let result = server.dispatch("GET", "/session/$id/window", "{}", 2999, 3099)
+            if fails {
+                assert result.status == 404 && text(result.body, "error") == "no such window"
+            } else {
+                assert result.status == 200 && string(result.body) == "<<handle>>"
+            }
+            server.expire(3998)
+            assert server.sessions.contains(id)
+            server.expire(3999)
+            assert server.sessions.is_empty()
+            let calls = http.ClientStubCtrl.requests()
+            assert calls.len() == 4 && calls[3].method is .Delete
+            assert calls[3].url == "http://127.0.0.1:8100/session/ios"
+        }
+    }
+}

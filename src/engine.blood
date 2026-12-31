@@ -3,7 +3,7 @@
 namespace hemium
 
 priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
-    needs { std.sys.Random, http.Client } {
+    needs { std.sys.Random, std.sys.Clock, http.Client } {
     let chosen = server.options.negotiate(body)
     if chosen.status != 200 { return chosen }
     let policy = app_policy(chosen.body, server.options.app_rules)
@@ -23,7 +23,7 @@ priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
         }
     }
     let fields = obj(chosen.body)
-    let settings = if driver == "fake" { hemium.caps.pull_settings(mut fields) } else { "{}" }
+    let settings = hemium.caps.pull_settings(mut fields)
     let initial = hemium.timeouts.update_settings_reply("{}", settings, hemium.timeouts.max_settings_size_bytes())
     if initial.status != 200 { return initial }
     let caps = pack(fields)
@@ -70,8 +70,14 @@ priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
         let port = server.options.backends.get(driver) ?? server.options.backend
         let attached = session.attach_backend(port, hemium.caps.downstream_request(caps))
         if attached.status != 200 { return attached }
+        let applied = hemium.driver_lifecycle.apply_driver_settings(session, initial.body)
+        if applied.status != 200 { return applied }
         session.advertise_bidi(server.options)
     }
+    let ready = std.sys.Clock.now() / 1000000
+    if ready > session.last { session.last = ready }
+    server.session_sequence += 1
+    session.creation_order = server.session_sequence
     let effective = read(session.state, "caps")
     hemium.events.log_event(mut session.state, "newSessionStarted")
     server.sessions.insert(id.clone(), move session)
