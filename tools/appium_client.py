@@ -106,13 +106,40 @@ def check_general(driver):
     print("Client session, settings and timeouts passed")
 
 
+def check_alert_isolation(url, options):
+    # The original alerts suite ends with a prompt still open. Cover that
+    # condition with both an overlapping session and a replacement session.
+    first = webdriver.Remote(url, options=options)
+    try:
+        first.find_element(AppiumBy.ID, "AlertButton").click()
+        assert first.switch_to.alert.text == "Fake Alert"
+        peer = webdriver.Remote(url, options=options)
+        try:
+            assert peer.session_id != first.session_id
+            expect_error(NoAlertPresentException, lambda: peer.switch_to.alert)
+            peer.find_element(AppiumBy.ID, "Button2").click()
+            assert first.switch_to.alert.text == "Fake Alert"
+        finally:
+            peer.quit()
+    finally:
+        first.quit()
+    replacement = webdriver.Remote(url, options=options)
+    try:
+        expect_error(NoAlertPresentException, lambda: replacement.switch_to.alert)
+        replacement.find_element(AppiumBy.ID, "Button2").click()
+    finally:
+        replacement.quit()
+    print("Client concurrent and replacement session alert isolation passed")
+
+
 def smoke(binary):
     print(f"Appium-Python-Client {version('Appium-Python-Client')}, Selenium {version('selenium')}")
     with running(binary, "--base-path", "/wd/hub") as port:
         options = AppiumOptions().load_capabilities({
             "platformName": "Fake", "automationName": "Fake", "deviceName": "Commodore 64",
         })
-        driver = webdriver.Remote(f"http://127.0.0.1:{port}/wd/hub", options=options)
+        url = f"http://127.0.0.1:{port}/wd/hub"
+        driver = webdriver.Remote(url, options=options)
         try:
             check_general(driver)
             check_inputs(driver)
@@ -120,6 +147,7 @@ def smoke(binary):
             check_contexts(driver)
         finally:
             driver.quit()
+        check_alert_isolation(url, options)
 
 
 if __name__ == "__main__":
