@@ -425,3 +425,17 @@ test "schemaport local schema references and branches inherit the enclosing exte
     let .Ok(range) = registry.validate_value(r#"{"port":65536}"#, "plugin-config.json") else { assert false; return }
     assert range.len() == 1 && range[0].keyword == "maximum"
 }
+
+test "supportbridge formatter preserves AJV arguments and selects the requested extension" {
+    let schema = server_schema()
+    let errors = r#"[{"keyword":"required","params":{"missingProperty":"name"}}]"#
+    let options = r#"{"schemaId":"driver-fake.json","pretty":false,"json":"{}"}"#
+    let .Ok(report) = schema.error_report(errors, "{\"driver\":{}}", options) else { assert false; return }
+    assert report.errors == errors && report.config == "{\"driver\":{}}"
+    assert report.format == "js" && (report.json ?? "") == "{}"
+    assert report.schema == (schema.get_schema("driver-fake.json").ok() ?? "")
+    let .Ok(cli) = schema.error_report(errors) else { assert false; return }
+    assert cli.format == "cli" && cli.json.is_none()
+    assert schema.error_report("[]").error()? == "Array of errors must be non-empty"
+    assert schema.error_report(errors, "{}", "{\"schemaId\":\"missing\"}").is_err()
+}

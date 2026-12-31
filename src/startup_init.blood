@@ -94,3 +94,63 @@ pub fn initialize(mut scopes: hemium.schema.SchemaScopes, home: str, files: Map<
     if scopes.leave() is .Err(message) { return .Err(move message) }
     move result
 }
+
+// Resolve module files from the same bounded snapshots as the manifest. The
+// host chooses whether and how to load them. No host file is opened here.
+@derive(std.Json)
+pub struct DriverEntry {
+    pub path: str
+    pub member: str
+}
+
+priv fn package_entry(directory: str, files: Map<str,str>) -> Option<str> {
+    if directory.is_empty() || directory.len() > 4096 || files.len() > 4096 { return .None }
+    let root = std.path.normalize_in(.Posix, directory)
+    let manifest = hemium.read(files, "$root/package.json")
+    if manifest.len() > 1048576 || (!manifest.is_empty() && hemium.kind(manifest) != "object") {
+        return .None
+    }
+    let main = hemium.text(manifest, "main")
+    if main.starts_with("/") || main.contains("\\") || main.len() > 4096 { return .None }
+    if !main.is_empty() {
+        let target = std.path.normalize_in(.Posix, std.path.join_in(.Posix, root, main))
+        if target != root && !target.starts_with("$root/") { return .None }
+        for candidate in [target.clone(), "$target.js", "$target/index.js"] {
+            if files.contains(candidate) { return .Some(candidate.clone()) }
+        }
+    }
+    let index = "$root/index.js"
+    if files.contains(index) { return .Some(move index) }
+    .None
+}
+
+/// Search the caller's refreshed NODE_PATH in order. Bare packages may use
+/// package.json "main" or the conventional index.js entry point.
+pub fn resolve_node_module(name: str, node_path: str, files: Map<str,str>) -> Option<str> {
+    if !hemium.registry.valid_package_name(name) || node_path.len() > 32768 || files.len() > 4096 { return .None }
+    for root in node_path.split(":") {
+        if root.is_empty() || root.len() > 4096 { continue }
+        let dir = std.path.join_in(.Posix, root, name)
+        if files.contains("$dir.js") { return .Some("$dir.js") }
+        if package_entry(dir, files) is .Some(file) { return .Some(move file) }
+    }
+    .None
+}
+
+/// Only manifest-backed driver entry points are considered. The caller
+/// receives import requests after the standalone schema has been restored.
+pub fn driver_entries(manifest: str, files: Map<str,str>) -> Vec<DriverEntry> {
+    let result = Vec.new<DriverEntry>()
+    if files.len() > 4096 || manifest.len() > 4194304 { return result }
+    let drivers = hemium.extensions.manifest_section(manifest, "driver")
+    for name in drivers.keys_view() {
+        let record = hemium.read(drivers, name)
+        let member = hemium.text(record, "mainClass")
+        if member.is_empty() { continue }
+        let dir = hemium.text(record, "installPath")
+        if package_entry(dir, files) is .Some(path) {
+            result.push(DriverEntry { path: move path, member: move member })
+        }
+    }
+    result
+}

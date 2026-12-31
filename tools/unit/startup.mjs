@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {registerHooks} from 'node:module';
+import {pathToFileURL} from 'node:url';
 import {mock} from 'node:test';
 import {isDeepStrictEqual} from 'node:util';
 import {loadSuite} from '../suites.mjs';
@@ -51,6 +54,64 @@ export function createSandbox() {
   };
 }
 
+// Only the three literal, digest-pinned modules created by the original
+// bootstrap tests can be evaluated. Keep their writes and package resolution
+// inside the in-memory fixtures and remove every loader hook after use.
+const suiteURL = 'file:///hemium-unit-startup/test/unit/bootstrap/appium-initializer.spec.ts';
+const apiURL = new URL('../../../lib/main.js', suiteURL).href;
+const fixtureFormats = new Map([
+  ['db35e87a45187e8d009bad14edfed6e20f0929f9e5b26fad9eed76d079d75b8f', 'commonjs'],
+  ['7d089ff81d41ae492cd77a211d1b3d41dffeb1df5ef50aa8492b96ee8b40cc78', 'module'],
+  ['bc6087820f7fe1672a02367547df60f6ef3684d7bb3299091b5738622eae691b', 'module'],
+]);
+
+function fixtureLoader(files, invoke) {
+  let common;
+  function checked(file, format) {
+    const source = files.get(file);
+    const digest = createHash('sha256').update(source).digest('hex');
+    assert.equal(fixtureFormats.get(digest), format, 'Unpinned startup fixture ' + file);
+    return {source, format, shortCircuit: true};
+  }
+  return {
+    refresh(nodePath) {
+      let entry, source;
+      common?.deregister();
+      common = registerHooks({
+        resolve(name, context, next) {
+          if (context.parentURL !== suiteURL || name.startsWith('node:')) return next(name, context);
+          const file = invoke('resolveNodeModule', name, nodePath, Object.fromEntries(files));
+          assert.ok(file, 'Missing module in NODE_PATH snapshot: ' + name);
+          entry = pathToFileURL(file).href;
+          source = checked(file, 'commonjs');
+          return {url: entry, shortCircuit: true};
+        },
+        load(url, context, next) {
+          return url === entry ? source : next(url, context);
+        },
+      });
+    },
+    clear() { common?.deregister(); common = undefined; },
+    async loadDriver(file) {
+      const entry = pathToFileURL(file).href;
+      const source = checked(file, 'module');
+      const hooks = registerHooks({
+        resolve(name, context, next) {
+          if (name === entry) return {url: entry, shortCircuit: true};
+          if (context.parentURL !== entry || name === 'node:url') return next(name, context);
+          assert.ok(name === apiURL || name === 'node:fs', 'Unexpected driver fixture import ' + name);
+          return {url: suiteURL, shortCircuit: true};
+        },
+        load(url, context, next) {
+          return url === entry ? source : next(url, context);
+        },
+      });
+      try { return await import(entry); }
+      finally { hooks.deregister(); }
+    },
+  };
+}
+
 export default async function register({pinned, invoke, invokeFor, packages}) {
   const extension = await pinned('appium/test/unit/cli/extension.spec.ts',
     '437207ff1e037017a8ea4b71e624c7168a461d2afbfb24b0547640a4910a4823');
@@ -70,10 +131,10 @@ export default async function register({pinned, invoke, invokeFor, packages}) {
     '4f0108561834e01904185c82dc1e488df438bbe6c67fc4ab2ff0b52c05e38ec0');
   const doctor = await pinned('appium/test/unit/doctor.spec.ts',
     '050c5ef544f76e717925c384a1afb4a48182a092f82117d98dccb60bec0391df');
-  const doctorUtils = await pinned('support/lib/doctor.ts',
-    '53cb7b88bc206c8f143f60d59e6e623e850753efe74d5cf282935cd36cb2b0cb');
 
-  const run = await loadSuite('hemium:unit-startup', `
+  const {simulatedServer} = await import('./httpserver.mjs');
+  const transport = simulatedServer(invokeFor.bind(null, 'httpserver'), invokeFor);
+  const run = await loadSuite(suiteURL, `
 import assert from 'node:assert/strict';
 import {before, after, beforeEach, afterEach, describe, it, mock} from 'node:test';
 import path from 'node:path';
@@ -81,11 +142,20 @@ import {access} from 'node:fs/promises';
 import {Console} from 'node:console';
 import {EventEmitter} from 'node:events';
 import {Writable} from 'node:stream';
-${doctorUtils(3, 35)}
+import {fileURLToPath} from 'node:url';
+class SkippedError extends Error {}
 
-export default function run({invoke, invokeFor, packages, createSandbox}) {
+// Expose the same registry and file handles to the importing driver.
+export let writeFileSync, finalizeSchema, getSchema, readConfigFile, validate;
+function exposeApi(bindings) {
+  ({writeFileSync, finalizeSchema, getSchema, readConfigFile, validate} = bindings);
+}
+
+export default function run({invoke, invokeFor, packages, createSandbox, fixtureLoader, transport}) {
   // This process object and all writable paths belong to this suite alone.
-  let process = {env: {}, version: globalThis.process.version, argv: []};
+  let process = Object.assign(new EventEmitter(), {env: {}, version: globalThis.process.version, argv: []});
+  const files = new Map();
+  const modules = fixtureLoader(files, invoke);
   const console = new Console(new Writable({write(_bytes, _encoding, done) { done(); }}));
   const os = {tmpdir: () => '/tmp'};
   const dirs = new Map(), aliases = new Map();
@@ -98,9 +168,13 @@ export default function run({invoke, invokeFor, packages, createSandbox}) {
   };
   function checkNodeOk() { invoke('checkNode', process.version); }
   async function requireDir(dir) { invoke('requireDir', dir, dirs.get(dir)); }
-  function adjustNodePath() { process.env = invoke('adjustNodePath', process.env, path.join(packages, 'appium')); }
-  ${node(9, 135)}
-  ${node(155, 156)}
+  function adjustNodePath() {
+    process.env = invoke('adjustNodePath', process.env, path.join(packages, 'appium'));
+    modules.refresh(process.env.NODE_PATH);
+  }
+  ${node(9, 116)}
+    afterEach(() => modules.clear());
+  ${node(117, 156)}
 
   ${setup(9, 10)}
   ${setup(12, 12)}
@@ -117,8 +191,14 @@ export default function run({invoke, invokeFor, packages, createSandbox}) {
   let cached;
   const references = new Map();
   function resetSchema() { history = []; cached = undefined; references.clear(); }
+  function intern(ref, document) {
+    if (references.has(ref)) assert.deepEqual(document, references.get(ref));
+    else references.set(ref, document);
+    return references.get(ref);
+  }
   function finalizeSchema() {
     const docs = invokeFor('schema', 'finalizeSchema', history);
+    for (const [ref, doc] of Object.entries(docs)) docs[ref] = intern(ref, doc);
     if (cached) assert.deepEqual(docs, cached);
     else {
       history.push(['finalizeSchema']);
@@ -127,10 +207,7 @@ export default function run({invoke, invokeFor, packages, createSandbox}) {
     return cached;
   }
   function getSchema(ref) {
-    const document = invokeFor('schema', 'getSchema', history, ref);
-    if (references.has(ref)) assert.deepEqual(document, references.get(ref));
-    else references.set(ref, document);
-    return references.get(ref);
+    return intern(ref, invokeFor('schema', 'getSchema', history, ref));
   }
   const validate = (value, ref) => invokeFor('schema', 'validate', history, value, ref);
   function toParserArgs() {
@@ -213,6 +290,9 @@ export default function run({invoke, invokeFor, packages, createSandbox}) {
       }
     }
   }
+  const doctorUtils = {FixSkippedError: SkippedError, ...Object.fromEntries(['ok', 'nok', 'nokOptional']
+    .map(method => [method, invokeFor.bind(null, 'archward', 'doctorCheck', method)]))};
+  ${doctor(9, 9)}
   ${doctor(11, 193)}
 
   const sinon = {assert: {
@@ -263,12 +343,11 @@ export default function run({invoke, invokeFor, packages, createSandbox}) {
     await fs.rmdir(appiumHome);
   ${cli(44, 238)}
 
-  // Inert file snapshots, including the fixtures' unused JS entry points.
-  // The two live import and HTTP callback tests are outside this suite.
-  const files = new Map();
   const mkdtemp = fs.mkdtemp;
   async function mkdir(dir) { dirs.set(dir, 0o700); }
   async function writeFile(path, contents) { files.set(path, contents); }
+  async function readFile(path) { assert.ok(files.has(path)); return files.get(path); }
+  Object.assign(fs, {mkdir, rm});
   async function rm(dir) {
     for (const entries of [dirs, files, aliases]) {
       for (const key of entries.keys()) if (key === dir || key.startsWith(dir + '/')) entries.delete(key);
@@ -300,7 +379,7 @@ export default function run({invoke, invokeFor, packages, createSandbox}) {
     const config = kind => ({isInstalled: name => invoke('installed', manifest, kind, name)});
     const extensionArgs = (kind, name) => invoke('extensionArgs', args, defaults, kind, name) ?? undefined;
     return {
-      parsedArgs: args,
+      parsedArgs: args, entries: result.entries,
       driverConfig: config('driver'),
       pluginConfig: config('plugin'),
       appiumDriver: {
@@ -309,8 +388,30 @@ export default function run({invoke, invokeFor, packages, createSandbox}) {
       },
     };
   }
-  ${initializer(14, 89)}
-  ${initializer(167, 357)}
+  exposeApi({finalizeSchema, getSchema, validate, readConfigFile, writeFileSync(url, contents) {
+    const file = fileURLToPath(url);
+    assert.ok(dirs.has(path.dirname(file)));
+    files.set(file, contents);
+  }});
+  const fetch = transport.fetch;
+  async function main(options) {
+    const {parsedArgs, entries} = await init(options);
+    for (const {path, member} of entries) {
+      const driver = await modules.loadDriver(path);
+      assert.equal(typeof driver[member], 'function', 'Missing driver export ' + member);
+    }
+    const routeConfiguringFunction = transport.routeConfiguringFunction({
+      sessionExists: () => false,
+      async executeCommand(command) {
+        assert.equal(command, 'getStatus');
+        return invokeFor('umbrella', 'status', false);
+      },
+    });
+    return transport.server({
+      port: parsedArgs.port, hostname: parsedArgs.address, cliArgs: parsedArgs, routeConfiguringFunction,
+    });
+  }
+  ${initializer(14, 357)}
 
   // Manifest reads use JSON, a YAML subset. Owned locks are snapshots of
   // native exclusive-create files. The host only advances the mock clock
@@ -416,5 +517,5 @@ export default function run({invoke, invokeFor, packages, createSandbox}) {
   });
 }
 `);
-  run({invoke, invokeFor, packages, createSandbox});
+  run({invoke, invokeFor, packages, createSandbox, fixtureLoader, transport});
 }

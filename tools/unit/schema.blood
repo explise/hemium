@@ -169,6 +169,15 @@ pub fn test_schema(name: str, args: Vec<str>) -> hemium.Reply {
     match name {
         "enter" | "leave" | "registerSchema" | "finalizeSchema" => schema_update(mut scopes, name, args),
         "isFinalized" => hemium.ok(std.json.encode(scopes.current.ready)),
+        "errorReport" => {
+            let opts = args.get(3) ?? "{}"
+            let report = match scopes.current.error_report(b, c, opts) {
+                .Err(message) => { return schema_fault(message) },
+                .Ok(result) => result,
+            }
+            let settings = "{\"format\":${hemium.quote(report.format)},\"json\":${std.json.encode(report.json)}}"
+            hemium.ok("[${report.schema},${report.config},${report.errors},$settings]")
+        },
         "getSchema" => schema_result(scopes.current.get_schema(if b.is_empty() { "appium.json" } else { hemium.string(b) })),
         "getDefaultsForSchema" => schema_result(scopes.current.get_defaults()),
         "flattenSchema" => {

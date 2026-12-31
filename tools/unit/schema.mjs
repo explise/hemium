@@ -1,4 +1,5 @@
 import {loadSuite} from '../suites.mjs';
+import {createSandbox} from './startup.mjs';
 
 export default async function register({pinned, invoke, packages}) {
   const argSpec = await pinned('appium/test/unit/schema/arg-spec.spec.ts',
@@ -29,7 +30,7 @@ import {before, after, beforeEach, afterEach, describe, it} from 'node:test';
 import {readdirSync, readFileSync, realpathSync} from 'node:fs';
 ${transformers(2, 4)}
 ${config(9, 463)}
-export default function run({invoke, fakeDriverSchema, DRIVER_SCHEMA_FIXTURE, defaultArgsFixture, flattenedSchemaFixture}) {
+export default function run({invoke, createSandbox, fakeDriverSchema, DRIVER_SCHEMA_FIXTURE, defaultArgsFixture, flattenedSchemaFixture}) {
   const DRIVER_TYPE = 'driver';
   const PLUGIN_TYPE = 'plugin';
   const APPIUM_CONFIG_SCHEMA_ID = 'appium.json';
@@ -91,7 +92,6 @@ export default function run({invoke, fakeDriverSchema, DRIVER_SCHEMA_FIXTURE, de
   const getDefaultsForSchema = () => call('getDefaultsForSchema', history);
   const flattenSchema = () => call('flattenSchema', history);
   const validate = (...args) => call('validate', history, ...args);
-  const formatErrors = (...args) => call('formatErrors', ...args);
 
   function toParserArgs(warn) {
     const registry = history.slice();
@@ -127,11 +127,17 @@ export default function run({invoke, fakeDriverSchema, DRIVER_SCHEMA_FIXTURE, de
   ${cliArgs(12, 385)}
   ${transformers(9, 63)}
 
-  // Omit the Sinon-specific better-ajv-errors wiring.
-  ${format(9, 9)}
-    ${format(39, 61)}
-    });
-  });
+  // The upstream stub is the formatter. Blood supplies its four arguments.
+  ${format(9, 10)}
+    ${format(12, 12)}
+    const schema = {finalizeSchema, getSchema};
+    function formatErrors(errors = [], config = {}, options = {}) {
+      const [document, value, issues, opts] = call('errorReport', history, errors, config, options);
+      return betterAjvMock(document, value, issues, {...opts, json: opts.json ?? undefined});
+    }
+    ${format(18, 21)}
+    ${format(27, 29)}
+    ${format(31, 89)}
 
   // Use independent registry instances instead of importing a module singleton.
   ${schema(14, 14)}
@@ -140,7 +146,7 @@ export default function run({invoke, fakeDriverSchema, DRIVER_SCHEMA_FIXTURE, de
 }
 `);
   run({
-    invoke,
+    invoke, createSandbox,
     fakeDriverSchema: await loadSuite('hemium:unit-schema-fake', fakeDriver(1, 43)),
     DRIVER_SCHEMA_FIXTURE: await loadSuite('hemium:unit-schema-driver', driver(1, 15)),
     defaultArgsFixture: await loadSuite('hemium:unit-schema-defaults', defaults(1, 30)),

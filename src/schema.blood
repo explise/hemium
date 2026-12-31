@@ -777,11 +777,43 @@ priv fn source_position(json: str, path: str) -> Option<Position> {
     .Some(pos)
 }
 
+/// Callback arguments for a host diagnostic formatter. Preserve the input
+/// document and every AJV error property, including keyword-specific params.
+pub struct ErrorReport {
+    pub schema: str
+    pub config: str
+    pub errors: str
+    pub format: str
+    pub json: Option<str>
+}
+
+priv fn report_error(count: u64, bytes: u64) -> str {
+    if count == 0 { return "Array of errors must be non-empty" }
+    if count > 64 || bytes > 2097152 { return "Error report exceeds input limits" }
+    ""
+}
+
+pub fn Schema.error_report(schema: Schema, errors: str, config: str = "{}", options: str = "{}") -> Result<ErrorReport,str> {
+    let source = hemium.field(options, "json")
+    let json: Option<str> = try std.json.decode<str>(source)
+    let problem = report_error(hemium.array(errors).len(), (json ?? "").len())
+    if !problem.is_empty() { return .Err(move problem) }
+    let id = hemium.text(options, "schemaId")
+    let document = match schema.get_schema(if id.is_empty() { "appium.json" } else { id.clone() }) {
+        .Err(message) => { return .Err(move message) },
+        .Ok(value) => value,
+    }
+    .Ok(ErrorReport {
+        schema: move document, config: config.clone(), errors: errors.clone(), json: move json,
+        format: if hemium.field(options, "pretty") == "false" { "js" } else { "cli" },
+    })
+}
+
 /// Render a nonempty error list for CLI output or as structured JSON. Positions
 /// come from the original text and the instance path, including array indices.
 pub fn format_errors(errors: Vec<ValidationError> = [], pretty: bool = true, json: str = "") -> Result<str,str> {
-    if errors.is_empty() { return .Err("Array of errors must be non-empty") }
-    if errors.len() > 64 || json.len() > 2097152 { return .Err("Error report exceeds input limits") }
+    let problem = report_error(errors.len(), json.len())
+    if !problem.is_empty() { return .Err(move problem) }
     let lines = Vec.new<str>()
     for error in errors {
         let label = if error.path.is_empty() { "/" } else { error.path.clone() }

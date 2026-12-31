@@ -146,3 +146,31 @@ test "startupbridge asynchronous manifest ownership survives contention and call
         assert locks.is_empty() && !std.sys.Fs.exists(guard.lock)?
     }
 }
+
+test "supportbridge resolves ordered package snapshots and refuses entries outside a package" {
+    let files = Map.new<str,str>()
+    files.insert("/first/pkg/package.json", "{\"main\":\"./lib/custom\"}")
+    files.insert("/first/pkg/lib/custom.js", "")
+    files.insert("/first/pkg/index.js", "")
+    files.insert("/second/pkg/index.js", "")
+    files.insert("/first/@vendor/driver/index.js", "")
+    files.insert("/first/other.js", "")
+    assert (startup.resolve_node_module("pkg", "/first:/second", files) ?? "") == "/first/pkg/lib/custom.js"
+    assert (startup.resolve_node_module("pkg", "/second:/first", files) ?? "") == "/second/pkg/index.js"
+    assert (startup.resolve_node_module("@vendor/driver", "/first", files) ?? "") == "/first/@vendor/driver/index.js"
+    assert (startup.resolve_node_module("other", "/first", files) ?? "") == "/first/other.js"
+    files.insert("/first/pkg/package.json", "{\"main\":\"../other.js\"}")
+    assert startup.resolve_node_module("pkg", "/first", files).is_none()
+    assert startup.resolve_node_module("../other", "/first/pkg", files).is_none()
+    assert startup.resolve_node_module("absent", "/first:/second", files).is_none()
+}
+
+test "supportbridge only installed driver classes produce startup import requests" {
+    let files = Map.new<str,str>()
+    files.insert("/pkg/index.js", "")
+    files.insert("/plug/index.js", "")
+    files.insert("/unused/index.js", "")
+    let manifest = r#"{"drivers":{"active":{"installPath":"/pkg","mainClass":"Driver"},"none":{"installPath":"/absent","mainClass":"Missing"}},"plugins":{"x":{"installPath":"/plug","mainClass":"Plug"}}}"#
+    let entries = startup.driver_entries(manifest, files)
+    assert entries.len() == 1 && entries[0].path == "/pkg/index.js" && entries[0].member == "Driver"
+}

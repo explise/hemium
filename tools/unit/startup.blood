@@ -42,6 +42,11 @@ pub fn test_startup(name: str, args: Vec<str>) -> hemium.Reply {
             hemium.environment.adjust_node_path(mut env, hemium.string(b), true, .Posix)
             hemium.ok(std.json.encode(env))
         },
+        "resolveNodeModule" => {
+            let files = std.json.decode<Map<str,str>>(args.get(2) ?? "{}") ?? Map.new<str,str>()
+            let file = hemium.startup.resolve_node_module(hemium.string(a), hemium.string(b), files)
+            hemium.ok(std.json.encode(file))
+        },
         "getPresetDrivers" => {
             let platform = if b == "true" { "darwin" } else if (args.get(2) ?? "") == "true" { "win32" } else { "linux" }
             hemium.ok(std.json.encode(hemium.packages.get_preset_drivers(hemium.string(a), platform)))
@@ -159,6 +164,7 @@ priv fn startup_initialize(args: Vec<str>) -> hemium.Reply needs { std.sys.Fs } 
         .Err(message) => { output.insert("failure", hemium.quote(message)) },
         .Ok(data) => {
             output.insert("manifest", data.manifest.clone())
+            output.insert("entries", std.json.encode(hemium.startup.driver_entries(data.manifest, files)))
             output.insert("args", data.args.clone())
             output.insert("defaults", data.defaults.clone())
             output.insert("warnings", std.json.encode(data.warnings))
