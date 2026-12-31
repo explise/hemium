@@ -153,23 +153,41 @@ pub fn get_images_matches(first: Image, second: Image) -> u64 {
     matching_pairs(first, second, 31).len()
 }
 
+@derive(Copy)
+pub struct Point {
+    pub x: f64
+    pub y: f64
+}
+
+// Points returned by external detectors may be fractional or negative.
+pub fn calculate_matched_rect(points: Vec<Point>) -> RectF {
+    if points.is_empty() { return RectF { x: 0.0, y: 0.0, width: 0.0, height: 0.0 } }
+    let x = points[0].x
+    let y = points[0].y
+    let right = x
+    let bottom = y
+    for point in points {
+        if point.x < x { x = point.x }
+        if point.y < y { y = point.y }
+        if point.x > right { right = point.x }
+        if point.y > bottom { bottom = point.y }
+    }
+    RectF { x, y, width: right - x, height: bottom - y }
+}
+
 priv fn point_fields(pairs: Vec<Pair>, left: bool) -> str {
     let points = "["
-    let x: u64 = 0
-    let y: u64 = 0
-    let end_x: u64 = 0
-    let end_y: u64 = 0
+    let coords = Vec.new<Point>()
     for pair in pairs {
         let p = if left { pair.left } else { pair.right }
-        if points.len() > 1 { points.push(",") } else { x = p.x; y = p.y }
+        if points.len() > 1 { points.push(",") }
         points.push("{\"x\":${p.x},\"y\":${p.y}}")
-        x = std.num.min(x, p.x)
-        y = std.num.min(y, p.y)
-        end_x = std.num.max(end_x, p.x)
-        end_y = std.num.max(end_y, p.y)
+        coords.push(Point { x: p.x.to_f64(), y: p.y.to_f64() })
     }
     points.push("]")
-    let r = rect_json(Rect { x, y, width: end_x - x, height: end_y - y })
+    let bounds = calculate_matched_rect(coords)
+    let r = rect_json(Rect { x: bounds.x.to_u64(), y: bounds.y.to_u64(),
+        width: bounds.width.to_u64(), height: bounds.height.to_u64() })
     let n: u64 = if left { 1 } else { 2 }
     "\"points$n\":$points,\"rect$n\":$r"
 }

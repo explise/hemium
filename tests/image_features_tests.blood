@@ -46,3 +46,23 @@ test "image_features validates detector and matcher options even on a blank imag
     assert compare_features(img, img, "{\"options\":{\"matchFunc\":\"unknown\"}}").status == 400
     assert compare_features(img, img, "{\"options\":{\"detectorName\":\"AKAZE\"}}").body == "{\"count\":0}"
 }
+
+// Ported from packages/opencv/test/unit/opencv.spec.ts.
+test "image_features calculates bounds for empty, single, reversed and negative points" {
+    let points = Vec.new<Point>()
+    let r = calculate_matched_rect(points)
+    assert r.x == 0.0 && r.y == 0.0 && r.width == 0.0 && r.height == 0.0
+    points.push(Point { x: 40.0, y: 15.0 })
+    r = calculate_matched_rect(points)
+    assert r.x == 40.0 && r.y == 15.0 && r.width == 0.0 && r.height == 0.0
+    points = [Point { x: 1.0, y: 1.0 }, Point { x: 0.0, y: 5.0 }, Point { x: 6.0, y: 0.0 }]
+    for i in 0..2 {
+        r = calculate_matched_rect(points)
+        assert r.x == 0.0 && r.y == 0.0 && r.width == 6.0 && r.height == 5.0
+        points.reverse()
+    }
+    r = calculate_matched_rect([Point {x: -4.0, y: 2.0}, Point {x: 3.0, y: -8.0}])
+    assert r.x == -4.0 && r.y == -8.0 && r.width == 7.0 && r.height == 10.0
+    r = calculate_matched_rect([Point {x: 5.0, y: 1.0}, Point {x: 5.0, y: 9.0}])
+    assert r.x == 5.0 && r.y == 1.0 && r.width == 0.0 && r.height == 8.0
+}
