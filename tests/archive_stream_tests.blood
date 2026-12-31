@@ -1,0 +1,308 @@
+// Adapted from packages/support/test/unit/internal/zip-{stream-parser,extractor,entry-writer}.spec.ts.
+namespace hemium.archive
+
+test "zipport decodes complete stored and deflated records before the central directory" {
+    let archive = zip.Archive.new()
+    archive.put("a/a.txt", b"hello", .Stored)?
+    archive.put("a/b/other.xml", b"<app/>", .Deflated)?
+    let wire = archive.to_bytes()
+    let first = 30 + "a/a.txt".len() + 5
+    let input = Stream {}
+    assert input.feed(wire[0..first])
+    assert input.verified_entries() == 1 && input.pending_bytes() == 0
+    assert input.feed(wire[first..wire.len()])
+    assert input.verified_entries() == 2
+    let .Ok(result) = Stream.finish(move input) else { assert false; return }
+    assert result.archive_size == wire.len()
+    assert result.directories.contains("a") && result.directories.contains("a/b")
+    assert (result.files.get("a/a.txt") ?? []) == b"hello"
+    assert (result.files.get("a/b/other.xml") ?? []) == b"<app/>"
+    assert result.select_app([".xml"]) == "a/b/other.xml"
+}
+
+// From packages/support/test/zip-builder.ts. Construct uncommon layouts that
+// a deterministic writer normally never emits, including repeated folders.
+priv struct TestEntry {
+    priv name: str
+    priv data: Vec<u8> = []
+    priv mode: u32 = 0
+    priv method: u16 = 0
+    priv descriptor: bool = false
+    priv bare: bool = false
+    priv wide: bool = false
+}
+
+priv fn test_archive(entries: Vec<TestEntry>, comment: str = "") -> std.bytes.Bytes {
+    let wire = std.bytes.Bytes.new()
+    let central = std.bytes.Bytes.new()
+    for entry in entries {
+        let start = wire.len()
+        let size = entry.data.len()
+        let zipped = if entry.method == 8 { std.compress.deflate.deflate(entry.data) } else { entry.data.clone() }
+        let crc = std.hash.crc32(entry.data)
+        let flags: u16 = if entry.descriptor { 2056 } else { 2048 }
+        let header = std.bytes.Bytes.zeroed(30)
+        header.put_u32_le(0, 0x04034b50)
+        header.put_u16_le(4, if entry.wide { 45 } else { 20 })
+        header.put_u16_le(6, flags)
+        header.put_u16_le(8, entry.method)
+        if !entry.descriptor {
+            header.put_u32_le(14, crc)
+            header.put_u32_le(18, if entry.wide { 0xffffffff } else { zipped.len().to_u32() })
+            header.put_u32_le(22, if entry.wide { 0xffffffff } else { size.to_u32() })
+        }
+        header.put_u16_le(26, entry.name.len().to_u16())
+        if entry.wide { header.put_u16_le(28, 20) }
+        wire.push_bytes(header.view_of())
+        wire.push_str(entry.name)
+        if entry.wide {
+            wire.push_u16_le(1)
+            wire.push_u16_le(16)
+            wire.push_u64_le(if entry.descriptor { 0 } else { size })
+            wire.push_u64_le(if entry.descriptor { 0 } else { zipped.len() })
+        }
+        wire.push_bytes(zipped)
+        if entry.descriptor {
+            if !entry.bare { wire.push_u32_le(0x08074b50) }
+            wire.push_u32_le(crc)
+            if entry.wide {
+                wire.push_u64_le(zipped.len())
+                wire.push_u64_le(size)
+            } else {
+                wire.push_u32_le(zipped.len().to_u32())
+                wire.push_u32_le(size.to_u32())
+            }
+        }
+        let record = std.bytes.Bytes.zeroed(46)
+        record.put_u32_le(0, 0x02014b50)
+        record.put_u16_le(4, 0x0314)
+        record.put_u16_le(6, 20)
+        record.put_u16_le(8, flags)
+        record.put_u16_le(10, entry.method)
+        record.put_u32_le(16, crc)
+        record.put_u32_le(20, zipped.len().to_u32())
+        record.put_u32_le(24, size.to_u32())
+        record.put_u16_le(28, entry.name.len().to_u16())
+        record.put_u32_le(38, entry.mode << 16)
+        record.put_u32_le(42, start.to_u32())
+        central.push_bytes(record.view_of())
+        central.push_str(entry.name)
+    }
+    let end = std.bytes.Bytes.zeroed(22)
+    end.put_u32_le(0, 0x06054b50)
+    end.put_u16_le(8, entries.len().to_u16())
+    end.put_u16_le(10, entries.len().to_u16())
+    end.put_u32_le(12, central.len().to_u32())
+    end.put_u32_le(16, wire.len().to_u32())
+    end.put_u16_le(20, comment.len().to_u16())
+    wire.push_bytes(central.view_of())
+    wire.push_bytes(end.view_of())
+    wire.push_str(comment)
+    wire
+}
+
+priv fn read_small(data: [u8], step: u64) -> Result<Extraction,str> {
+    let input = Stream {}
+    let i: u64 = 0
+    while i < data.len() {
+        let end = std.num.min(i + step, data.len())
+        if !input.feed(data[i..end]) { break }
+        i = end
+    }
+    Stream.finish(move input)
+}
+
+test "zipport reads only bytes inside each three-byte view including the full comment" {
+    let wire = test_archive([TestEntry { name: "folder/" }], "complete")
+    let padded = std.bytes.Bytes.new()
+    padded.push_byte(81)
+    padded.push_bytes(wire.view_of())
+    padded.push_byte(97)
+    let .Ok(out) = read_small(padded.view_range(1, padded.len() - 1), 3) else { assert false; return }
+    assert out.archive_size == wire.len()
+    assert out.files.is_empty() && (out.directories.get("folder") ?? 0) == 493
+}
+
+test "zipport short reads handle stored, deflated, signed and bare descriptors" {
+    let data = std.bytes.of_str(std.text.repeat("0123456789", 50))
+    let wire = test_archive([
+        TestEntry { name: "stored.txt", data: data.clone() },
+        TestEntry { name: "deflated.txt", data: data.clone(), method: 8 },
+        TestEntry { name: "stored-dd.txt", data: data.clone(), descriptor: true },
+        TestEntry { name: "dd.txt", data: data.clone(), method: 8, descriptor: true },
+        TestEntry { name: "bare.txt", data: data.clone(), method: 8, descriptor: true, bare: true },
+    ])
+    for step in [1u64, 7, 127] {
+        let .Ok(out) = read_small(wire.view_of(), step) else { assert false; return }
+        assert out.files.len() == 5
+        for name in out.files.keys_view() { assert (out.files.get(name) ?? []) == data }
+    }
+}
+
+test "zipport ZIP64 local sizes and data descriptors remain bounded" {
+    let wire = test_archive([
+        TestEntry { name: "stored", data: b"abc", wide: true },
+        TestEntry { name: "compressed", data: b"xyz", wide: true, method: 8 },
+        TestEntry { name: "stored-dd", data: b"foo", wide: true, descriptor: true },
+        TestEntry { name: "compressed-dd", data: b"bar", wide: true, descriptor: true, method: 8 },
+    ])
+    let .Ok(out) = read_small(wire.view_of(), 3) else { assert false; return }
+    assert (out.files.get("stored") ?? []) == b"abc"
+    assert (out.files.get("compressed") ?? []) == b"xyz"
+    assert (out.files.get("stored-dd") ?? []) == b"foo"
+    assert (out.files.get("compressed-dd") ?? []) == b"bar"
+    wire.put_u64_le(30 + "stored".len() + 4, std.u64.MAX)
+    assert read_small(wire.view_of(), 7).is_err()
+}
+
+test "zipport a false descriptor signature inside stored data stays in the output" {
+    let data = std.bytes.Bytes.new()
+    data.push_str("before")
+    data.push_u32_le(0x08074b50)
+    data.push_u32_le(99)
+    data.push_u32_le(6)
+    data.push_u32_le(6)
+    data.push_str("after")
+    let wire = test_archive([TestEntry { name: "a", data: data.view_of().to_vec(), descriptor: true }])
+    let .Ok(out) = read_small(wire.view_of(), 1) else { assert false; return }
+    assert (out.files.get("a") ?? []).view_of() == data.view_of()
+}
+
+test "zipport repeated directories use the last permissions and apply default file modes" {
+    let wire = test_archive([
+        TestEntry { name: "folder/", mode: 0x41c0 },
+        TestEntry { name: "folder/", mode: 0x41ed },
+        TestEntry { name: "folder/run.sh", mode: 0x81ed, data: b"x" },
+        TestEntry { name: "folder/file.txt", data: b"plain" },
+        TestEntry { name: "__MACOSX/junk", data: b"skip" },
+        TestEntry { name: "folder/.DS_Store", data: b"skip" },
+    ])
+    let .Ok(out) = read_small(wire.view_of(), 5) else { assert false; return }
+    assert out.directories.len() == 1 && (out.directories.get("folder") ?? 0) == 493
+    assert out.files.len() == 2
+    assert (out.modes.get("folder/run.sh") ?? 0) == 493
+    assert (out.modes.get("folder/file.txt") ?? 0) == 420
+}
+
+test "zipport truncated comments discard all staged entries and their metadata" {
+    let wire = test_archive([TestEntry { name: "folder/", mode: 0x41ed }], "truncated")
+    let stream = Stream {}
+    assert stream.feed(wire.view_range(0, wire.len() - 1))
+    assert stream.verified_entries() == 1
+    let .Err(reason) = Stream.finish(move stream) else { assert false; return }
+    assert reason.contains("end of central directory")
+}
+
+test "zipport a failed sink can cancel a pending input without accepting more bytes" {
+    let wire = test_archive([TestEntry { name: "file.txt", data: b"contents" }])
+    let end = 30 + "file.txt".len() + "contents".len()
+    let stream = Stream {}
+    assert stream.feed(wire.view_range(0, end)) && stream.verified_entries() == 1
+    stream.abort("failed to open the entry for writing")
+    assert !stream.feed(wire.view_range(end, wire.len()))
+    assert stream.pending_bytes() == 0 && stream.verified_entries() == 0
+    assert stream.error() == "failed to open the entry for writing"
+    let .Err(message) = Stream.finish(move stream) else { assert false; return }
+    assert message == "failed to open the entry for writing"
+}
+
+test "zipport path reservations catch duplicate files and parent collisions in both orders" {
+    let file = TestEntry { name: "node" }
+    for other in ["node", "node/", "node/file", "node/nested/file"] {
+        let next = TestEntry { name: other.clone() }
+        let before = test_archive([file.clone(), next.clone()])
+        let after = test_archive([next.clone(), file.clone()])
+        assert read_small(before.view_of(), 10).is_err()
+        assert read_small(after.view_of(), 10).is_err()
+    }
+    let wire = test_archive([
+        TestEntry { name: "Payload/Example.app/Info.plist", data: b"file" },
+        TestEntry { name: "Payload/Example.app/", mode: 0x41c0 },
+        TestEntry { name: "outer/inner/another.app/" },
+    ])
+    let .Ok(out) = extract_stream([wire.view_of().to_vec()]) else { assert false; return }
+    assert out.select_app([".app"]) == "Payload/Example.app"
+    assert (out.directories.get("Payload/Example.app") ?? 0) == 448
+}
+
+test "zipport invalid names and special files cannot enter the in-memory tree" {
+    for name in ["", "../escape", "a/../../escape", "__MACOSX/../escape", "a//b", "C:/a", "/root"] {
+        let wire = test_archive([TestEntry { name: name.clone() }])
+        assert read_small(wire.view_of(), 11).is_err()
+    }
+    for mode in [0xa1ffu32, 0x2000, 0x41ed] {
+        let wire = test_archive([TestEntry { name: "file", mode, data: b"target" }])
+        assert read_small(wire.view_of(), 13).is_err()
+    }
+}
+
+test "zipport corrupt local headers report the byte offset after a consumed entry" {
+    let wire = test_archive([TestEntry { name: "a.txt", data: b"aa" }, TestEntry { name: "b.txt" }])
+    wire.put_u32_le(37, 0)
+    let .Err(message) = read_small(wire.view_of(), 7) else { assert false; return }
+    assert message.contains("offset 37")
+}
+
+test "zipport rejects unsupported headers before receiving the file contents" {
+    let wire = test_archive([TestEntry { name: "a", data: b"abc" }])
+    wire.put_u16_le(6, 1)
+    let encrypted = Stream {}
+    assert !encrypted.feed(wire.view_range(0, 31))
+    wire.put_u16_le(6, 0)
+    wire.put_u16_le(8, 12)
+    let unsupported = Stream {}
+    assert !unsupported.feed(wire.view_range(0, 31))
+    wire.put_u16_le(8, 0)
+    wire.put_u32_le(22, MAX_XML.to_u32() + 1)
+    let large = Stream {}
+    assert !large.feed(wire.view_range(0, 31))
+    assert large.error().contains("size limit")
+}
+
+test "zipport CRC and central metadata must match the decoded local entry" {
+    for at in [31u64, 34 + 16, 34 + 24, 34 + 42, 34 + 46, 34 + 47 + 10] {
+        let wire = test_archive([TestEntry { name: "a", data: b"abc" }])
+        wire.set(at, 255)
+        assert read_small(wire.view_of(), 17).is_err()
+    }
+    let wire = test_archive([TestEntry { name: "a", data: b"abc" }])
+    wire.put_u16_le(28, 0xffff)
+    assert read_small(wire.view_of(), 13).is_err()
+}
+
+test "zipport empty ZIP64 archives require a complete and consistent locator" {
+    let wire = std.bytes.Bytes.zeroed(98)
+    wire.put_u32_le(0, 0x06064b50)
+    wire.put_u64_le(4, 44)
+    wire.put_u32_le(56, 0x07064b50)
+    wire.put_u32_le(72, 1)
+    wire.put_u32_le(76, 0x06054b50)
+    wire.put_u32_le(84, 0xffffffff)
+    assert read_small(wire.view_of(), 1).is_ok()
+    wire.put_u64_le(64, 1)
+    assert read_small(wire.view_of(), 1).is_err()
+}
+
+test "zipport descriptor width is verified against the data even without a ZIP64 hint" {
+    for method in [0u16, 8] {
+        let wire = test_archive([TestEntry {
+            name: "demo", data: b"sample", method, descriptor: true, wide: true,
+        }])
+        // Replace the ZIP64 extra field with ignorable, equally long metadata.
+        wire.put_u16_le(34, 0x1234)
+        let .Ok(out) = read_small(wire.view_of(), 7) else { assert false; return }
+        assert (out.files.get("demo") ?? []) == b"sample"
+    }
+}
+
+test "zipport empty deflated and stored entries with descriptors remain distinct" {
+    let wire = test_archive([
+        TestEntry { name: "empty", descriptor: true },
+        TestEntry { name: "empty-wide", descriptor: true, wide: true },
+        TestEntry { name: "deflated", method: 8, descriptor: true },
+        TestEntry { name: "known", method: 8 },
+    ])
+    let .Ok(out) = read_small(wire.view_of(), 3) else { assert false; return }
+    assert out.files.len() == 4
+    for name in out.files.keys_view() { assert (out.files.get(name) ?? []).is_empty() }
+}

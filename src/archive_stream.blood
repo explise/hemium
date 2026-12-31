@@ -1,0 +1,415 @@
+// In-memory counterpart of packages/support/lib/internal/zip-{stream-parser,entry-sink,entry-writer}.ts.
+namespace hemium.archive
+
+priv const LOCAL: u32 = 0x04034b50
+priv const CENTRAL: u32 = 0x02014b50
+priv const END_RECORD: u32 = 0x06054b50
+priv const DESCRIPTOR: u32 = 0x08074b50
+priv const ZIP64_MARKER: u64 = 4294967295
+
+pub struct Extraction {
+    pub archive_size: u64 = 0
+    pub files: Map<str,Vec<u8>> = Map.new()
+    pub modes: Map<str,u32> = Map.new()
+    pub directories: Map<str,u32> = Map.new()
+    priv index_bytes: u64 = 0
+}
+
+priv fn ignored(name: str) -> bool {
+    name.starts_with("__MACOSX/") || name.ends_with("/.DS_Store") || name == ".DS_Store"
+}
+
+/// Reserve the path before staging bytes. Explicit directories can repeat,
+/// but files may never replace one another or serve as parents.
+priv fn reserve_path(mut out: Extraction, name: str, directory: bool) -> bool {
+    if !safe_path(name) { return false }
+    let parts = name.split("/")
+    if parts.len() > 128 { return false }
+    if ignored(name) { return true }
+    let prefix = ""
+    for i in 0..parts.len() {
+        if parts[i].is_empty() { continue }
+        if !prefix.is_empty() { prefix.push("/") }
+        prefix.push(parts[i])
+        if out.modes.contains(prefix) { return false }
+        if directory || i + 1 < parts.len() {
+            if !out.directories.contains(prefix) {
+                // Account for expanded prefixes as well as the wire bytes.
+                if prefix.len() > MAX_BYTES - out.index_bytes { return false }
+                out.index_bytes += prefix.len()
+                out.directories.insert(prefix.clone(), 493)
+            }
+        }
+    }
+    if !directory {
+        if out.directories.contains(name) { return false }
+        out.modes.insert(name.clone(), 420)
+    }
+    true
+}
+
+pub fn Extraction.select_app(out: Extraction, extensions: Vec<str>) -> str {
+    let names = out.files.keys()
+    for path in out.directories.keys_view() {
+        if hemium.lower(path).ends_with(".app") { names.push("$path/") }
+    }
+    select_app(names, extensions)
+}
+
+priv struct LocalRecord {
+    priv name: str
+    priv flags: u16
+    priv method: u16
+    priv crc: u32
+    priv compressed: u64
+    priv size: u64
+    priv wide: bool = false
+}
+
+priv struct Decoder {
+    priv output: Extraction = Extraction {}
+    priv records: Map<u64,LocalRecord> = Map.new()
+    priv latest: Map<str,u64> = Map.new()
+    priv consumed: u64 = 0
+    priv inflated: u64 = 0
+    priv needed: u64 = 4
+    priv central: bool = false
+}
+
+/// Completed local records are discarded from the input buffer. Their decoded
+/// contents stay private until the central directory and its comment validate.
+pub struct Stream {
+    priv buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv state: Decoder = Decoder {}
+    priv failure: str = ""
+}
+
+pub fn Stream.error(stream: Stream) -> str { stream.failure.clone() }
+
+pub fn Stream.pending_bytes(stream: Stream) -> u64 { stream.buffer.len() }
+
+pub fn Stream.verified_entries(stream: Stream) -> u64 { stream.state.records.len() }
+
+pub fn Stream.abort(mut stream: Stream, message: str) {
+    if !stream.failure.is_empty() { return }
+    stream.failure = if message.is_empty() { "ZIP input aborted" } else { message.clone() }
+    stream.buffer = std.bytes.Bytes.new()
+    stream.state = Decoder {}
+}
+
+priv struct InvalidZip { priv message: str }
+
+priv fn local_header(bytes: [u8], head: u64) -> LocalRecord fails { InvalidZip } {
+    let flags = std.bytes.load_u16_le(bytes, 6)
+    let method = std.bytes.load_u16_le(bytes, 8)
+    if (flags & 0xf7f1) != 0 || (method != 0 && method != 8) {
+        fail InvalidZip { message: "Unsupported ZIP flags or compression method" }
+    }
+    let end = 30 + std.bytes.load_u16_le(bytes, 26).to_u64()
+    let name = std.text.from_utf8_slice(bytes[30..end]) ?? ""
+    if !safe_path(name) { fail InvalidZip { message: "Invalid ZIP entry path" } }
+    let entry = LocalRecord {
+        name: move name, flags, method, crc: std.bytes.load_u32_le(bytes, 14),
+        compressed: std.bytes.load_u32_le(bytes, 18).to_u64(), size: std.bytes.load_u32_le(bytes, 22).to_u64(),
+    }
+    let pos = end
+    while pos < head {
+        if head - pos < 4 { fail InvalidZip { message: "Invalid ZIP extra field" } }
+        let tag = std.bytes.load_u16_le(bytes, pos)
+        let length = std.bytes.load_u16_le(bytes, pos + 2).to_u64()
+        pos += 4
+        if length > head - pos { fail InvalidZip { message: "Truncated ZIP extra field" } }
+        if tag == 1 {
+            entry.wide = true
+            let index = pos
+            if entry.size == ZIP64_MARKER {
+                if index + 8 > pos + length { fail InvalidZip { message: "Missing ZIP64 entry size" } }
+                entry.size = std.bytes.load_u64_le(bytes, index)
+                index += 8
+            }
+            if entry.compressed == ZIP64_MARKER {
+                if index + 8 > pos + length { fail InvalidZip { message: "Missing ZIP64 compressed size" } }
+                entry.compressed = std.bytes.load_u64_le(bytes, index)
+            }
+        }
+        pos += length
+    }
+    if entry.size > MAX_XML || entry.compressed > MAX_BYTES {
+        fail InvalidZip { message: "ZIP entry exceeds size limit" }
+    }
+    entry
+}
+
+priv fn descriptor_size(data: [u8], pos: u64, wide: bool) -> u64 {
+    if wide { return std.bytes.load_u64_le(data, pos) }
+    std.bytes.load_u32_le(data, pos).to_u64()
+}
+
+// Look for a signed stored descriptor. A PK signature within the content is
+// ordinary data unless both lengths and the running checksum agree.
+priv fn stored_end(data: [u8], limit: u64) -> Option<u64> {
+    let start: u64 = 0
+    let crc: u32 = 0
+    let hashed: u64 = 0
+    while start + 16 <= data.len() && start <= limit {
+        let .Some(skip) = std.bytes.find_byte_opt(data[start..data.len()], 80) else { break }
+        let at = start + skip
+        if at > limit || at + 16 > data.len() { break }
+        start = at + 1
+        if std.bytes.load_u32_le(data, at) != DESCRIPTOR { continue }
+        let normal = descriptor_size(data, at + 8, false) == at && descriptor_size(data, at + 12, false) == at
+        let wide = at + 24 <= data.len() && descriptor_size(data, at + 8, true) == at &&
+                   descriptor_size(data, at + 16, true) == at
+        if !normal && !wide { continue }
+        crc = std.hash.crc32_from(crc, data[hashed..at])
+        hashed = at
+        if std.bytes.load_u32_le(data, at + 4) == crc { return .Some(at) }
+    }
+    .None
+}
+
+priv struct Body {
+    priv bytes: Vec<u8>
+    priv used: u64
+}
+
+/// Inflate at most one bounded entry. Unknown lengths are retried on a
+/// geometric input schedule, so bytewise feeds never restart for every byte.
+priv fn decode_entry(data: [u8], mut entry: LocalRecord, limit: u64) -> Option<Body> fails { InvalidZip } {
+    let descriptor = (entry.flags & 8) != 0
+    let used = entry.compressed
+    let plain = Vec.new<u8>()
+    if entry.method == 0 {
+        if descriptor {
+            let .Some(end) = stored_end(data, limit) else {
+                if data.len() > limit + 24 { fail InvalidZip { message: "Missing stored ZIP descriptor within size limit" } }
+                return .None
+            }
+            used = end
+        }
+        if used > limit || used > data.len() { fail InvalidZip { message: "Invalid stored ZIP entry size" } }
+        plain = data[0..used].to_vec()
+    } else {
+        let cap = if descriptor { limit } else { entry.size }
+        let available = if descriptor { data.len() } else { entry.compressed }
+        let opts = std.compress.deflate.Options { max_out: cap }
+        let decoded = try std.compress.deflate.inflate_consumed_into(
+            data[0..available], opts, std.compress.deflate.WINDOW, mut plain
+        )
+        match decoded {
+            .Ok(output) => { used = output.consumed },
+            .Err(reason) => {
+                if descriptor && reason is .Truncated { return .None }
+                fail InvalidZip { message: "Invalid or oversized DEFLATE stream in '${entry.name}'" }
+            },
+        }
+    }
+    let crc = std.hash.crc32(plain.view_of())
+    if !descriptor {
+        if entry.compressed != used || entry.size != plain.len() || entry.crc != crc {
+            fail InvalidZip { message: "Size or CRC mismatch in '${entry.name}'" }
+        }
+        return .Some(Body { bytes: move plain, used })
+    }
+    // A ZIP64 extra field is a hint. Some writers use the other width
+    // for small entries. Prefer the hint if both layouts fit an empty file.
+    for signature in [true, false] {
+        let pos = if signature { used + 4 } else { used }
+        if pos + 12 > data.len() { return .None }
+        if signature && std.bytes.load_u32_le(data, used) != DESCRIPTOR { continue }
+        if std.bytes.load_u32_le(data, pos) != crc { continue }
+        for wide in [entry.wide, !entry.wide] {
+            let width: u64 = if wide { 8 } else { 4 }
+            let length = 4 + 2 * width
+            if pos + length > data.len() { return .None }
+            if descriptor_size(data, pos + 4, wide) != used ||
+               descriptor_size(data, pos + 4 + width, wide) != plain.len() { continue }
+            if (entry.crc != 0 && entry.crc != crc) || (entry.compressed != 0 && entry.compressed != used) ||
+               (entry.size != 0 && entry.size != plain.len()) {
+                fail InvalidZip { message: "Inconsistent local ZIP data descriptor" }
+            }
+            entry.crc = crc
+            entry.compressed = used
+            entry.size = plain.len()
+            return .Some(Body { bytes: move plain, used: pos + length })
+        }
+    }
+    fail InvalidZip { message: "ZIP data descriptor does not match the entry" }
+}
+
+priv fn pump(data: [u8], mut state: Decoder, final_chunk: bool) -> u64 fails { InvalidZip } {
+    let pos: u64 = 0
+    while !state.central && data.len() - pos >= 4 {
+        let available = data.len() - pos
+        if !final_chunk && available < state.needed { break }
+        let record = data[pos..data.len()]
+        let signature = std.bytes.load_u32_le(record, 0)
+        if signature == CENTRAL || signature == END_RECORD || signature == 0x06064b50 {
+            state.central = true
+            break
+        }
+        if signature != LOCAL {
+            fail InvalidZip { message: "Invalid local file header of the ZIP entry at offset ${state.consumed}" }
+        }
+        if state.records.len() >= options().max_entries { fail InvalidZip { message: "Too many ZIP entries" } }
+        if available < 30 { state.needed = 30; break }
+        let head = 30 + std.bytes.load_u16_le(record, 26).to_u64() + std.bytes.load_u16_le(record, 28).to_u64()
+        if available < head { state.needed = head; break }
+        let entry = local_header(record, head)?
+        let limit = std.num.min(MAX_XML, options().max_inflated_bytes - state.inflated)
+        if entry.size > limit { fail InvalidZip { message: "ZIP inflated size limit exceeded" } }
+        if (entry.flags & 8) == 0 && available < head + entry.compressed {
+            state.needed = head + entry.compressed
+            break
+        }
+        let .Some(body) = decode_entry(record[head..available], mut entry, limit)? else {
+            state.needed = head + std.num.max(32, 2 * (available - head))
+            break
+        }
+        let directory = entry.name.ends_with("/")
+        if !reserve_path(mut state.output, entry.name, directory) {
+            fail InvalidZip { message: "Conflicting or unsafe ZIP path '${entry.name}'" }
+        }
+        if !directory && !ignored(entry.name) {
+            state.output.files.insert(entry.name.clone(), move body.bytes)
+        }
+        state.inflated += entry.size
+        state.latest.insert(entry.name.clone(), state.consumed)
+        state.records.insert(state.consumed, move entry)
+        pos += head + body.used
+        state.consumed += head + body.used
+        state.needed = 4
+    }
+    pos
+}
+
+pub fn Stream.feed(mut stream: Stream, data: [u8]) -> bool {
+    if !stream.failure.is_empty() { return false }
+    if data.len() > MAX_BYTES - stream.state.output.archive_size {
+        stream.abort("ZIP archive exceeds size limit")
+        return false
+    }
+    stream.state.output.archive_size += data.len()
+    stream.buffer.push_bytes(data)
+    if stream.state.central || stream.buffer.len() < stream.state.needed { return true }
+    match try pump(stream.buffer.view_of(), mut stream.state, false) {
+        .Err(reason) => { stream.abort(reason.message); false },
+        .Ok(used) => {
+            if used > 0 { stream.buffer.consume(used) }
+            true
+        },
+    }
+}
+
+priv fn check_directory(data: [u8], mut state: Decoder) fails { InvalidZip } {
+    let count = state.records.len()
+    let pos: u64 = 0
+    while data.len() - pos >= 46 && std.bytes.load_u32_le(data, pos) == CENTRAL {
+        let item = data[pos..data.len()]
+        let name_end = 46 + std.bytes.load_u16_le(item, 28).to_u64()
+        let extra_end = name_end + std.bytes.load_u16_le(item, 30).to_u64()
+        let length = extra_end + std.bytes.load_u16_le(item, 32).to_u64()
+        if length > item.len() { fail InvalidZip { message: "Truncated ZIP central directory" } }
+        if std.bytes.load_u16_le(item, 34) != 0 { fail InvalidZip { message: "Split ZIP archives are not supported" } }
+        let offset = std.bytes.load_u32_le(item, 42).to_u64()
+        let size = std.bytes.load_u32_le(item, 24).to_u64()
+        let compressed = std.bytes.load_u32_le(item, 20).to_u64()
+        if offset == ZIP64_MARKER || size == ZIP64_MARKER || compressed == ZIP64_MARKER {
+            let at = name_end
+            while at + 4 <= extra_end {
+                let tag = std.bytes.load_u16_le(item, at)
+                let end = at + 4 + std.bytes.load_u16_le(item, at + 2).to_u64()
+                if end > extra_end { fail InvalidZip { message: "Truncated ZIP64 metadata" } }
+                if tag == 1 {
+                    at += 4
+                    if size == ZIP64_MARKER && at + 8 <= end { size = std.bytes.load_u64_le(item, at); at += 8 }
+                    if compressed == ZIP64_MARKER && at + 8 <= end { compressed = std.bytes.load_u64_le(item, at); at += 8 }
+                    if offset == ZIP64_MARKER && at + 8 <= end { offset = std.bytes.load_u64_le(item, at) }
+                    break
+                }
+                at = end
+            }
+        }
+        let .Some(entry) = state.records.remove(offset) else {
+            fail InvalidZip { message: "No matching ZIP local record at offset $offset" }
+        }
+        if !std.bytes.eq(item[46..name_end], entry.name) ||
+           std.bytes.load_u16_le(item, 8) != entry.flags || std.bytes.load_u16_le(item, 10) != entry.method ||
+           std.bytes.load_u32_le(item, 16) != entry.crc || compressed != entry.compressed || size != entry.size {
+            fail InvalidZip { message: "Central directory differs from local ZIP entry '${entry.name}'" }
+        }
+        let mode = std.bytes.load_u32_le(item, 38) >> 16
+        let kind = mode & 61440
+        let dir = entry.name.ends_with("/")
+        if kind != 0 && !((dir && kind == 16384) || (!dir && kind == 32768)) {
+            fail InvalidZip { message: "Unsupported ZIP file type for '${entry.name}'" }
+        }
+        let latest = state.latest.get(entry.name) ?? std.u64.MAX
+        if (item[5] == 3 || item[5] == 19) && mode != 0 && !ignored(entry.name) && latest == offset {
+            if dir {
+                let key = entry.name[0..entry.name.len()-1].clone()
+                state.output.directories.insert(move key, mode & 511)
+            } else {
+                state.output.modes.insert(entry.name.clone(), mode & 511)
+            }
+        }
+        pos += length
+    }
+    if !state.records.is_empty() { fail InvalidZip { message: "Incomplete ZIP central directory" } }
+    let directory_size = pos
+    let wide = data.len() - pos >= 56 && std.bytes.load_u32_le(data, pos) == 0x06064b50
+    if wide {
+        let length = std.bytes.load_u64_le(data, pos + 4)
+        if length < 44 || length > data.len() - pos - 12 ||
+           std.bytes.load_u64_le(data, pos + 16) != 0 || std.bytes.load_u64_le(data, pos + 24) != count ||
+           std.bytes.load_u64_le(data, pos + 32) != count || std.bytes.load_u64_le(data, pos + 40) != directory_size ||
+           std.bytes.load_u64_le(data, pos + 48) != state.consumed {
+            fail InvalidZip { message: "Invalid ZIP64 central directory" }
+        }
+        pos += length + 12
+        if data.len() - pos < 20 || std.bytes.load_u32_le(data, pos) != 0x07064b50 ||
+           std.bytes.load_u32_le(data, pos + 4) != 0 ||
+           std.bytes.load_u64_le(data, pos + 8) != state.consumed + directory_size ||
+           std.bytes.load_u32_le(data, pos + 16) != 1 {
+            fail InvalidZip { message: "Invalid ZIP64 locator" }
+        }
+        pos += 20
+    }
+    if data.len() - pos < 22 || std.bytes.load_u32_le(data, pos) != END_RECORD ||
+       data.len() - pos != 22 + std.bytes.load_u16_le(data, pos + 20).to_u64() {
+        fail InvalidZip { message: "Truncated ZIP archive: the end of central directory record is missing" }
+    }
+    let disk_entries = std.bytes.load_u16_le(data, pos + 8).to_u64()
+    let entries = std.bytes.load_u16_le(data, pos + 10).to_u64()
+    let size = std.bytes.load_u32_le(data, pos + 12).to_u64()
+    let start = std.bytes.load_u32_le(data, pos + 16).to_u64()
+    if std.bytes.load_u32_le(data, pos + 4) != 0 ||
+       (disk_entries != count && !(wide && disk_entries == 65535)) ||
+       (entries != count && !(wide && entries == 65535)) ||
+       (size != directory_size && !(wide && size == ZIP64_MARKER)) ||
+       (start != state.consumed && !(wide && start == ZIP64_MARKER)) {
+        fail InvalidZip { message: "Invalid ZIP end of central directory" }
+    }
+}
+
+pub fn Stream.finish(move stream: Stream) -> Result<Extraction,str> {
+    let Stream { buffer, state, failure } = move stream
+    if !failure.is_empty() { return .Err(move failure) }
+    let used = match try pump(buffer.view_of(), mut state, true) {
+        .Err(reason) => return .Err(reason.message.clone()),
+        .Ok(n) => n,
+    }
+    if !state.central { return .Err("Truncated ZIP archive: missing central directory or incomplete entry") }
+    if (try check_directory(buffer.view_range(used, buffer.len()), mut state)) is .Err(reason) {
+        return .Err(reason.message.clone())
+    }
+    .Ok(move state.output)
+}
+
+pub fn extract_stream(chunks: Vec<Vec<u8>>) -> Result<Extraction,str> {
+    let stream = Stream {}
+    for chunk in chunks {
+        if !stream.feed(chunk) { break }
+    }
+    Stream.finish(move stream)
+}

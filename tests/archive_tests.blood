@@ -76,3 +76,40 @@ test "archive rejects escaping names and file folder collisions in either order"
         assert paths(archive).is_none()
     }
 }
+
+test "zipport local configureApp resolves files and bundles and checks final extensions" {
+    let files: Vec<str> = ["/work/FakeIOSApp.app", "/work/FakeAndroidApp.apk", "/work/FakeIOSApp.app.zip"]
+    let .Ok(app) = configure_local_app("FakeIOSApp.app", "/work", [".app", ".aab"], files) else { assert false; return }
+    assert app == files[0]
+    assert configure_local_app(files[1], "/elsewhere", [".APK"], files).is_ok()
+    assert configure_local_app(files[0], "/work", [], files).is_err()
+    assert configure_local_app(r"C:\missing\Fake.apk", "/work", [".apk"], files).is_err()
+    for name in ["FakeIOSApp.app", "FakeIOSApp.app.zip"] {
+        let .Err(message) = configure_local_app(name, "/work", [".wrong"], files) else { assert false; return }
+        assert message.contains("did not have extension")
+    }
+}
+
+test "zipport configureApp names use query-free filenames, attachment metadata and default extensions" {
+    let url = "https://example.org/FakeAndroidApp.apk?sv=abc&sr=def"
+    assert download_name(url, "", [".apk"]) == "FakeAndroidApp.apk"
+    assert download_name(url, "attachment; filename=from-header.apk", [".apk"]) == "from-header.apk"
+    assert download_name(url, "attachment; filename*=UTF-8''from-star.apk", [".apk"]) == "from-star.apk"
+    assert download_name("https://example.org/thing.bin", "", [".aab", ".apk"]) == "thing.aab"
+    assert download_name("https://example.org/", "", [".app"]) == "appium-app.app"
+    assert download_name(url, "", ["../outside"]).is_empty()
+}
+
+test "zipport both archive APIs validate discarded content before exposing an XML fixture" {
+    let source = zip.Archive.new()
+    source.put("__MACOSX/junk", b"data", .Stored)?
+    source.put("app.xml", b"<app/>", .Deflated)?
+    let wire = source.to_bytes()
+    assert fixture_xml(wire, true) == "<app/>"
+    wire[30 + "__MACOSX/junk".len()] = 0
+    let input = Input {}
+    assert input.feed(wire)
+    assert Input.finish(move input).is_none()
+    assert fixture_xml(wire, true).is_empty()
+    assert extract_stream([wire.clone()]).is_err()
+}
