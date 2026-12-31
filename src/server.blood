@@ -116,11 +116,20 @@ priv fn make_server(move options: Options) -> Mutex<Server> {
     Mutex.new(Server.new(move options))
 }
 
+// Close the detached sockets before deleting the sessions they belong to.
+// This also runs if the HTTP reactor returns an I/O error during drain.
+priv fn shutdown_sessions(move store: Mutex<Server>) needs { http.Client } {
+    let server = std.sync.Mutex.into_inner(move store)
+    let ids = server.sessions.keys()
+    server.release_sessions(ids)
+}
+
 pub layer WebDriver(move options: Options): http.Exchange, http.Ticker
     needs { std.sys.Clock, std.sys.Random, http.Client, std.sys.Net, std.sys.Stdio, std.sys.Fs } {
+    let server: Mutex<Server> = make_server(move options)
+    defer shutdown_sessions(move server)
     let peers: Mutex<Vec<Peer>> = Mutex.new(Vec.new<Peer>())
     defer shutdown_peers(move peers)
-    let server: Mutex<Server> = make_server(move options)
 
     fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {
         // Dynamic driver/plugin routes are resolved by the WebDriver method map.
@@ -161,10 +170,14 @@ pub layer WebDriver(move options: Options): http.Exchange, http.Ticker
 pub fn serve(move options: Options) needs { std.sys.Host } fails { std.sys.IoError, http.RouteConflict } {
     let port = options.port
     let config = http.Config { max_body: 16777216, idle_ms: options.idle_ms, read_progress_ms: options.request_ms }
-    let settings = http.ServeOptions { config: config, tick_ms: .Some(20), max_conns: 256, drain_ms: options.shutdown_ms }
+    let settings = http.ServerConfig { port, config, tick_ms: .Some(20), max_conns: 256, drain_ms: options.shutdown_ms }
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer { signals.close() ?? () }
     let client = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide { http.WorkerLane.None, http.PipeLane.None, http.SseHub.None,
               http.LiteralLookup, tls.Disabled, http.ClientFetch(client), WebDriver(move options) } {
-        http.serve_exchange(port, settings)?
+        let (server, handle) = http.BoundServer.bind(move settings)?
+        defer handle.release()
+        server.run_on_signals(signals)?
     }
 }

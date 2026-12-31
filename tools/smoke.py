@@ -359,6 +359,10 @@ def check_backend(binary):
                 check_driver_socket(port, "/bidi", caps)
                 assert not call(port, "GET", "/appium/sessions")
                 print("Downstream BiDi smoke passed")
+                active = call(port, "POST", "/session", {"capabilities": {"alwaysMatch": caps}})
+                assert active["sessionId"] and seen[-1][:2] == ("POST", "/session")
+            assert seen[-1][:2] == ("DELETE", "/session/remote-1"), "shutdown did not release the driver"
+            print("Graceful downstream session shutdown smoke passed")
             check_mixed_socket(binary, upstream.server_port)
         finally:
             upstream.shutdown()
