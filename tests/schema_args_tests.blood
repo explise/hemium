@@ -136,3 +136,20 @@ test "schemaport invalid parser keywords are rejected before any argument is ins
         assert schema.args.is_empty() && schema.sections.is_empty()
     }
 }
+
+test "schemaport published parser arguments include complete help and local definitions" {
+    let schema = server_schema()
+    let .Ok(args) = schema.to_parser_args() else { assert false; return }
+    let found = Set.new<str>()
+    for spec in args {
+        if spec.arg == "use-drivers" {
+            assert spec.help().contains("comma-delimited string")
+            let _ = found.insert(spec.arg.clone())
+        } else if spec.arg == "app-url-rules" {
+            assert parse_argument(spec, r#"{"maxRedirects":2}"#).is_ok()
+            assert parse_argument(spec, r#"{"maxRedirects":-1}"#).is_err()
+            let _ = found.insert(spec.arg.clone())
+        }
+    }
+    assert found.len() == 2
+}

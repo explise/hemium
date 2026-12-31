@@ -365,3 +365,63 @@ test "schemaport extension defaults and parser lookups stay local to each startu
     assert outer.extension_defaults("driver", "outer") == r#"{"answer":50}"#
     assert nested.extension_defaults("driver", "outer") == "{}"
 }
+
+test "schemaport registration map accepts new entries and rejects rewriting or removing them" {
+    let table = RoachHotelMap.new()
+    assert table.set("one", "a").is_ok()
+    assert table.set("two", "b").is_ok()
+    assert table.set("one", "c").is_err()
+    assert !table.delete("one") && !table.delete("missing")
+    assert table.clear().is_err()
+    assert (table.get("one") ?? "") == "a" && (table.get("two") ?? "") == "b"
+}
+
+test "schemaport nested startup preserves the active parent and publishes the first finalized schema" {
+    let scopes = SchemaScopes.new()
+    assert !scopes.current.ready && scopes.current.get_defaults().is_err()
+    assert scopes.leave().is_err() && scopes.enter().is_ok()
+    assert scopes.current.register_extension("driver", "outer", ANSWER_SCHEMA).is_ok()
+    assert scopes.enter().is_ok()
+    assert scopes.current.register_extension("driver", "inner", ANSWER_SCHEMA).is_ok()
+    let .Ok(inner) = scopes.finalize() else { assert false; return }
+    assert hemium.obj(inner).contains("driver-inner.json")
+    assert scopes.leave().is_ok() && !scopes.current.ready
+    let .Ok(outer) = scopes.finalize() else { assert false; return }
+    assert hemium.obj(outer).contains("driver-outer.json") && !hemium.obj(outer).contains("driver-inner.json")
+    assert scopes.leave().is_ok() && scopes.current.ready
+    let .Ok(standalone) = scopes.finalize() else { assert false; return }
+    assert standalone == inner
+    assert scopes.enter().is_ok() && scopes.finalize().is_ok() && scopes.leave().is_ok()
+    assert scopes.current.get_schema("driver-inner.json").is_ok() && scopes.current.get_schema("driver-outer.json").is_err()
+}
+
+test "schemaport document lookup preserves generated descriptions and JSON Pointer array positions" {
+    let registry = Schema {}
+    assert registry.register("", "", SERVER)
+    let .Ok(first) = registry.finalized_documents() else { assert false; return }
+    let .Ok(second) = registry.finalized_documents() else { assert false; return }
+    assert first == second && hemium.obj(first).len() == 1
+    let .Ok(schema) = registry.get_schema() else { assert false; return }
+    assert schema == DOCUMENT
+    let address = "appium.json#/properties/server/properties/address"
+    let .Ok(field) = registry.get_schema(address) else { assert false; return }
+    assert hemium.text(field, "description").contains("hostname")
+    let .Ok(rule) = registry.get_schema("$address/anyOf/1") else { assert false; return }
+    assert hemium.text(rule, "format") == "ipv6"
+    assert registry.get_schema("$address/anyOf/01").is_err() && registry.get_schema("$address/anyOf/8").is_err()
+}
+
+test "schemaport local schema references and branches inherit the enclosing extension document" {
+    let registry = Schema {}
+    assert registry.register("", "", SERVER)
+    let rules = r##"{"type":"object","$defs":{"port":{"type":"integer","minimum":1,"maximum":65535}},
+        "properties":{"port":{"type":"integer","allOf":[{"$ref":"#/$defs/port"},{"not":{"enum":[999]}}]},
+                      "tag":{"type":"string","anyOf":[{"enum":["dev"]},{"minLength":5}]}}}"##
+    assert registry.register_extension("plugin", "config", rules).is_ok() && registry.finalize()
+    let .Ok(ok) = registry.validate_value(r#"{"port":1,"tag":"dev"}"#, "plugin-config.json") else { assert false; return }
+    assert ok.is_empty()
+    let .Ok(errors) = registry.validate_value(r#"{"port":999,"tag":"bad"}"#, "plugin-config.json") else { assert false; return }
+    assert errors.len() == 2 && errors[0].keyword == "not" && errors[1].keyword == "anyOf"
+    let .Ok(range) = registry.validate_value(r#"{"port":65536}"#, "plugin-config.json") else { assert false; return }
+    assert range.len() == 1 && range[0].keyword == "maximum"
+}

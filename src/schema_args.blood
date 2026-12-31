@@ -43,10 +43,12 @@ pub fn ArgSpec.flags(spec: ArgSpec) -> Vec<str> {
 }
 
 pub fn Schema.to_parser_args(schema: Schema) -> Result<Vec<ArgSpec>,str> {
-    if !schema.ready { return .Err("Schema not yet finalized") }
+    let all = match schema.flatten() {
+        .Err(message) => { return .Err(move message) },
+        .Ok(entries) => entries,
+    }
     let specs = Vec.new<ArgSpec>()
-    for key in schema.args.keys_view() {
-        let .Some(spec) = schema.args.lookup(key) else { continue }
+    for spec in move all {
         if !spec.ignored() { specs.push(move spec) }
     }
     .Ok(move specs)

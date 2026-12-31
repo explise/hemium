@@ -55,6 +55,25 @@ pub fn argument(name: str, definition: str, group: str = "", extension: str = ""
     }
 }
 
+/// Appium's write-once map for names staged during registration.
+pub struct RoachHotelMap {
+    priv entries: Map<str,str> = Map.new()
+}
+
+pub fn RoachHotelMap.new() -> RoachHotelMap { RoachHotelMap {} }
+
+pub fn RoachHotelMap.set(mut table: RoachHotelMap, key: str, value: str) -> Result<(),str> {
+    if table.entries.contains(key) { return .Err("$key is already set") }
+    table.entries.insert(key.clone(), value.clone())
+    .Ok(())
+}
+
+pub fn RoachHotelMap.get(table: RoachHotelMap, key: str) -> Option<str> { table.entries.lookup(key) }
+
+pub fn RoachHotelMap.delete(_table: RoachHotelMap, _key: str) -> bool { false }
+
+pub fn RoachHotelMap.clear(_table: RoachHotelMap) -> Result<(),str> { .Err("Cannot clear RoachHotelMap") }
+
 pub struct Schema {
     pub ready: bool = false
     pub args: Map<str,ArgSpec> = Map.new()
@@ -126,7 +145,7 @@ priv fn property_error(spec: ArgSpec) -> str {
     }
     let choices = hemium.field(field, "enum")
     if !choices.is_empty() {
-        if kind != "string" { return "enum is only supported for type 'string'" }
+        if kind != "string" { return "`enum` is only supported for `type: 'string'`" }
         let .Ok(values) = try std.json.decode<Vec<str>>(choices) else { return "Invalid string enum" }
         if values.is_empty() || hemium.support.uniq(values).len() != values.len() { return "Invalid string enum" }
     }
@@ -162,7 +181,7 @@ priv fn register_section(mut schema: Schema, group: str, extension: str, propert
     if schema.ready { return "Schema already finalized" }
     let fields = hemium.obj(properties)
     let additions = Map.new<str,ArgSpec>()
-    let flags = Map.new<str,str>()
+    let flags = RoachHotelMap.new()
     let destinations = Set.new<str>()
     if fields.len() + schema.args.len() > 4096 { return "Too many schema properties" }
     for key in fields.keys_view() {
@@ -177,10 +196,10 @@ priv fn register_section(mut schema: Schema, group: str, extension: str, propert
             return "Conflicting destination '${spec.dest}'"
         }
         for flag in spec.flags() {
-            if flag == "-" || flag == "--" || flag.ends_with("-") || schema.flags.contains(flag) || flags.contains(flag) {
+            if flag == "-" || flag == "--" || flag.ends_with("-") || schema.flags.contains(flag) ||
+               flags.set(flag, spec.arg).is_err() {
                 return "Invalid or conflicting flag '$flag'"
             }
-            flags.insert(flag.clone(), spec.arg.clone())
         }
         let arg = spec.arg.clone()
         additions.insert(move arg, move spec)
@@ -191,8 +210,8 @@ priv fn register_section(mut schema: Schema, group: str, extension: str, propert
             schema.args.insert(name.clone(), move spec)
         }
     }
-    for flag in flags.keys_view() {
-        let arg = hemium.read(flags, flag)
+    for flag in flags.entries.keys_view() {
+        let arg = flags.get(flag) ?? ""
         if !flag.starts_with("--") { schema.aliases.insert(flag[1..flag.len()].clone(), arg.clone()) }
         schema.flags.insert(flag.clone(), move arg)
     }
@@ -300,12 +319,20 @@ pub fn is_schema_file(name: str) -> bool {
 
 pub fn Schema.flatten(schema: Schema) -> Result<Vec<ArgSpec>,str> {
     if !schema.ready { return .Err("Schema not yet finalized") }
+    let fields = hemium.obj(hemium.objects.get_path(base_document(schema), "properties.server.properties"))
     let specs = Vec.new<ArgSpec>()
     for key in schema.args.keys_view() {
         if key == "driver" || key == "plugin" { continue }
-        if schema.args.lookup(key) is .Some(spec) { specs.push(move spec) }
+        let .Some(spec) = schema.args.lookup(key) else { continue }
+        if spec.group.is_empty() && fields.contains(spec.name) { spec.definition = hemium.read(fields, spec.name) }
+        specs.push(move spec)
     }
     .Ok(move specs)
+}
+
+pub fn Schema.get_defaults(schema: Schema, flat: bool = true) -> Result<str,str> {
+    if !schema.ready { return .Err("Schema not yet finalized") }
+    if flat { .Ok(schema.flat_defaults()) } else { .Ok(schema.defaults()) }
 }
 
 pub fn Schema.flat_defaults(schema: Schema) -> str {
@@ -333,44 +360,22 @@ pub fn Schema.extension_defaults(schema: Schema, group: str, name: str) -> str {
     hemium.pack(values)
 }
 
-priv fn object_schema(properties: str) -> str {
-    "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":$properties}"
-}
-
-// Compose only on lookup. Ordinary startup uses the flat argument table.
+// Preserve the pinned document for consumers of schema metadata. A native
+// configuration may add flags or override individual property definitions.
 priv fn base_document(schema: Schema) -> str {
-    let server = hemium.obj(hemium.read(schema.sections, "appium.json"))
-    // The generated argument table retains CLI fields. Restore container constraints
-    // for checking complete configuration documents and individual JSON pointers.
-    for name in ["allow-insecure", "deny-insecure", "use-drivers", "use-plugins"] {
-        if !server.contains(name) { continue }
-        let field = hemium.obj(hemium.read(server, name))
-        if field.contains("items") { continue }
-        let items = if name.starts_with("use-") { r#"{"type":"string"}"# }
-                    else { r#"{"type":"string","minLength":1}"# }
-        field.insert("items", move items)
-        server.insert(name.clone(), hemium.pack(field))
-    }
-    if server.contains("webhook") {
-        let field = hemium.obj(hemium.read(server, "webhook"))
-        field.insert("format", "\"uri\"")
-        server.insert("webhook", hemium.pack(field))
-    }
-    if server.contains("log-filters") {
-        let filters = hemium.obj(hemium.read(server, "log-filters"))
-        filters.insert("items", """
-            {"type":"object","properties":{"text":{"type":"string"},"pattern":{"type":"string"},
-            "replacer":{"type":"string","default":"**SECURE**"},"flags":{"type":"string"}}}
-            """)
-        server.insert("log-filters", hemium.pack(filters))
-    }
-    if server.contains("app-url-rules") {
-        server.insert("app-url-rules", object_schema("""
-            {"allow":{"type":"array","items":{"type":"string"},"uniqueItems":true},
-             "deny":{"type":"array","items":{"type":"string"},"uniqueItems":true},
-             "httpsOnly":{"type":"boolean","default":false},"allowCredentials":{"type":"boolean","default":true},
-             "maxRedirects":{"type":"integer","minimum":0}}
-            """))
+    let registered = hemium.read(schema.sections, "appium.json")
+    if registered == SERVER && schema.documents.is_empty() { return DOCUMENT.clone() }
+    let path = "properties.server.properties"
+    let server = hemium.obj(hemium.objects.get_path(DOCUMENT, path))
+    if registered != SERVER {
+        let table = hemium.obj(SERVER)
+        let custom = hemium.obj(registered)
+        for name in custom.keys() {
+            if table.contains(name) && hemium.read(table, name) == hemium.read(custom, name) {
+                custom.insert(name.clone(), hemium.read(server, name))
+            }
+        }
+        server = move custom
     }
     for group in ["driver", "plugin"] {
         let references = Map.new<str,str>()
@@ -380,12 +385,66 @@ priv fn base_document(schema: Schema) -> str {
             let name = hemium.text(info, "normalizedExtName")
             references.insert(name.clone(), "{\"$$ref\":${hemium.quote(root)},\"$$comment\":${hemium.quote(name)}}")
         }
-        if server.contains(group) || !references.is_empty() {
-            server.insert(group.clone(), object_schema(hemium.pack(references)))
+        if !references.is_empty() {
+            let section = hemium.obj(hemium.read(server, group))
+            section.insert("type", "\"object\"")
+            section.insert("properties", hemium.pack(references))
+            server.insert(group.clone(), hemium.pack(section))
         }
     }
-    let section = object_schema(hemium.pack(server))
-    object_schema("{\"$$schema\":{\"type\":\"string\",\"format\":\"uri\"},\"server\":$section}")
+    hemium.objects.set_path(DOCUMENT, path, hemium.pack(server))
+}
+
+/// Finalization is idempotent for consumers requesting the compiled documents.
+pub fn Schema.finalized_documents(mut schema: Schema) -> Result<str,str> {
+    if !schema.ready && !schema.finalize() { return .Err("Schema not yet finalized") }
+    let documents = Map.new<str,str>()
+    for id in schema.documents.keys_view() {
+        match schema.get_schema(id) {
+            .Err(message) => { return .Err(move message) },
+            .Ok(document) => { documents.insert(id.clone(), move document) },
+        }
+    }
+    documents.insert("appium.json", base_document(schema))
+    .Ok(hemium.pack(documents))
+}
+
+/// Each startup owns its registry. Nested initializers restore their caller
+/// on exit, while the first finalized registry becomes the standalone one.
+pub struct SchemaScopes {
+    pub current: Schema
+    priv suspended: Vec<Schema> = []
+}
+
+priv fn initial_registry() -> Schema {
+    let schema = Schema {}
+    assert schema.register("", "", SERVER)
+    schema
+}
+
+pub fn SchemaScopes.new() -> SchemaScopes { SchemaScopes { current: initial_registry() } }
+
+pub fn SchemaScopes.enter(mut scopes: SchemaScopes) -> Result<(),str> {
+    if scopes.suspended.len() >= 32 { return .Err("Too many nested schema initializers") }
+    let previous = std.mem.replace(mut scopes.current, initial_registry())
+    scopes.suspended.push(move previous)
+    .Ok(())
+}
+
+pub fn SchemaScopes.leave(mut scopes: SchemaScopes) -> Result<(),str> {
+    let .Ok(previous) = try scopes.suspended.pop() else { return .Err("No active schema initializer") }
+    scopes.current = move previous
+    .Ok(())
+}
+
+pub fn SchemaScopes.finalize(mut scopes: SchemaScopes) -> Result<str,str> {
+    let documents = scopes.current.finalized_documents()
+    if documents.is_ok() && !scopes.suspended.is_empty() && !scopes.suspended[0].ready {
+        let .Ok(_) = try scopes.suspended.replace(0, scopes.current.clone()) else {
+            return .Err("Missing standalone schema")
+        }
+    }
+    move documents
 }
 
 priv fn pointer_key(value: str) -> str { value.replace("~", "~0").replace("/", "~1") }
@@ -409,14 +468,24 @@ pub fn Schema.get_schema(schema: Schema, reference: str = "appium.json") -> Resu
         document = hemium.pack(fields)
     } else { return .Err(move unknown) }
     if parts.len() == 1 || parts[1].is_empty() { return .Ok(move document) }
-    let .Ok(pointer) = try parts[1].strip_prefix("/") else { return .Err(move unknown) }
+    let .Some(value) = schema_fragment(move document, parts[1]) else { return .Err(move unknown) }
+    .Ok(move value)
+}
+
+priv fn schema_fragment(move document: str, fragment: str) -> Option<str> {
+    let .Ok(pointer) = try fragment.strip_prefix("/") else { return .None }
     for part in pointer.split("/") {
         let key = from_pointer_key(part)
-        let value = hemium.field(document, key)
-        if value.is_empty() { return .Err(move unknown) }
+        let value = ""
+        if hemium.kind(document) == "array" {
+            let .Some(index) = hemium.support.parse_u64_strict(key) else { return .None }
+            if "$index" != key { return .None }
+            value = hemium.array(document).get(index) ?? ""
+        } else { value = hemium.field(document, key) }
+        if value.is_empty() { return .None }
         document = move value
     }
-    .Ok(move document)
+    .Some(move document)
 }
 
 pub struct ValidationError {
@@ -495,6 +564,14 @@ priv fn check_string(definition: str, raw: str, path: str, reference: str, mut c
     if hemium.text(definition, "format") == "uri" && (try std.url.parse(value)).is_err() {
         checks.issue(path, reference, "format", "Expected a URI")
     }
+    if reference == "appium.json#/$$defs/logFilter/allOf/0/properties/flags" {
+        for flag in value.split(",") {
+            if flag.len() != 1 || !"igmsduy".contains(flag) {
+                checks.issue(path, reference, "pattern", "Invalid log filter flags")
+                break
+            }
+        }
+    }
     if checks.strict_document && reference == "appium.json#/properties/server/properties/address" &&
        !valid_server_address(value) {
         checks.issue(path, reference, "format", "Expected a hostname or IPv6 address")
@@ -526,24 +603,10 @@ priv fn check_list(schema: Schema, definition: str, raw: str, path: str, referen
 
 priv fn check_object(schema: Schema, definition: str, raw: str, path: str, reference: str,
                      depth: u64, mut checks: Validation) {
-    if checks.strict_document && reference == "appium.json#/properties/server/properties/log-filters/items" {
-        let has_text = !hemium.field(raw, "text").is_empty()
-        let has_pattern = !hemium.field(raw, "pattern").is_empty()
-        if has_text == has_pattern {
-            checks.issue(path, reference, "anyOf", "A log filter requires exactly one of text or pattern")
-        }
-        let flags = hemium.field(raw, "flags")
-        if hemium.kind(flags) == "string" {
-            for flag in hemium.string(flags).split(",") {
-                if flag.len() != 1 || !"igmsduy".contains(flag) {
-                    checks.issue("$path/flags", "$reference/properties/flags", "pattern", "Invalid log filter flags")
-                    break
-                }
-            }
-        }
-    }
     let props = hemium.obj(hemium.field(definition, "properties"))
     let extras = hemium.field(definition, "additionalProperties")
+    if checks.strict_document && (reference == "appium.json#/properties/server/properties/driver" ||
+       reference == "appium.json#/properties/server/properties/plugin") { extras = "false" }
     let required = std.json.decode<Vec<str>>(hemium.field(definition, "required")) ?? []
     if props.is_empty() && extras.is_empty() && required.is_empty() { return }
     let values = hemium.obj(raw)
@@ -580,12 +643,21 @@ priv fn validate_node(schema: Schema, definition: str, raw: str, path: str, refe
     }
     let target = hemium.text(definition, "$$ref")
     if !target.is_empty() {
-        let .Ok(linked) = schema.get_schema(target) else {
+        if target.starts_with("#") {
+            let root = reference.splitn("#", 2)
+            target = "${root[0]}$target"
+        }
+        // Built-in definitions are independent of extensions. A flattened CLI
+        // argument can therefore resolve them even without a live registry.
+        let linked = if target.starts_with("appium.json#/$$defs/") {
+            schema_fragment(DOCUMENT.clone(), target.splitn("#", 2)[1])
+        } else { schema.get_schema(target).ok() }
+        let .Some(definition) = linked else {
             checks.issue(path, reference, "$$ref", "Unknown schema '$target'")
             return
         }
         let next = if target.contains("#") { target.clone() } else { "$target#" }
-        validate_node(schema, linked, raw, path, next, depth + 1, mut checks)
+        validate_node(schema, definition, raw, path, next, depth + 1, mut checks)
         return
     }
     let kind = hemium.kind(raw)
@@ -597,6 +669,40 @@ priv fn validate_node(schema: Schema, definition: str, raw: str, path: str, refe
     if !expected.is_empty() && expected != kind && !(expected == "integer" && kind == "number") {
         checks.issue(path, reference, "type", "Expected a $expected value")
         return
+    }
+    // A branch gets its own errors but shares the document-wide validation budget.
+    for operator in ["allOf", "anyOf", "not"] {
+        let constraint = hemium.field(definition, operator)
+        if constraint.is_empty() { continue }
+        let branches = if operator == "not" { Vec.new<str>() } else { hemium.array(constraint) }
+        if operator == "not" { branches.push(constraint.clone()) }
+        let accepted = false
+        let detail: Option<ValidationError> = .None
+        for index in 0..branches.len() {
+            let ref_path = if operator == "not" { "$reference/not" } else { "$reference/$operator/$index" }
+            if operator == "allOf" {
+                validate_node(schema, branches[index], raw, path, ref_path, depth + 1, mut checks)
+                if checks.errors.len() >= 64 || checks.nodes > 65536 { return }
+                continue
+            }
+            let trial = Validation { strict_document: checks.strict_document, nodes: checks.nodes }
+            validate_node(schema, branches[index], raw, path, ref_path, depth + 1, mut trial)
+            checks.nodes = trial.nodes
+            if trial.errors.is_empty() { accepted = true; break }
+            for error in trial.errors {
+                if error.keyword == "limit" {
+                    checks.issue(path, reference, "limit", "Validation exceeds schema limits")
+                    return
+                }
+                if detail.is_none() && error.path != path { detail = .Some(error.clone()) }
+            }
+        }
+        if operator == "anyOf" && !accepted {
+            if detail is .Some(error) { checks.errors.push(move error) }
+            else { checks.issue(path, reference, operator, "Expected a value matching one of the allowed schemas") }
+        } else if operator == "not" && accepted {
+            checks.issue(path, reference, operator, "This value matches a disallowed schema")
+        }
     }
     let choices = hemium.array(hemium.field(definition, "enum"))
     if !choices.is_empty() {

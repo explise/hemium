@@ -1,0 +1,188 @@
+// Translate Appium schema fixtures to the native registry and argument APIs.
+namespace hemium.unit_api
+
+priv fn schema_fault(message: str) -> hemium.Reply {
+    let kind = "TypeError"
+    if message == "Schema not yet finalized" { kind = "SchemaFinalizationError" }
+    else if message.starts_with("Unknown schema:") { kind = "SchemaUnknownSchemaError" }
+    else if message == "Schema cannot be a boolean" { kind = "SchemaUnsupportedSchemaError" }
+    else if message.contains("schema is invalid") || message.contains("conflicts with") { kind = "Error" }
+    hemium.Reply { status: 400, body: "{\"error\":${hemium.quote(kind)},\"message\":${hemium.quote(message)}}" }
+}
+
+priv fn schema_result(result: Result<str,str>) -> hemium.Reply {
+    match result {
+        .Ok(raw) => hemium.ok(raw),
+        .Err(message) => schema_fault(message),
+    }
+}
+
+priv fn schema_spec(spec: hemium.schema.ArgSpec) -> str {
+    let fields = Map.new<str,str>()
+    fields.insert("name", hemium.quote(spec.name))
+    fields.insert("arg", hemium.quote(spec.arg))
+    fields.insert("dest", hemium.quote(spec.dest))
+    fields.insert("rawDest", hemium.quote(spec.raw_dest))
+    fields.insert("ref", hemium.quote(spec.reference))
+    if !spec.default_value.is_empty() { fields.insert("defaultValue", spec.default_value.clone()) }
+    if (try spec.group.split_once(".")) is .Ok(group) {
+        fields.insert("extType", hemium.quote(group.before))
+        fields.insert("extName", hemium.quote(group.after))
+    }
+    hemium.pack(fields)
+}
+
+priv fn schema_parser(schema: hemium.schema.Schema) -> hemium.Reply {
+    let entries = Vec.new<str>()
+    let specs = match schema.to_parser_args() {
+        .Err(message) => { return schema_fault(message) },
+        .Ok(all) => all,
+    }
+    for spec in specs {
+        let options = Map.new<str,str>()
+        options.insert("action", hemium.quote(spec.action))
+        options.insert("dest", hemium.quote(spec.dest))
+        options.insert("help", hemium.quote(spec.help()))
+        if !spec.metavar.is_empty() { options.insert("metavar", hemium.quote(spec.metavar)) }
+        if !spec.transformer.is_empty() { options.insert("type", hemium.quote(spec.transformer)) }
+        let choices = spec.choices()
+        if !choices.is_empty() { options.insert("choices", std.json.encode(choices)) }
+        entries.push("[${std.json.encode(spec.flags())},${hemium.pack(options)}]")
+    }
+    hemium.ok(hemium.list(entries))
+}
+
+priv fn schema_parse(schema: hemium.schema.Schema, flag: str, value: str) -> hemium.Reply {
+    let key = schema.resolve(flag)
+    let specs = match schema.to_parser_args() {
+        .Err(message) => { return schema_fault(message) },
+        .Ok(all) => all,
+    }
+    for spec in specs {
+        if spec.arg == key { return schema_parse_value(spec, value) }
+    }
+    hemium.err("unknown command", flag)
+}
+
+priv fn schema_parse_value(spec: hemium.schema.ArgSpec, value: str) -> hemium.Reply {
+    match hemium.schema.parse_argument(spec, value) {
+        .Err(message) => schema_fault(message),
+        .Ok(arg) => {
+            let warning = if arg.warning.is_empty() { "null" }
+                          else { "{\"text\":${hemium.quote(arg.warning)},\"fallback\":${hemium.quote(arg.fallback)}}" }
+            hemium.ok("{\"value\":${arg.value},\"warning\":$warning}")
+        },
+    }
+}
+
+priv fn schema_validate(schema: hemium.schema.Schema, raw: str, reference: str) -> hemium.Reply {
+    let errors = match schema.validate_value(raw, reference) {
+        .Err(message) => { return schema_fault(message) },
+        .Ok(issues) => issues,
+    }
+    let items = Vec.new<str>()
+    for error in errors {
+        let fields = Map.new<str,str>()
+        fields.insert("message", hemium.quote(error.message))
+        fields.insert("instancePath", hemium.quote(error.path))
+        fields.insert("schemaPath", hemium.quote(error.reference))
+        fields.insert("keyword", hemium.quote(error.keyword))
+        items.push(hemium.pack(fields))
+    }
+    hemium.ok(hemium.list(items))
+}
+
+priv fn schema_format(raw: str, options: str) -> hemium.Reply {
+    let errors = Vec.new<hemium.schema.ValidationError>()
+    for item in hemium.array(raw) {
+        errors.push(hemium.schema.ValidationError {
+            path: hemium.text(item, "instancePath"), reference: hemium.text(item, "schemaPath"),
+            keyword: hemium.text(item, "keyword"), message: hemium.text(item, "message"),
+        })
+    }
+    match hemium.schema.format_errors(errors, hemium.field(options, "pretty") != "false", hemium.text(options, "json")) {
+        .Err(message) => schema_fault(message),
+        .Ok(text) => hemium.ok(hemium.quote(text)),
+    }
+}
+
+priv fn schema_void(result: Result<(),str>) -> hemium.Reply {
+    match result {
+        .Err(message) => schema_fault(message),
+        .Ok(_) => hemium.ok("null"),
+    }
+}
+
+priv fn schema_map(name: str, entries: str, key: str, value: str) -> hemium.Reply {
+    let table = hemium.schema.RoachHotelMap.new()
+    for item in hemium.array(entries) {
+        let pair = hemium.array(item)
+        if pair.len() != 2 { return schema_fault("Invalid map entry") }
+        if table.set(pair[0], pair[1]) is .Err(message) { return schema_fault(message) }
+    }
+    match name {
+        "map.set" => schema_void(table.set(key, value)),
+        "map.get" => hemium.ok(table.get(key) ?? "null"),
+        "map.clear" => schema_void(table.clear()),
+        "map.delete" => hemium.ok(std.json.encode(table.delete(key))),
+        _ => hemium.err("unknown command", name),
+    }
+}
+
+// Each invocation runs in a fresh process. Replay successful mutations in order
+// so duplicate registration and finalization go through the same native API.
+priv fn schema_update(mut scopes: hemium.schema.SchemaScopes, name: str, args: Vec<str>) -> hemium.Reply {
+    if name == "enter" { return schema_void(scopes.enter()) }
+    if name == "leave" { return schema_void(scopes.leave()) }
+    if name == "finalizeSchema" { return schema_result(scopes.finalize()) }
+    if name != "registerSchema" { return hemium.err("unknown command", name) }
+    let group = hemium.string(args.get(1) ?? "")
+    let extension = hemium.string(args.get(2) ?? "")
+    match scopes.current.register_extension(group, extension, args.get(3) ?? "") {
+        .Err(message) => schema_fault(message),
+        .Ok(_) => hemium.ok("null"),
+    }
+}
+
+pub fn test_schema(name: str, args: Vec<str>) -> hemium.Reply {
+    let a = args.get(0) ?? ""
+    let b = args.get(1) ?? ""
+    let c = args.get(2) ?? ""
+    if name == "argument" {
+        let spec = hemium.schema.argument(hemium.string(a), b, hemium.string(c), hemium.string(args.get(3) ?? ""))
+        return hemium.ok(schema_spec(spec))
+    }
+    if name == "schemaBase" { return hemium.ok(hemium.quote(hemium.schema.schema_base(hemium.string(a), hemium.string(b)))) }
+    if name == "extensionInfo" { return hemium.ok(hemium.schema.extension_info(hemium.string(a))) }
+    if name == "transform" {
+        let files = std.json.decode<Map<str,str>>(c) ?? Map.new<str,str>()
+        return schema_result(hemium.schema.transform_cli(hemium.string(a), hemium.string(b), files))
+    }
+    if name == "formatErrors" { return schema_format(a, c) }
+    if name.starts_with("map.") { return schema_map(name, a, b, c) }
+    let scopes = hemium.schema.SchemaScopes.new()
+    for step in hemium.array(a) {
+        let values = hemium.array(step)
+        let reply = schema_update(mut scopes, hemium.string(values.get(0) ?? ""), values)
+        if reply.status != 200 { return reply }
+    }
+    match name {
+        "enter" | "leave" | "registerSchema" | "finalizeSchema" => schema_update(mut scopes, name, args),
+        "isFinalized" => hemium.ok(std.json.encode(scopes.current.ready)),
+        "getSchema" => schema_result(scopes.current.get_schema(if b.is_empty() { "appium.json" } else { hemium.string(b) })),
+        "getDefaultsForSchema" => schema_result(scopes.current.get_defaults()),
+        "flattenSchema" => {
+            let specs = match scopes.current.flatten() {
+                .Err(message) => { return schema_fault(message) },
+                .Ok(all) => all,
+            }
+            let result = Vec.new<str>()
+            for spec in specs { result.push("{\"schema\":${spec.definition},\"argSpec\":${schema_spec(spec)}}") }
+            hemium.ok(hemium.list(result))
+        },
+        "validate" => schema_validate(scopes.current, b, if c.is_empty() { "appium.json" } else { hemium.string(c) }),
+        "toParserArgs" => schema_parser(scopes.current),
+        "parseArgument" => schema_parse(scopes.current, hemium.string(b), hemium.string(c)),
+        _ => hemium.err("unknown command", name),
+    }
+}

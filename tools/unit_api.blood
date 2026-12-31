@@ -24,6 +24,7 @@ priv fn run(raw: str) -> hemium.Reply needs { std.sys.Random } {
     if group == "timeouts" { return test_timeouts(name, args) }
     if group == "proxy" { return test_proxy(name, args) }
     if group == "logger" { return test_logger(name, args) }
+    if group == "schema" { return test_schema(name, args) }
     if group == "manifest" { return test_manifest(name, args) }
     if group == "docutils" { return test_docutils(name, args) }
     if group == "network" { return test_network(name, args) }
