@@ -13,6 +13,8 @@ if [[ ( $# == 3 || $# == 4 ) && "$1" == --clients ]]; then
     upstream="$2"
     webdriverio_prefix="$3"
     reference="${4:-}"
+    export APPIUM_PREFIX="${reference:-${APPIUM_PREFIX:-$webdriverio_prefix}}"
+    export OPENCV_PREFIX="${OPENCV_PREFIX:-$APPIUM_PREFIX}"
 elif [[ $# != 0 ]]; then
     echo "usage: bash tools/check.sh [--release] [--clients APPIUM_CHECKOUT WDIO_PREFIX [APPIUM_PREFIX]]" >&2
     exit 2
@@ -43,6 +45,8 @@ fi
 if [[ "$clients" == 1 ]]; then
     blood build hemium.unit_api.main --offline --frozen "$mode" -o "$temp_dir/unit-api"
     node tools/unit-report.mjs "$upstream" "$temp_dir/unit-api" --check
+    node tools/unit-scope.mjs "$upstream" "$webdriverio_prefix" --check
+    node tools/inventory.mjs "$upstream" --check
     python3 -B tools/appium_client.py "$temp_dir/hemium"
     node tools/upstream-fake.mjs "$upstream" "$temp_dir/hemium" "$webdriverio_prefix"
     node tools/upstream-server.mjs "$upstream" "$temp_dir/hemium" "$webdriverio_prefix"
@@ -52,5 +56,7 @@ if [[ "$clients" == 1 ]]; then
         node tools/upstream-fake.mjs "$upstream" "$temp_dir/hemium" "$webdriverio_prefix" "$reference"
         node tools/compare-http.mjs "$upstream" "$temp_dir/hemium" "$reference"
         node tools/compare-bidi.mjs "$upstream" "$temp_dir/hemium" "$reference"
+        node tools/compare-http.mjs "$upstream" "$temp_dir/hemium" "$reference" --strict-fake
+        node tools/compare-bidi.mjs "$upstream" "$temp_dir/hemium" "$reference" --strict-fake
     fi
 fi

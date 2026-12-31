@@ -16,25 +16,25 @@ function map(pkg, paths, modules) {
     related.set(key, modules.split(' '));
   }
 }
-map('appium', 'appiumdriver', 'engine sessions driver_lifecycle driver_lane features backend');
-map('appium', 'bidi/commands', 'bidi plugins plugin_hooks command_history');
+map('appium', 'appiumdriver', 'umbrella engine sessions driver_lifecycle driver_lane features backend android');
+map('appium', 'bidi/commands', 'bidi plugins plugin_hooks command_history strict_fake');
 map('appium', 'bidi/event-delivery bidi/event-routing bidi/events', 'websocket bidi subscriptions relay_subscriptions event_delivery');
 map('appium', 'bidi/flow-control', 'subscriptions subscription_groups websocket relay_subscriptions event_delivery');
 map('appium', 'bidi/forwarded-subscriptions', 'subscriptions subscription_groups relay_subscriptions event_delivery');
 map('appium', 'bootstrap/config-file bootstrap/startup-config parser', 'config cli_parser startup yml');
-map('appium', 'extension/driver-config extension/extension-config extension/manifest-migrations extension/manifest-validator extension/manifest extension/plugin-config', 'extensions manifest extension_cli');
+map('appium', 'extension/driver-config extension/extension-config extension/manifest-migrations extension/manifest-validator extension/manifest extension/plugin-config', 'extensions manifest extension_cli extension_config');
 map('appium', 'cli/cli cli/extension doctor', 'startup extensions extension_cli');
 map('appium', 'extension/extension-command', 'extension_commands extension_cli driver_prefix');
 map('appium', 'helpers/capability', 'caps cap_validation');
 map('appium', 'insecure-features', 'policy features');
-map('appium', 'inspector-commands', 'inspector');
+map('appium', 'inspector-commands', 'inspector android_inspector');
 map('appium', 'logger logsink', 'logging file_log server');
 map('base-driver', 'basedriver/app-cache basedriver/app-url-rules basedriver/env-proxy', 'policy appcache');
 map('base-driver', 'basedriver/capabilities basedriver/capability', 'caps cap_validation');
 map('base-driver', 'basedriver/capability-timeouts basedriver/device-settings basedriver/timeout', 'timeouts settings cap_validation');
 map('base-driver', 'basedriver/command-timeout', 'timeouts sessions plugins plugin_hooks');
 map('base-driver', 'basedriver/commands/bidi-user-contexts basedriver/commands/bidi', 'bidi contexts');
-map('base-driver', 'basedriver/commands/find', 'elements');
+map('base-driver', 'basedriver/commands/find', 'elements android_commands');
 map('base-driver', 'basedriver/commands/event basedriver/commands/log basedriver/queue-cancellation', 'events command_queue command_history');
 map('base-driver', 'basedriver/driver', 'base_driver sessions engine');
 map('base-driver', 'protocol/session', 'sessions engine');
@@ -49,7 +49,7 @@ map('base-driver', 'wd-proxy/proxy wd-proxy/url', 'proxy proxy_response backend'
 map('base-plugin', 'plugin', 'plugins plugin_hooks');
 map('execute-driver-plugin', 'plugin', 'plugins execute');
 map('execute-driver-plugin', 'host child-env execute-child', 'execute');
-map('fake-driver', 'driver', 'fake fake_commands elements selectors contexts fixture');
+map('fake-driver', 'driver', 'fake fake_commands elements selectors contexts fixture strict_fake');
 map('fake-driver', 'command-timeout', 'sessions plugins');
 map('fake-plugin', 'plugin command-timeout', 'plugins plugin_hooks engine sessions');
 map('http-server', 'express/middleware express/reject-foreign-host host-upgrade', 'middleware server express_middleware');
@@ -57,7 +57,7 @@ map('http-server', 'express/websocket-upgrade', 'websocket middleware express_mi
 map('images-plugin', 'finder plugin', 'images image_finder image_search image_compare image_features driver_images image_wait');
 map('images-plugin', 'image-element', 'images image_finder driver_images');
 map('logger', 'basic display preprocessor utils', 'logging');
-map('opencv', 'opencv', 'images image_compare image_features image_search');
+map('opencv', 'opencv', 'opencv images image_compare image_features image_search');
 map('relaxed-caps-plugin', 'plugin', 'caps cap_validation');
 map('storage-plugin', 'concurrent-upload first-upload plugin storage', 'uploads storage');
 map('support', 'internal/plist-values plist', 'plist support');
