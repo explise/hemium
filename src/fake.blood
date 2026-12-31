@@ -1,0 +1,489 @@
+namespace hemium.fake
+
+priv fn text_or(state: Map<str,str>, key: str, fallback: str) -> str {
+    let v = hemium.read(state, key)
+    if v.is_empty() {
+        return fallback.clone()
+    }
+    v
+}
+
+priv fn read_u64(state: Map<str,str>, key: str, fallback: u64) -> u64 {
+    let raw = hemium.read(state, key)
+    if raw.is_empty() {
+        return fallback
+    }
+    std.num.parse_u64(raw) catch { _ => fallback }
+}
+
+priv fn pick(body: str, params: Map<str,str>, key: str) -> str {
+    let raw = hemium.field(body, key)
+    if !raw.is_empty() {
+        if hemium.kind(raw) == "string" {
+            return hemium.string(raw)
+        }
+        return raw
+    }
+    hemium.read(params, key)
+}
+
+priv fn has_alert(state: Map<str,str>) -> bool {
+    if !hemium.read(state, "alert").is_empty() {
+        return true
+    }
+    hemium.read(state, "alertOpen") == "true"
+}
+
+priv fn alert_blocks(cmd: str) -> bool {
+    if cmd == "keys" { return true }
+    if cmd == "setOrientation" { return true }
+    if cmd == "performActions" { return true }
+    if cmd == "mobileShake" { return true }
+    if cmd == "doubleClick" { return true }
+    if cmd == "setContext" { return true }
+    if cmd == "setFrame" { return true }
+    if cmd == "bidiNavigate" { return true }
+    if cmd == "navigateTo" { return true }
+    if cmd == "fakeAddition" { return true }
+    if cmd == "doSomeMath" { return true }
+    if cmd == "doSomeMath2" { return true }
+    if cmd == "setFakeThing" { return true }
+    if cmd == "callDeprecatedCommand" { return true }
+    if cmd == "fakeStartClock" { return true }
+    if cmd == "fakeStopClock" { return true }
+    if cmd == "setLastPluginMath" { return true }
+    false
+}
+
+priv fn execute_method(mut state: Map<str,str>, script: str, args_raw: str) -> hemium.Reply {
+    if script == "fake: getDeprecatedCommandsCalled" {
+        let calls = hemium.read(state, "deprecated")
+        return hemium.ok(if calls.is_empty() { "[]" } else { calls })
+    }
+    if script == "fake: getLastPluginMath" {
+        let result = hemium.read(state, "pluginMath")
+        return hemium.ok(if result.is_empty() { "null" } else { result })
+    }
+    if script == "fake: startClock" || script == "fake: stopClock" {
+        state.insert("clockRunning", if script == "fake: startClock" { "true" } else { "false" })
+        return hemium.ok("null")
+    }
+    if script == "fake: getThing" {
+        let thing = hemium.read(state, "fakeThing")
+        if thing.is_empty() {
+            return hemium.ok("null")
+        }
+        return hemium.ok(thing)
+    }
+    if script == "fake: setThing" {
+        let args = hemium.array(args_raw)
+        if args.len() == 0 {
+            return hemium.err("invalid argument", "required parameters are missing")
+        }
+        if args.len() > 1 {
+            return hemium.err("invalid argument", "correct format of arg")
+        }
+        let arg = args.get(0) catch { _ => "" }
+        if hemium.kind(arg) != "object" {
+            return hemium.err("invalid argument", "correct format of arg")
+        }
+        let thing_raw = hemium.field(arg, "thing")
+        if thing_raw.is_empty() {
+            return hemium.err("invalid argument", "required parameters are missing")
+        }
+        state.insert("fakeThing", move thing_raw)
+        return hemium.ok("null")
+    }
+    if script == "fake: addition" {
+        let args = hemium.array(args_raw)
+        if args.len() == 0 {
+            return hemium.err("invalid argument", "required parameters are missing")
+        }
+        if args.len() > 1 {
+            return hemium.err("invalid argument", "correct format of arg")
+        }
+        let arg = args.get(0) catch { _ => "" }
+        if hemium.kind(arg) != "object" {
+            return hemium.err("invalid argument", "not receive an appropriate execute")
+        }
+        let raw1 = hemium.field(arg, "num1")
+        let raw2 = hemium.field(arg, "num2")
+        if raw1.is_empty() || raw2.is_empty() {
+            return hemium.err("invalid argument", "required parameters are missing")
+        }
+        if hemium.kind(raw1) != "number" || hemium.kind(raw2) != "number" {
+            return hemium.err("invalid argument", "correct format of arg")
+        }
+        let n1 = std.num.parse_f64(raw1) ?? 0.0
+        let n2 = std.num.parse_f64(raw2) ?? 0.0
+        let n3: f64 = 0.0
+        let raw3 = hemium.field(arg, "num3")
+        if !raw3.is_empty() {
+            if hemium.kind(raw3) != "number" {
+                return hemium.err("invalid argument", "correct format of arg")
+            }
+            n3 = std.num.parse_f64(raw3) ?? 0.0
+        }
+        let sum = n1 + n2 + n3
+        let encoded = std.json.encode(sum)
+        if encoded.ends_with(".0") { return hemium.ok(encoded[0..encoded.len() - 2].clone()) }
+        return hemium.ok(encoded)
+    }
+    hemium.err("unknown command", "Unsupported execute method: ${script}")
+}
+
+pub fn handle(mut state: Map<str,str>, cmd: str, params: Map<str,str>, body: str) -> hemium.Reply {
+    if alert_blocks(cmd) {
+        if has_alert(state) {
+            return hemium.err("unexpected alert open", "modal dialog was open, blocking this operation")
+        }
+    }
+
+    if cmd == "getAlertText" {
+        if !has_alert(state) {
+            return hemium.err("no such alert", "An attempt was made to operate on a modal dialog when one was not open")
+        }
+        let alert_text = hemium.read(state, "alert")
+        return hemium.ok(hemium.quote(alert_text))
+    }
+    if cmd == "setAlertText" {
+        if !has_alert(state) {
+            return hemium.err("no such alert", "An attempt was made to operate on a modal dialog when one was not open")
+        }
+        let alert_text = pick(body, params, "text")
+        if alert_text.is_empty() {
+            alert_text = pick(body, params, "value")
+        }
+        state.insert("alert", move alert_text)
+        state.insert("alertOpen", "true")
+        return hemium.ok("null")
+    }
+    if cmd == "postAcceptAlert" || cmd == "acceptAlert" || cmd == "postDismissAlert" || cmd == "dismissAlert" {
+        if !has_alert(state) {
+            return hemium.err("no such alert", "An attempt was made to operate on a modal dialog when one was not open")
+        }
+        state.remove("alert")
+        state.remove("alertOpen")
+        return hemium.ok("null")
+    }
+
+    if cmd == "title" {
+        let ctx = text_or(state, "context", "NATIVE_APP")
+        if ctx == "NATIVE_APP" {
+            return hemium.err("invalid context", "command could not be executed in the current context")
+        }
+        let frame = hemium.read(state, "frame")
+        let custom = hemium.read(state, "title")
+        let doc_title: str = "Test Webview"
+        if frame == "1" {
+            doc_title = "Test iFrame"
+        } else if !frame.is_empty() {
+            doc_title = "Test Frame ${frame}"
+        } else if !custom.is_empty() {
+            doc_title = custom
+        }
+        return hemium.ok(hemium.quote(doc_title))
+    }
+    if cmd == "keys" {
+        let focus = hemium.read(state, "focus")
+        if focus.is_empty() {
+            return hemium.err("invalid element state", "Element is not focused")
+        }
+        let raw = hemium.field(body, "value")
+        let typed: str = ""
+        let k = hemium.kind(raw)
+        if k == "string" {
+            typed = hemium.string(raw)
+        } else if k == "array" {
+            let vals = hemium.array(raw)
+            let parts = Vec.new<str>()
+            for i in 0..vals.len() {
+                let item = vals.get(i) catch { _ => "" }
+                parts.push(hemium.string(item))
+            }
+            typed = std.text.join(parts, "")
+        } else {
+            typed = pick(body, params, "value")
+        }
+        state.insert("value", typed.clone())
+        state.insert("focusedValue", move typed)
+        return hemium.ok("null")
+    }
+
+    if cmd == "getOrientation" {
+        let o = text_or(state, "orientation", "PORTRAIT")
+        return hemium.ok(hemium.quote(o))
+    }
+    if cmd == "setOrientation" {
+        let o = pick(body, params, "orientation")
+        if o != "LANDSCAPE" && o != "PORTRAIT" {
+            return hemium.err("unknown error", "Orientation must be LANDSCAPE or PORTRAIT")
+        }
+        state.insert("orientation", move o)
+        return hemium.ok("null")
+    }
+    if cmd == "getScreenshot" {
+        let shot = hemium.read(state, "screenshot")
+        return hemium.ok(hemium.quote(shot))
+    }
+    if cmd == "getWindowSize" {
+        let w = read_u64(state, "width", 500)
+        let h = read_u64(state, "height", 400)
+        return hemium.ok("{\"width\":${w},\"height\":${h}}")
+    }
+    if cmd == "getWindowRect" {
+        let w = read_u64(state, "width", 500)
+        let h = read_u64(state, "height", 400)
+        return hemium.ok("{\"x\":0,\"y\":0,\"width\":${w},\"height\":${h}}")
+    }
+
+    if cmd == "performActions" {
+        let actions_json: str = ""
+        if hemium.kind(body) == "array" {
+            actions_json = body.clone()
+        } else {
+            let f = hemium.field(body, "actions")
+            if hemium.kind(f) == "array" {
+                actions_json = f
+            } else {
+                return hemium.err("invalid argument", "actions must be an array")
+            }
+        }
+        let log = hemium.array(hemium.read(state, "actionLog"))
+        log.push(move actions_json)
+        state.insert("actionLog", hemium.list(log))
+        return hemium.ok("null")
+    }
+    if cmd == "releaseActions" {
+        return hemium.ok("null")
+    }
+    if cmd == "mobileShake" {
+        state.insert("shook", "true")
+        return hemium.ok("null")
+    }
+    if cmd == "doubleClick" {
+        return hemium.ok("null")
+    }
+
+    if cmd == "execute" || cmd == "executeScript" || cmd == "executeAsync" || cmd == "executeMethod" {
+        let script = pick(body, params, "script")
+        if script.is_empty() {
+            return hemium.err("invalid argument", "script is required")
+        }
+        let args_raw = hemium.field(body, "args")
+        if args_raw.is_empty() {
+            args_raw = "[]"
+        }
+        return execute_method(mut state, script, args_raw)
+    }
+    if cmd == "fakeAddition" {
+        let raw1 = hemium.field(body, "num1")
+        let raw2 = hemium.field(body, "num2")
+        if raw1.is_empty() || raw2.is_empty() {
+            return hemium.err("invalid argument", "required parameters are missing")
+        }
+        if hemium.kind(raw1) != "number" || hemium.kind(raw2) != "number" {
+            return hemium.err("invalid argument", "correct format of arg")
+        }
+        let n1 = std.num.parse_f64(raw1) ?? 0.0
+        let n2 = std.num.parse_f64(raw2) ?? 0.0
+        let n3: f64 = 0.0
+        let raw3 = hemium.field(body, "num3")
+        if !raw3.is_empty() {
+            if hemium.kind(raw3) != "number" {
+                return hemium.err("invalid argument", "correct format of arg")
+            }
+            n3 = std.num.parse_f64(raw3) ?? 0.0
+        }
+        let sum = n1 + n2 + n3
+        let encoded = std.json.encode(sum)
+        if encoded.ends_with(".0") { return hemium.ok(encoded[0..encoded.len() - 2].clone()) }
+        return hemium.ok(encoded)
+    }
+    if cmd == "doSomeMath" || cmd == "doSomeMath2" {
+        let raw1 = hemium.field(body, "num1")
+        let raw2 = hemium.field(body, "num2")
+        if raw1.is_empty() || raw2.is_empty() {
+            return hemium.err("invalid argument", "required parameters are missing")
+        }
+        let n1 = std.num.parse_f64(raw1) ?? 0.0
+        let n2 = std.num.parse_f64(raw2) ?? 0.0
+        let sum = n1 + n2
+        let encoded = std.json.encode(sum)
+        if encoded.ends_with(".0") { return hemium.ok(encoded[0..encoded.len() - 2].clone()) }
+        return hemium.ok(encoded)
+    }
+    if cmd == "getLastPluginMath" {
+        let math = hemium.read(state, "lastPluginMath")
+        if math.is_empty() {
+            return hemium.ok("null")
+        }
+        return hemium.ok(math)
+    }
+    if cmd == "setLastPluginMath" {
+        if !body.is_empty() {
+            state.insert("lastPluginMath", body.clone())
+        }
+        return hemium.ok("null")
+    }
+
+    if cmd == "getUrl" || cmd == "getCurrentUrl" {
+        let url = hemium.read(state, "url")
+        return hemium.ok(hemium.quote(url))
+    }
+    if cmd == "bidiNavigate" || cmd == "navigateTo" {
+        let url = pick(body, params, "url")
+        state.insert("url", move url)
+        return hemium.ok("null")
+    }
+    if cmd == "getWindowHandle" {
+        return hemium.ok(hemium.quote("1"))
+    }
+    if cmd == "getWindowHandles" {
+        let vals = Vec.new<str>()
+        vals.push(hemium.quote("1"))
+        return hemium.ok(hemium.list(vals))
+    }
+
+    if cmd == "getCurrentContext" {
+        let ctx = text_or(state, "context", "NATIVE_APP")
+        return hemium.ok(hemium.quote(ctx))
+    }
+    if cmd == "getContexts" {
+        let vals = Vec.new<str>()
+        vals.push(hemium.quote("NATIVE_APP"))
+        vals.push(hemium.quote("PROXY"))
+        let count = read_u64(state, "webviewCount", 1)
+        for i in 1..=count {
+            let name = "WEBVIEW_${i}"
+            vals.push(hemium.quote(name))
+        }
+        return hemium.ok(hemium.list(vals))
+    }
+    if cmd == "setContext" {
+        let ctx = pick(body, params, "context")
+        if ctx.is_empty() {
+            ctx = pick(body, params, "name")
+        }
+        let valid: bool = ctx == "NATIVE_APP" || ctx == "PROXY"
+        if !valid {
+            if ctx.starts_with("WEBVIEW_") {
+                let suffix = ctx.replace("WEBVIEW_", "")
+                let num = std.num.parse_u64(suffix) catch { _ => 0 }
+                let count = read_u64(state, "webviewCount", 1)
+                if num >= 1 && num <= count {
+                    valid = true
+                }
+            }
+        }
+        if !valid {
+            return hemium.err("no such context", "No such context found")
+        }
+        state.insert("context", ctx.clone())
+        if ctx == "NATIVE_APP" {
+            state.insert("frame", "")
+            state.insert("proxyActive", "false")
+        } else if ctx == "PROXY" {
+            state.insert("proxyActive", "true")
+        } else {
+            state.insert("proxyActive", "false")
+            state.insert("frame", "")
+        }
+        return hemium.ok("null")
+    }
+    if cmd == "setFrame" {
+        let ctx = text_or(state, "context", "NATIVE_APP")
+        if ctx == "NATIVE_APP" {
+            return hemium.err("invalid context", "command could not be executed in the current context")
+        }
+        let id_raw = hemium.field(body, "id")
+        if id_raw.is_empty() {
+            id_raw = hemium.read(params, "id")
+        }
+        let id_kind = hemium.kind(id_raw)
+        if id_raw.is_empty() || id_kind == "null" {
+            state.insert("frame", "")
+            return hemium.ok("null")
+        }
+        let id = if id_kind == "string" { hemium.string(id_raw) } else { id_raw.clone() }
+        let source = hemium.read(state, "source")
+        let needle1 = "id=\"${id}\""
+        let needle2 = "id='${id}'"
+        let has_iframe = source.contains("iframe") && (source.contains(needle1) || source.contains(needle2))
+        let fallback_ok = source.is_empty() && id == "1"
+        if !has_iframe && !fallback_ok {
+            return hemium.err("no such frame", "frame could not be found")
+        }
+        state.insert("frame", move id)
+        return hemium.ok("null")
+    }
+
+    if cmd == "getLog" || cmd == "getLogs" {
+        let log_type = pick(body, params, "type")
+        if log_type != "actions" {
+            return hemium.err("invalid argument", "Unsupported log type")
+        }
+        let log = hemium.read(state, "actionLog")
+        if log.is_empty() {
+            return hemium.ok("[]")
+        }
+        return hemium.ok(log)
+    }
+    if cmd == "getLogTypes" {
+        let vals = Vec.new<str>()
+        vals.push(hemium.quote("actions"))
+        return hemium.ok(hemium.list(vals))
+    }
+
+    if cmd == "getFakeThing" {
+        let thing = hemium.read(state, "fakeThing")
+        if thing.is_empty() {
+            return hemium.ok("null")
+        }
+        return hemium.ok(thing)
+    }
+    if cmd == "setFakeThing" {
+        let raw = hemium.field(body, "thing")
+        if raw.is_empty() {
+            raw = body.clone()
+        }
+        state.insert("fakeThing", move raw)
+        return hemium.ok("null")
+    }
+    if cmd == "getFakeDriverArgs" {
+        let args = hemium.read(state, "cliArgs")
+        if args.is_empty() {
+            return hemium.ok("{}")
+        }
+        return hemium.ok(args)
+    }
+    if cmd == "getDeprecatedCommandsCalled" {
+        let called = hemium.read(state, "deprecatedCommands")
+        if called.is_empty() {
+            return hemium.ok("[]")
+        }
+        return hemium.ok(called)
+    }
+    if cmd == "callDeprecatedCommand" {
+        let called = hemium.array(hemium.read(state, "deprecatedCommands"))
+        called.push(hemium.quote("callDeprecatedCommand"))
+        state.insert("deprecatedCommands", hemium.list(called))
+        return hemium.ok("null")
+    }
+    if cmd == "fakeStartClock" {
+        state.insert("clockRunning", "true")
+        return hemium.ok("null")
+    }
+    if cmd == "fakeStopClock" {
+        state.insert("clockRunning", "false")
+        return hemium.ok("null")
+    }
+    if cmd == "getClockStatus" {
+        let running = hemium.read(state, "clockRunning")
+        if running == "true" {
+            return hemium.ok("{\"running\":true}")
+        }
+        return hemium.ok("{\"running\":false}")
+    }
+    return hemium.err("unknown command", cmd)
+}

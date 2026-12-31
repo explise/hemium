@@ -1,0 +1,281 @@
+namespace hemium.fake
+
+priv fn fresh_state() -> Map<str,str> {
+    let s = Map.new<str,str>()
+    s.insert("caps", "{}")
+    s.insert("sessionId", "fake-session")
+    s.insert("source", "<AppiumAUT><MockNavBar id=\"nav\"/><AlertButton id=\"AlertButton\"/><iframe id=\"1\"/></AppiumAUT>")
+    s.insert("screenshot", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+    s.insert("context", "NATIVE_APP")
+    s.insert("orientation", "PORTRAIT")
+    s.insert("width", "500")
+    s.insert("height", "400")
+    s
+}
+
+priv fn no_params() -> Map<str,str> {
+    Map.new<str,str>()
+}
+
+test "general orientation window screenshot keys" {
+    let state = fresh_state()
+    let r = handle(mut state, "getOrientation", no_params(), "")
+    assert r.status == 200
+    assert r.body.contains("PORTRAIT")
+    r = handle(mut state, "setOrientation", no_params(), "{\"orientation\":\"LANDSCAPE\"}")
+    assert r.status == 200
+    assert hemium.read(state, "orientation") == "LANDSCAPE"
+    r = handle(mut state, "getOrientation", no_params(), "")
+    assert r.body.contains("LANDSCAPE")
+    r = handle(mut state, "setOrientation", no_params(), "{\"orientation\":\"INSIDEOUT\"}")
+    assert r.status != 200
+    assert r.body.contains("Orientation must be LANDSCAPE or PORTRAIT")
+    r = handle(mut state, "getScreenshot", no_params(), "")
+    assert r.status == 200
+    assert r.body.contains("iVBOR")
+    r = handle(mut state, "getWindowSize", no_params(), "")
+    assert r.body.contains("\"width\":500")
+    assert r.body.contains("\"height\":400")
+    r = handle(mut state, "getWindowRect", no_params(), "")
+    assert r.body.contains("\"x\":0")
+    assert r.body.contains("\"y\":0")
+    r = handle(mut state, "title", no_params(), "")
+    assert r.status != 200
+    assert r.body.contains("could not be executed in the current context")
+    r = handle(mut state, "keys", no_params(), "{\"value\":\"abc\"}")
+    assert r.status != 200
+    assert r.body.contains("not focused")
+    state.insert("focus", "el1")
+    r = handle(mut state, "keys", no_params(), "{\"value\":[\"a\",\"b\"]}")
+    assert r.status == 200
+    assert hemium.read(state, "value") == "ab"
+    assert hemium.read(state, "focusedValue") == "ab"
+    r = handle(mut state, "keys", no_params(), "{\"value\":\"xyz\"}")
+    assert hemium.read(state, "value") == "xyz"
+}
+
+test "actions logs and alert blocking" {
+    let state = fresh_state()
+    let r = handle(mut state, "performActions", no_params(), "{\"actions\":[{\"type\":\"pointer\",\"id\":\"finger1\",\"actions\":[{\"type\":\"pointerDown\",\"button\":0},{\"type\":\"pointerUp\",\"button\":0}]}]}")
+    assert r.status == 200
+    r = handle(mut state, "getLog", no_params(), "{\"type\":\"actions\"}")
+    assert r.status == 200
+    assert r.body.contains("pointer")
+    assert r.body.contains("finger1")
+    r = handle(mut state, "getLogTypes", no_params(), "")
+    assert r.status == 200
+    assert r.body.contains("actions")
+    r = handle(mut state, "releaseActions", no_params(), "")
+    assert r.status == 200
+    state.insert("alert", "Blocking Alert")
+    r = handle(mut state, "performActions", no_params(), "{\"actions\":[]}")
+    assert r.status != 200
+    assert r.body.contains("modal dialog was open, blocking this operation")
+}
+
+test "execute overloads and extension commands" {
+    let state = fresh_state()
+    let r = handle(mut state, "execute", no_params(), "{\"script\":\"fake: getThing\",\"args\":[]}")
+    assert r.status == 200
+    assert r.body == "null"
+    r = handle(mut state, "execute", no_params(), "{\"script\":\"fake: setThing\",\"args\":[{\"thing\":1234}]}")
+    assert r.status == 200
+    r = handle(mut state, "execute", no_params(), "{\"script\":\"fake: getThing\",\"args\":[]}")
+    assert r.body == "1234"
+    r = handle(mut state, "execute", no_params(), "{\"script\":\"fake: addition\",\"args\":[{\"num1\":2,\"num2\":3}]}")
+    assert r.body == "5"
+    r = handle(mut state, "execute", no_params(), "{\"script\":\"fake: addition\",\"args\":[{\"num1\":2,\"num2\":3,\"num3\":4}]}")
+    assert r.body == "9"
+    r = handle(mut state, "execute", no_params(), "{\"script\":\"fake: addition\",\"args\":[]}")
+    assert r.status != 200
+    assert r.body.contains("required parameters are missing")
+    r = handle(mut state, "execute", no_params(), "{\"script\":\"fake: addition\",\"args\":[4,5]}")
+    assert r.status != 200
+    assert r.body.contains("correct format of arg")
+    r = handle(mut state, "execute", no_params(), "{\"script\":\"fake: addition\",\"args\":[4]}")
+    assert r.status != 200
+    assert r.body.contains("not receive an appropriate execute")
+    r = handle(mut state, "execute", no_params(), "{\"script\":\"fake: blarg\",\"args\":[]}")
+    assert r.status != 200
+    assert r.body.contains("Unsupported execute method")
+    r = handle(mut state, "fakeAddition", no_params(), "{\"num1\":10,\"num2\":20,\"num3\":5}")
+    assert r.body == "35"
+    r = handle(mut state, "doSomeMath", no_params(), "{\"num1\":3,\"num2\":4}")
+    assert r.body == "7"
+    r = handle(mut state, "doSomeMath2", no_params(), "{\"num1\":4,\"num2\":5}")
+    assert r.body == "9"
+    r = handle(mut state, "mobileShake", no_params(), "")
+    assert r.status == 200
+    assert hemium.read(state, "shook") == "true"
+    r = handle(mut state, "doubleClick", no_params(), "")
+    assert r.status == 200
+    r = handle(mut state, "getWindowHandle", no_params(), "")
+    assert r.body.contains("1")
+    r = handle(mut state, "getWindowHandles", no_params(), "")
+    assert r.body.contains("1")
+    r = handle(mut state, "getLastPluginMath", no_params(), "")
+    assert r.body == "null"
+    r = handle(mut state, "setLastPluginMath", no_params(), "{\"pluginName\":\"math\",\"result\":42}")
+    assert r.status == 200
+    r = handle(mut state, "getLastPluginMath", no_params(), "")
+    assert r.body.contains("pluginName")
+    assert r.body.contains("42")
+    r = handle(mut state, "getFakeThing", no_params(), "")
+    assert r.body == "1234"
+    r = handle(mut state, "setFakeThing", no_params(), "{\"thing\":\"hello\"}")
+    assert r.status == 200
+    r = handle(mut state, "getFakeThing", no_params(), "")
+    assert r.body.contains("hello")
+    r = handle(mut state, "getFakeDriverArgs", no_params(), "")
+    assert r.body == "{}"
+    r = handle(mut state, "getDeprecatedCommandsCalled", no_params(), "")
+    assert r.body == "[]"
+    r = handle(mut state, "callDeprecatedCommand", no_params(), "")
+    assert r.status == 200
+    r = handle(mut state, "getDeprecatedCommandsCalled", no_params(), "")
+    assert r.body.contains("callDeprecatedCommand")
+    r = handle(mut state, "fakeStartClock", no_params(), "")
+    r = handle(mut state, "getClockStatus", no_params(), "")
+    assert r.body.contains("true")
+    r = handle(mut state, "fakeStopClock", no_params(), "")
+    r = handle(mut state, "getClockStatus", no_params(), "")
+    assert r.body.contains("false")
+}
+
+test "navigation url and window handles" {
+    let state = fresh_state()
+    let r = handle(mut state, "getUrl", no_params(), "")
+    assert r.status == 200
+    assert r.body == "\"\""
+    r = handle(mut state, "bidiNavigate", no_params(), "{\"context\":\"ctx1\",\"url\":\"https://example.test/a\"}")
+    assert r.status == 200
+    assert hemium.read(state, "url") == "https://example.test/a"
+    r = handle(mut state, "getUrl", no_params(), "")
+    assert r.body.contains("https://example.test/a")
+    r = handle(mut state, "getCurrentUrl", no_params(), "")
+    assert r.body.contains("https://example.test/a")
+    r = handle(mut state, "navigateTo", no_params(), "{\"url\":\"https://example.test/b\"}")
+    assert hemium.read(state, "url") == "https://example.test/b"
+    r = handle(mut state, "getWindowHandles", no_params(), "")
+    assert r.body.contains("1")
+}
+
+test "contexts webviews frames and title" {
+    let state = fresh_state()
+    let r = handle(mut state, "getCurrentContext", no_params(), "")
+    assert r.body.contains("NATIVE_APP")
+    r = handle(mut state, "getContexts", no_params(), "")
+    assert r.body.contains("NATIVE_APP")
+    assert r.body.contains("PROXY")
+    assert r.body.contains("WEBVIEW_1")
+    r = handle(mut state, "setContext", no_params(), "{\"context\":\"WEBVIEW_FOO\"}")
+    assert r.status != 200
+    assert r.body.contains("No such context found")
+    r = handle(mut state, "setContext", no_params(), "{\"context\":\"WEBVIEW_1\"}")
+    assert r.status == 200
+    assert hemium.read(state, "context") == "WEBVIEW_1"
+    r = handle(mut state, "getCurrentContext", no_params(), "")
+    assert r.body.contains("WEBVIEW_1")
+    r = handle(mut state, "title", no_params(), "")
+    assert r.status == 200
+    assert r.body.contains("Test Webview")
+    let p = Map.new<str,str>()
+    p.insert("id", "2")
+    r = handle(mut state, "setFrame", p, "")
+    assert r.status != 200
+    assert r.body.contains("frame could not be found")
+    let p1 = Map.new<str,str>()
+    p1.insert("id", "1")
+    r = handle(mut state, "setFrame", p1, "")
+    assert r.status == 200
+    r = handle(mut state, "title", no_params(), "")
+    assert r.body.contains("Test iFrame")
+    r = handle(mut state, "setFrame", no_params(), "{\"id\":null}")
+    assert r.status == 200
+    r = handle(mut state, "title", no_params(), "")
+    assert r.body.contains("Test Webview")
+    r = handle(mut state, "setContext", no_params(), "{\"context\":\"NATIVE_APP\"}")
+    assert r.status == 200
+    r = handle(mut state, "title", no_params(), "")
+    assert r.status != 200
+    assert r.body.contains("could not be executed in the current context")
+    let p2 = Map.new<str,str>()
+    p2.insert("id", "1")
+    r = handle(mut state, "setFrame", p2, "")
+    assert r.status != 200
+    assert r.body.contains("could not be executed in the current context")
+    r = handle(mut state, "setContext", no_params(), "{\"context\":\"PROXY\"}")
+    assert r.status == 200
+    assert hemium.read(state, "proxyActive") == "true"
+}
+
+test "alerts lifecycle and errors" {
+    let state = fresh_state()
+    let r = handle(mut state, "getAlertText", no_params(), "")
+    assert r.status != 200
+    assert r.body.contains("modal dialog when one was not open")
+    r = handle(mut state, "setAlertText", no_params(), "{\"text\":\"foo\"}")
+    assert r.status != 200
+    assert r.body.contains("modal dialog when one was not open")
+    r = handle(mut state, "postAcceptAlert", no_params(), "")
+    assert r.status != 200
+    r = handle(mut state, "postDismissAlert", no_params(), "")
+    assert r.status != 200
+    state.insert("alert", "Fake Alert")
+    r = handle(mut state, "getAlertText", no_params(), "")
+    assert r.status == 200
+    assert r.body.contains("Fake Alert")
+    r = handle(mut state, "setAlertText", no_params(), "{\"text\":\"foo\"}")
+    assert r.status == 200
+    r = handle(mut state, "getAlertText", no_params(), "")
+    assert r.body.contains("foo")
+    r = handle(mut state, "setAlertText", no_params(), "{\"value\":\"bar\"}")
+    assert r.status == 200
+    r = handle(mut state, "getAlertText", no_params(), "")
+    assert r.body.contains("bar")
+    r = handle(mut state, "setOrientation", no_params(), "{\"orientation\":\"LANDSCAPE\"}")
+    assert r.status != 200
+    assert r.body.contains("modal dialog was open, blocking this operation")
+    r = handle(mut state, "acceptAlert", no_params(), "")
+    assert r.status == 200
+    assert hemium.read(state, "alert").is_empty()
+    r = handle(mut state, "getAlertText", no_params(), "")
+    assert r.status != 200
+    state.insert("alert", "Second Alert")
+    r = handle(mut state, "dismissAlert", no_params(), "")
+    assert r.status == 200
+    assert hemium.read(state, "alert").is_empty()
+    state.insert("alert", "Empty Text Alert")
+    r = handle(mut state, "setAlertText", no_params(), "{\"text\":\"\"}")
+    assert r.status == 200
+    r = handle(mut state, "getAlertText", no_params(), "")
+    assert r.status == 200
+    assert r.body == "\"\""
+    r = handle(mut state, "postAcceptAlert", no_params(), "")
+    assert r.status == 200
+}
+
+test "e2e session flow and excluded commands" {
+    let state = fresh_state()
+    assert hemium.read(state, "sessionId") == "fake-session"
+    let r = handle(mut state, "getOrientation", no_params(), "")
+    assert r.status == 200
+    r = handle(mut state, "setOrientation", no_params(), "{\"orientation\":\"LANDSCAPE\"}")
+    assert r.status == 200
+    r = handle(mut state, "getOrientation", no_params(), "")
+    assert r.body.contains("LANDSCAPE")
+    r = handle(mut state, "getScreenshot", no_params(), "")
+    assert r.status == 200
+    r = handle(mut state, "performActions", no_params(), "{\"actions\":[{\"type\":\"pointer\",\"id\":\"finger1\",\"actions\":[{\"type\":\"pointerDown\",\"button\":0}]}]}")
+    assert r.status == 200
+    r = handle(mut state, "getLog", no_params(), "{\"type\":\"actions\"}")
+    assert r.body.contains("finger1")
+    r = handle(mut state, "getPageSource", no_params(), "")
+    assert r.status != 200
+    assert r.body.contains("unknown command")
+    r = handle(mut state, "click", no_params(), "{\"elementId\":\"el1\"}")
+    assert r.status != 200
+    assert r.body.contains("unknown command")
+    assert hemium.read(state, "caps") == "{}"
+    assert hemium.read(state, "sessionId") == "fake-session"
+}
