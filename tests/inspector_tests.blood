@@ -1,0 +1,39 @@
+// Ported from appium/test/unit/inspector-commands.spec.ts and
+// base-driver/test/unit/protocol/bidi-commands.spec.ts.
+namespace hemium.inspector
+
+test "inspector separates base and driver methods and reports deprecations" {
+    let all = commands(hemium.routes.compile(), true)
+    let rest_map = hemium.field(all, "rest")
+    let base = hemium.field(rest_map, "base")
+    let driver = hemium.field(rest_map, "driver")
+    let status = hemium.field(base, "/status")
+    assert hemium.text(hemium.field(status, "GET"), "command") == "getStatus"
+    assert hemium.field(hemium.field(status, "GET"), "params") == ""
+    let deprecated = hemium.field(driver, "/session/:sessionId/deprecated")
+    assert hemium.field(hemium.field(deprecated, "POST"), "deprecated") == "true"
+    let bidi = hemium.field(all, "bidi")
+    assert hemium.obj(hemium.field(bidi, "base")).len() == 9
+    assert hemium.field(hemium.field(bidi, "driver"), "appium:fake") != ""
+}
+
+test "inspector maps named arguments and optional parameters in order" {
+    let scripts = hemium.field(hemium.field(extensions(true), "rest"), "driver")
+    let addition = hemium.field(scripts, "fake: addition")
+    assert hemium.text(addition, "command") == "fakeAddition"
+    let params = hemium.array(hemium.field(addition, "params"))
+    assert params.len() == 3
+    assert hemium.text(params[0], "name") == "num1"
+    assert hemium.field(params[0], "required") == "true"
+    assert hemium.field(params[2], "required") == "false"
+    assert hemium.field(hemium.field(extensions(false), "rest"), "driver") == "{}"
+}
+
+test "BiDi subscription alternatives are presented as optional names" {
+    let session = hemium.field(domains(BIDI), "session")
+    let params = hemium.array(hemium.field(hemium.field(session, "unsubscribe"), "params"))
+    assert params.len() == 3
+    assert hemium.text(params[0], "name") == "subscriptions"
+    assert hemium.text(params[1], "name") == "events"
+    for p in params { assert hemium.field(p, "required") == "false" }
+}

@@ -1,0 +1,67 @@
+// Adapted from packages/appium/lib/inspector-commands.ts.
+namespace hemium.inspector
+
+priv fn describe(command: str, payload: str, deprecated: bool, info: str) -> str {
+    let data = Map.new<str,str>()
+    data.insert("command", hemium.quote(command))
+    if deprecated { data.insert("deprecated", "true") }
+    if !info.is_empty() { data.insert("info", info.clone()) }
+    let params = Vec.new<str>()
+    for group in ["required", "optional"] {
+        for item in hemium.array(hemium.field(payload, group)) {
+            let multiple = hemium.kind(item) == "array"
+            let key = if multiple { hemium.array(item).get(0) ?? "" } else { item.clone() }
+            if hemium.kind(key) != "string" { continue }
+            let required = group == "required" && !multiple
+            params.push("{\"name\":$key,\"required\":$required}")
+        }
+    }
+    if !params.is_empty() { data.insert("params", hemium.list(params)) }
+    hemium.pack(data)
+}
+
+priv fn methods(raw: str) -> str {
+    let entries = hemium.obj(raw)
+    let result = Map.new<str,str>()
+    for key in entries.keys_view() {
+        let spec = hemium.read(entries, key)
+        result.insert(key.clone(), describe(hemium.text(spec, "command"), hemium.field(spec, "params"),
+            hemium.field(spec, "deprecated") == "true", hemium.field(spec, "info")))
+    }
+    hemium.pack(result)
+}
+
+priv fn domains(raw: str) -> str {
+    let entries = hemium.obj(raw)
+    let result = Map.new<str,str>()
+    for key in entries.keys_view() {
+        result.insert(key.clone(), methods(hemium.read(entries, key)))
+    }
+    hemium.pack(result)
+}
+
+priv fn rest(routes: Vec<hemium.routes.Route>, driver: str) -> str {
+    let result = Map.new<str,str>()
+    for route in routes {
+        if route.driver != driver { continue }
+        let map = hemium.obj(hemium.read(result, route.pattern))
+        map.insert(route.method.clone(), describe(route.command, route.payload, route.deprecated, ""))
+        result.insert(route.pattern.clone(), hemium.pack(map))
+    }
+    hemium.pack(result)
+}
+
+pub fn commands(routes: Vec<hemium.routes.Route>, fake: bool) -> str {
+    let base = rest(routes, "core")
+    let driver = if fake { rest(routes, "fake") } else { "{}" }
+    let bidi = domains(BIDI)
+    let extra = if fake { domains(FAKE_BIDI) } else { "{}" }
+    let http_map = "{\"base\":$base,\"driver\":$driver,\"plugins\":{}}"
+    let bidi_map = "{\"base\":$bidi,\"driver\":$extra,\"plugins\":{}}"
+    "{\"rest\":$http_map,\"bidi\":$bidi_map}"
+}
+
+pub fn extensions(fake: bool) -> str {
+    let driver = if fake { methods(EXECUTE) } else { "{}" }
+    "{\"rest\":{\"driver\":$driver,\"plugins\":{}}}"
+}
