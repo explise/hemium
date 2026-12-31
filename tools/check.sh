@@ -40,7 +40,7 @@ else
 fi
 if [[ "$clients" == 1 ]]; then
     blood build hemium.unit_api.main --offline --frozen "$mode" -o "$temp_dir/unit-api"
-    node tools/upstream-unit.mjs "$upstream" "$temp_dir/unit-api"
+    node tools/unit-report.mjs "$upstream" "$temp_dir/unit-api" --check
     python3 -B tools/appium_client.py "$temp_dir/hemium"
     node tools/upstream-fake.mjs "$upstream" "$temp_dir/hemium" "$webdriverio_prefix"
     node tools/upstream-server.mjs "$upstream" "$temp_dir/hemium" "$webdriverio_prefix"

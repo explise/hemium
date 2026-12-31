@@ -127,6 +127,7 @@ const lines = [
   'A link identifies the closest Blood tests for a behavior in the upstream suite. ' +
   'It makes no claim about complete case coverage or passing the original TypeScript suite. ' +
   'One Blood test can exercise several cases, and several upstream files can share the same Blood test.', '',
+  'The [original unit results](unit-results.md) list selected TypeScript tests run against Blood. ' +
   'The [compatibility notes](compatibility.md) distinguish server features, library code and gaps. ' +
   'Regenerate this index with `tools/inventory.mjs` as described in [CONTRIBUTING.md](../CONTRIBUTING.md).', '',
 ];

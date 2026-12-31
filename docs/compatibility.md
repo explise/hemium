@@ -63,4 +63,8 @@ Storage accepts up to 8 MiB per upload, 16 MiB of pending socket data and 32 MiB
 
 The Blood library includes helpers for manifests, schemas, logging, command queues, transfers, filesystem operations, archives, settings storage and package resolution. Some functions take a supplied environment or file snapshot. Archward analyzes supplied project data. Docutils models documentation checks and commands. Neither tool is installed as a separate CLI. JavaScript VM bindings and the execute-driver script runtime are unavailable.
 
-The [test inventory](upstream-tests.md) groups related Blood tests by upstream file. These links describe overlap, without claiming complete case coverage. [Client checks](../CONTRIBUTING.md#client-integration) exercise selected original TypeScript unit and end-to-end cases. The [unit runner](../tools/upstream-unit.mjs) directly checks parameters, URL validation, protocol envelopes, capability processing and matched image rectangles. The complete upstream TypeScript unit suite has not been run against a Blood implementation.
+## What the tests establish
+
+The [original unit results](unit-results.md) report assertions from selected Appium TypeScript suites executed against Blood functions. Each group links to its adapter and the exact upstream source ranges. The tests use injected mocks for some devices, clocks, file operations and callback interfaces. A passing group establishes the selected behavior under those inputs.
+
+The [native test inventory](upstream-tests.md) separately links related Blood tests by upstream file. These links describe overlap. They cannot be counted as original test passes. [Client integration](../CONTRIBUTING.md#client-integration) covers additional end-to-end cases and the protocol comparisons. There is no single percentage for compatibility across drivers and plugins.

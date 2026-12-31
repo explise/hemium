@@ -37,7 +37,7 @@ Use a clean, trusted [Appium checkout at the pinned commit](https://github.com/a
 )
 ```
 
-Omit the final prefix and its npm install to skip the published driver and server comparisons. The following runners exercise native functions and the server.
+Omit the final prefix and its npm install to skip the published driver and server comparisons. The following runners exercise native functions and the server. The check runs one unit group at a time and verifies the [recorded results](docs/unit-results.md), including source ranges.
 
 | Runner | What it exercises |
 | --- | --- |
@@ -51,6 +51,23 @@ Omit the final prefix and its npm install to skip the published driver and serve
 The Fake suites follow the order in [Appium's driver test file](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/fake-driver/test/e2e/driver.e2e.spec.ts#L355-L361). A separate Hemium test leaves a dialog open while starting a second session, then replaces the first and checks the remaining session and its custom data. It runs against the native Fake driver and, when configured, the published driver through the host. The three marked skips belong to the upstream alerts suite.
 
 When the reference prefix is present the check also starts the published Appium server and the native Hemium server in turn. [HTTP](tools/compare-http.mjs) and [BiDi](tools/compare-bidi.mjs) compare their normalized responses and verify the committed [HTTP](docs/fake-http.md) and [BiDi](docs/fake-bidi.md) reports. To inspect a change, run either Node script with the Appium checkout, Hemium binary and reference prefix as arguments, followed by `--verbose`. Use `--write` only after reviewing each changed response. These scripts use an isolated Appium home and offline npm resolution.
+
+### Run just the original unit tests
+
+With the pinned Appium checkout available, set `APPIUM_CHECKOUT` to its directory. These tests need Node 24.22.1 and the Blood dependencies. No Appium npm installation or device is required. The adapters check each source file’s digest before importing selected lines. The entry point accepts one JSON call at a time and runs outside the HTTP server.
+
+```sh
+(
+  set -eu
+  tmp=$(mktemp -d)
+  trap 'rm -rf -- "$tmp"' EXIT
+  blood build hemium.unit_api.main --offline --frozen --dev -o "$tmp/unit-api"
+  node tools/upstream-unit.mjs "$APPIUM_CHECKOUT" "$tmp/unit-api" caps
+  node tools/unit-report.mjs "$APPIUM_CHECKOUT" "$tmp/unit-api" --check
+)
+```
+
+Replace `caps` with any adapter name in the report for individual case output. After changing the selection, review `--print` and regenerate the results with `--write`. A failed, empty or cancelled group stops generation. Keep original assertions unchanged and translate missing behavior in Blood.
 
 ## Android emulator
 
