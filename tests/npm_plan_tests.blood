@@ -276,3 +276,48 @@ test "npmport list and info plans accept scoped package names and default to ful
     let .Some(resolved) = lookup.resolved else { assert false; return }
     assert resolved.name == "pkg" && resolved.version == "1.2.0"
 }
+
+test "npmport named local links and git URLs retain npm's install arguments" {
+    let state = Project.new("/app")
+    state.packages.insert("node_modules/pkg", valid_package())
+    let options = InstallOptions { installed_name: "pkg" }
+    for source in ["git", "github", "local", ""] {
+        let arg = if source == "local" { "/source/local" } else { "https://example.invalid/org/pkg.git" }
+        let .Ok(spec) = install_spec("/app", arg, "pkg", source) else { assert false; return }
+        let .Ok(plan) = state.begin_install(spec, Lookup {}, options) else { assert false; return }
+        assert plan.action.argv.contains(arg) && plan.lookups.is_empty()
+        assert plan.action.argv.contains("--install-links=false") == (source == "local")
+        let .Ok(receipt) = state.finish(Output {}) else { assert false; return }
+        let .Some(installed) = receipt else { assert false; return }
+        assert installed.install_path == "/app/node_modules/pkg"
+    }
+    assert install_spec("/app", "other", "pkg", "npm").is_err()
+    assert install_spec("/app", "--help", "pkg", "git").is_err()
+    assert install_spec("/app", "pkg", "pkg", "unknown").is_err()
+    let invalid = InstallOptions { installed_name: "../pkg" }
+    assert state.begin_install(package_spec(), Lookup {}, invalid).is_err()
+}
+
+test "npmport command-bound policy requires the requested pack and exact view" {
+    let spec = package_spec()
+    let pack = Capture {
+        argv: ["pack", "pkg@^1", "--dry-run", "--json"],
+        output: Output { stdout: r#"[{"name":"alias","version":"1.2.0"}]"# },
+    }
+    let manifest = Capture {
+        argv: ["view", "pkg@1.2.0", "--json"],
+        output: Output { stdout: r#"{"name":"pkg","version":"1.2.0","allowScripts":{"native":true}}"# },
+    }
+    let history: Vec<Capture> = [pack.clone(), manifest.clone()]
+    let .Some(resolved) = lookup_requests(spec, history).resolved else { assert false; return }
+    assert resolved.name == "pkg" && resolved.allow_scripts == r#"{"native":true}"#
+    assert lookup_policy(spec, pack.output, manifest.output).resolved.is_none()
+    let stale = manifest.clone()
+    stale.argv = ["view", "pkg@1.2.1", "--json"]
+    assert lookup_requests(spec, [pack.clone(), stale.clone()]).resolved.is_none()
+    stale = manifest.clone()
+    stale.output.stdout = r#"{"name":"other","allowScripts":{"native":true}}"#
+    assert lookup_requests(spec, [pack.clone(), stale.clone()]).resolved.is_none()
+    pack.argv = ["pack", "other", "--dry-run", "--json"]
+    assert lookup_requests(spec, [pack.clone(), manifest.clone()]).resolved.is_none()
+}

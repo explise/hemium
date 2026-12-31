@@ -335,3 +335,15 @@ test "npmport extension receipt validates metadata and derives reserved fields f
         assert installation_receipt("driver", spec, "/app/driver", invalid).is_err()
     }
 }
+
+test "npmport supplied npm release filters combine by earliest cutoff and reject invalid bounds" {
+    let raw = "registry=fixture\n before = 2025-01-02 \r\nmin-release-age=1\nmin-release-age=3"
+    let .Ok(settings) = release_settings(raw, "2025-01-03") else { assert false; return }
+    assert settings.before == "2025-01-02" && settings.min_release_age_days == 3
+    let doc = r#"{"versions":{"1.0.0":{},"1.1.0":{}},"time":{"1.0.0":"2024-12-31","1.1.0":"2025-01-01"}}"#
+    assert select_releases(doc, settings).latest == "1.0.0"
+    assert release_settings("min-release-age=0", "").is_ok()
+    assert release_settings("min-release-age=-1", "2025-01-03").is_err()
+    assert release_settings("min-release-age=1", "bad").is_err()
+    assert release_settings("before=unspecified", "").is_err()
+}

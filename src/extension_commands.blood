@@ -1,0 +1,227 @@
+// Offline decisions for Appium lib/cli/extension-command.ts. Command callbacks,
+// module loading and filesystem mutations are always outside this module.
+namespace hemium.extension_commands
+
+@derive(std.Json)
+pub struct Selection {
+    pub name: str = ""
+    pub uninstall: str = ""
+    pub checks: Vec<str> = []
+    pub errors: Map<str,str> = Map.new()
+}
+
+/// Match an installed manifest key before trying its package name. The "installed"
+/// update selector is reserved even when an extension shadows that name.
+pub fn select(kind: str, section: Map<str,str>, command: str, selector: str) -> Result<Selection,str> {
+    if kind != "driver" && kind != "plugin" { return .Err("Invalid extension type") }
+    let name = hemium.extensions.resolve_extension_name(section, selector)
+    let result = Selection { name: name.clone() }
+    let all = command == "update" && selector == "installed"
+    if !all && !section.contains(name) {
+        if command == "uninstall" { return .Err("Can't uninstall $kind '$selector'; it is not installed") }
+        if command == "update" { return .Err("The $kind \"$selector\" was not installed, so can't be updated") }
+        return .Err("The $kind \"$selector\" is not installed")
+    }
+    if command == "update" {
+        for key in section.keys_view() {
+            if !all && key != name { continue }
+            if hemium.text(hemium.read(section, key), "installType") != "npm" {
+                result.errors.insert(key.clone(), "Only npm-installed extensions can be updated")
+            } else { result.checks.push(key.clone()) }
+        }
+    } else if command == "uninstall" {
+        let record = hemium.read(section, name)
+        if hemium.text(record, "installType") != "dev" {
+            result.uninstall = hemium.text(record, "pkgName")
+            if !hemium.registry.valid_package_name(result.uninstall) { return .Err("Invalid installed package name") }
+        }
+    } else if command != "run" && command != "doctor" {
+        return .Err("Unknown extension command")
+    }
+    .Ok(result)
+}
+
+/// Only paths below the selected extension can be listed or checked.
+priv fn below(root: str, relative: str) -> Result<str,str> {
+    let path = std.path.normalize(std.path.join(root, relative))
+    if relative.is_empty() || std.path.is_abs(relative) || !hemium.support.is_sub_path(root, path) {
+        return .Err("The '$relative' script must be located in the '$root' folder")
+    }
+    .Ok(path)
+}
+
+pub fn scripts(kind: str, name: str, record: str, root: str) -> Result<Map<str,str>,str> {
+    let raw = hemium.field(record, "scripts")
+    if raw.is_empty() { return .Err("The $kind named '$name' does not contain the \"scripts\" field underneath the \"appium\" field in its package.json") }
+    if hemium.kind(raw) != "object" { return .Err("The $kind named '$name' \"scripts\" field must be a plain object") }
+    let entries = hemium.obj(raw)
+    let paths = Map.new<str,str>()
+    for key in entries.keys_view() {
+        match below(root, hemium.string(hemium.read(entries, key))) {
+            .Ok(path) => paths.insert(key.clone(), path.clone()),
+            .Err(message) => return .Err(message.clone()),
+        }
+    }
+    .Ok(paths)
+}
+
+@derive(std.Json)
+pub struct ScriptList {
+    pub names: Vec<str> = []
+    // _run without a script logs the names and returns an empty output object.
+    pub output: Map<str,str> = Map.new()
+}
+
+pub fn available_scripts(found: Map<str,bool>) -> ScriptList {
+    let result = ScriptList {}
+    for name in found.keys_view() {
+        if found.get(name) ?? false { result.names.push(name.clone()) }
+    }
+    result
+}
+
+pub fn doctor_paths(root: str, raw: str) -> Result<Vec<str>,str> {
+    let file = std.path.join(root, "package.json")
+    if hemium.kind(raw) != "object" { return .Err("The manifest at '$file' cannot be parsed") }
+    let doctor = hemium.field(hemium.field(raw, "appium"), "doctor")
+    if doctor.is_empty() || doctor == "null" { return .Ok([]) }
+    let checks = hemium.field(doctor, "checks")
+    if hemium.kind(doctor) != "object" || hemium.kind(checks) != "array" {
+        return .Err("The 'doctor' entry in the package manifest '$file' must contain a checks array")
+    }
+    let paths = Vec.new<str>()
+    for item in hemium.array(checks) {
+        match below(root, hemium.string(item)) {
+            .Ok(path) => paths.push(path.clone()),
+            .Err(message) => return .Err(message.clone()),
+        }
+    }
+    .Ok(paths)
+}
+
+/// No registered doctor checks is a successful, zero-exit-code result. Running
+/// actual checks requires an extension host and is not part of an offline plan.
+pub fn doctor_status(root: str, raw: str) -> Result<u64,str> {
+    match doctor_paths(root, raw) {
+        .Err(message) => .Err(message.clone()),
+        .Ok(paths) => {
+            if !paths.is_empty() { return .Err("Loading doctor checks requires an extension host") }
+            .Ok(0)
+        },
+    }
+}
+
+@derive(std.Json)
+pub struct Link {
+    pub folder: str
+    pub destination: str
+    pub source: str
+    pub kind: str
+}
+
+pub fn module_links(drivers: str, plugins: str, package_root: str, windows: bool) -> Vec<Link> {
+    let links = Vec.new<Link>()
+    let basename = std.path.file_name(package_root) ?? ""
+    if basename.is_empty() { return links }
+    for section in [drivers.clone(), plugins.clone()] {
+        let entries = hemium.obj(section)
+        for name in entries.keys_view() {
+            let record = hemium.read(entries, name)
+            let path = hemium.text(record, "installPath")
+            if hemium.text(record, "installType") != "npm" || path.is_empty() { continue }
+            let folder = std.path.join(path, "node_modules")
+            links.push(Link {
+                folder: folder.clone(), destination: std.path.join(folder, basename),
+                source: package_root.clone(), kind: if windows { "junction" } else { "dir" },
+            })
+        }
+    }
+    links
+}
+
+pub fn Link.required(link: Link, existing: Set<str>) -> bool {
+    existing.contains(link.folder) && !existing.contains(link.destination)
+}
+
+pub fn Link.failure(link: Link, reason: str) -> str {
+    "Cannot create a symlink to the appium module '${link.source}' in '${link.folder}'. Original error: $reason"
+}
+
+pub fn server_warning(kind: str, spec: str, pkg: str, server: str) -> str {
+    let range = hemium.registry.server_requirement(pkg)
+    let minimum = hemium.environment.minimum_dependency_version(range)
+    if range.is_empty() || minimum.is_empty() || hemium.extensions.appium_compatible(range, server) { return "" }
+    let advice = "Use a server version matching $range."
+    if hemium.support.compare_versions(server, "<", minimum) {
+        advice = "Upgrade the server to at least $minimum."
+    } else if !hemium.registry.range_intersects(range, ">$server") {
+        advice = "Use a server version matching $range or wait for an extension release that supports $server."
+    }
+    "The $kind '$spec' requires the Appium server $range, while $server is installed. It was installed anyway, but might not work properly. $advice"
+}
+
+pub fn stable_majors(raw: str) -> Vec<str> {
+    let versions = hemium.array(raw)
+    if hemium.kind(raw) == "string" { versions.push(raw.clone()) }
+    let latest = Map.new<u64,str>()
+    let majors = Vec.new<u64>()
+    for item in versions {
+        let version = hemium.registry.exact_version(hemium.string(item))
+        if version.is_empty() || version.contains("-") { continue }
+        let .Some(parsed) = hemium.support.coerce_version(version) else { continue }
+        let current = latest.get(parsed.major) ?? ""
+        if current.is_empty() { majors.push(parsed.major) }
+        if current.is_empty() || hemium.support.compare_versions(version, ">", current) {
+            latest.insert(parsed.major, move version)
+        }
+    }
+    majors.sort()
+    majors.reverse()
+    let ordered = Vec.new<str>()
+    for major in majors { ordered.push(latest.get(major) ?? "") }
+    ordered
+}
+
+@derive(std.Json)
+pub struct Compatibility {
+    pub key: str = ""
+    pub spec: str = ""
+    pub fields: Vec<str> = []
+    pub version: str = ""
+}
+
+priv fn requirement_query(spec: str) -> Compatibility {
+    Compatibility { key: "info:$spec", spec: spec.clone(), fields: ["peerDependencies", "dependencies"] }
+}
+
+/// Return the next metadata request, or the resolved older version. An empty
+/// result means the original install argument is already compatible.
+pub fn compatible(pkg: str, requested: str, server: str, answers: Map<str,str>) -> Result<Compatibility,str> {
+    let .Ok(query) = hemium.npm_plan.plan_version(pkg, requested) else { return .Err("Invalid package request") }
+    let spec = query.command.argv[1].clone()
+    let .Some(manifest) = answers.lookup("info:$spec") else { return .Ok(requirement_query(spec)) }
+    let range = hemium.registry.server_requirement(hemium.registry.package_info(manifest))
+    if hemium.extensions.appium_compatible(range, server) { return .Ok(Compatibility {}) }
+    if !requested.is_empty() || !hemium.registry.range_intersects(range, ">$server") {
+        return .Err("'$pkg' cannot be installed because the server version it requires ($range) does not meet the currently installed one ($server). Please install a compatible server version first.")
+    }
+    let .Some(raw) = answers.lookup("versions") else {
+        return .Ok(Compatibility { key: "versions", spec: pkg.clone(), fields: ["versions"] })
+    }
+    let none = "'$pkg' cannot be installed because none of its versions are compatible with the currently installed server version ($server). Please install a compatible server version first."
+    let versions = stable_majors(raw)
+    if versions.len() < 2 { return .Err(none) }
+    let oldest = versions[versions.len() - 1].clone()
+    let .Some(first) = answers.lookup("info:$pkg@$oldest") else { return .Ok(requirement_query("$pkg@$oldest")) }
+    let earlier = hemium.registry.server_requirement(hemium.registry.package_info(first))
+    let minimum = hemium.environment.minimum_dependency_version(earlier)
+    if !minimum.is_empty() && hemium.support.compare_versions(server, "<", minimum) { return .Err(none) }
+    for i in 1..versions.len() - 1 {
+        let candidate = versions[i].clone()
+        let .Some(info) = answers.lookup("info:$pkg@$candidate") else { return .Ok(requirement_query("$pkg@$candidate")) }
+        let required = hemium.registry.server_requirement(hemium.registry.package_info(info))
+        if hemium.extensions.appium_compatible(required, server) { return .Ok(Compatibility { version: move candidate }) }
+    }
+    if hemium.extensions.appium_compatible(earlier, server) { return .Ok(Compatibility { version: move oldest }) }
+    .Err(none)
+}

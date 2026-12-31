@@ -135,3 +135,16 @@ test "pkgport lock contention preserves live owners and callback errors permit r
     assert lock_error("/appium", path, "EACCES", "permission denied", false) == "permission denied"
     assert lock_error("/appium", path, "EEXIST", "callback", true) == "callback"
 }
+
+test "pkgport hash probes request writes only after a positive comparison" {
+    let probe = hash_probe("/home/fixtures")
+    assert probe.directory == "/home/fixtures/node_modules/.cache/appium"
+    let .Ok(unknown) = package_did_change(probe, .None) else { assert false; return }
+    assert unknown.changed && !unknown.write_hash
+    let .Ok(unchanged) = package_did_change(probe, .Some(false)) else { assert false; return }
+    assert !unchanged.changed && !unchanged.write_hash
+    let .Ok(known) = package_did_change(probe, .Some(true)) else { assert false; return }
+    assert known.changed && known.write_hash
+    assert (package_did_change(probe, .None, "denied").err() ?? "").contains("denied")
+    assert (package_did_change(probe, .Some(true), "", "full").err() ?? "").contains("full")
+}

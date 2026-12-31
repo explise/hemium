@@ -123,6 +123,51 @@ pub struct Lookup {
     pub resolved: Option<hemium.registry.ResolvedPackage> = .None
 }
 
+pub struct Capture {
+    pub argv: Vec<str>
+    pub output: Output
+}
+
+/// Replay the output of explicitly identified npm requests. As in resolveRegistryPackage,
+/// pack selects a version. Only the subsequent exact-name, exact-version view supplies
+/// policy. Unlabelled captures should use lookup_policy, which also checks pack's name.
+pub fn lookup_requests(spec: hemium.registry.InstallSpec, captures: Vec<Capture>) -> Lookup {
+    let missing = Output { failure: "No matching request" }
+    let lookup = lookup_policy(spec, missing, missing)
+    if lookup.commands.is_empty() || captures.is_empty() { return lookup }
+    let first = lookup.commands[0]
+    if first.argv != captures[0].argv || !command_error(first, captures[0].output).is_empty() { return lookup }
+    let version = hemium.registry.packed_version(captures[0].output.stdout)
+    if version.is_empty() { return lookup }
+    let selected = Output { stdout: "{\"version\":${hemium.quote(version)}}" }
+    lookup = lookup_policy(spec, selected, missing)
+    if lookup.commands.len() != 2 || captures.len() < 2 || lookup.commands[1].argv != captures[1].argv {
+        return lookup
+    }
+    lookup_policy(spec, selected, captures[1].output)
+}
+
+/// NPM.installPackage receives an already selected argument and package name.
+/// Keep git URLs unchanged and distinguish an omitted source from explicit npm.
+pub fn install_spec(cwd: str, argument: str, name: str, source: str) -> Result<hemium.registry.InstallSpec,str> {
+    if !hemium.registry.valid_package_name(name) { return .Err("Invalid package name") }
+    if source == "local" || source == "npm" {
+        let result = hemium.registry.resolve_install_spec("driver", argument, source, "", cwd)
+        if result is .Ok(spec) {
+            if source == "npm" && spec.name != name { return .Err("Package name does not match install argument") }
+        }
+        return result
+    }
+    if source != "" && source != "git" && source != "github" { return .Err("Invalid package source") }
+    if argument.trim().is_empty() || argument.starts_with("-") { return .Err("Invalid install argument") }
+    for i in 0..argument.len() {
+        if argument.byte(i) < 32 || argument.byte(i) == 127 { return .Err("Invalid install argument") }
+    }
+    .Ok(hemium.registry.InstallSpec {
+        source: source.clone(), name: name.clone(), spec: argument.clone(), argument: argument.clone(),
+    })
+}
+
 /// The read-only policy lookup is best effort. A failed lookup leaves the original argument intact.
 pub fn lookup_policy(spec: hemium.registry.InstallSpec, packed: Output, viewed: Output) -> Lookup {
     let lookup = Lookup {}
@@ -147,6 +192,8 @@ pub struct InstallOptions {
     // Only the captured comma-separated list from "config get allow-scripts".
     pub approvals: str = ""
     pub recovery_error: str = ""
+    // Local installs can be read back through the named link in node_modules.
+    pub installed_name: str = ""
 }
 
 pub struct InstallPlan {
@@ -217,13 +264,18 @@ pub fn Project.begin_install(mut project: Project, spec: hemium.registry.Install
     if spec.source == "local" {
         if !std.path.is_abs(spec.name) { return .Err("Missing absolute local package path") }
     } else if !hemium.registry.valid_package_name(spec.name) { return .Err("Invalid package name") }
+    if !options.installed_name.is_empty() && (!hemium.registry.valid_package_name(options.installed_name) ||
+        (spec.source != "local" && spec.name != options.installed_name)) {
+        return .Err("Invalid installed package name")
+    }
     let error = recover(mut project, options.recovery_error)
     if !error.is_empty() { return .Err(error) }
     let pkg = project.package_json ?? "{}"
     if hemium.kind(pkg) != "object" { return .Err("Unreadable package.json in ${project.cwd}") }
     let command = hemium.registry.install_plan(project.cwd, spec, options.has_appium, options.omit_peer, lookup.resolved)
     let queries = lookup.commands.clone()
-    let installed = hemium.registry.installed_policy(pkg, project.packages, spec.name)
+    let target = if options.installed_name.is_empty() { spec.name.clone() } else { options.installed_name.clone() }
+    let installed = hemium.registry.installed_policy(pkg, project.packages, target)
     let existing = hemium.registry.sanitize_allow_scripts(hemium.field(pkg, "allowScripts"))
     if existing == "{}" && (installed != "{}" || command.allow_scripts != "{}") {
         queries.push(hemium.registry.Command {
@@ -231,8 +283,8 @@ pub fn Project.begin_install(mut project: Project, spec: hemium.registry.Install
         })
     }
     let change = hemium.registry.apply_policy(pkg, options.approvals, installed, command.allow_scripts)
-    let pending = Pending { command: command.clone(), package_dir: "node_modules/${spec.name}", name: spec.name.clone() }
-    if spec.source == "local" {
+    let pending = Pending { command: command.clone(), package_dir: "node_modules/$target", name: target.clone() }
+    if spec.source == "local" && options.installed_name.is_empty() {
         pending.package_dir = spec.name.clone()
         pending.name = ""
     } else if spec.source == "npm" {

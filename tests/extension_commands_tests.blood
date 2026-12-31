@@ -1,0 +1,68 @@
+// Offline extension command checks that do not depend on Node's module loader.
+namespace hemium.extension_commands
+
+test "commandport installed names use manifest precedence and restrict mutation by source" {
+    let entries = hemium.obj(r#"{"a":{"pkgName":"same","installType":"npm"},"same":{"pkgName":"other","installType":"dev"}}"#)
+    let .Ok(target) = select("driver", entries, "uninstall", "same") else { assert false; return }
+    assert target.name == "same" && target.uninstall.is_empty()
+    let .Ok(all) = select("driver", entries, "update", "installed") else { assert false; return }
+    assert all.checks.len() == 1 && all.checks[0] == "a" && all.errors.contains("same")
+    assert select("plugin", entries, "run", "other@1").is_err()
+    assert select("bad", entries, "uninstall", "a").is_err()
+}
+
+test "commandport scripts and doctor checks only reference files in the module" {
+    let raw = r#"{"scripts":{"one":"scripts/one.js","two":"scripts/two.mjs"}}"#
+    let .Ok(paths) = scripts("driver", "demo", raw, "/ext") else { assert false; return }
+    assert hemium.read(paths, "one") == "/ext/scripts/one.js"
+    assert scripts("driver", "demo", r#"{"scripts":{"one":"../other.js"}}"#, "/ext").is_err()
+    assert scripts("plugin", "demo", r#"{"scripts":[]}"#, "/ext").is_err()
+    let found = Map.new<str,bool>()
+    found.insert("one", true)
+    found.insert("two", false)
+    let visible = available_scripts(found)
+    assert visible.names.len() == 1 && visible.names[0] == "one" && visible.output.len() == 0
+    let .Ok(checks) = doctor_paths("/ext", r#"{"appium":{"doctor":{"checks":["health.js"]}}}"#) else { assert false; return }
+    assert checks.len() == 1 && checks[0] == "/ext/health.js"
+    assert doctor_paths("/ext", r#"{"appium":{"doctor":{"checks":["../escape.js"]}}}"#).is_err()
+    assert doctor_paths("/ext", r#"{"appium":{"doctor":{}}}"#).is_err()
+    assert (doctor_status("/ext", r#"{"appium":{}}"#).ok() ?? 1) == 0
+    assert doctor_status("/ext", r#"{"appium":{"doctor":{"checks":["health.js"]}}}"#).is_err()
+}
+
+test "commandport native link descriptors skip other sources and existing destinations" {
+    let section = r#"{"fake":{"installPath":"/demo","installType":"npm"},"skip":{"installPath":"/other","installType":"git"}}"#
+    let links = module_links(section, "null", "/host/appium", true)
+    assert links.len() == 1 && links[0].kind == "junction"
+    let existing = Set.new<str>()
+    assert !links[0].required(existing)
+    existing.insert("/demo/node_modules")
+    assert links[0].required(existing)
+    existing.insert("/demo/node_modules/appium")
+    assert !links[0].required(existing)
+    assert links[0].failure("failed").contains("failed")
+}
+
+test "commandport compatibility probes stable major versions in npm order" {
+    let versions = r#"["2.9.0","2.10.0","2.11.0-beta.1","1.0.0","3.0.0","bad"]"#
+    assert std.text.join(stable_majors(versions), ",") == "3.0.0,2.10.0,1.0.0"
+    let answers = Map.new<str,str>()
+    answers.insert("info:pkg", r#"{"dependencies":{"appium":"^99.0.0"}}"#)
+    answers.insert("versions", versions.clone())
+    let .Ok(query) = compatible("pkg", "", "4.2.0", answers) else { assert false; return }
+    assert query.key == "info:pkg@1.0.0"
+    answers.insert(query.key.clone(), r#"{"peerDependencies":{"appium":"^1.0.0"}}"#)
+    answers.insert("info:pkg@2.10.0", r#"{"dependencies":{"appium":"*"}}"#)
+    let .Ok(match_version) = compatible("pkg", "", "4.2.0", answers) else { assert false; return }
+    assert match_version.version == "2.10.0"
+    let .Err(message) = compatible("pkg", "1.0.0", "4.2.0", answers) else { assert false; return }
+    assert message.contains("cannot be installed")
+}
+
+test "commandport warns differently for an old server, unsupported gap, or old extension" {
+    let pkg = r#"{"peerDependencies":{"appium":"^3 || ^6"}}"#
+    assert server_warning("driver", "local", pkg, "2.0.0").contains("at least 3.0.0")
+    assert server_warning("driver", "local", pkg, "4.0.0").ends_with("matching ^3 || ^6.")
+    assert server_warning("driver", "local", pkg, "7.0.0").contains("wait for an extension release")
+    assert server_warning("plugin", "local", r#"{"dependencies":{"appium":"github:org/repo"}}"#, "3.0.0").is_empty()
+}

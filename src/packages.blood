@@ -107,11 +107,44 @@ pub struct PackageChange {
     pub write_hash: str
 }
 
+pub struct HashProbe {
+    pub cwd: str
+    pub hash_filename: str
+    pub directory: str
+}
+
+pub fn hash_probe(home: str) -> HashProbe {
+    let relative = "node_modules/.cache/appium/package.hash"
+    HashProbe {
+        cwd: home.clone(), hash_filename: relative.clone(),
+        directory: std.path.parent(std.path.join(home, relative)) ?? "",
+    }
+}
+
+pub struct ChangeDecision {
+    pub changed: bool
+    pub write_hash: bool
+}
+
+/// A failed comparison requests a refresh without caching an unknown hash.
+/// Directory creation and write errors, in contrast, must reach the caller.
+pub fn package_did_change(probe: HashProbe, changed: Option<bool>, mkdir_error: str = "",
+        write_error: str = "") -> Result<ChangeDecision,str> {
+    if !mkdir_error.is_empty() {
+        return .Err("Appium could not create the directory for hash file: ${probe.directory}. Original error: $mkdir_error")
+    }
+    let write = changed ?? false
+    if write && !write_error.is_empty() {
+        return .Err("Appium could not write hash file: ${probe.directory}. Original error: $write_error")
+    }
+    .Ok(ChangeDecision { changed: changed ?? true, write_hash: write })
+}
+
 /// Inspect the cache without mutating the filesystem. An unreadable package forces a refresh.
 pub fn package_change(home: str) -> Option<PackageChange> needs { std.sys.Fs } {
     if home.is_empty() { return .None }
     let file = find_package_json(home)
-    let path = std.path.join(home, "node_modules/.cache/appium/package.hash")
+    let path = std.path.join(home, hash_probe(home).hash_filename)
     let hash = if file.is_empty() { "" } else { dependency_hash(read_metadata(file)) }
     let changed = hash.is_empty() || hash != read_metadata(path)
     .Some(PackageChange {

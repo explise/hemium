@@ -340,6 +340,27 @@ pub struct ReleaseSettings {
     pub now: str = ""
 }
 
+/// Read only the two release filters from supplied npm configuration text.
+/// No environment interpolation, filesystem access or other settings are needed.
+pub fn release_settings(contents: str, now: str) -> Result<ReleaseSettings,str> {
+    let settings = ReleaseSettings { now: now.clone() }
+    for line in contents.split("\n") {
+        let at = line.find("=") ?? line.len()
+        if at == line.len() { continue }
+        let key = line[0..at].trim()
+        let value = line[at + 1..line.len()].trim()
+        if key == "before" {
+            settings.before = value.clone()
+        } else if key == "min-release-age" {
+            let days: Option<u64> = try std.num.parse_u64(value)
+            let .Some(age) = days else { return .Err("Invalid min-release-age") }
+            settings.min_release_age_days = age
+        }
+    }
+    if release_cutoff(settings).is_none() { return .Err("Invalid npm release cutoff") }
+    .Ok(settings)
+}
+
 pub struct Releases {
     pub latest: str = ""
     pub by_major: Map<u64,str>
@@ -565,7 +586,7 @@ pub fn installed_policy(project: str, packages: Map<str,str>, exclude: str) -> s
 
 // Test an intersection with the existing npm dependency bounds parser. Repeating the
 // constraint for each alternative keeps "1 || 2" from accepting an unrelated release.
-priv fn range_intersects(range: str, constraint: str) -> bool {
+pub fn range_intersects(range: str, constraint: str) -> bool {
     for alternative in range.split("||") {
         let terms = std.text.join(std.text.split_whitespace(alternative), " ")
         if terms.contains(" - ") {
