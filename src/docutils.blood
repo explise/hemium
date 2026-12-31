@@ -1,0 +1,313 @@
+// Adapted from packages/docutils/lib/{fs,init,constants,builder/*,utils/*,cli/check}.ts.
+namespace hemium.docutils
+
+pub const PYTHON_MISSING: str = "Could not find Python in PATH. Is it installed?"
+pub const MKDOCS_MISSING: str = "Could not find MkDocs executable; please run \"appium-docs init\""
+
+/// Inputs to the documentation tools. Paths in files are absolute, with UTF-8 contents.
+/// No path is opened and no executable is launched.
+pub struct Host {
+    pub cwd: str = "/"
+    pub files: Map<str,str> = Map.new()
+    pub directories: Vec<str> = []
+    pub python: str = ""
+    pub python3: str = ""
+    pub virtual_env: str = ""
+    pub windows: bool = false
+    pub mkdocs: str = ""
+    pub mkdocs_module: bool = false
+    pub mike: str = ""
+    pub user_base: str = ""
+    pub user_mike_executable: bool = false
+}
+
+pub struct Command {
+    pub executable: str = ""
+    pub args: Vec<str> = []
+    pub background: bool = false
+    pub options: str = "{}"
+    pub environment: str = "{}"
+}
+
+pub struct Plan {
+    pub command: Command = Command {}
+    pub output_dir: str = ""
+    pub warning: str = ""
+    pub error: str = ""
+}
+
+pub struct BuildOptions {
+    pub cwd: str = ""
+    pub mkdocs_yml: str = ""
+    pub package_json: str = ""
+    pub site_dir: str = ""
+    pub serve: bool = false
+    pub host: Option<str> = .None
+    pub port: Option<u64> = .None
+    pub exec_options: str = "{}"
+    pub serve_options: str = "{}"
+    pub push: bool = false
+    pub branch: str = "gh-pages"
+    pub remote: str = "origin"
+    pub deploy_prefix: str = ""
+    pub message: str = ""
+    pub deploy_version: str = ""
+    pub prefixed_major: bool = false
+    pub alias: str = ""
+    pub alias_type: str = "symlink"
+}
+
+priv fn resolve(base: str, path: str) -> str {
+    std.path.normalize_in(.Posix, std.path.anchor_in(.Posix, base, path))
+}
+
+priv fn directory(path: str) -> str { std.path.parent_in(.Posix, path) ?? "/" }
+
+pub fn relative(base: str, path: str) -> str {
+    let win = std.path.is_fully_qualified_win(base)
+    let flavor: std.path.PathFlavor = if win { .Windows } else { .Posix }
+    let rel = std.path.relative_in(flavor, base, path)
+    let sep = if win { "\\" } else { "/" }
+    if std.path.is_abs_in(flavor, rel) || rel == ".." || rel.starts_with("..$sep") { return rel }
+    if rel == "." { return ".$sep" }
+    ".$sep$rel"
+}
+
+pub fn find_package_root(host: Host, cwd: str) -> str {
+    let current = resolve(host.cwd, cwd)
+    loop {
+        if host.files.contains(std.path.join_in(.Posix, current, "package.json")) { return current }
+        if current == "/" || current == "." { return "" }
+        let parent = directory(current)
+        if parent == current { return "" }
+        current = move parent
+    }
+}
+
+pub fn find_mkdocs_yml(host: Host, cwd: str) -> str {
+    let root = find_package_root(host, cwd)
+    if root.is_empty() { return "" }
+    std.path.join_in(.Posix, root, "mkdocs.yml")
+}
+
+pub fn find_python(host: Host, explicit: str = "") -> str {
+    if !explicit.is_empty() { return explicit.clone() }
+    if !host.virtual_env.is_empty() && !host.python.is_empty() {
+        let flavor: std.path.PathFlavor = if host.windows { .Windows } else { .Posix }
+        let bin = if host.windows { "Scripts" } else { "bin" }
+        let expected = std.path.normalize_in(flavor, std.path.join_in(flavor, host.virtual_env, bin))
+        let found = std.path.normalize_in(flavor, std.path.parent_in(flavor, host.python) ?? "")
+        if found == expected || (host.windows && hemium.lower(found) == hemium.lower(expected)) {
+            return host.python.clone()
+        }
+    }
+    if !host.python3.is_empty() { return host.python3.clone() }
+    host.python.clone()
+}
+
+pub fn mkdocs_version_args() -> Vec<str> { ["-m", "mkdocs", "--version"] }
+
+pub fn is_mkdocs_installed(host: Host) -> bool {
+    !host.mkdocs.is_empty() || (!find_python(host).is_empty() && host.mkdocs_module)
+}
+
+pub fn find_mike(host: Host) -> str {
+    if !host.mike.is_empty() { return host.mike.clone() }
+    if !find_python(host).is_empty() && !host.user_base.trim().is_empty() && host.user_mike_executable {
+        return resolve(host.user_base.trim(), "bin/mike")
+    }
+    ""
+}
+
+pub fn argify(raw: str) -> Vec<str> {
+    let options = hemium.obj(raw)
+    let args = Vec.new<str>()
+    for name in options.keys_view() {
+        let value = hemium.read(options, name)
+        if value == "true" {
+            args.push("--$name")
+        } else if hemium.kind(value) == "number" || hemium.kind(value) == "string" {
+            args.push("--$name")
+            args.push(if hemium.kind(value) == "number" { value.clone() } else { hemium.string(value) })
+        }
+    }
+    args
+}
+
+/// The caller supplies the path options of the selected CLI group as a JSON object.
+pub fn check_missing_paths(host: Host, paths: str) -> str {
+    let fields = hemium.obj(paths)
+    let errors = Vec.new<str>()
+    for key in fields.keys_view() {
+        let raw = hemium.read(fields, key)
+        if hemium.kind(raw) != "string" { return "Paths may only be provided once each" }
+        let path = hemium.string(raw)
+        let absolute = resolve(host.cwd, path)
+        if !host.files.contains(absolute) && !directory_exists(host, absolute) &&
+           absolute != host.python && absolute != host.python3 {
+            let name = hemium.objects.kebab_case(key)
+            errors.push("Default or specified path via --$name ($path) does not exist")
+        }
+    }
+    std.text.join(errors, "\n")
+}
+
+pub fn init_python(host: Host, requirements: str, python_path: str = "", upgrade: bool = false,
+                   dry_run: bool = false, environment: str = "{}") -> Plan {
+    let python = find_python(host, python_path)
+    if python.is_empty() { return Plan { error: PYTHON_MISSING.clone() } }
+    if dry_run { return Plan {} }
+    let args: Vec<str> = ["-m", "pip", "install", "-r", requirements.clone()]
+    if upgrade { args.push("--upgrade") }
+    let env = hemium.obj(environment)
+    env.insert("PIP_BREAK_SYSTEM_PACKAGES", "\"1\"")
+    Plan { command: Command { executable: move python, args: move args, environment: hemium.pack(env) } }
+}
+
+pub fn find_deploy_version(host: Host, opts: BuildOptions) -> Result<str,str> {
+    let dir = if opts.package_json.is_empty() { resolve(host.cwd, opts.cwd) }
+              else { directory(resolve(host.cwd, opts.package_json)) }
+    let root = find_package_root(host, dir)
+    if root.is_empty() { return .Err("Could not find a package.json near $dir; please create it before using this utility") }
+    let pkg = hemium.read(host.files, std.path.join_in(.Posix, root, "package.json"))
+    if hemium.kind(pkg) != "object" { return .Err("Could not parse package.json") }
+    let version = hemium.text(pkg, "version")
+    if version.is_empty() {
+        return .Err("No \"version\" field found in package.json; please add one or specify a version to deploy")
+    }
+    let parts = version.split(".")
+    if opts.prefixed_major { return .Ok("v${parts[0]}") }
+    if parts.len() == 1 { return .Ok(version.clone()) }
+    .Ok("${parts[0]}.${parts[1]}")
+}
+
+priv fn config_missing(cwd: str) -> str {
+    "Could not find mkdocs.yml from $cwd; please run \"appium-docs init\""
+}
+
+priv fn build_config(host: Host, opts: BuildOptions, deploying: bool) -> Result<str,str> {
+    if find_python(host).is_empty() { return .Err(PYTHON_MISSING.clone()) }
+    if !is_mkdocs_installed(host) { return .Err(MKDOCS_MISSING.clone()) }
+    if !opts.mkdocs_yml.is_empty() {
+        if deploying { return .Ok(opts.mkdocs_yml.clone()) }
+        return .Ok(resolve(host.cwd, opts.mkdocs_yml))
+    }
+    let cwd = resolve(host.cwd, opts.cwd)
+    let path = find_mkdocs_yml(host, cwd)
+    if path.is_empty() { return .Err(config_missing(cwd)) }
+    .Ok(move path)
+}
+
+priv fn address(opts: BuildOptions, mike: bool) -> str {
+    let port = opts.port ?? 8000
+    let name = opts.host ?? "localhost"
+    if mike && name.is_empty() { return "localhost:$port" }
+    "$name:$port"
+}
+
+/// Build the argv and evaluate an optional simulated process failure before reading the site directory.
+pub fn build_site(host: Host, opts: BuildOptions, process_error: str = "") -> Plan {
+    let path = match build_config(host, opts, false) {
+        .Err(error) => return Plan { error: move error },
+        .Ok(value) => value,
+    }
+    let action = if opts.serve { "serve" } else { "build" }
+    let command = Command {
+        executable: find_python(host), args: ["-m", "mkdocs", move action, "-f", path.clone()],
+        background: opts.serve,
+        options: if opts.serve { opts.serve_options.clone() } else { opts.exec_options.clone() },
+    }
+    let warning = ""
+    if opts.serve {
+        if !opts.site_dir.is_empty() {
+            warning = "Ignoring site dir ${opts.site_dir}: mkdocs serve builds into a temporary directory"
+        }
+        if opts.port.is_some() || opts.host.is_some() {
+            command.args.push("-a")
+            command.args.push(address(opts, false))
+        }
+    } else if !opts.site_dir.is_empty() {
+        command.args.push("-d")
+        command.args.push(opts.site_dir.clone())
+    }
+    if opts.serve || !process_error.is_empty() {
+        return Plan { command: move command, warning: move warning, error: process_error.clone() }
+    }
+    let site = opts.site_dir.clone()
+    if site.is_empty() {
+        let doc = read_mkdocs_yml(host, path)
+        if !doc.error.is_empty() { return Plan { command: move command, error: doc.error.clone() } }
+        site = hemium.text(doc.content, "site_dir")
+        if site.is_empty() {
+            site = "site"
+            warning = "No site_dir specified in args or $path; using default site_dir: site"
+        }
+    }
+    let output = relative(resolve(host.cwd, opts.cwd), resolve(directory(path), site))
+    Plan { command: move command, output_dir: move output, warning: move warning }
+}
+
+priv fn mike_option(mut args: Vec<str>, name: str, value: str) {
+    if !value.is_empty() {
+        args.push("--$name")
+        args.push(value.clone())
+    }
+}
+
+pub fn deploy(host: Host, opts: BuildOptions) -> Plan {
+    let path = match build_config(host, opts, true) {
+        .Err(error) => return Plan { error: move error },
+        .Ok(value) => value,
+    }
+    let version = opts.deploy_version.clone()
+    if version.is_empty() {
+        version = match find_deploy_version(host, opts) {
+            .Err(error) => return Plan { error: move error },
+            .Ok(value) => value,
+        }
+    }
+    let mike = find_mike(host)
+    if mike.is_empty() { return Plan { error: "Could not find mike executable; please run \"appium-docs init\"" } }
+    let args = Vec.new<str>()
+    args.push(if opts.serve { "serve" } else { "deploy" })
+    mike_option(mut args, "config-file", path)
+    mike_option(mut args, "remote", opts.remote)
+    mike_option(mut args, "branch", opts.branch)
+    if opts.serve {
+        mike_option(mut args, "dev-addr", address(opts, true))
+    } else {
+        if opts.push { args.push("--push") }
+        mike_option(mut args, "deploy-prefix", opts.deploy_prefix)
+        let message = opts.message.clone()
+        if (try opts.message.find("%s")) is .Ok(i) {
+            message = "${opts.message[0..i]}$version${opts.message[i+2..opts.message.len()]}"
+        }
+        mike_option(mut args, "message", message)
+        if !opts.alias.is_empty() {
+            args.push("--update-aliases")
+            args.push("--alias-type")
+            args.push(opts.alias_type.clone())
+        }
+        args.push(move version)
+        if !opts.alias.is_empty() { args.push(opts.alias.clone()) }
+    }
+    Plan { command: Command {
+        executable: move mike, args: move args, background: opts.serve,
+        options: if opts.serve { opts.serve_options.clone() } else { opts.exec_options.clone() },
+    } }
+}
+
+/// Dispatch the build subcommand after its CLI options have been parsed.
+pub fn build(host: Host, opts: BuildOptions, deploying: bool = false, site: bool = true) -> Plan {
+    if deploying && !opts.site_dir.is_empty() {
+        return Plan { error: "--site-dir is unsupported when running \"appium-docs deploy\"; use --deploy-prefix if needed, but remember that the default behavior is to deploy to the root of the branch (${opts.branch}) instead of a subdirectory" }
+    }
+    let paths = Map.new<str,str>()
+    if !opts.package_json.is_empty() { paths.insert("packageJson", hemium.quote(opts.package_json)) }
+    if !opts.mkdocs_yml.is_empty() { paths.insert("mkdocsYml", hemium.quote(opts.mkdocs_yml)) }
+    let reason = check_missing_paths(host, hemium.pack(paths))
+    if !reason.is_empty() { return Plan { error: move reason } }
+    if !site { return Plan {} }
+    if deploying { return deploy(host, opts) }
+    build_site(host, opts)
+}

@@ -1,0 +1,234 @@
+// Adapted from packages/docutils/lib/{fs,scaffold,init}.ts.
+namespace hemium.docutils
+
+pub struct Document {
+    pub path: str = ""
+    pub content: str = "{}"
+    pub error: str = ""
+    pub missing: bool = false
+    pub changed: bool = false
+    pub written: bool = false
+}
+
+pub struct ScaffoldOptions {
+    pub cwd: str = ""
+    pub package_json: str = ""
+    pub dest: str = ""
+    pub dry_run: bool = false
+    pub overwrite: bool = false
+    pub site_name: str = ""
+    pub site_description: str = ""
+    pub repo_url: str = ""
+    pub repo_name: str = ""
+}
+
+/// Inheritance links are relative to the file naming them, while inherited
+/// site and source directories are relative to the outermost configuration.
+pub fn read_mkdocs_yml(host: Host, filepath: str) -> Document {
+    let path = resolve(host.cwd, filepath)
+    let root = directory(path)
+    let current = path.clone()
+    let seen = Vec.new<str>()
+    let merged = "{}"
+    loop {
+        if seen.contains(current) {
+            return Document { path: path.clone(), error: "Circular MkDocs inheritance at $current" }
+        }
+        seen.push(current.clone())
+        let .Some(source) = host.files.get_view(current) else {
+            return Document { path: path.clone(), error: "Could not find $current", missing: true }
+        }
+        let raw = hemium.yml.to_json(source)
+        if hemium.kind(raw) != "object" {
+            return Document { path: path.clone(), error: "Could not parse $current as a YAML mapping" }
+        }
+        let fields = hemium.obj(raw)
+        for key in ["site_dir", "docs_dir"] {
+            if key == "docs_dir" && seen.len() == 1 { continue }
+            let value = hemium.text(raw, key)
+            if !value.is_empty() { fields.insert(key.clone(), hemium.quote(resolve(root, value))) }
+        }
+        merged = hemium.objects.defaults_deep(merged, [hemium.pack(fields)])
+        let inherited = hemium.text(raw, "INHERIT")
+        if inherited.is_empty() { break }
+        current = resolve(directory(current), inherited)
+    }
+    Document { path: move path, content: move merged }
+}
+
+priv fn yaml_string(value: str) -> str {
+    // MkDocs uses a YAML 1.1 reader. Keep ambiguous strings and keys quoted.
+    let reserved = match hemium.lower(value) {
+        "" | "y" | "n" | "yes" | "no" | "on" | "off" | "true" | "false" |
+        "." | "null" | "~" | ".inf" | ".nan" | "<<" | "---" | "..." => true,
+        _ => false,
+    }
+    if reserved || value.trim() != value || value.contains(": ") || value.ends_with(":") ||
+       value.contains(" #") || value.contains("\\") || value.contains("\"") {
+        return hemium.quote(value)
+    }
+    let start = value.byte(0)
+    if std.text.is_ascii_digit(start) || !(std.text.is_ascii_alpha(start) || start >= 128 ||
+        value.starts_with("./") || value.starts_with("../") || value.starts_with("/") || value.starts_with("_")) {
+        return hemium.quote(value)
+    }
+    for i in 0..value.len() {
+        if value.byte(i) < 32 || value.byte(i) == 127 { return hemium.quote(value) }
+    }
+    value.clone()
+}
+
+priv fn yaml_value(raw: str, depth: u64) -> str {
+    if depth >= 64 { return raw.clone() }
+    let kind = hemium.kind(raw)
+    if kind == "string" { return yaml_string(hemium.string(raw)) }
+    let prefix = std.text.repeat("  ", depth)
+    let lines = Vec.new<str>()
+    if kind == "array" {
+        for item in hemium.array(raw) {
+            let value = std.text.trim_start(yaml_value(item, depth + 1))
+            lines.push("$prefix- $value")
+        }
+        if lines.is_empty() { return "[]" }
+    } else if kind == "object" {
+        let fields = hemium.obj(raw)
+        for key in fields.keys_view() {
+            let item = hemium.read(fields, key)
+            let value = yaml_value(item, depth + 1)
+            let sep = if value.starts_with("  ") { "\n" } else { " " }
+            lines.push("$prefix${yaml_string(key)}:$sep$value")
+        }
+        if lines.is_empty() { return "{}" }
+    } else { return raw.clone() }
+    std.text.join(lines, "\n")
+}
+
+pub fn stringify_yaml(raw: str) -> str {
+    if hemium.kind(raw).is_empty() { return "" }
+    "${yaml_value(raw, 0)}\n"
+}
+
+priv fn package_for(host: Host, opts: ScaffoldOptions) -> Document {
+    let dir = if opts.package_json.is_empty() { resolve(host.cwd, opts.cwd) }
+              else { directory(resolve(host.cwd, opts.package_json)) }
+    let root = find_package_root(host, dir)
+    if root.is_empty() {
+        return Document { error: "Could not find a package.json near $dir; please create it before using this utility" }
+    }
+    let path = std.path.join_in(.Posix, root, "package.json")
+    let pkg = hemium.read(host.files, path)
+    if hemium.kind(pkg) != "object" { return Document { error: "Could not parse $path" } }
+    Document { path: move path, content: move pkg }
+}
+
+priv fn directory_exists(host: Host, path: str) -> bool {
+    if host.directories.contains(path) || path == "/" { return true }
+    for name in host.files.keys_view() {
+        if name.starts_with("$path/") { return true }
+    }
+    false
+}
+
+priv fn apply_scaffold(mut host: Host, opts: ScaffoldOptions, package_path: str, filename: str,
+                       defaults: str, as_yaml: bool) -> Document {
+    let dest = if opts.dest.is_empty() { resolve(directory(package_path), filename) }
+               else { resolve(host.cwd, opts.dest) }
+    if hemium.kind(defaults) != "object" { return Document { error: "Expected scaffold defaults to be an object" } }
+    let original = "{}"
+    let exists = host.files.contains(dest)
+    if exists {
+        let source = hemium.read(host.files, dest)
+        original = if as_yaml { hemium.yml.to_json(source, true) } else { source.clone() }
+        if hemium.kind(original) != "object" {
+            return Document { path: dest.clone(), error: "Could not parse $dest" }
+        }
+    }
+    let merged = hemium.objects.defaults_deep(original, [defaults.clone()])
+    let changed = !exists || !hemium.support.is_equal(original, merged)
+    let write = changed && !opts.dry_run && (!exists || opts.overwrite)
+    if write {
+        if !directory_exists(host, directory(dest)) {
+            let rel = relative(resolve(host.cwd, opts.cwd), dest)
+            return Document { path: dest.clone(), error: "Could not write to $rel. Reason: missing directory" }
+        }
+        let content = if as_yaml { stringify_yaml(merged) } else { std.json.format_pretty(merged) ?? "" }
+        if content.is_empty() { return Document { path: dest.clone(), error: "Could not serialize $dest" } }
+        host.files.insert(dest.clone(), move content)
+    }
+    Document { path: move dest, content: move merged, changed: changed, written: write }
+}
+
+/// Defaults are a JSON object. The destination may be either JSON or YAML.
+pub fn scaffold(mut host: Host, opts: ScaffoldOptions, filename: str, defaults: str, as_yaml: bool = false) -> Document {
+    let pkg = package_for(host, opts)
+    if !pkg.error.is_empty() { return pkg }
+    apply_scaffold(mut host, opts, pkg.path, filename, defaults, as_yaml)
+}
+
+priv fn repo_slug(url: str) -> str {
+    let .Ok(parsed) = try std.url.parse(url) else { return "" }
+    let parts = parsed.path.split("/")
+    if parts.len() < 3 || parts[1].is_empty() || parts[2].is_empty() { return "" }
+    let repo = std.text.strip_suffix(parts[2], ".git") ?? parts[2].clone()
+    "${parts[1]}/$repo"
+}
+
+pub fn init_mkdocs(mut host: Host, opts: ScaffoldOptions) -> Document {
+    let pkg = package_for(host, opts)
+    if !pkg.error.is_empty() { return pkg }
+    let fields = Map.new<str,str>()
+    fields.insert("INHERIT", hemium.quote("./node_modules/@appium/docutils/base-mkdocs.yml"))
+    fields.insert("docs_dir", "\"docs\"")
+    fields.insert("site_dir", "\"site\"")
+    let name = opts.site_name.clone()
+    if name.is_empty() { name = hemium.text(pkg.content, "name") }
+    if name.is_empty() { name = "(no name)" }
+    fields.insert("site_name", hemium.quote(name))
+    let url = opts.repo_url.clone()
+    if url.is_empty() {
+        let repo = hemium.field(pkg.content, "repository")
+        url = if hemium.kind(repo) == "string" { hemium.string(repo) } else { hemium.text(repo, "url") }
+    }
+    if !url.is_empty() { fields.insert("repo_url", hemium.quote(url)) }
+    let slug = if opts.repo_name.is_empty() { repo_slug(url) } else { opts.repo_name.clone() }
+    if !slug.is_empty() { fields.insert("repo_name", hemium.quote(slug)) }
+    let description = if opts.site_description.is_empty() { hemium.text(pkg.content, "description") }
+                      else { opts.site_description.clone() }
+    if !description.is_empty() { fields.insert("site_description", hemium.quote(description)) }
+    apply_scaffold(mut host, opts, pkg.path, "mkdocs.yml", hemium.pack(fields), true)
+}
+
+pub struct InitOptions {
+    pub python: bool = true
+    pub mkdocs: bool = true
+    pub upgrade: bool = false
+    pub requirements: str = "requirements.txt"
+    pub python_path: str = ""
+    pub environment: str = "{}"
+    pub config: ScaffoldOptions = ScaffoldOptions {}
+}
+
+pub struct InitResult {
+    pub command: Command = Command {}
+    pub config: Document = Document {}
+    pub error: str = ""
+}
+
+/// Model init's serial tasks. A simulated pip failure stops before any file change.
+pub fn init(mut host: Host, opts: InitOptions, pip_error: str = "") -> InitResult {
+    let result = InitResult {}
+    if opts.python {
+        let plan = init_python(host, opts.requirements, opts.python_path, opts.upgrade, opts.config.dry_run, opts.environment)
+        if !plan.error.is_empty() { return InitResult { error: plan.error.clone() } }
+        result.command = plan.command.clone()
+        if !opts.config.dry_run && !pip_error.is_empty() {
+            result.error = "Could not install Python dependencies. Reason: $pip_error"
+            return result
+        }
+    }
+    if opts.mkdocs && !opts.upgrade {
+        result.config = init_mkdocs(mut host, opts.config)
+        result.error = result.config.error.clone()
+    }
+    result
+}

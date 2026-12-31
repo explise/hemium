@@ -1,0 +1,248 @@
+// Adapted from packages/docutils/test/unit/{builder,deploy,site,util,init,find-python,mkdocs-installed}.spec.ts.
+namespace hemium.docutils
+
+priv fn docs_host() -> Host {
+    let host = Host { cwd: "/project", python3: "/usr/local/bin/python3", mkdocs_module: true, mike: "/usr/local/bin/mike" }
+    host.files.insert("/project/package.json", "{\"name\":\"demo\",\"description\":\"Demo docs\",\"version\":\"2.3.8\"}")
+    host.files.insert("/project/mkdocs.yml", "site_name: My Docs\n")
+    host
+}
+
+test "docutils build uses package root and preserves options" {
+    let host = docs_host()
+    let plan = build_site(host, BuildOptions { cwd: "/project/subdir", exec_options: "{\"timeout\":1000}" })
+    assert plan.error.is_empty()
+    assert plan.command.executable == host.python3
+    assert plan.command.args == ["-m", "mkdocs", "build", "-f", "/project/mkdocs.yml"]
+    assert plan.command.options == "{\"timeout\":1000}"
+    assert plan.output_dir == "../site"
+    assert plan.warning.ends_with("using default site_dir: site")
+}
+
+test "docutils init writes MkDocs YAML from package metadata" {
+    let host = docs_host()
+    let result = init_mkdocs(mut host, ScaffoldOptions { dest: "/project/demo.yml" })
+    assert result.written
+    assert hemium.read(host.files, result.path) == "INHERIT: ./node_modules/@appium/docutils/base-mkdocs.yml\ndocs_dir: docs\nsite_dir: site\nsite_name: demo\nsite_description: Demo docs\n"
+}
+
+test "docutils deploy chooses major minor by default" {
+    let host = docs_host()
+    let plan = deploy(host, BuildOptions {})
+    assert plan.command.args == ["deploy", "--config-file", "/project/mkdocs.yml", "--remote", "origin", "--branch", "gh-pages", "2.3"]
+}
+
+test "docutils find python prefers the active interpreter and handles a stale environment" {
+    let host = Host { virtual_env: "/docs-env", python: "/docs-env/bin/python", python3: "/system/python3" }
+    assert find_python(host) == host.python
+    host.virtual_env = "/other-env"
+    assert find_python(host) == host.python3
+    host.virtual_env = ""
+    assert find_python(host) == host.python3
+    host.python3 = ""
+    assert find_python(host) == host.python
+    assert find_python(host, "/opt/py/bin/python3") == "/opt/py/bin/python3"
+}
+
+test "docutils find python checks the Windows environment Scripts directory" {
+    let host = Host {
+        windows: true, virtual_env: r"C:\Docs Env", python: r"C:\Docs Env\Scripts\python.exe",
+        python3: r"C:\Other\python3.exe",
+    }
+    assert find_python(host) == host.python
+}
+
+test "docutils MkDocs search supports PATH and the Python module version probe" {
+    let host = Host { python3: "/usr/bin/python3" }
+    assert !is_mkdocs_installed(host)
+    assert mkdocs_version_args() == ["-m", "mkdocs", "--version"]
+    host.mkdocs_module = true
+    assert is_mkdocs_installed(host)
+    host.python3 = ""
+    assert !is_mkdocs_installed(host)
+    host.mkdocs = "/bin/mkdocs"
+    assert is_mkdocs_installed(host)
+}
+
+test "docutils mike search falls back to an executable under the user base" {
+    let host = Host { python3: "/usr/bin/python3", user_base: "/home/user/.local\n" }
+    assert find_mike(host).is_empty()
+    host.user_mike_executable = true
+    assert find_mike(host) == "/home/user/.local/bin/mike"
+    host.mike = "/bin/mike"
+    assert find_mike(host) == host.mike
+}
+
+test "docutils init preserves the environment and keeps interpreter paths as one value" {
+    let path = r"C:\Users\Jane Doe\venv\Scripts\python.exe"
+    let plan = init_python(Host {}, "/pkg/requirements.txt", path, true, false, "{\"PROXY\":\"http://proxy.example:3128\"}")
+    assert plan.command.executable == path
+    assert plan.command.args == ["-m", "pip", "install", "-r", "/pkg/requirements.txt", "--upgrade"]
+    assert hemium.text(plan.command.environment, "PROXY") == "http://proxy.example:3128"
+    assert hemium.text(plan.command.environment, "PIP_BREAK_SYSTEM_PACKAGES") == "1"
+}
+
+test "docutils init dry run suppresses pip and still checks Python availability" {
+    let plan = init_python(docs_host(), "requirements.txt", "", false, true)
+    assert plan.command.executable.is_empty() && plan.command.args.is_empty()
+    assert init_python(Host {}, "requirements.txt").error == PYTHON_MISSING
+}
+
+test "docutils argify preserves string arguments and numbers and omits false flags" {
+    let args = argify("{\"config-file\":\"/path/to/yml\",\"push\":true,\"skip\":false,\"remote\":\"origin\",\"port\":8100,\"message\":\"docs: a thing\"}")
+    assert args == ["--config-file", "/path/to/yml", "--push", "--remote", "origin", "--port", "8100", "--message", "docs: a thing"]
+}
+
+test "docutils relative distinguishes dot-prefixed names from paths outside the directory" {
+    assert relative("/work", "/work/docs/site") == "./docs/site"
+    assert relative("/work", "/work/..site") == "./..site"
+    assert relative("/work", "/project/site") == "../project/site"
+    assert relative("/work", "/") == ".."
+    assert relative("/work", "/work") == "./"
+    assert relative(r"C:\work", r"D:\project\site") == r"D:\project\site"
+}
+
+test "docutils path checks reject repeated options and report missing paths together" {
+    let host = docs_host()
+    assert check_missing_paths(host, "{\"packageJson\":\"package.json\"}").is_empty()
+    assert check_missing_paths(host, "{\"packageJson\":[\"a\",\"b\"]}") == "Paths may only be provided once each"
+    let missing = check_missing_paths(host, "{\"packageJson\":\"other.json\",\"mkdocsYml\":\"other.yml\"}")
+    assert missing.contains("--package-json (other.json)") && missing.contains("--mkdocs-yml (other.yml)")
+}
+
+test "docutils build resolves explicit config against process cwd and site against config" {
+    let host = docs_host()
+    let opts = BuildOptions { cwd: "/work", mkdocs_yml: "docs/mkdocs.yml", site_dir: "out" }
+    let plan = build_site(host, opts)
+    assert plan.command.args == ["-m", "mkdocs", "build", "-f", "/project/docs/mkdocs.yml", "-d", "out"]
+    assert plan.output_dir == "../project/docs/out"
+    opts.site_dir = "/work/out"
+    assert build_site(host, opts).output_dir == "./out"
+}
+
+test "docutils build reports configured directory and omits server-only flags" {
+    let host = docs_host()
+    host.files.insert("/project/mkdocs.yml", "site_dir: public\n")
+    let plan = build_site(host, BuildOptions { host: .Some("0.0.0.0"), port: .Some(9000) })
+    assert plan.output_dir == "./public" && plan.warning.is_empty()
+    assert plan.command.args == ["-m", "mkdocs", "build", "-f", "/project/mkdocs.yml"]
+}
+
+test "docutils build errors skip config reads and output reporting" {
+    let plan = build_site(docs_host(), BuildOptions { mkdocs_yml: "absent.yml" }, "mkdocs build failed")
+    assert plan.error == "mkdocs build failed"
+    assert plan.output_dir.is_empty()
+    let serve = build_site(docs_host(), BuildOptions { serve: true }, "spawn python3 ENOENT")
+    assert serve.error == "spawn python3 ENOENT"
+}
+
+test "docutils serve ignores output directories and leaves dev address unset by default" {
+    let opts = BuildOptions { serve: true, site_dir: "out", serve_options: "{\"cwd\":\"/work\"}", exec_options: "{\"timeout\":1000}" }
+    let plan = build_site(docs_host(), opts)
+    assert plan.command.background && plan.command.options == opts.serve_options
+    assert plan.command.args == ["-m", "mkdocs", "serve", "-f", "/project/mkdocs.yml"]
+    assert plan.warning.starts_with("Ignoring site dir out:") && plan.output_dir.is_empty()
+}
+
+test "docutils serve supplies the default host or port when only one is specified" {
+    let host = docs_host()
+    let opts = BuildOptions { serve: true, port: .Some(9000) }
+    assert build_site(host, opts).command.args == ["-m", "mkdocs", "serve", "-f", "/project/mkdocs.yml", "-a", "localhost:9000"]
+    opts.host = .Some("0.0.0.0")
+    assert build_site(host, opts).command.args[6] == "0.0.0.0:9000"
+    opts.port = .None
+    assert build_site(host, opts).command.args[6] == "0.0.0.0:8000"
+}
+
+test "docutils builders check dependencies before searching for the package" {
+    let host = Host { cwd: "/work" }
+    assert build_site(host, BuildOptions {}).error == PYTHON_MISSING
+    host.python3 = "/bin/python3"
+    assert build_site(host, BuildOptions {}).error == MKDOCS_MISSING
+    host.mkdocs_module = true
+    let failure = build_site(host, BuildOptions {})
+    assert failure.error.contains("mkdocs.yml from /work") && failure.error.contains("appium-docs init")
+    assert failure.command.args.is_empty()
+    assert deploy(host, BuildOptions { mkdocs_yml: "a.yml", deploy_version: "1" }).error.contains("mike executable")
+}
+
+test "docutils deploy derives prefixed major from the given package or a custom working directory" {
+    let host = docs_host()
+    host.files.insert("/else/package.json", "{\"version\":\"6.3.2\"}")
+    let opts = BuildOptions { package_json: "/else/package.json", prefixed_major: true }
+    assert deploy(host, opts).command.args[7] == "v6"
+    opts.package_json = ""
+    opts.cwd = "/else/sub"
+    opts.prefixed_major = false
+    assert deploy(host, opts).command.args[7] == "6.3"
+    host.files.insert("/else/package.json", "{\"version\":\"7\"}")
+    assert deploy(host, opts).command.args[7] == "7"
+    host.files.insert("/else/package.json", "{}")
+    assert deploy(host, opts).error.contains("version")
+}
+
+test "docutils mike serve drops deploy flags and handles empty hosts" {
+    let host = docs_host()
+    let opts = BuildOptions { serve: true, push: true, deploy_prefix: "docs", message: "docs for %s", alias: "latest" }
+    let plan = deploy(host, opts)
+    assert plan.command.background
+    assert plan.command.args == ["serve", "--config-file", "/project/mkdocs.yml", "--remote", "origin", "--branch", "gh-pages", "--dev-addr", "localhost:8000"]
+    opts.host = .Some("")
+    assert deploy(host, opts).command.args[8] == "localhost:8000"
+    opts.port = .Some(9000)
+    assert deploy(host, opts).command.args[8] == "localhost:9000"
+    opts.host = .Some("0.0.0.0")
+    assert deploy(host, opts).command.args[8] == "0.0.0.0:9000"
+    opts.port = .None
+    assert deploy(host, opts).command.args[8] == "0.0.0.0:8000"
+}
+
+test "docutils mike deploy orders alias and version last and substitutes the first placeholder" {
+    let opts = BuildOptions {
+        push: true, deploy_version: "1.0", deploy_prefix: "docs", message: "docs for %s (%s)",
+        alias: "latest", port: .Some(9000), host: .Some("0.0.0.0"),
+    }
+    let plan = deploy(docs_host(), opts)
+    assert !plan.command.background && plan.command.executable == "/usr/local/bin/mike"
+    assert plan.command.args == [
+        "deploy", "--config-file", "/project/mkdocs.yml", "--remote", "origin", "--branch", "gh-pages",
+        "--push", "--deploy-prefix", "docs", "--message", "docs for 1.0 (%s)",
+        "--update-aliases", "--alias-type", "symlink", "1.0", "latest",
+    ]
+}
+
+test "docutils build dispatch checks paths and rejects a deployment-specific output directory" {
+    let host = docs_host()
+    let options = BuildOptions { site_dir: "out" }
+    assert build(host, options, true).error.contains("--deploy-prefix")
+    assert build(host, BuildOptions { mkdocs_yml: "missing.yml" }).error.contains("--mkdocs-yml")
+    assert build(host, BuildOptions {}, false, false).command.args.is_empty()
+    assert build(host, BuildOptions {}, true).command.args[0] == "deploy"
+    assert build(host, options).command.args[2] == "build"
+    assert check_missing_paths(host, "{\"dir\":\".\",\"pythonPath\":\"/usr/local/bin/python3\"}").is_empty()
+}
+
+test "docutils init upgrades Python separately and keeps the original file after a failure" {
+    let host = docs_host()
+    let options = InitOptions { config: ScaffoldOptions { dest: "new.yml" } }
+    let failed = init(mut host, options, "pip exited with code 1")
+    assert failed.error.contains("pip exited with code 1")
+    assert !host.files.contains("/project/new.yml")
+    options.upgrade = true
+    let upgraded = init(mut host, options)
+    assert upgraded.command.args == ["-m", "pip", "install", "-r", "requirements.txt", "--upgrade"]
+    assert !host.files.contains("/project/new.yml")
+    options.upgrade = false
+    options.python = false
+    let scaffolded = init(mut host, options)
+    assert scaffolded.command.args.is_empty() && scaffolded.config.written
+    assert host.files.contains("/project/new.yml")
+}
+
+test "docutils init dry run previews config with no queued install or virtual write" {
+    let host = docs_host()
+    let result = init(mut host, InitOptions { config: ScaffoldOptions { dry_run: true, dest: "demo.yml" } })
+    assert result.error.is_empty() && result.command.args.is_empty()
+    assert hemium.text(result.config.content, "site_name") == "demo"
+    assert !host.files.contains("/project/demo.yml")
+}

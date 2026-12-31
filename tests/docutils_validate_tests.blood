@@ -1,0 +1,196 @@
+// Adapted from packages/docutils/test/unit/validate.spec.ts.
+namespace hemium.docutils
+
+priv fn docs_checks() -> Checks {
+    Checks {
+        python: true,
+        mkdocs: true,
+        python_version: Probe { stdout: "Python 3.12.1\n" },
+        pip_list: Probe { stdout: """
+[
+  {"name":"mike","version":"2.2.0"},
+  {"name":"mkdocs","version":"1.6.1"},
+  {"name":"mkdocs-material","version":"9.8.2"},
+  {"name":"pip","version":"24.0"}
+]
+""" },
+        mkdocs_version: Probe { stdout: "python -m mkdocs, version 1.6.1 from /usr/lib/python3.12/site-packages/mkdocs (Python 3.12)\n" },
+        requirements: "mkdocs==1.6.1\nmkdocs-material==9.8.2\nmike==2.2.0",
+    }
+}
+
+test "docutils validation checks Python then MkDocs with exact command arguments" {
+    let host = docs_host()
+    let result = validate(host, docs_checks())
+    assert result.kinds == ["python", "mkdocs"]
+    assert result.aborted.is_empty() && result.failures.is_empty()
+    assert result.commands.len() == 3
+    for cmd in result.commands { assert cmd.executable == host.python3 }
+    assert result.commands[0].args == ["--version"]
+    assert result.commands[1].args == ["-m", "pip", "list", "--format", "json"]
+    assert result.commands[2].args == ["-m", "mkdocs", "--version"]
+    assert result.successes == ["Python version OK", "Python dependencies OK", "MkDocs install OK", "MkDocs config at /project/mkdocs.yml OK"]
+}
+
+test "docutils validation runs only requested checks and uses the explicit Python path" {
+    let host = docs_host()
+    let none = validate(Host {}, Checks {})
+    assert none.kinds.is_empty() && none.commands.is_empty() && none.failures.is_empty()
+    let checks = docs_checks()
+    checks.mkdocs = false
+    checks.python_path = "/opt/py/bin/python3"
+    let python = validate(host, checks)
+    assert python.kinds == ["python"] && python.commands.len() == 2
+    assert python.commands[0].executable == checks.python_path && python.successes.len() == 2
+    checks.mkdocs = true
+    checks.python = false
+    let mkdocs = validate(host, checks)
+    assert mkdocs.kinds == ["mkdocs"] && mkdocs.commands.len() == 1
+    assert mkdocs.commands[0].executable == checks.python_path && mkdocs.successes.len() == 2
+}
+
+test "docutils validation deduplicates missing Python and still checks configuration" {
+    let host = docs_host()
+    host.python3 = ""
+    let result = validate(host, docs_checks())
+    assert result.failures == [PYTHON_MISSING.clone()]
+    assert result.commands.is_empty()
+    assert result.successes == ["MkDocs config at /project/mkdocs.yml OK"]
+}
+
+test "docutils validation separates distinct failures and resets on each run" {
+    let host = docs_host()
+    let checks = docs_checks()
+    checks.python_version.stdout = ""
+    host.files.insert("/project/mkdocs.yml", "{}")
+    let first = validate(host, checks)
+    let second = validate(host, checks)
+    assert first.failures.len() == 2 && first.failures == second.failures
+    assert first.failures[0].contains("Python 3.x") && first.failures[1].contains("site_name")
+    checks.requirements = "mike==2.2.0"
+    let aborted = validate(host, checks)
+    assert aborted.aborted.contains("No mkdocs package") && aborted.failures.len() == 1
+    assert validate(host, checks).failures == aborted.failures
+    assert validate(docs_host(), docs_checks()).failures.is_empty()
+}
+
+test "docutils Python version probe failure leaves dependency checks running" {
+    let checks = docs_checks()
+    checks.python_version.error = "spawn python3 EACCES"
+    let result = validate(docs_host(), checks)
+    assert result.failures == ["Could not retrieve Python version"]
+    assert result.successes.contains("Python dependencies OK")
+}
+
+test "docutils pip reports missing and wrong versions together while excluding matches" {
+    let checks = docs_checks()
+    checks.pip_list.stdout = "[{\"name\":\"mkdocs\",\"version\":\"1.6.1\"},{\"name\":\"mkdocs-material\",\"version\":\"9.7.0\"}]"
+    let result = validate(docs_host(), checks)
+    assert result.failures.len() == 1
+    let reason = result.failures[0].clone()
+    assert reason.contains("- mike @ 2.2.0")
+    assert reason.contains("- mkdocs-material @ 9.8.2 (found 9.7.0)")
+    assert !reason.contains("- mkdocs @")
+}
+
+test "docutils pip reports single missing or mismatched packages without empty sections" {
+    let checks = docs_checks()
+    checks.requirements = "mike==2.2.1"
+    checks.mkdocs = false
+    let wrong = validate(docs_host(), checks)
+    assert wrong.failures[0].contains("- mike @ 2.2.1 (found 2.2.0)")
+    assert !wrong.failures[0].contains("could not be found")
+    checks.pip_list.stdout = "[]"
+    let missing = validate(docs_host(), checks)
+    assert missing.failures[0].contains("- mike @ 2.2.1")
+    assert !missing.failures[0].contains("wrong version")
+}
+
+test "docutils requirements parse CRLF and surrounding whitespace" {
+    let checks = docs_checks()
+    checks.requirements = "\n  mkdocs==1.6.1  \r\n  mike==2.2.0\r\n\r\n"
+    let result = validate(docs_host(), checks)
+    assert result.failures.is_empty() && result.successes.contains("Python dependencies OK")
+    let defaults = parse_requirements(REQUIREMENTS)
+    assert hemium.read(defaults, "mkdocs") == "1.6.1"
+    assert hemium.read(defaults, "mkdocs-material") == "9.8.3"
+}
+
+test "docutils pip errors include the selected interpreter or malformed output" {
+    let checks = docs_checks()
+    checks.python_path = "/opt/py/bin/python3"
+    checks.pip_list.error = "No module named pip"
+    let missing = validate(docs_host(), checks)
+    assert missing.failures[0].contains(checks.python_path) && missing.failures[0].contains("pip")
+    let columns = "Package    Version\n---------- -------\nmkdocs     1.6.1\n"
+    checks.pip_list = Probe { stdout: columns.clone() }
+    assert validate(docs_host(), checks).failures[0].contains(columns)
+}
+
+test "docutils missing requirements abort validation without a spurious final success" {
+    let checks = docs_checks()
+    checks.requirements = ""
+    let result = validate(docs_host(), checks)
+    assert result.aborted.contains("requirements.txt")
+    assert result.commands.len() == 2 && result.successes == ["Python version OK"]
+    checks.python = false
+    assert validate(docs_host(), checks).aborted.contains("requirements.txt")
+    checks.requirements = "mike==2.2.0"
+    assert validate(docs_host(), checks).aborted.contains("No mkdocs package")
+}
+
+test "docutils missing MkDocs prompts initialization and skips probing its version" {
+    let host = docs_host()
+    host.mkdocs_module = false
+    let checks = docs_checks()
+    checks.python = false
+    let result = validate(host, checks)
+    assert result.failures == [MKDOCS_MISSING.clone()]
+    assert result.commands.is_empty()
+    assert result.successes.len() == 1
+}
+
+test "docutils MkDocs version reports command errors, unparsable output and wrong versions" {
+    let checks = docs_checks()
+    checks.mkdocs_version.error = "Command 'python -m mkdocs --version' exited with code 1"
+    let failed = validate(docs_host(), checks)
+    assert failed.failures[0].contains("Failed to get MkDocs version")
+    assert failed.failures[0].contains(checks.mkdocs_version.error)
+    checks.mkdocs_version = Probe { stdout: "mkdocs: unknown\n" }
+    assert validate(docs_host(), checks).failures[0].contains("mkdocs: unknown\n")
+    checks.mkdocs_version.stdout = "python -m mkdocs, version 1.5.3 from /local"
+    let wrong = validate(docs_host(), checks)
+    assert wrong.failures[0].contains("v1.5.3") && wrong.failures[0].contains("v1.6.1")
+    assert !wrong.successes.contains("MkDocs install OK")
+    assert parse_mkdocs_version("mkdocs, version 1.6.1rc1") == "1.6.1rc1"
+    assert parse_mkdocs_version("mkdocs, version 1.6").is_empty()
+}
+
+test "docutils validation resolves explicit and working-directory-relative config choices" {
+    let host = docs_host()
+    let checks = docs_checks()
+    checks.cwd = "/work/site"
+    let missing = validate(host, checks)
+    assert missing.failures[0].contains(checks.cwd) && missing.failures[0].contains("appium-docs init")
+    host.files.insert("/work/package.json", "{}")
+    host.files.insert("/work/mkdocs.yml", "site_name: Work")
+    assert validate(host, checks).successes.contains("MkDocs config at /work/mkdocs.yml OK")
+    checks.mkdocs_yml = "/elsewhere/docs.yml"
+    host.files.insert(checks.mkdocs_yml.clone(), "site_name: Other")
+    assert validate(host, checks).successes.contains("MkDocs config at /elsewhere/docs.yml OK")
+}
+
+test "docutils validation distinguishes missing, malformed and unnamed config" {
+    let host = docs_host()
+    let checks = docs_checks()
+    checks.mkdocs_yml = "/elsewhere/docs.yml"
+    let missing = validate(host, checks)
+    assert missing.failures[0].contains(checks.mkdocs_yml) && missing.failures[0].contains("--mkdocs-yml")
+    host.files.insert(checks.mkdocs_yml.clone(), "site_name: [")
+    let malformed = validate(host, checks)
+    assert malformed.failures[0].contains(checks.mkdocs_yml) && !malformed.failures[0].contains("--mkdocs-yml")
+    host.files.insert(checks.mkdocs_yml.clone(), "site_name: \"\"\n")
+    let unnamed = validate(host, checks)
+    assert unnamed.failures[0].contains("site_name")
+    assert !unnamed.successes.contains("MkDocs config at /elsewhere/docs.yml OK")
+}

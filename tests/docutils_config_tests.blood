@@ -1,0 +1,174 @@
+// Adapted from packages/docutils/test/unit/{fs,scaffold}.spec.ts.
+namespace hemium.docutils
+
+priv const DOC_DEFAULTS: str = "{\"docs_dir\":\"docs\",\"nested\":{\"site_dir\":\"site\"}}"
+
+test "docutils files resolve site directory while preserving directly specified docs directory" {
+    let host = docs_host()
+    host.files.insert("/project/mkdocs.yml", "site_dir: public\ndocs_dir: docs\n")
+    let doc = read_mkdocs_yml(host, "mkdocs.yml")
+    assert doc.error.is_empty()
+    assert hemium.text(doc.content, "site_dir") == "/project/public"
+    assert hemium.text(doc.content, "docs_dir") == "docs"
+}
+
+test "docutils chained inheritance resolves links locally and directories against each project" {
+    let host = docs_host()
+    host.files.insert("/shared/common/root.yml", "site_dir: public\ndocs_dir: pages\ntheme:\n  name: material\n  language: en\n")
+    host.files.insert("/shared/base.yml", "INHERIT: common/root.yml\ntheme:\n  language: fr\n")
+    for project in ["a", "b"] {
+        host.files.insert("/$project/mkdocs.yml", "INHERIT: ../shared/base.yml\n")
+        let doc = read_mkdocs_yml(host, "/$project/mkdocs.yml")
+        assert doc.error.is_empty()
+        assert hemium.text(doc.content, "site_dir") == "/$project/public"
+        assert hemium.text(doc.content, "docs_dir") == "/$project/pages"
+        assert hemium.text(hemium.field(doc.content, "theme"), "name") == "material"
+        assert hemium.text(hemium.field(doc.content, "theme"), "language") == "fr"
+    }
+}
+
+test "docutils project overrides and inherited parent reads remain independent" {
+    let host = docs_host()
+    host.files.insert("/parent/mkdocs.yml", "site_dir: public")
+    host.files.insert("/child/mkdocs.yml", "INHERIT: ../parent/mkdocs.yml")
+    assert hemium.text(read_mkdocs_yml(host, "/parent/mkdocs.yml").content, "site_dir") == "/parent/public"
+    assert hemium.text(read_mkdocs_yml(host, "/child/mkdocs.yml").content, "site_dir") == "/child/public"
+    host.files.insert("/child/mkdocs.yml", "INHERIT: ../parent/mkdocs.yml\nsite_dir: own")
+    assert hemium.text(read_mkdocs_yml(host, "/child/mkdocs.yml").content, "site_dir") == "/child/own"
+}
+
+test "docutils missing and circular inherited configurations stop safely" {
+    let host = docs_host()
+    host.files.insert("/project/mkdocs.yml", "INHERIT: other.yml")
+    assert read_mkdocs_yml(host, "mkdocs.yml").missing
+    host.files.insert("/project/other.yml", "INHERIT: ./mkdocs.yml")
+    assert read_mkdocs_yml(host, "mkdocs.yml").error.contains("Circular")
+}
+
+test "docutils scaffold writes indented JSON and appends nested defaults without overwriting existing values" {
+    let host = docs_host()
+    let doc = scaffold(mut host, ScaffoldOptions {}, "config.json", DOC_DEFAULTS)
+    assert doc.path == "/project/config.json" && doc.written && doc.changed
+    assert hemium.read(host.files, doc.path) == "{\n  \"docs_dir\": \"docs\",\n  \"nested\": {\n    \"site_dir\": \"site\"\n  }\n}"
+    host.files.insert(doc.path.clone(), "{\"docs_dir\":null,\"nested\":{\"included\":false}}")
+    let updated = scaffold(mut host, ScaffoldOptions { overwrite: true }, "config.json", DOC_DEFAULTS)
+    assert updated.written
+    assert updated.content == "{\"docs_dir\":null,\"nested\":{\"included\":false,\"site_dir\":\"site\"}}"
+    let unchanged = scaffold(mut host, ScaffoldOptions { overwrite: true }, "config.json", DOC_DEFAULTS)
+    assert !unchanged.changed && !unchanged.written
+}
+
+test "docutils scaffold serializes YAML and preserves language codes" {
+    let host = docs_host()
+    let doc = scaffold(mut host, ScaffoldOptions {}, "config.yml", DOC_DEFAULTS, true)
+    assert hemium.read(host.files, doc.path) == "docs_dir: docs\nnested:\n  site_dir: site\n"
+    host.files.insert(doc.path.clone(), "theme: material\nlanguage: \"no\"\n")
+    let updated = scaffold(mut host, ScaffoldOptions { overwrite: true }, "config.yml", DOC_DEFAULTS, true)
+    assert updated.written
+    assert hemium.read(host.files, doc.path) == "theme: material\nlanguage: \"no\"\ndocs_dir: docs\nnested:\n  site_dir: site\n"
+}
+
+test "docutils scaffold previews a new file or protected update without mutating the host" {
+    let host = docs_host()
+    let doc = scaffold(mut host, ScaffoldOptions { dry_run: true }, "config.yml", DOC_DEFAULTS, true)
+    assert doc.changed && !doc.written && doc.content == DOC_DEFAULTS
+    assert !host.files.contains(doc.path)
+    host.files.insert(doc.path.clone(), "theme: material\n")
+    let protected = scaffold(mut host, ScaffoldOptions {}, "config.yml", DOC_DEFAULTS, true)
+    assert protected.changed && !protected.written
+    assert hemium.read(host.files, doc.path) == "theme: material\n"
+}
+
+test "docutils scaffold refuses malformed input and reports missing destinations" {
+    let host = docs_host()
+    host.files.insert("/project/config.json", "{\"docs_dir\": ")
+    let result = scaffold(mut host, ScaffoldOptions { overwrite: true }, "config.json", DOC_DEFAULTS)
+    assert !result.error.is_empty()
+    assert hemium.read(host.files, result.path) == "{\"docs_dir\": "
+    let opts = ScaffoldOptions { dest: "/project/missing/config.yml" }
+    let missing = scaffold(mut host, opts, "config.yml", DOC_DEFAULTS, true)
+    assert missing.error.starts_with("Could not write to ./missing/config.yml. Reason: ")
+    assert !host.files.contains(opts.dest)
+}
+
+test "docutils mkdocs init keeps YAML 1.1 booleans, navigation keys and quoted strings" {
+    let host = docs_host()
+    let input = """
+strict: yes
+use_directory_urls: no
+copyright: "no"
+markdown_extensions:
+  - pymdownx.snippets:
+      base_path: .
+nav:
+  - No: no.md
+extra:
+  answer: y
+"""
+    host.files.insert("/project/mkdocs.yml", input.clone())
+    let result = init_mkdocs(mut host, ScaffoldOptions { overwrite: true })
+    assert result.written
+    let output = hemium.read(host.files, result.path)
+    assert output.contains("strict: true\nuse_directory_urls: false\ncopyright: \"no\"\n")
+    assert output.contains("markdown_extensions:\n  - pymdownx.snippets:\n      base_path: \".\"\n")
+    assert output.contains("nav:\n  - \"No\": no.md\nextra:\n  answer: \"y\"\n")
+}
+
+test "docutils mkdocs init takes task options and derives repository names" {
+    let host = docs_host()
+    let opts = ScaffoldOptions { dest: "docs.yml", site_name: "Other", repo_url: "https://github.com/owner/project.git" }
+    let result = init_mkdocs(mut host, opts)
+    assert hemium.text(result.content, "repo_name") == "owner/project"
+    assert hemium.text(result.content, "site_name") == "Other"
+    assert hemium.text(result.content, "site_description") == "Demo docs"
+    opts.overwrite = true
+    opts.site_name = "New"
+    let unchanged = init_mkdocs(mut host, opts)
+    assert hemium.text(unchanged.content, "site_name") == "Other"
+}
+
+// Virtual-host adaptation of packages/docutils/test/e2e/build.e2e.spec.ts.
+// Supply the inherited config as a file. Build and deploy results are argv only.
+test "docutils project initialization feeds configuration validation and build plans" {
+    let host = Host { cwd: "/example", python3: "/bin/python3", mkdocs_module: true }
+    host.files.insert("/example/package.json", """
+{
+  "name": "test-package",
+  "version": "1.0.0",
+  "description": "Test package description",
+  "repository": {"type": "git", "url": "https://github.com/testuser/test-package.git"}
+}
+""")
+    host.files.insert("/example/node_modules/@appium/docutils/base-mkdocs.yml", "theme:\n  name: material\nplugins:\n  - search\n")
+    let initialized = init(mut host, InitOptions { python: false })
+    assert initialized.config.written && initialized.command.args.is_empty()
+    let doc = read_mkdocs_yml(host, initialized.config.path)
+    assert doc.error.is_empty()
+    assert hemium.text(doc.content, "repo_name") == "testuser/test-package"
+    assert hemium.text(doc.content, "site_name") == "test-package"
+    assert hemium.text(doc.content, "site_description") == "Test package description"
+    assert hemium.text(hemium.field(doc.content, "theme"), "name") == "material"
+    let checked = validate(host, docs_checks())
+    assert checked.failures.is_empty() && checked.aborted.is_empty()
+    let normal = build(host, BuildOptions {})
+    assert normal.output_dir == "./site"
+    let custom = build(host, BuildOptions { site_dir: "custom-site" })
+    assert custom.output_dir == "./custom-site"
+    assert custom.command.args == ["-m", "mkdocs", "build", "-f", "/example/mkdocs.yml", "-d", "custom-site"]
+}
+
+test "docutils custom initialization writes selected project metadata" {
+    let host = Host { cwd: "/work" }
+    host.files.insert("/custom/package.json", "{\"name\":\"custom-package\",\"description\":\"Custom package\"}")
+    let opts = ScaffoldOptions {
+        cwd: "/custom", site_name: "Custom Site Name", site_description: "Custom description",
+        repo_url: "https://github.com/custom/repo", repo_name: "custom/repo",
+    }
+    let result = init(mut host, InitOptions { python: false, config: move opts })
+    assert result.config.path == "/custom/mkdocs.yml" && result.config.written
+    let raw = hemium.yml.to_json(hemium.read(host.files, result.config.path), true)
+    assert hemium.text(raw, "site_name") == "Custom Site Name"
+    assert hemium.text(raw, "site_description") == "Custom description"
+    assert hemium.text(raw, "repo_url") == "https://github.com/custom/repo"
+    assert hemium.text(raw, "repo_name") == "custom/repo"
+}

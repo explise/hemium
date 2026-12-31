@@ -1,0 +1,162 @@
+// Adapted from packages/docutils/lib/validate.ts and packages/docutils/requirements.txt.
+namespace hemium.docutils
+
+pub const REQUIREMENTS: str = """
+mkdocs==1.6.1
+mkdocs-git-revision-date-localized-plugin==1.8.1
+mkdocs-material==9.8.3
+mkdocs-redirects==1.2.3
+mike==2.2.0
+"""
+
+pub struct Probe {
+    pub stdout: str = ""
+    pub error: str = ""
+}
+
+/// Outcomes correspond to --version, -m pip list --format json, and -m mkdocs --version.
+pub struct Checks {
+    pub python: bool = false
+    pub mkdocs: bool = false
+    pub python_path: str = ""
+    pub cwd: str = ""
+    pub mkdocs_yml: str = ""
+    pub python_version: Probe = Probe {}
+    pub pip_list: Probe = Probe {}
+    pub mkdocs_version: Probe = Probe {}
+    pub requirements: str = REQUIREMENTS
+}
+
+pub struct Validation {
+    pub kinds: Vec<str> = []
+    pub commands: Vec<Command> = []
+    pub successes: Vec<str> = []
+    pub failures: Vec<str> = []
+    pub aborted: str = ""
+}
+
+priv fn report_failure(mut report: Validation, reason: str) {
+    if !report.failures.contains(reason) { report.failures.push(reason.clone()) }
+}
+
+pub fn parse_requirements(raw: str) -> Map<str,str> {
+    let versions = Map.new<str,str>()
+    for line in raw.trim().lines() {
+        let fields = line.trim().split("==")
+        if fields.len() == 2 { versions.insert(fields[0].clone(), fields[1].clone()) }
+    }
+    versions
+}
+
+priv fn dependency_error(pip_json: str, required: Map<str,str>) -> str {
+    let installed = Map.new<str,str>()
+    for pkg in hemium.array(pip_json) {
+        installed.insert(hemium.text(pkg, "name"), hemium.text(pkg, "version"))
+    }
+    let missing = Vec.new<str>()
+    let wrong = Vec.new<str>()
+    for name in required.keys_view() {
+        let expected = hemium.read(required, name)
+        let actual = hemium.read(installed, name)
+        if actual.is_empty() { missing.push("- $name @ $expected") }
+        else if actual != expected { wrong.push("- $name @ $expected (found $actual)") }
+    }
+    let messages = Vec.new<str>()
+    if !missing.is_empty() {
+        let noun = hemium.support.pluralize("package", missing.len().to_i64(), false)
+        messages.push("The following required $noun could not be found:\n${std.text.join(missing, "\n")}")
+    }
+    if !wrong.is_empty() {
+        let noun = hemium.support.pluralize("package", wrong.len().to_i64(), false)
+        messages.push("The following required $noun are installed, but at the wrong version:\n${std.text.join(wrong, "\n")}")
+    }
+    if messages.is_empty() { return "" }
+    "Required Python dependency validation failed:\n\n${std.text.join(messages, "\n\n")}"
+}
+
+pub fn parse_mkdocs_version(stdout: str) -> str {
+    let tokens = std.text.split_whitespace(stdout)
+    for i in 0..tokens.len() {
+        if tokens[i] != "version" || i + 1 >= tokens.len() { continue }
+        let parts = tokens[i+1].split(".")
+        if parts.len() < 3 || parts[0].is_empty() || parts[1].is_empty() { continue }
+        if parts.len() == 3 && parts[2].is_empty() { continue }
+        if hemium.support.parse_u64_strict(parts[0]).is_some() && hemium.support.parse_u64_strict(parts[1]).is_some() {
+            return tokens[i+1].clone()
+        }
+    }
+    ""
+}
+
+priv fn validate_python(mut report: Validation, python: str, checks: Checks, required: Map<str,str>) {
+    if python.is_empty() { report_failure(mut report, PYTHON_MISSING); return }
+    report.commands.push(Command { executable: python.clone(), args: ["--version"] })
+    if !checks.python_version.error.is_empty() {
+        report_failure(mut report, "Could not retrieve Python version")
+    } else if !checks.python_version.stdout.contains("Python 3.") {
+        report_failure(mut report, "Could not find Python 3.x in PATH; found ${checks.python_version.stdout}")
+    } else { report.successes.push("Python version OK") }
+
+    report.commands.push(Command { executable: python.clone(), args: ["-m", "pip", "list", "--format", "json"] })
+    if !checks.pip_list.error.is_empty() {
+        report_failure(mut report, "Could not find pip installation for Python at $python. Is it installed?")
+    } else if hemium.kind(checks.pip_list.stdout) != "array" {
+        report_failure(mut report, "Could not parse output of \"pip list\" as JSON: ${checks.pip_list.stdout}")
+    } else if required.is_empty() {
+        report.aborted = "Could not find requirements.txt. This is a bug"
+    } else {
+        let reason = dependency_error(checks.pip_list.stdout, required)
+        if reason.is_empty() { report.successes.push("Python dependencies OK") }
+        else { report_failure(mut report, reason) }
+    }
+}
+
+priv fn validate_mkdocs(mut report: Validation, host: Host, python: str, checks: Checks, required: Map<str,str>) {
+    if python.is_empty() { report_failure(mut report, PYTHON_MISSING); return }
+    if !is_mkdocs_installed(host) { report_failure(mut report, MKDOCS_MISSING); return }
+    report.commands.push(Command { executable: python.clone(), args: mkdocs_version_args() })
+    let actual = parse_mkdocs_version(checks.mkdocs_version.stdout)
+    let wanted = hemium.read(required, "mkdocs")
+    if !checks.mkdocs_version.error.is_empty() {
+        report_failure(mut report, "Failed to get MkDocs version: ${checks.mkdocs_version.error}")
+    } else if actual.is_empty() {
+        report_failure(mut report, "Could not parse MkDocs version. Output was ${checks.mkdocs_version.stdout}")
+    } else if required.is_empty() {
+        report.aborted = "Could not find requirements.txt. This is a bug"
+    } else if wanted.is_empty() {
+        report.aborted = "No mkdocs package in requirements.txt. This is a bug"
+    } else if actual != wanted {
+        report_failure(mut report, "MkDocs v$actual is installed, but v$wanted is required")
+    } else { report.successes.push("MkDocs install OK") }
+}
+
+priv fn validate_config(mut report: Validation, host: Host, checks: Checks) {
+    let cwd = resolve(host.cwd, checks.cwd)
+    let path = if checks.mkdocs_yml.is_empty() { find_mkdocs_yml(host, cwd) } else { checks.mkdocs_yml.clone() }
+    if path.is_empty() { report_failure(mut report, config_missing(cwd)); return }
+    let doc = read_mkdocs_yml(host, path)
+    if doc.missing {
+        report_failure(mut report, "Could not find mkdocs.yml at $path. Use --mkdocs-yml to specify a different path.")
+    } else if !doc.error.is_empty() {
+        report_failure(mut report, doc.error)
+    } else if hemium.text(doc.content, "site_name").is_empty() {
+        report_failure(mut report, "Could not find required property \"site_name\" in $path")
+    } else { report.successes.push("MkDocs config at $path OK") }
+}
+
+/// Each call starts a fresh report. Normal failures accumulate, while missing
+/// internal requirements abort the run and are reported separately.
+pub fn validate(host: Host, checks: Checks) -> Validation {
+    let report = Validation {}
+    if checks.python { report.kinds.push("python") }
+    if checks.mkdocs { report.kinds.push("mkdocs") }
+    if report.kinds.is_empty() { return report }
+    let python = find_python(host, checks.python_path)
+    let required = parse_requirements(checks.requirements)
+    if checks.python { validate_python(mut report, python, checks, required) }
+    if checks.mkdocs && report.aborted.is_empty() {
+        validate_mkdocs(mut report, host, python, checks, required)
+        if report.aborted.is_empty() { validate_config(mut report, host, checks) }
+    }
+    report
+}
