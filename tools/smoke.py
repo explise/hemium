@@ -1,8 +1,11 @@
 """Exercise the compiled server over loopback with Python's standard library."""
 
+import base64
 import contextlib
+import hashlib
 import http.client
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -54,6 +57,86 @@ def call(port, method, path, body=None, *, status=200, headers=None):
         conn.close()
 
 
+@contextlib.contextmanager
+def websocket(port, path):
+    """Minimal RFC 6455 client, with frame boundaries exposed for the checks."""
+    with socket.create_connection(("127.0.0.1", port), timeout=4) as sock:
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        sock.sendall((
+            f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+            f"Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("ascii"))
+        with sock.makefile("rb") as reader:
+            status = reader.readline()
+            assert b" 101 " in status, status
+            headers = http.client.parse_headers(reader)
+            nonce = (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")
+            assert headers["Sec-WebSocket-Accept"] == base64.b64encode(hashlib.sha1(nonce).digest()).decode()
+
+            def send(data, opcode=1, final=True):
+                mask = os.urandom(4)
+                size = len(data)
+                length = bytes([128 + size]) if size < 126 else b"\xfe" + size.to_bytes(2, "big")
+                masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+                sock.sendall(bytes([opcode | (128 if final else 0)]) + length + mask + masked)
+
+            def receive(expected=1):
+                header = reader.read(2)
+                assert len(header) == 2 and header[0] == 128 | expected, header
+                size = header[1]
+                assert size < 128
+                if size in (126, 127):
+                    size = int.from_bytes(reader.read(2 if size == 126 else 8), "big")
+                data = reader.read(size)
+                assert len(data) == size
+                return json.loads(data) if expected == 1 else data
+
+            def command(seq, method, params=None, **extra):
+                raw = {"id": seq, "method": method, "params": params or {}, **extra}
+                send(json.dumps(raw).encode())
+                result = receive()
+                assert result["id"] == seq and result["type"] == "success", result
+                if "channel" in extra:
+                    assert result["channel"] == extra["channel"]
+                return result["result"]
+
+            yield send, receive, command
+
+
+def check_bidi(port, first, caps):
+    endpoint = "/wd/hub/bidi/" + first["sessionId"]
+    assert first["capabilities"]["webSocketUrl"] == f"ws://127.0.0.1:{port}{endpoint}"
+    with websocket(port, endpoint) as (send, receive, command):
+        send(b'{"id":0,"method":', final=False)
+        send(b"ping", opcode=9)
+        send(b'"session.status","params":{}}', opcode=0)
+        assert receive(10) == b"ping"
+        assert receive()["result"]["ready"]
+        send(b"malformed")
+        assert receive()["error"] == "invalid argument"
+        assert command(1, "appium:fake.doSomeMath", {"num1": 2, "num2": 3}) == 11
+        topic = "appium:fake.pluginThingRetrieved"
+        sub = command(2, "session.subscribe", {"events": [topic]}, channel="A")["subscription"]
+        value = {"entry": "unicode β / " * 18}
+        command(3, "appium:fake.setPluginThing", {"thing": value})
+        assert command(4, "appium:fake.getPluginThing") == value
+        event = receive()
+        assert event["type"] == "event" and event["method"] == topic and event["channel"] == "A"
+        command(5, "session.unsubscribe", {"subscriptions": [sub]}, channel="A")
+        assert command(6, "appium:fake.getPluginThing") == value
+        assert command(7, "session.status")["ready"]
+        send(b"\x03\xe8", opcode=8)
+        assert receive(8) == b"\x03\xe8"
+    with websocket(port, "/wd/hub/bidi") as (_, receive, command):
+        created = command(8, "session.new", caps)
+        assert created["sessionId"] != first["sessionId"]
+        command(9, "session.end")
+        assert receive(8) == b"\x03\xe8"
+        call(port, "GET", "/wd/hub/session/" + created["sessionId"] + "/source", status=404)
+    print("WebDriver BiDi smoke passed")
+
+
 def smoke(binary):
     with running(binary, "--base-path", "/wd/hub", "--use-plugins", "fake,storage") as port:
         def request(method, path, *args, **kwargs):
@@ -62,10 +145,11 @@ def smoke(binary):
         assert request("GET", "/status")["ready"]
         call(port, "GET", "/status", status=404)
         request("POST", "/session", {}, status=400)
-        caps = {"capabilities": {"alwaysMatch": {"platformName": "Fake", "appium:automationName": "Fake"}}}
+        caps = {"capabilities": {"alwaysMatch": {"platformName": "Fake", "appium:automationName": "Fake", "webSocketUrl": True}}}
         headers = {"X-Idempotency-Key": "create-1"}
         first = request("POST", "/session", caps, headers=headers)
         assert first == request("POST", "/session", caps, headers=headers)
+        check_bidi(port, first, caps)
         other = request("POST", "/session", caps)
         assert first["sessionId"] != other["sessionId"]
         base = "/session/" + first["sessionId"]

@@ -28,6 +28,16 @@ priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
     let initialized = hemium.timeouts.init(mut session.state, caps)
     if initialized.status != 200 { return initialized }
     if driver == "fake" {
+        if server.options.plugins.contains("fake") { session.state.insert("fakePlugin", "true") }
+        let ws = field(caps, "webSocketUrl")
+        if ws != "" && kind(ws) != "boolean" {
+            return err("invalid argument", "webSocketUrl must be a boolean")
+        }
+        if ws == "true" {
+            let advertised = obj(caps)
+            advertised.insert("webSocketUrl", quote("ws://127.0.0.1:${server.options.port}${server.options.base}/bidi/$id"))
+            session.state.insert("caps", pack(advertised))
+        }
         let source = server.options.source.clone()
         let nodes = hemium.elements.parse_xml(source)
         if nodes.is_empty() { return err("session not created", "The XML fixture is empty") }

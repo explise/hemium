@@ -1,0 +1,105 @@
+// Connection-local subscriptions share the driver's application state with HTTP.
+namespace hemium
+
+priv fn with_channel(raw: str, channel: str) -> str {
+    if channel.is_empty() { return raw.clone() }
+    let record = obj(raw)
+    record.insert("channel", quote(channel))
+    pack(record)
+}
+
+priv fn SocketState.emit_event(mut ws: SocketState, method: str, params: str) {
+    if ws.channels.is_empty() { return }
+    let ids = hemium.bidi.matching_subscriptions(ws.local, method, "", "")
+    let sent = Vec.new<str>()
+    for id in ids {
+        let channel = read(ws.channels, id)
+        if sent.contains(channel) { continue }
+        sent.push(channel.clone())
+        let raw = "{\"type\":\"event\",\"method\":${quote(method)},\"params\":$params}"
+        ws.send_text(with_channel(raw, channel))
+    }
+}
+
+pub fn SocketState.send_clock(mut ws: SocketState, server: Server, now: u64) needs { std.sys.Clock } {
+    if ws.channels.is_empty() || now < ws.last_event { return }
+    let .Some(session) = server.sessions.get_view(ws.session) else { return }
+    let plugin = server.options.plugins.contains("fake")
+    if !plugin && read(session.state, "clockRunning") != "true" { return }
+    let period: u64 = if plugin { 250 } else { 500 }
+    if now - ws.last_event < period { return }
+    ws.last_event = now
+    let wall = std.time.wall_ns().to_u64() / 1000000
+    ws.emit_event("appium:clock.currentTime", "{\"time\":$wall}")
+}
+
+priv fn SocketState.command_result(mut ws: SocketState, mut server: Server, raw: str, now: u64) -> str
+    needs { std.sys.Clock, std.sys.Random, http.Client } {
+    let id = field(raw, "id")
+    let method = text(raw, "method")
+    let params = field(raw, "params")
+    if kind(raw) != "object" || (std.num.parse_u64(id) ?? std.u64.MAX) > 9007199254740991 ||
+       method.is_empty() || kind(params) != "object" {
+        return hemium.bidi.dispatch(mut ws.local, raw)
+    }
+    if method == "session.status" {
+        ws.local.insert("message", "Hemium is ready")
+        ws.local.insert("ready", if server.sessions.len() < 128 { "true" } else { "false" })
+        return hemium.bidi.dispatch(mut ws.local, raw)
+    }
+    let wall = std.time.wall_ns().to_u64() / 1000000
+    if method == "session.new" {
+        if !ws.session.is_empty() {
+            return hemium.bidi.error_response(id, "session not created", "This socket already owns a session")
+        }
+        let chosen = hemium.caps.negotiate(params, server.options.defaults, server.options.relaxed)
+        if chosen.status == 200 && lower(text(chosen.body, "automationName")) != "fake" {
+            return hemium.bidi.error_response(id, "session not created", "External drivers require HTTP session creation")
+        }
+        let created = server.dispatch("POST", "/session", params, now, wall)
+        if created.status != 200 {
+            return hemium.bidi.error_response(id, text(created.body, "error"), text(created.body, "message"))
+        }
+        ws.session = text(created.body, "sessionId")
+        return hemium.bidi.success_response(id, created.body)
+    }
+    if !server.sessions.contains(ws.session) {
+        return hemium.bidi.error_response(id, "invalid session id", "Start or attach to a session first")
+    }
+    if method == "session.end" {
+        let _ = server.dispatch("DELETE", "/session/${ws.session}", "{}", now, wall)
+        return hemium.bidi.success_response(id, "{}")
+    }
+    let .Some(session) = server.sessions.remove(ws.session) else {
+        return hemium.bidi.error_response(id, "invalid session id", "No such session")
+    }
+    let result = ""
+    if method == "session.subscribe" || method == "session.unsubscribe" {
+        ws.local.insert("userContexts", read(session.state, "userContexts"))
+        result = hemium.bidi.dispatch(mut ws.local, raw)
+        if text(result, "type") == "success" {
+            let sub = text(field(result, "result"), "subscription")
+            if !sub.is_empty() { ws.channels.insert(sub.clone(), text(raw, "channel")) }
+            let subs = obj(read(ws.local, "subs"))
+            for key in ws.channels.keys() {
+                if !subs.contains(key) { let _ = ws.channels.remove(key) }
+            }
+        }
+    } else {
+        result = hemium.bidi.dispatch(mut session.state, raw)
+    }
+    session.last = now
+    hemium.events.record(mut session.state, method, wall, wall)
+    server.sessions.insert(ws.session.clone(), move session)
+    result
+}
+
+pub fn SocketState.bidi_command(mut ws: SocketState, mut server: Server, raw: str, now: u64)
+    needs { std.sys.Clock, std.sys.Random, http.Client } {
+    let result = ws.command_result(mut server, raw, now)
+    ws.send_text(with_channel(result, text(raw, "channel")))
+    if text(result, "type") != "success" { return }
+    let method = text(raw, "method")
+    if method == "appium:fake.getPluginThing" { ws.emit_event("appium:fake.pluginThingRetrieved", "{}") }
+    if method == "session.end" { ws.finish_socket(1000) }
+}

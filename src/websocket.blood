@@ -1,0 +1,235 @@
+// The HTTP reactor owns each connection until its 101 response has flushed.
+// Detached descriptors stay nonblocking and are closed on every exit path.
+namespace hemium
+
+priv const WS_MAX: u64 = 1048576
+priv const WS_LIMIT: u64 = 64
+
+pub struct Handshake {
+    pub session: str
+    pub started: u64
+}
+
+pub struct SocketState {
+    pub session: str
+    pub rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub fragments: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub partial: bool = false
+    pub closing: bool = false
+    pub last_progress: u64 = 0
+    pub last_event: u64 = 0
+    pub local: Map<str,str> = Map.new()
+    pub channels: Map<str,str> = Map.new()
+}
+
+pub linear struct Peer {
+    pub fd: std.os.Fd
+    pub state: SocketState
+}
+
+priv fn has_token(raw: str, token: str) -> bool {
+    for item in raw.split(",") {
+        if lower(item.trim()) == token { return true }
+    }
+    false
+}
+
+pub fn valid_upgrade(req: http.Request) -> bool {
+    if !(req.method() is .Get) || !has_token(req.header("Connection") ?? "", "upgrade") ||
+       lower(req.header("Upgrade") ?? "") != "websocket" ||
+       (req.header("Sec-WebSocket-Version") ?? "") != "13" { return false }
+    let key = req.header("Sec-WebSocket-Key") ?? ""
+    if key.len() != 24 { return false }
+    let decoded = std.enc.base64_decode_vec(key, .Standard) ?? []
+    decoded.len() == 16
+}
+
+pub fn Server.upgrade(mut server: Server, req: http.Request, ticket: u64) -> http.Outcome needs { std.sys.Clock } {
+    let host = req.header("Host") ?? ""
+    let origin = req.header("Origin") ?? ""
+    if !hemium.middleware.allowed(host, origin, "127.0.0.1", server.options.cors) {
+        return .Reply(response(hemium.middleware.forbidden("Host or Origin rejected"), false))
+    }
+    if !valid_upgrade(req) { return .Reply(response(err("invalid argument", "Invalid WebSocket upgrade"), false)) }
+    let path = hemium.routes.normalize(std.text.from_utf8_slice(req.path()) ?? "", server.options.base)
+    let id = ""
+    if path.starts_with("/bidi/") {
+        id = path[6..path.len()].clone()
+        let .Some(s) = server.sessions.get_view(id) else {
+            return .Reply(response(err("invalid session id", ""), false))
+        }
+        if !s.remote.is_empty() { return .Reply(response(err("unsupported operation", "Use the driver WebSocket URL"), false)) }
+    } else if path != "/bidi" {
+        return .Reply(response(err("unknown command", ""), false))
+    }
+    if server.waiting.len() >= WS_LIMIT {
+        return .Reply(response(err("unknown error", "Too many pending upgrades"), false))
+    }
+    let key = req.header("Sec-WebSocket-Key") ?? ""
+    let head = http.ResponseHead.new(101)
+    let _ = try head.headers.set("Connection", "Upgrade")
+    let _ = try head.headers.set("Upgrade", "websocket")
+    let _ = try head.headers.set("Sec-WebSocket-Accept", http.websocket_accept_key(key))
+    server.waiting.insert(ticket, Handshake { session: move id, started: std.sys.Clock.now() / 1000000 })
+    .Upgrade { head: move head, flight: http.FlightId.new(ticket) }
+}
+
+pub fn Server.expire_handshakes(mut server: Server, now: u64) {
+    let stale = Vec.new<u64>()
+    for ticket in server.waiting.keys_view() {
+        if server.waiting.get_view(ticket) is .Some(pending) {
+            if now > pending.started && now - pending.started > 15000 { stale.push(ticket) }
+        }
+    }
+    for ticket in stale { let _ = server.waiting.remove(ticket) }
+}
+
+pub fn connect_peer(mut peers: Vec<Peer>, pending: Handshake, move detached: http.DetachedConn)
+    needs { std.sys.Net } {
+    let (fd, buffered) = http.DetachedConn.into_fd(move detached)
+    if peers.len() >= WS_LIMIT || (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let state = SocketState { session: pending.session.clone(), rx: move buffered, last_progress: pending.started }
+    peers.push(Peer { fd: move fd, state: move state })
+}
+
+priv fn shutdown_peer(move peer: Peer) needs { std.sys.Net } {
+    let Peer { fd, state: _ } = move peer
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn shutdown_peers(move store: Mutex<Vec<Peer>>) needs { std.sys.Net } {
+    let peers = std.sync.Mutex.into_inner(move store)
+    peers.drain_with { move peer => shutdown_peer(move peer) }
+}
+
+pub fn SocketState.send_text(mut ws: SocketState, raw: str) {
+    if ws.closing { return }
+    if raw.len() > WS_MAX || ws.tx.len() > WS_MAX {
+        ws.finish_socket(1009)
+        return
+    }
+    http.ws_encode_frame_into(mut ws.tx, true, 1, raw, .None)
+}
+
+pub fn SocketState.finish_socket(mut ws: SocketState, code: u16) {
+    if ws.closing { return }
+    let payload = Vec.new<u8>()
+    payload.push_u16_be(code)
+    http.ws_encode_frame_into(mut ws.tx, true, 8, payload, .None)
+    ws.closing = true
+}
+
+priv fn deliver_text(mut ws: SocketState, mut server: Server, payload: [u8], now: u64)
+    needs { std.sys.Clock, std.sys.Random, http.Client } {
+    let .Ok(raw) = try std.text.from_utf8_slice(payload) else {
+        ws.finish_socket(1007)
+        return
+    }
+    ws.bidi_command(mut server, raw, now)
+}
+
+pub fn SocketState.process_frame(mut ws: SocketState, mut server: Server, frame: http.WsFrame, now: u64)
+    needs { std.sys.Clock, std.sys.Random, http.Client } {
+    if !frame.masked || (frame.opcode >= 8 && (!frame.fin || frame.payload.len() > 125)) {
+        ws.finish_socket(1002)
+        return
+    }
+    if frame.opcode == 8 {
+        if frame.payload.len() == 1 { ws.finish_socket(1002); return }
+        if frame.payload.len() >= 2 {
+            let code = frame.payload[0].to_u16() * 256 + frame.payload[1].to_u16()
+            if code < 1000 || code == 1004 || code == 1005 || code == 1006 ||
+               (code >= 1015 && code < 3000) || code >= 5000 {
+                ws.finish_socket(1002)
+                return
+            }
+            if (try std.text.from_utf8_slice(frame.payload[2..frame.payload.len()])).is_err() {
+                ws.finish_socket(1007)
+                return
+            }
+        }
+        http.ws_encode_frame_into(mut ws.tx, true, 8, frame.payload, .None)
+        ws.closing = true
+        return
+    }
+    if frame.opcode == 9 {
+        http.ws_encode_frame_into(mut ws.tx, true, 10, frame.payload, .None)
+        return
+    }
+    if frame.opcode == 10 { return }
+    if frame.opcode == 2 { ws.finish_socket(1003); return }
+    if (frame.opcode != 1 && frame.opcode != 0) || (frame.opcode == 0) != ws.partial {
+        ws.finish_socket(1002)
+        return
+    }
+    if ws.fragments.len() + frame.payload.len() > WS_MAX { ws.finish_socket(1009); return }
+    if frame.fin && !ws.partial {
+        deliver_text(mut ws, mut server, frame.payload, now)
+        return
+    }
+    ws.fragments.push_bytes(frame.payload)
+    ws.partial = !frame.fin
+    if frame.fin {
+        let message = std.mem.replace(mut ws.fragments, std.bytes.Bytes.new())
+        deliver_text(mut ws, mut server, message.view_of(), now)
+    }
+}
+
+priv fn pump_peer(mut peer: Peer, mut server: Server, now: u64) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, http.Client } {
+    if !peer.state.closing && !peer.state.session.is_empty() && !server.sessions.contains(peer.state.session) {
+        peer.state.finish_socket(1000)
+    }
+    if !peer.state.closing && peer.state.tx.len() < WS_MAX {
+        let received = try std.sys.Net.recv_upto(peer.fd, mut peer.state.rx, 65536)
+        match received {
+            .Ok(n) => {
+                if n == 0 { return false }
+                peer.state.last_progress = now
+            },
+            .Err(e) => { if !(e.kind is .WouldBlock) { return false } },
+        }
+        for _ in 0..16 {
+            if peer.state.closing || peer.state.rx.len() == 0 || peer.state.tx.len() >= WS_MAX { break }
+            match http.ws_decode_frame(peer.state.rx.view_of(), WS_MAX) {
+                .Incomplete => break,
+                .TooLarge { .. } => { peer.state.finish_socket(1009); break },
+                .Malformed => { peer.state.finish_socket(1002); break },
+                .Frame { frame, consumed } => {
+                    peer.state.rx.consume(consumed)
+                    peer.state.process_frame(mut server, frame, now)
+                },
+            }
+        }
+        if peer.state.rx.len() > WS_MAX + 14 { peer.state.finish_socket(1009) }
+    }
+    if !peer.state.closing { peer.state.send_clock(server, now) }
+    if peer.state.tx.len() > 0 {
+        match try std.sys.Net.send_from(peer.fd, peer.state.tx, 0) {
+            .Ok(n) => {
+                if n == 0 { return false }
+                peer.state.tx.consume(n)
+                peer.state.last_progress = now
+            },
+            .Err(e) => { if !(e.kind is .WouldBlock) { return false } },
+        }
+    }
+    if now > peer.state.last_progress && now - peer.state.last_progress > 30000 &&
+       (peer.state.session.is_empty() || peer.state.tx.len() > 0 || peer.state.partial) { return false }
+    !peer.state.closing || peer.state.tx.len() > 0
+}
+
+pub fn pump_peers(mut peers: Vec<Peer>, mut server: Server, now: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, http.Client } {
+    let count = peers.len()
+    for _ in 0..count {
+        if peers.try_remove(0) is .Some(peer) {
+            if pump_peer(mut peer, mut server, now) { peers.push(move peer) }
+            else { shutdown_peer(move peer) }
+        }
+    }
+}

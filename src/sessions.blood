@@ -28,6 +28,7 @@ pub struct Server {
     pub options: Options
     pub routes: Vec<hemium.routes.Route>
     pub sessions: Map<str,Session> = Map.new()
+    pub waiting: Map<u64,Handshake> = Map.new()
     pub cache: Map<str,str> = Map.new()
     pub storage: Map<str,str> = Map.new()
 }

@@ -9,7 +9,7 @@ priv fn method_name(method: http.Method) -> str {
     }
 }
 
-priv fn response(reply: Reply, cors: bool) -> http.Response {
+pub fn response(reply: Reply, cors: bool) -> http.Response {
     let raw = "{\"value\":${reply.body}}"
     let res = http.Response.text(reply.status.to_u16(), move raw)
         .with_content_type("application/json; charset=utf-8")
@@ -56,20 +56,37 @@ priv fn make_server(move options: Options) -> Mutex<Server> {
 }
 
 pub layer WebDriver(move options: Options): http.Exchange, http.Ticker
-    needs { std.sys.Clock, std.sys.Random, http.Client } {
+    needs { std.sys.Clock, std.sys.Random, http.Client, std.sys.Net } {
+    let peers: Mutex<Vec<Peer>> = Mutex.new(Vec.new<Peer>())
+    defer shutdown_peers(move peers)
     let server: Mutex<Server> = make_server(move options)
 
     fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {
         // Dynamic driver/plugin routes are resolved by the WebDriver method map.
     }
 
-    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.header("Upgrade").is_some() {
+            return server.with { mut state => state.upgrade(req, meta.request_id) }
+        }
         let res = server.with { mut state => state.serve_request(req) }
         return .Reply(move res)
     }
 
+    fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn)
+        -> Option<http.DetachedConn> {
+        let pending = server.with { mut state => state.waiting.remove(flight.raw()) }
+        let .Some(item) = pending else { return .Some(move detached) }
+        peers.with { mut pool => connect_peer(mut pool, item, move detached) }
+        .None
+    }
+
     fn on_tick(now: u64) -> http.TickAction {
-        server.with { mut state => state.expire(now) }
+        server.with { mut state =>
+            state.expire(now)
+            state.expire_handshakes(now)
+            peers.with { mut pool => pump_peers(mut pool, mut state, now) }
+        }
         return .Continue
     }
 }
@@ -77,7 +94,7 @@ pub layer WebDriver(move options: Options): http.Exchange, http.Ticker
 pub fn serve(move options: Options) needs { std.sys.Host } fails { std.sys.IoError, http.RouteConflict } {
     let port = options.port
     let config = http.Config { max_body: 16777216, read_progress_ms: 15000 }
-    let settings = http.ServeOptions { config: config, tick_ms: .Some(1000), max_conns: 256 }
+    let settings = http.ServeOptions { config: config, tick_ms: .Some(20), max_conns: 256 }
     let client = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide { http.WorkerLane.None, http.PipeLane.None, http.SseHub.None,
               http.LiteralLookup, tls.Disabled, http.ClientFetch(client), WebDriver(move options) } {

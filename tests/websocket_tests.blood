@@ -1,0 +1,74 @@
+namespace hemium
+
+priv fn frame(op: u8, fin: bool, data: str, masked: bool) -> http.WsFrame {
+    let bytes = Vec.new<u8>()
+    bytes.push_str(data)
+    http.WsFrame { opcode: op, fin: fin, masked: masked, payload: move bytes }
+}
+
+priv fn next_frame(mut ws: SocketState) -> str {
+    let decoded = http.ws_decode_frame(ws.tx.view_of(), 1048576)
+    let .Frame { frame, consumed } = decoded else { return "" }
+    ws.tx.consume(consumed)
+    std.text.from_utf8_slice(frame.payload) ?? ""
+}
+
+test "websocket frames reject non-client frames, nested fragments and reserved data opcodes" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options {})
+        for invalid in [frame(1, true, "bad", false), frame(9, false, "", true),
+                        frame(0, true, "", true), frame(8, true, "x", true), frame(2, true, "", true)] {
+            let ws = SocketState { session: "" }
+            ws.process_frame(mut server, invalid, 0)
+            assert ws.closing
+            assert ws.tx.len() == 4
+        }
+        let ws = SocketState { session: "" }
+        ws.process_frame(mut server, frame(1, false, "{", true), 0)
+        ws.process_frame(mut server, frame(1, true, "}", true), 1)
+        assert ws.closing
+    }
+}
+
+test "websocket ping works inside a fragmented UTF-8 text command" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options {})
+        let ws = SocketState { session: "" }
+        ws.process_frame(mut server, frame(1, false, "{\"id\":1,\"method\":", true), 0)
+        ws.process_frame(mut server, frame(9, true, "ping", true), 1)
+        assert next_frame(mut ws) == "ping"
+        ws.process_frame(mut server, frame(0, true, "\"session.status\",\"params\":{}}", true), 2)
+        assert text(next_frame(mut ws), "type") == "success"
+        assert !ws.partial && !ws.closing
+        assert ws.fragments.len() == 0 && ws.tx.len() == 0
+    }
+}
+
+test "websocket subscribers do not receive messages for a different connection" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options { plugins: ["fake"] })
+        server.sessions.insert("local", Session { id: "local", created: 0, last: 0 })
+        let ws = SocketState { session: "local" }
+        let other = SocketState { session: "local" }
+        let request = "{\"id\":1,\"method\":\"session.subscribe\",\"channel\":\"x\",\"params\":{\"events\":[\"appium:clock\"]}}"
+        ws.bidi_command(mut server, request, 1)
+        assert text(next_frame(mut ws), "type") == "success"
+        ws.send_clock(server, 249)
+        assert ws.tx.len() == 0
+        ws.send_clock(server, 250)
+        other.send_clock(server, 250)
+        let event = next_frame(mut ws)
+        assert text(event, "method") == "appium:clock.currentTime"
+        assert text(event, "channel") == "x"
+        assert other.tx.len() == 0
+    }
+}
+
+test "websocket pending upgrades expire when no detached connection arrives" {
+    let server = Server.new(Options {})
+    server.waiting.insert(9, Handshake { session: "", started: 1 })
+    server.expire_handshakes(100)
+    assert server.waiting.len() == 1
+    server.expire_handshakes(15002)
+    assert server.waiting.is_empty()
+}
