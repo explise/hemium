@@ -97,3 +97,24 @@ test "named_backend pins driver at session creation for commands and timeout del
         assert calls[4].url == "http://127.0.0.1:8200/session/same"
     }
 }
+
+test "proxy_http preserves an opaque numeric driver session ID across the real adapter" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        http.ClientStubCtrl.on_post("/session", 200, r#"{"value":{"sessionId":721,"capabilities":{}}}"#)
+        http.ClientStubCtrl.on_get("/session/721/title", 200, r#"{"value":"numeric"}"#)
+        let session = hemium.Session { id: "local", created: 0, last: 0 }
+        assert session.attach_backend(8100, "{}").status == 200
+        assert session.remote == "721"
+        assert session.forward(8100, "GET", "/session/local/title", "{}").body == "\"numeric\""
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "proxy_http rejects invalid paths before preparing a driver call" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        for path in ["", "session", "/session/./title", "/session/%2e%2e/element", "/session/x/title#hash"] {
+            assert request(8100, "GET", path, "{}").status == 400
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}

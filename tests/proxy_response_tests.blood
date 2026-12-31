@@ -1,0 +1,223 @@
+// Adapted from packages/base-driver/test/unit/wd-proxy/{proxy.spec,mock-request}.ts.
+// The in-memory Blood HTTP client records requests without opening a socket.
+namespace hemium.proxy
+
+test "proxyport straight requests drop GET payloads and apply configured headers" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let proxy = WebDriverProxy { port: 8100 }
+        proxy.headers.insert("X-Custom-Header", "foobar")
+        proxy.headers.insert("User-Agent", "my-appium-client")
+        let raw = r#"{"value":{"foo":"bar"}}"#
+        http.ClientStubCtrl.on_get("/status", 200, raw)
+        let .Ok(res) = proxy.forward("http://127.0.0.2:4723/status", "get", "not JSON") else { assert false; return }
+        assert res.status == 200 && res.body == raw
+        assert proxy.command("/status", "GET").body == r#"{"foo":"bar"}"#
+        assert proxy.proxy_req_res("/status", "GET").body == raw
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 3 && http.ClientStubCtrl.open_body_count() == 0
+        for req in calls {
+            assert req.url == "http://127.0.0.1:8100/status" && req.body.is_empty()
+            assert (req.headers.get("x-custom-header") ?? "") == "foobar"
+            assert (req.headers.get("user-agent") ?? "") == "my-appium-client"
+            assert (req.headers.get("content-type") ?? "") == "application/json; charset=utf-8"
+            assert (req.headers.get("accept") ?? "") == "application/json, */*"
+        }
+    }
+}
+
+test "proxyport successful creation records the remote ID and reuses it for future commands" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let proxy = WebDriverProxy { port: 8100, base: "/wd/hub", request_base: "/public/base" }
+        let created = r#"{"value":{"sessionId":"123","capabilities":{"browserName":"boo"}}}"#
+        http.ClientStubCtrl.on_post("/wd/hub/session", 200, created)
+        http.ClientStubCtrl.on_get("/wd/hub/session/123/url", 200, r#"{"value":"about:blank"}"#)
+        let .Ok(reply) = proxy.forward("/public/base/session", "post", r#"{"capabilities":{"alwaysMatch":{}}}"#) else { assert false; return }
+        assert proxy.session_id == "123" && reply.status == 200 && reply.body == created
+        assert proxy.command("/public/base/session/old/url", "GET").body == r#""about:blank""#
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 2 && requests[0].method is .Post
+        assert (requests[0].headers.get("user-agent") ?? "") == "appium"
+        assert requests[1].url == "http://127.0.0.1:8100/wd/hub/session/123/url"
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "proxyport session IDs change only on successful creation and missing IDs clear stale state" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let proxy = WebDriverProxy { port: 8100, session_id: "old" }
+        http.ClientStubCtrl.on_post("/session", 500, r#"{"value":{"sessionId":"wrong","error":"session not created","message":"busy"}}"#)
+        assert proxy.command("/session", "POST").status == 500 && proxy.session_id == "old"
+        http.ClientStubCtrl.on_get("/session/old/url", 200, r#"{"value":{"sessionId":"ignored"}}"#)
+        assert proxy.command("/url", "GET").status == 200 && proxy.session_id == "old"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/session", 200, r#"{"value":{"sessionId":123}}"#)
+        assert proxy.command("/session", "POST").status == 200 && proxy.session_id == "123"
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/session", 200, r#"{"sessionId":"outer","value":{"sessionId":null}}"#)
+        assert proxy.command("/session", "POST").status == 200 && proxy.session_id.is_empty()
+        let result = proxy.command("/session/client/url", "GET")
+        assert result.status == 500 && hemium.text(result.body, "message").contains("Session ID is not set")
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+}
+
+test "proxyport timeout conversion is limited to POST timeout commands" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let proxy = WebDriverProxy { port: 8100, session_id: "driver" }
+        let raw = r#"{"type":"page load","ms":0}"#
+        http.ClientStubCtrl.on_post("/session/driver/timeouts", 200, r#"{"value":null}"#)
+        http.ClientStubCtrl.on_post("/session/driver/url", 200, r#"{"value":null}"#)
+        assert proxy.command("/session/client/timeouts", "post", raw).body == "null"
+        assert proxy.command("/url", "POST", raw).body == "null"
+        assert proxy_command_body("/timeouts", "GET", raw) == raw
+        let requests = http.ClientStubCtrl.requests()
+        let .Json { data: converted } = requests[0].body else { assert false; return }
+        let .Json { data: untouched } = requests[1].body else { assert false; return }
+        assert converted == r#"{"pageLoad":0}"# && untouched == raw
+    }
+}
+
+test "proxyport invalid POST JSON returns an HTTP W3C error without contacting a backend" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let proxy = WebDriverProxy { port: 8100, session_id: "123" }
+        let res = proxy.proxy_req_res("/nochrome", "POST", "invalid request")
+        let value = hemium.field(res.body, "value")
+        assert res.status == 500 && hemium.text(value, "error") == "unknown error"
+        assert hemium.text(value, "message") == "Cannot interpret the request body as valid JSON. Check the server log for more details."
+        assert hemium.text(value, "stacktrace").starts_with("UnknownError:")
+        assert !res.body.contains("invalid request") && http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "proxyport transport failures retain the cause in straight command and HTTP calls" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let proxy = WebDriverProxy { port: 8100, session_id: "123" }
+        http.ClientStubCtrl.on_error(.Get, .Any, .Transport { detail: "noworky" })
+        let .Err(err) = proxy.forward("/badurl", "GET") else { assert false; return }
+        let msg = "Could not proxy command to the remote server. Original error: noworky"
+        assert err.status == 500 && hemium.text(err.body, "message") == msg
+        assert hemium.text(proxy.command("/badurl", "GET").body, "message") == msg
+        let http_error = proxy.proxy_req_res("/badurl", "GET")
+        assert http_error.status == 500 && hemium.text(hemium.field(http_error.body, "value"), "message") == msg
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "proxyport unexpected alert data and stack survive command and HTTP error paths" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let proxy = WebDriverProxy { port: 8100, session_id: "123" }
+        let value = r#"{"error":"unexpected alert open","message":"alert","stacktrace":"remote stack","data":{"text":"Unsaved changes"}}"#
+        let raw = "{\"value\":$value}"
+        http.ClientStubCtrl.on_get("/session/123/url", 500, raw)
+        let command = proxy.command("/url", "GET")
+        assert command.status == 500 && command.body == value
+        let response = proxy.proxy_req_res("/session/client/url", "GET")
+        assert response.status == 500 && response.body == raw
+        http.ClientStubCtrl.on_get("/session/123/element/bad/text", 500, r#"{"value":{"error":"element not visible","message":"Invisible element"}}"#)
+        let bad = proxy.command("/element/bad/text", "GET")
+        assert bad.status == 400 && hemium.text(bad.body, "message") == "Invisible element"
+        assert proxy.proxy_req_res("/element/bad/text", "GET").status == 500
+    }
+}
+
+test "proxyport HTTP preserves nonstandard status and body while a command reports the cause" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let proxy = WebDriverProxy { port: 8100, session_id: "123" }
+        let raw = r#"{"value":{"message":"chrome not reachable"}}"#
+        http.ClientStubCtrl.on_get("/session/123/nochrome", 100, raw)
+        let command = proxy.command("/session/client/nochrome", "GET")
+        assert command.status == 500 && hemium.text(command.body, "message").contains("chrome not reachable")
+        let response = proxy.proxy_req_res("/nochrome", "GET")
+        assert response.status == 100 && response.body == raw
+    }
+}
+
+test "proxyport HTTP strips only legacy outer keys retaining response extensions" {
+    let raw = r#"{"sessionId":"outer","value":{"sessionId":"nested","status":"ready"},"status":0,"vendor:meta":{"n":7}}"#
+    let res = proxy_reply(raw, 201, "", "")
+    assert res.status == 201 && hemium.field(res.body, "value") == hemium.field(raw, "value")
+    assert hemium.field(res.body, "vendor:meta") == r#"{"n":7}"#
+    assert hemium.field(res.body, "sessionId").is_empty() && hemium.field(res.body, "status").is_empty()
+    assert ensure_w3c_response(r#"{"status":0,"sessionId":"innersessionid","value":"foobar"}"#) == r#"{"value":"foobar"}"#
+}
+
+test "proxyport invalid envelopes fail closed and no content produces a null result" {
+    for raw in ["not JSON", "[]", "null", "1", r#""bad""#] {
+        assert command_reply(raw, 200).status == 500
+        let res = proxy_reply(raw, 200, "", "")
+        assert res.status == 500 && hemium.text(hemium.field(res.body, "value"), "error") == "unknown error"
+    }
+    assert command_reply("{}", 200).status == 500
+    assert command_reply("", 204).body == "null" && command_reply("", 204).status == 200
+    assert proxy_reply("", 204, "", "").status == 204
+}
+
+test "proxyport prepared requests retain loopback origin and reject transport-owned headers" {
+    let headers = Map.new<str,str>()
+    for path in ["https://other/status", "//other/status", "/status#fragment", "/a/../status", "/%2e%2E/", "/bad\r\nvalue"] {
+        assert prepare_request(8100, "GET", path, "", headers).is_err()
+    }
+    assert prepare_request(0, "GET", "/status", "", headers).is_err()
+    assert prepare_request(8100, "TRACE", "/status", "", headers).is_err()
+    for name in ["Host", "Content-Length", "TRANSFER-ENCODING", "Connection", "Bad Name"] {
+        let custom = Map.new<str,str>()
+        custom.insert(name.clone(), "invalid")
+        assert prepare_request(8100, "GET", "/status", "", custom).is_err()
+    }
+    headers.insert("x-test", "line\r\nbreak")
+    assert prepare_request(8100, "GET", "/status", "", headers).is_err()
+}
+
+test "proxyport the actual prepared request preserves encoded components and query text" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let proxy = WebDriverProxy { port: 8100, session_id: "new/id" }
+        let suffix = "/element/a%2Fb/attribute/%E6%97%A5%E6%9C%AC?q=%25&empty="
+        let path = "/session/new%2Fid$suffix"
+        http.ClientStubCtrl.on(.Get, .Target { target: path.clone() }, 200, r#"{"value":true}"#)
+        let result = proxy.command("http://127.0.0.2:4723/wd/hub/session/old$suffix", "GET")
+        assert result.body == "true"
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 1 && calls[0].url == "http://127.0.0.1:8100$path"
+        assert calls[0].max_response_bytes == 33554432
+        assert target_with_options("", "", "123", "url?next=https://remote/x", "GET") == "/session/123/url?next=https://remote/x"
+    }
+}
+
+test "proxyport unsupported schemes and missing session IDs never invoke the transport" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let proxy = WebDriverProxy { port: 8100 }
+        for raw in ["", "/", "/element", "http://127.0.0.2:4723/session/old/url"] {
+            let fail = proxy.command(raw, "GET")
+            assert fail.status == 500 && hemium.text(fail.body, "message").contains("not set")
+        }
+        let bad = proxy.command("ftp://127.0.0.2/status", "GET")
+        assert bad.status == 500 && hemium.text(bad.body, "message").contains("Did not know how to proxy")
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "proxyport a malformed reply cannot overwrite an existing session or leak a response handle" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        let proxy = WebDriverProxy { port: 8100, session_id: "existing" }
+        http.ClientStubCtrl.on_post("/session", 200, "malformed response")
+        let result = proxy.proxy_req_res("/session", "POST", "{}")
+        let value = hemium.field(result.body, "value")
+        assert result.status == 500 && hemium.text(value, "error") == "unknown error"
+        assert hemium.text(value, "message").contains("not a valid JSON object")
+        assert proxy.session_id == "existing"
+        http.ClientStubCtrl.on_delete("/session/existing", 204, "")
+        let deleted = proxy.command("", "DELETE")
+        assert deleted.status == 200 && deleted.body == "null"
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "proxyport unexpected diagnostics are bounded and preserve valid UTF-8" {
+    let detail = ""
+    for i in 0..460 { detail.push("日") }
+    let raw = "{\"value\":{\"message\":\"$detail\"}}"
+    let result = command_reply(raw, 502)
+    let msg = hemium.text(result.body, "message")
+    assert result.status == 500 && msg.contains("502") && msg.contains("日…")
+    assert !msg.contains(detail)
+}

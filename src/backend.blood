@@ -3,27 +3,10 @@
 namespace hemium.backend
 
 pub fn request(port: u16, method: str, path: str, body: str) -> hemium.Reply needs { http.Client } {
-    let verb: http.Method = match method {
-        "POST" => .Post,
-        "GET" => .Get,
-        "DELETE" => .Delete,
-        "PUT" => .Put,
-        "PATCH" => .Patch,
-        _ => return hemium.err("unknown method", method),
+    match hemium.proxy.send_request(port, method, path, body, Map.new<str,str>()) {
+        .Ok(remote) => hemium.proxy.command_reply(remote.body, remote.status),
+        .Err(problem) => move problem,
     }
-    let url = hemium.network.appium_url(hemium.network.TEST_HOST, port, "", path)
-    let req = http.ClientRequest.new(verb, url).with_max_response_bytes(33554432)
-    if method == "POST" || method == "PUT" || method == "PATCH" { req = req.with_json_body(body) }
-    let result = try http.Client.execute(req)
-    let .Ok(response) = result else {
-        return hemium.err("unknown error", "Could not reach the configured WebDriver backend")
-    }
-    let raw = response.text() ?? ""
-    if !response.is_ok() { return hemium.errors.downstream(raw) }
-    if response.status == 204 { return hemium.ok("null") }
-    let value = hemium.field(raw, "value")
-    if value.is_empty() { return hemium.err("unknown error", "Missing value in WebDriver response") }
-    hemium.ok(value)
 }
 
 /// Encode one opaque remote session ID. Never pass a client-supplied URL.

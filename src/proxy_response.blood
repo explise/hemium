@@ -1,0 +1,152 @@
+// Adapted from packages/base-driver/lib/wd-proxy/proxy.ts and proxy-request.ts.
+// No host lookup or client binding here. The supplied HTTP client receives an
+// operator-selected IPv4 loopback port, never the origin of the incoming URL.
+namespace hemium.proxy
+
+pub const JSON_CONTENT_TYPE: str = "application/json; charset=utf-8"
+
+priv fn request_error(detail: str) -> hemium.Reply {
+    error_reply_with_data("unknown error", detail, "UnknownError: $detail", "")
+}
+
+pub fn transport_error(detail: str) -> hemium.Reply {
+    request_error("Could not proxy command to the remote server. Original error: $detail")
+}
+
+priv fn transport_detail(err: http.ClientError) -> str {
+    // Keep the transport's short explanation without echoing the request URL
+    // or dumping the complete error object (which can include headers).
+    let .Request { method: _, url: _, kind } = err else { return "Invalid response from the configured WebDriver backend" }
+    match kind {
+        .Transport { detail } => hemium.support.truncate_string(detail, 300),
+        .Connect { detail } => hemium.support.truncate_string(detail, 300),
+        .Timeout { phase: _ } => "WebDriver request timed out",
+        .Cancelled => "WebDriver request cancelled",
+        _ => "Could not reach the configured WebDriver backend",
+    }
+}
+
+priv fn valid_path(path: str) -> bool {
+    if !path.starts_with("/") || path.starts_with("//") || path.contains("\\") || path.contains("#") {
+        return false
+    }
+    for i in 0..path.len() {
+        if path.byte(i) <= 32 || path.byte(i) == 127 { return false }
+    }
+    for segment in path_only(path).split("/") {
+        let decoded = ""
+        if (try std.url.decode_component(segment, mut decoded)).is_err() || decoded == "." || decoded == ".." {
+            return false
+        }
+    }
+    true
+}
+
+priv fn transport_header(name: str) -> bool {
+    match hemium.lower(name) {
+        "host" | "content-length" | "connection" | "transfer-encoding" | "upgrade" |
+        "keep-alive" | "te" | "trailer" | "proxy-connection" | "proxy-authorization" => true,
+        _ => false,
+    }
+}
+
+/// Prepare an already-routed path for either a direct backend command or
+/// a WebDriverProxy. Configured headers are operator inputs, never copied
+/// wholesale from the incoming request.
+pub fn prepare_request(port: u16, method: str, path: str, body: str, headers: Map<str,str>) -> Result<http.ClientRequest,hemium.Reply> {
+    if port == 0 || !valid_path(path) {
+        return .Err(hemium.err("invalid argument", "Expected a loopback port and a WebDriver request path"))
+    }
+    let verb: http.Method = match hemium.lower(method) {
+        "post" => .Post,
+        "get" => .Get,
+        "delete" => .Delete,
+        "put" => .Put,
+        "patch" => .Patch,
+        _ => return .Err(hemium.err("unknown method", method)),
+    }
+    let url = hemium.network.appium_url(hemium.network.TEST_HOST, port, "", path)
+    let req = http.ClientRequest.new(verb, url).with_max_response_bytes(33554432)
+    if !(verb is .Get) && !body.is_empty() {
+        let kind = hemium.kind(body)
+        if kind.is_empty() {
+            return .Err(request_error("Cannot interpret the request body as valid JSON. Check the server log for more details."))
+        }
+        if kind != "null" {
+            req = req.with_json_body(proxy_command_body(path, method, body))
+        }
+    }
+    if (try req.headers.set("content-type", JSON_CONTENT_TYPE)).is_err() ||
+       (try req.headers.set("user-agent", "appium")).is_err() ||
+       (try req.headers.set("accept", "application/json, */*")).is_err() {
+        return .Err(request_error("Cannot prepare WebDriver request headers"))
+    }
+    for name in headers.keys_view() {
+        if transport_header(name) || (try req.headers.set(name, hemium.read(headers, name))).is_err() {
+            return .Err(hemium.err("invalid argument", "Invalid WebDriver proxy header"))
+        }
+    }
+    .Ok(move req)
+}
+
+/// Preserve raw HTTP status and payload when the transport succeeds.
+/// Preparation and transport failures carry an unwrapped WebDriver error.
+pub fn send_request(port: u16, method: str, path: str, body: str, headers: Map<str,str>) -> Result<hemium.Reply,hemium.Reply> needs { http.Client } {
+    let req = match prepare_request(port, method, path, body, headers) {
+        .Ok(request) => move request,
+        .Err(err) => return .Err(move err),
+    }
+    let response = match try http.Client.execute(req) {
+        .Ok(value) => move value,
+        .Err(err) => return .Err(transport_error(transport_detail(err))),
+    }
+    let raw = response.text() ?? ""
+    if response.status != 204 && hemium.kind(raw) != "object" {
+        return .Err(invalid_response(raw, response.status.to_u64()))
+    }
+    .Ok(hemium.Reply { status: response.status.to_u64(), body: move raw })
+}
+
+pub struct WebDriverProxy {
+    pub port: u16
+    pub base: str = ""
+    pub request_base: str = ""
+    pub session_id: str = ""
+    pub headers: Map<str,str> = Map.new()
+}
+
+pub fn WebDriverProxy.forward(mut proxy: WebDriverProxy, url: str, method: str, body: str = "") -> Result<hemium.Reply,hemium.Reply> needs { http.Client } {
+    let path = target_with_options(proxy.base, proxy.request_base, proxy.session_id, url, method)
+    if path.is_empty() {
+        if !is_proxyable_url(url) || !is_proxyable_url(proxy.base) {
+            return .Err(request_error("Did not know how to proxy the url '$url'"))
+        }
+        if proxy.session_id.is_empty() {
+            return .Err(request_error("Session ID is not set, but saw a URL that requires it ($url)"))
+        }
+        return .Err(hemium.err("invalid argument", "Invalid downstream session ID"))
+    }
+    let remote = match send_request(proxy.port, method, path, body, proxy.headers) {
+        .Ok(reply) => move reply,
+        .Err(err) => return .Err(move err),
+    }
+    let endpoint = strip_path_prefix(path_only(path), strip_trailing_slashes(proxy.base))
+    if hemium.lower(method) == "post" && endpoint == "/session" && remote.status == 200 {
+        proxy.session_id = session_id_from_value(hemium.field(remote.body, "value"))
+    }
+    .Ok(move remote)
+}
+
+pub fn WebDriverProxy.command(mut proxy: WebDriverProxy, url: str, method: str, body: str = "") -> hemium.Reply needs { http.Client } {
+    match proxy.forward(url, method, body) {
+        .Ok(remote) => command_reply(remote.body, remote.status),
+        .Err(err) => move err,
+    }
+}
+
+pub fn WebDriverProxy.proxy_req_res(mut proxy: WebDriverProxy, url: str, method: str, body: str = "") -> hemium.Reply needs { http.Client } {
+    match proxy.forward(url, method, body) {
+        .Ok(remote) => proxy_reply(remote.body, remote.status, "", ""),
+        .Err(err) => hemium.Reply { status: err.status, body: "{\"value\":${err.body}}" },
+    }
+}

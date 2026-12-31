@@ -1,6 +1,6 @@
 namespace hemium.proxy
 
-// Pure ports of Appium wd-proxy URL, route, session and W3C response helpers.
+// Ported from packages/base-driver/lib/wd-proxy/proxy.ts.
 // No network code: every operation is a deterministic string/JSON transform.
 
 pub fn find_byte_from(s: str, needle: u8, from: u64) -> u64 {
@@ -77,8 +77,7 @@ pub fn query_of_path(raw_path_and_query: str) -> str {
 pub fn scheme_of(raw: str) -> str {
     let p = find_text(raw, "://")
     if (p == std.u64.MAX) { return "" }
-    let slash = find_byte(raw, 47)
-    if (slash != std.u64.MAX && p > slash) { return "" }
+    if p > find_byte(raw, 47) || p > find_byte(raw, 63) || p > find_byte(raw, 35) { return "" }
     return raw[0..p].clone()
 }
 
@@ -171,10 +170,13 @@ pub fn base_url(scheme: str, host: str, port: u64, base: str) -> str {
 }
 
 pub fn is_proxyable_url(raw: str) -> bool {
-    let scheme = scheme_of(raw.trim())
-    if (scheme.is_empty()) { return true }
-    let low = hemium.lower(scheme)
-    return low == "http" || low == "https"
+    let path = path_only(cut_fragment(raw.trim()))
+    let colon = find_byte(path, 58)
+    if colon == std.u64.MAX || colon > find_byte(path, 47) { return true }
+    let scheme = hemium.lower(scheme_of(path))
+    if scheme != "http" && scheme != "https" { return false }
+    let host = colon + 3
+    host < path.len() && path.byte(host) != 47
 }
 
 pub fn route_suffix_from_path(path: str) -> str {
@@ -225,48 +227,60 @@ pub fn normalize_route(raw: str) -> str {
 }
 
 pub fn path_needs_session(route: str, had_marker: bool) -> bool {
-    if (route == "/status" || route == "/session" || route == "/sessions") { return false }
-    if (route.is_empty()) { return had_marker }
-    return true
+    if route.is_empty() { return had_marker }
+    route != "/status" && route != "/session" && route != "/sessions" && route != "/appium/sessions"
+}
+
+priv fn needs_session(route: str, marker: bool, method: str) -> bool {
+    if path_needs_session(route, marker) { return true }
+    if method.is_empty() { return false }
+    if route.is_empty() { return true }
+    let verb = hemium.lower(method.trim())
+    if route == "/session" { return verb != "post" }
+    verb != "get"
+}
+
+priv fn encoded_id(id: str) -> str {
+    let result = ""
+    std.url.encode_component(mut result, id)
+    result
+}
+
+/// The public URL and the downstream server can use different base paths.
+/// Keep encoded path parameters and the query intact. Only the session ID
+/// supplied by the driver is newly encoded.
+pub fn target_with_options(base: str, request_base: str, session_id: str, path: str, method: str) -> str {
+    if !is_proxyable_url(path) || !is_proxyable_url(base) { return "" }
+    let prefix = clean_base(base)
+    let parsed = parse_request_path(path)
+    let incoming = strip_path_prefix(strip_trailing_slashes(path_only(parsed)), strip_trailing_slashes(request_base))
+    let pathname = if request_base.is_empty() { strip_legacy_base(incoming) } else { incoming.clone() }
+    let route = route_suffix_from_path(pathname)
+    let query = query_of_path(parsed)
+    let marker = has_session_marker(pathname) || path.is_empty()
+    if !needs_session(route, marker, method) { return "$prefix$route$query" }
+    if session_id.is_empty() || session_id == "." || session_id == ".." { return "" }
+    let id = encoded_id(session_id)
+    "$prefix/session/$id$route$query"
 }
 
 pub fn target(base: str, session_id: str, path: str) -> str {
-    if (!is_proxyable_url(path)) { return "" }
-    let cleaned_base = clean_base(base)
-    let base_path = base_path_of(cleaned_base)
-    let parsed = parse_request_path(path)
-    let p0 = path_only(parsed)
-    let p1 = strip_trailing_slashes(p0)
-    let p2 = strip_path_prefix(p1, base_path)
-    let p3 = strip_legacy_base(p2)
-    let p4 = strip_trailing_slashes(p3)
-    let marker = has_session_marker(p4)
-    let route = route_suffix_from_path(p4)
-    let query = query_of_path(parsed)
-    if (!path_needs_session(route, marker)) {
-        if (route.is_empty()) { return "${cleaned_base}${query}" }
-        return "${cleaned_base}${route}${query}"
-    }
-    if (session_id.is_empty()) { return "" }
-    if (route.is_empty()) {
-        return "${cleaned_base}/session/${session_id}${query}"
-    }
-    return "${cleaned_base}/session/${session_id}${route}${query}"
+    let request_base = base_path_of(base)
+    // A legacy /wd/hub prefix remains valid even when the destination
+    // happens to have a different base path.
+    let incoming = path_only(parse_request_path(path))
+    let legacy = incoming == "/wd/hub" || incoming.starts_with("/wd/hub/")
+    let strip_base = if legacy && !request_base.starts_with("/wd/hub/") { "" } else { request_base.clone() }
+    target_with_options(base, strip_base, session_id, path, "")
 }
 
 pub fn get_url_for_proxy(base: str, session_id: str, path: str) -> str {
-    return target(base, session_id, path)
+    target(base, session_id, path)
 }
 
 pub fn requires_session(raw: str) -> bool {
-    let parsed = parse_request_path(raw)
-    let p0 = path_only(parsed)
-    let p1 = strip_trailing_slashes(p0)
-    let p2 = strip_legacy_base(p1)
-    let p3 = strip_trailing_slashes(p2)
-    let marker = has_session_marker(p3)
-    let route = route_suffix_from_path(p3)
-    return path_needs_session(route, marker)
+    let path = strip_legacy_base(path_only(parse_request_path(raw)))
+    path_needs_session(route_suffix_from_path(path), has_session_marker(path) || raw.is_empty())
 }
 
 pub fn element_action(route: str) -> str {
@@ -301,6 +315,7 @@ pub fn route_to_command_name(path: str, method: str) -> str {
     let m = hemium.lower(method.trim())
     if (route == "/status") { return "getStatus" }
     if (route == "/sessions") { return "getSessions" }
+    if (route == "/appium/sessions") { return "getAppiumSessions" }
     if (route == "/session") { return "createSession" }
     if (route.is_empty()) {
         if (m == "delete") { return "deleteSession" }
@@ -316,7 +331,10 @@ pub fn route_to_command_name(path: str, method: str) -> str {
     if (route == "/title") { return "getTitle" }
     if (route == "/source") { return "getPageSource" }
     if (route == "/screenshot") { return "getScreenshot" }
-    if (route == "/timeouts") { return "timeouts" }
+    if (route == "/timeouts") {
+        if m == "get" { return "getTimeouts" }
+        return "timeouts"
+    }
     if (route == "/timeouts/async_script") { return "asyncScriptTimeout" }
     if (route == "/timeouts/implicit_wait") { return "implicitWait" }
     if (route == "/window/handles") { return "getWindowHandles" }
@@ -350,7 +368,7 @@ pub fn route_to_command_name(path: str, method: str) -> str {
         if (m == "delete") { return "deleteCookies" }
         return "setCookie"
     }
-    if (route == "/cookie/name") {
+    if (route.starts_with("/cookie/") && count_byte(route, 47) == 2) {
         if (m == "delete") { return "deleteCookie" }
         return "getCookie"
     }
@@ -366,7 +384,7 @@ pub fn route_to_command_name(path: str, method: str) -> str {
 }
 
 pub fn is_session_command(command: str) -> bool {
-    if (command == "getStatus" || command == "createSession" || command == "getSessions") {
+    if (command == "getStatus" || command == "createSession" || command == "getSessions" || command == "getAppiumSessions") {
         return false
     }
     return true
@@ -390,8 +408,9 @@ pub fn timeouts_body(body: str) -> str {
 }
 
 pub fn proxy_command_body(url: str, method: str, body: str) -> str {
-    let command = route_to_command_name(url, method)
-    if (command == "timeouts") { return get_timeouts_request_body(body) }
+    if hemium.lower(method) == "post" && normalize_route(url) == "/timeouts" {
+        return get_timeouts_request_body(body)
+    }
     return body.clone()
 }
 
@@ -445,39 +464,83 @@ pub fn get_session_id(raw: str) -> str {
     return t.clone()
 }
 
+/// Upstream accepts non-string JSON session IDs. A creation response
+/// stringifies a whole array, unlike the first-item protocol path parameter.
+priv fn creation_id(raw: str) -> str {
+    let kind = hemium.kind(raw)
+    if kind == "string" { return hemium.string(raw) }
+    if kind == "number" || kind == "boolean" { return raw.trim() }
+    if kind == "object" || kind == "array" { return hemium.support.safe_json_parse(raw) }
+    ""
+}
+
+pub fn session_id_from_value(value: str) -> str {
+    creation_id(hemium.field(value, "sessionId"))
+}
+
 pub fn session_from_creation(raw: str) -> str {
-    if (hemium.kind(raw) != "object") { return "" }
-    let value = hemium.field(raw, "value")
-    let nested = if (hemium.kind(value) == "object") {
-        hemium.field(value, "sessionId")
-    } else {
-        ""
-    }
-    let id_raw = if (!nested.is_empty()) { nested } else { hemium.field(raw, "sessionId") }
-    if (id_raw.is_empty()) { return "" }
-    return session_from_value(id_raw)
+    if hemium.kind(raw) != "object" { return "" }
+    let nested = hemium.field(hemium.field(raw, "value"), "sessionId")
+    if !nested.is_empty() { return creation_id(nested) }
+    creation_id(hemium.field(raw, "sessionId"))
 }
 
 pub fn rewrite_url(raw: str, downstream_id: str, client_id: str) -> str {
-    if (downstream_id.is_empty() || downstream_id == client_id) { return raw.clone() }
-    if (raw.contains(downstream_id)) { return raw.replace(downstream_id, client_id) }
-    return raw.clone()
+    if downstream_id.is_empty() || downstream_id == client_id { return raw.clone() }
+    let scheme = hemium.lower(scheme_of(raw))
+    if !raw.starts_with("/") && scheme != "http" && scheme != "https" && scheme != "ws" && scheme != "wss" {
+        return raw.clone()
+    }
+    let path = path_only(cut_fragment(raw))
+    let marker = find_text(path, "/session/")
+    if marker == std.u64.MAX { return raw.clone() }
+    let start = marker + 9
+    let slash = find_byte_from(path, 47, start)
+    let end = if slash == std.u64.MAX { path.len() } else { slash }
+    let decoded = ""
+    if (try std.url.decode_component(path[start..end], mut decoded)).is_err() || decoded != downstream_id {
+        return raw.clone()
+    }
+    let prefix = raw[0..start].clone()
+    let suffix = raw[end..raw.len()].clone()
+    let id = encoded_id(client_id)
+    "$prefix$id$suffix"
+}
+
+// Called only on valid JSON. Rebuild the structural values so a short or
+// numeric session ID cannot accidentally alter keys, numbers or error text.
+priv fn transform_json(raw: str, key: str, downstream_id: str, client_id: str) -> str {
+    let kind = hemium.kind(raw)
+    if kind == "object" {
+        let fields = hemium.obj(raw)
+        let out = Map.new<str,str>()
+        for name in fields.keys_view() {
+            out.insert(name.clone(), transform_json(hemium.read(fields, name), name, downstream_id, client_id))
+        }
+        return hemium.pack(out)
+    }
+    if kind == "array" {
+        let out = Vec.new<str>()
+        for item in hemium.array(raw) {
+            out.push(transform_json(item, "", downstream_id, client_id))
+        }
+        return hemium.list(out)
+    }
+    if kind == "string" {
+        let value = hemium.string(raw)
+        if !downstream_id.is_empty() && key == "sessionId" && value == downstream_id {
+            return hemium.quote(client_id)
+        }
+        return hemium.quote(rewrite_url(value, downstream_id, client_id))
+    }
+    raw.clone()
 }
 
 pub fn rewrite(raw: str, downstream_id: str, client_id: str) -> str {
-    if (downstream_id.is_empty() || downstream_id == client_id) { return raw.clone() }
-    let k = hemium.kind(raw)
-    let is_json = k == "object" || k == "array" || k == "string" || k == "number" || k == "boolean" || k == "null"
-    if (!is_json) { return rewrite_url(raw, downstream_id, client_id) }
-    let token_old = hemium.quote(downstream_id)
-    let token_new = hemium.quote(client_id)
-    let out = raw.clone()
-    if (out.contains(token_old)) { out = out.replace(token_old, token_new) }
-    let simple = !downstream_id.contains("\"") && !downstream_id.contains("\\") && !client_id.contains("\"") && !client_id.contains("\\")
-    if (simple && !client_id.contains(downstream_id)) {
-        if (out.contains(downstream_id)) { out = out.replace(downstream_id, client_id) }
-    }
-    return out
+    if downstream_id.is_empty() || downstream_id == client_id { return raw.clone() }
+    if !raw.contains("sessionId") && !raw.contains("/session/") && !raw.contains("\\") { return raw.clone() }
+    if hemium.kind(raw).is_empty() { return rewrite_url(raw, downstream_id, client_id) }
+    transform_json(raw, "", downstream_id, client_id)
 }
 
 pub fn rewrite_session(raw: str, downstream_id: str, client_id: str) -> str {
@@ -486,10 +549,8 @@ pub fn rewrite_session(raw: str, downstream_id: str, client_id: str) -> str {
 
 pub fn w3c_status_for_error(code: str) -> u64 {
     let c = hemium.lower(code.trim())
-    if (c == "invalid argument" || c == "invalid selector" || c == "element click intercepted" || c == "element not interactable" || c == "insecure certificate") { return 400 }
-    if (c == "no such alert" || c == "no such cookie" || c == "no such element" || c == "no such frame" || c == "no such window" || c == "no such shadow root" || c == "stale element reference" || c == "detached shadow root" || c == "unknown command" || c == "no such session" || c == "invalid session id" || c == "no such driver") { return 404 }
-    if (c == "unknown method") { return 405 }
-    return 500
+    if c == "no such session" || c == "no such driver" { return 404 }
+    hemium.errors.status(c)
 }
 
 pub fn w3c_error_for_status(status: u64) -> str {
@@ -527,23 +588,22 @@ pub fn format_response_value(raw: str) -> str {
 }
 
 pub fn ensure_w3c_response(raw: str) -> str {
-    let k = hemium.kind(raw)
-    if (k == "object") {
-        let value = hemium.field(raw, "value")
-        if (value.is_empty()) {
-            let top_error = hemium.text(raw, "error")
-            if (!top_error.is_empty()) {
-                let msg = hemium.text(raw, "message")
-                let body = w3c_error_body(top_error, msg, "", "")
-                return "{\"value\":${body}}"
-            }
-        }
-        let formatted = format_response_value(value)
-        return "{\"value\":${formatted}}"
+    if hemium.kind(raw) != "object" {
+        let value = format_response_value(raw)
+        return "{\"value\":$value}"
     }
-    if (k.is_empty()) { return "{\"value\":null}" }
-    let formatted = format_response_value(raw)
-    return "{\"value\":${formatted}}"
+    let fields = hemium.obj(raw)
+    let _ = fields.shift_remove("status")
+    let _ = fields.shift_remove("sessionId")
+    if !fields.contains("value") {
+        let code = hemium.text(raw, "error")
+        if !code.is_empty() {
+            let value = w3c_error_body(code, hemium.text(raw, "message"), hemium.text(raw, "stacktrace"), hemium.field(raw, "data"))
+            return "{\"value\":$value}"
+        }
+        fields.insert("value", "null")
+    }
+    hemium.pack(fields)
 }
 
 pub fn strip_stray_fields(raw: str) -> str {
@@ -593,32 +653,34 @@ pub fn error_data_of(raw: str) -> str {
 }
 
 pub fn error_body_from_raw(raw: str, status: u64) -> str {
-    let code = error_code_of(raw)
-    if (!code.is_empty()) {
-        return w3c_error_body(code, error_message_of(raw), error_stack_of(raw), error_data_of(raw))
-    }
-    let mapped = w3c_error_for_status(status)
-    return w3c_error_body(mapped, "The downstream server response with the status code ${status} is not a valid W3C error", "", "")
+    downstream_error_reply(raw, status).body.clone()
 }
 
 pub fn downstream_error_reply(raw: str, status: u64) -> hemium.Reply {
     let code = error_code_of(raw)
-    if (!code.is_empty()) {
-        return error_reply_with_data(code, error_message_of(raw), error_stack_of(raw), error_data_of(raw))
+    if !code.is_empty() {
+        return hemium.Reply {
+            status: w3c_status_for_error(code),
+            body: hemium.errors.object(code, error_message_of(raw), error_stack_of(raw), error_data_of(raw)),
+        }
     }
-    return hemium.err(w3c_error_for_status(status), "The downstream server response with the status code ${status} is not a valid W3C error")
+    let detail = hemium.support.truncate_string(raw, 300)
+    hemium.err(w3c_error_for_status(status), "Did not know what to do with response code '$status' and response body '$detail' (not a valid W3C error)")
 }
 
+priv fn invalid_response(raw: str, status: u64) -> hemium.Reply {
+    let detail = hemium.support.truncate_string(raw, 300)
+    hemium.err("unknown error", "The downstream server response with the status code $status is not a valid JSON object: $detail")
+}
+
+/// Backend and internal command callers receive an unwrapped JSON value.
 pub fn command_reply(raw: str, status: u64) -> hemium.Reply {
-    if (status >= 200 && status < 300) {
-        if (hemium.kind(raw) == "object") {
-            let value = hemium.field(raw, "value")
-            if (value.is_empty()) { return hemium.ok("null") }
-            return hemium.ok(format_response_value(value))
-        }
-        return hemium.ok(format_response_value(raw))
-    }
-    return downstream_error_reply(raw, status)
+    if status == 204 { return hemium.ok("null") }
+    if hemium.kind(raw) != "object" { return invalid_response(raw, status) }
+    if status < 200 || status >= 300 { return downstream_error_reply(raw, status) }
+    let value = hemium.field(raw, "value")
+    if value.is_empty() { return hemium.err("unknown error", "Missing value in WebDriver response") }
+    hemium.ok(value)
 }
 
 pub fn command_reply_rewritten(raw: str, status: u64, downstream_id: str, client_id: str) -> hemium.Reply {
@@ -630,30 +692,20 @@ pub fn normalize_response(raw: str, downstream_id: str, client_id: str) -> str {
 }
 
 pub fn proxy_response(raw: str, status: u64, downstream_id: str, client_id: str) -> str {
-    if (status >= 200 && status < 300) {
-        if (hemium.kind(raw) != "object") {
-            let msg = "The downstream server response with the status code ${status} is not a valid JSON object"
-            let eb = w3c_error_body("unknown error", msg, "", "")
-            return "{\"value\":${eb}}"
-        }
-        return rewrite(ensure_w3c_response(raw), downstream_id, client_id)
-    }
-    let rewritten = rewrite(raw, downstream_id, client_id)
-    let eb = error_body_from_raw(rewritten, status)
-    return "{\"value\":${eb}}"
+    proxy_reply(raw, status, downstream_id, client_id).body.clone()
 }
 
+/// HTTP pass-through preserves the server's actual status and envelope,
+/// including nonstandard responses that the internal command API rejects.
 pub fn proxy_reply(raw: str, status: u64, downstream_id: str, client_id: str) -> hemium.Reply {
-    if (status >= 200 && status < 300) {
-        if (hemium.kind(raw) != "object") {
-            return hemium.err("unknown error", "The downstream server response with the status code ${status} is not a valid JSON object")
-        }
-        let body = rewrite(ensure_w3c_response(raw), downstream_id, client_id)
-        let r = hemium.ok(body)
-        r.status = status
-        return r
+    if status == 204 && raw.is_empty() {
+        return hemium.Reply { status: 204, body: "{\"value\":null}" }
     }
-    return downstream_error_reply(rewrite(raw, downstream_id, client_id), status)
+    if hemium.kind(raw) != "object" {
+        let err = invalid_response(raw, status)
+        return hemium.Reply { status: err.status, body: "{\"value\":${err.body}}" }
+    }
+    hemium.Reply { status: status, body: normalize_response(raw, downstream_id, client_id) }
 }
 
 pub fn bool_json(value: bool) -> str {
@@ -678,9 +730,16 @@ pub fn handle(mut state: Map<str,str>, cmd: str, params: Map<str,str>, body: str
         let base = pick_setting(state, params, "base", "targetBase", "http://localhost:4444/wd/hub")
         let sid = pick_setting(state, params, "sessionId", "session_id", "")
         let path = pick_setting(state, params, "path", "url", "/")
-        let out = target(base, sid, path)
-        if (out.is_empty()) {
-            return hemium.err("invalid argument", "Unable to build downstream URL; check sessionId and URL")
+        let method = pick_setting(state, params, "method", "httpMethod", "")
+        let incoming = pick_setting(state, params, "reqBasePath", "request_base", "")
+        let out = if incoming.is_empty() && method.is_empty() { target(base, sid, path) }
+            else { target_with_options(base, incoming, sid, path, method) }
+        if out.is_empty() {
+            if !is_proxyable_url(path) || !is_proxyable_url(base) {
+                return hemium.err("invalid argument", "Did not know how to proxy the url '$path'")
+            }
+            if sid.is_empty() { return hemium.err("invalid argument", "Session ID is not set, but saw a URL that requires it ($path)") }
+            return hemium.err("invalid argument", "Invalid downstream session ID")
         }
         return hemium.ok(hemium.quote(out))
     }

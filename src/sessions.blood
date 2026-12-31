@@ -139,7 +139,7 @@ pub fn Server.release_sessions(mut server: Server, ids: Vec<str>) needs { http.C
 pub fn Session.attach_backend(mut s: Session, port: u16, body: str) -> Reply needs { http.Client } {
     let result = hemium.backend.request(port, "POST", "/session", body)
     if result.status != 200 { return result }
-    let remote = text(result.body, "sessionId")
+    let remote = hemium.proxy.session_id_from_value(result.body)
     if remote.is_empty() || remote == "." || remote == ".." {
         return err("session not created", "Driver supplied no usable session ID")
     }

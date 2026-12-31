@@ -232,3 +232,72 @@ test "downstream error reply handles unknown shape" {
     assert r.status == 500
     assert r.body.contains("unknown error")
 }
+
+// Additional ports of packages/base-driver/test/unit/wd-proxy/{proxy,url}.spec.ts.
+test "proxyport encoded parameter matrix survives session replacement and legacy bases" {
+    let base = "http://127.0.0.1:8100"
+    for value in ["a%23b", "a%2Fb", "a%25b", "a%3Fb", "%E6%97%A5%E6%9C%AC"] {
+        for prefix in ["", "/session/old", "/wd/hub/session/old"] {
+            let suffix = "/element/$value/attribute/$value?q=%25"
+            assert target(base, "new", "$prefix$suffix") == "$base/session/new$suffix"
+        }
+    }
+}
+
+test "proxyport sessionless routes and distinct incoming and outgoing prefixes" {
+    let base = "http://127.0.0.1:8100/wd/hub"
+    assert target_with_options(base, "/my/base/path", "", "/my/base/path/session", "POST") == "$base/session"
+    assert target_with_options(base, "/my/base/path/", "123", "/my/base/path/session/456/element/200/value", "POST") == "$base/session/123/element/200/value"
+    assert target_with_options(base, "/wd/hub", "123", "/wd/hub/session/456", "GET") == "$base/session/123"
+    assert target_with_options(base, "/my", "", "/my-other/status", "GET") == ""
+    assert target_with_options(base, "", "", "/appium/sessions", "GET") == "$base/appium/sessions"
+    assert target_with_options(base, "", "", "/appium/sessions", "POST") == ""
+    assert !requires_session("/appium/sessions") && !is_session_command("getAppiumSessions")
+    assert route_to_command_name("/appium/sessions", "GET") == "getAppiumSessions"
+}
+
+test "proxyport empty path addresses a session without changing the literal root helper" {
+    let base = "http://127.0.0.1:4723"
+    assert get_url_for_proxy(base, "", "") == "" && requires_session("")
+    assert get_url_for_proxy(base, "123", "") == "$base/session/123"
+    assert target(base, "123", "/") == base
+    assert target(base, "123", "/session/456/cookie/session-something-or-other") == "$base/session/123/cookie/session-something-or-other"
+    assert target(base, "123", "/yolo/session/456/appium/settings") == "$base/session/123/appium/settings"
+    assert target(base, "123", "/session/456/timeouts/implicit_wait") == "$base/session/123/timeouts/implicit_wait"
+}
+
+test "proxyport absolute translation uses only the configured destination" {
+    let base = base_url("HTTPS", "127.0.0.1", 8100, "")
+    assert target(base, "", "http://127.0.0.2:4723/status") == "https://127.0.0.1:8100/status"
+    let remote = base_url("http", "::1", 8100, "/wd/hub/")
+    assert target(remote, "abc", "/status") == "http://[::1]:8100/wd/hub/status"
+    assert target(remote, "abc", "https://127.0.0.2:4723/session/old/url?foo=1#ignored") == "http://[::1]:8100/wd/hub/session/abc/url?foo=1"
+    for invalid in ["ftp://host/status", "file:/home", "data:text/plain,a", "https:///broken"] {
+        assert target(base, "id", invalid) == ""
+    }
+    assert target(base, "new/id #", "/url") == "$base/session/new%2Fid%20%23/url"
+    assert target(base, "..", "/url") == ""
+}
+
+test "proxyport opaque IDs in URLs and JSON are rewritten only at structural boundaries" {
+    let raw = r#"{"value":{"1":101,"title":"1","message":"abc1","sessionId":"1","children":[{"sessionId":"1","url":"http://x/session/1/url?x=1"}]}}"#
+    let value = hemium.field(rewrite(raw, "1", "a/\"1"), "value")
+    assert hemium.field(value, "1") == "101"
+    assert hemium.text(value, "title") == "1" && hemium.text(value, "message") == "abc1"
+    assert hemium.text(value, "sessionId") == "a/\"1"
+    let children = hemium.array(hemium.field(value, "children"))
+    assert children.len() == 1 && hemium.text(children[0], "sessionId") == "a/\"1"
+    assert hemium.text(children[0], "url") == "http://x/session/a%2F%221/url?x=1"
+    assert rewrite_url("/session/123/url", "1", "other") == "/session/123/url"
+    assert rewrite_url("/url?path=/session/1", "1", "other") == "/url?path=/session/1"
+    assert rewrite_url("ws://x/session/a%2Fb#section", "a/b", "other") == "ws://x/session/other#section"
+}
+
+test "proxyport session creation stringifies composite IDs and distinguishes protocol arrays" {
+    assert session_id_from_value(r#"{"sessionId": [1, "id", {"x": [true, null]}]}"#) == r#"[1,"id",{"x":[true,null]}]"#
+    assert session_from_creation(r#"{"value":{"sessionId": {"x": 1, "y": "a b"}}}"#) == r#"{"x":1,"y":"a b"}"#
+    assert session_id_from_value(r#"{"sessionId":false}"#) == "false"
+    assert session_id_from_value(r#"{"sessionId":0}"#) == "0"
+    assert session_id_from_value("{}") == "" && session_id_from_value(r#"{"sessionId":null}"#) == ""
+    assert get_session_id(r#"["first","second"]"#) == "first"
+}
