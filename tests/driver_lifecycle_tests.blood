@@ -59,7 +59,8 @@ test "lifecycleport initial settings merge by name from defaults, alwaysMatch an
         assert field(initial.body, "flag") == "false" && field(initial.body, "nested") == r#"{"value":1}"#
         let caps = server.dispatch("GET", "$path/capabilities", "{}", 2, 102)
         assert caps.status == 200 && !caps.body.contains("settings")
-        assert text(caps.body, "automationName") == "Fake"
+        assert obj(caps.body).len() == 1
+        assert text(field(caps.body, "capabilities"), "automationName") == "Fake"
         let edit = r#"{"settings":{"choice":"edited","nested":{"value":2}}}"#
         assert server.dispatch("POST", "$path/settings", edit, 3, 103).status == 200
         let next = lifecycle_start(mut server, payload, 104)
