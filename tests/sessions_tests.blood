@@ -1,0 +1,41 @@
+// Adapted from appium/test/unit/appiumdriver.spec.ts and basedriver/command-timeout.spec.ts.
+namespace hemium
+
+test "session discovery is opt-in and contains only live sessions" {
+    let server = Server.new(Options {})
+    assert server.discover().status == 500
+    server.options.discover = true
+    assert server.discover().body == "[]"
+    let session = Session { id: "a", created: 40, last: 20 }
+    session.state.insert("caps", "{\"platformName\":\"Fake\"}")
+    server.sessions.insert("a", move session)
+    let item = array(server.discover().body)[0].clone()
+    assert text(item, "id") == "a"
+    assert field(item, "created") == "40"
+    assert text(field(item, "capabilities"), "platformName") == "Fake"
+}
+
+test "zero disables new command timeout and the expiry boundary is inclusive" {
+    let s = Session { id: "id", created: 1, last: 500 }
+    assert !s.expired(0)
+    assert !s.expired(60499)
+    assert s.expired(60500)
+    s.state.insert("newCommandTimeout", "0")
+    assert !s.expired(std.u64.MAX)
+}
+
+test "a proxied session maps the local ID and deletes the remote on idle expiry" {
+    provide { http.Client.Stub(http.ClientStubConfig {}) } {
+        http.ClientStubCtrl.on_post("/session", 200, "{\"value\":{\"sessionId\":\"device\",\"capabilities\":{}}}")
+        http.ClientStubCtrl.on_get("/session/device/title", 200, "{\"value\":\"Home\"}")
+        http.ClientStubCtrl.on_delete("/session/device", 200, "{\"value\":null}")
+        let server = Server.new(Options { backend: 8000 })
+        let session = Session { id: "local", created: 1, last: 1 }
+        assert session.attach_backend(8000, "{}").status == 200
+        assert session.forward(8000, "GET", "/session/local/title", "{}").body == "\"Home\""
+        server.sessions.insert("local", move session)
+        server.expire(60001)
+        assert server.sessions.len() == 0
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}

@@ -1,0 +1,93 @@
+// Session ownership and lifecycle adapted from packages/appium/lib/appium.ts.
+namespace hemium
+
+pub const VERSION: str = "0.1.0"
+
+pub struct Options {
+    pub port: u16 = 4723
+    pub base: str = ""
+    pub backend: u16 = 0
+    pub cors: bool = false
+    pub discover: bool = false
+    pub relaxed: bool = false
+    pub defaults: str = "{}"
+    pub plugins: Vec<str> = []
+    pub source: str = hemium.fixture.XML
+    pub screenshot: str = hemium.fixture.PNG
+}
+
+pub struct Session {
+    pub id: str
+    pub created: u64
+    pub last: u64
+    pub remote: str = ""
+    pub state: Map<str,str> = Map.new()
+}
+
+pub struct Server {
+    pub options: Options
+    pub routes: Vec<hemium.routes.Route>
+    pub sessions: Map<str,Session> = Map.new()
+    pub cache: Map<str,str> = Map.new()
+    pub storage: Map<str,str> = Map.new()
+}
+
+pub fn Server.new(move options: Options) -> Server {
+    Server { options: move options, routes: hemium.routes.compile() }
+}
+
+pub fn Server.discover(server: Server) -> Reply {
+    if !server.options.discover {
+        return err("unknown error", "Session discovery is disabled")
+    }
+    let items = Vec.new<str>()
+    for key in server.sessions.keys_view() {
+        if server.sessions.get_view(key) is .Some(s) {
+            let caps = read(s.state, "caps")
+            items.push("{\"id\":${quote(key)},\"created\":${s.created},\"capabilities\":$caps}")
+        }
+    }
+    ok(list(items))
+}
+
+pub fn Session.expired(s: Session, now: u64) -> bool {
+    let timeout = std.num.parse_u64(read(s.state, "newCommandTimeout")) ?? 60
+    timeout != 0 && now >= s.last && (now - s.last) / 1000 >= timeout
+}
+
+pub fn Server.expire(mut server: Server, now: u64) needs { http.Client } {
+    let expired = Vec.new<str>()
+    for id in server.sessions.keys_view() {
+        if server.sessions.get_view(id) is .Some(s) {
+            if s.expired(now) { expired.push(id.clone()) }
+        }
+    }
+    for id in expired {
+        if server.sessions.remove(id) is .Some(s) {
+            if !s.remote.is_empty() {
+                let _ = hemium.backend.request(server.options.backend, "DELETE",
+                    hemium.backend.session_path(s.remote, ""), "{}")
+            }
+        }
+    }
+}
+
+pub fn Session.attach_backend(mut s: Session, port: u16, body: str) -> Reply needs { http.Client } {
+    let result = hemium.backend.request(port, "POST", "/session", body)
+    if result.status != 200 { return result }
+    let remote = text(result.body, "sessionId")
+    if remote.is_empty() || remote == "." || remote == ".." {
+        return err("session not created", "Driver supplied no usable session ID")
+    }
+    s.remote = move remote
+    let caps = field(result.body, "capabilities")
+    if kind(caps) == "object" { s.state.insert("caps", move caps) }
+    ok("null")
+}
+
+pub fn Session.forward(s: Session, port: u16, method: str, path: str, body: str) -> Reply needs { http.Client } {
+    let prefix = "/session/${s.id}"
+    if path != prefix && !path.starts_with("$prefix/") { return err("invalid session id", "") }
+    let target = hemium.backend.session_path(s.remote, path[prefix.len()..path.len()])
+    hemium.backend.request(port, method, target, body)
+}
