@@ -32,3 +32,25 @@ pub fn session_path(remote: str, tail: str) -> str {
     std.url.encode_component(mut id, remote)
     "/session/$id$tail"
 }
+
+/// Automation names are case-insensitive. A named route can only resolve to
+/// a loopback port selected at startup, and can never replace the Fake driver.
+pub fn driver_ports(raw: str, listener: u16) -> Result<Map<str,u16>,str> {
+    let out = Map.new<str,u16>()
+    if raw.is_empty() { return .Ok(move out) }
+    if hemium.kind(raw) != "object" { return .Err("Expected a mapping of automation names to ports") }
+    let entries = hemium.obj(raw)
+    if entries.len() > 128 { return .Err("Too many driver endpoints") }
+    for name in entries.keys_view() {
+        let key = hemium.lower(name)
+        if key.is_empty() || key.trim() != key || key == "fake" || out.contains(key) {
+            return .Err("Expected unique non-Fake driver names")
+        }
+        let port = std.num.parse_u64(hemium.read(entries, name)) ?? 0
+        if port == 0 || port > 65535 || port == listener.to_u64() {
+            return .Err("A driver must use a valid port distinct from the listener")
+        }
+        out.insert(move key, port.to_u16())
+    }
+    .Ok(move out)
+}

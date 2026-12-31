@@ -580,7 +580,7 @@ pub fn process_capabilities(w3c_raw: str, constraints_raw: str) -> hemium.Reply 
     select_candidate(w3c_raw, constraints_raw, false, false, [])
 }
 
-priv fn select_candidate(w3c_raw: str, constraints_raw: str, require_driver: bool, backend: bool, enabled: Vec<str>) -> hemium.Reply {
+priv fn select_candidate(w3c_raw: str, constraints_raw: str, require_driver: bool, backend: bool, enabled: Vec<str>, backends: Map<str,u16> = Map.new()) -> hemium.Reply {
     if hemium.kind(w3c_raw) != "object" {
         return hemium.err("invalid argument", "The capabilities argument must be a JSON object")
     }
@@ -672,7 +672,7 @@ priv fn select_candidate(w3c_raw: str, constraints_raw: str, require_driver: boo
             if require_driver {
                 let driver = hemium.lower(hemium.text(vr.body, "automationName"))
                 let platform = hemium.lower(hemium.text(vr.body, "platformName"))
-                if (!enabled.is_empty() && !enabled.contains(driver)) || (driver == "fake" && platform != "fake") || (driver != "fake" && !backend) {
+                if (!enabled.is_empty() && !enabled.contains(driver)) || (driver == "fake" && platform != "fake") || (driver != "fake" && !backend && !backends.contains(driver)) {
                     unmatched = "No configured driver matches $driver on $platform"
                     continue
                 }
@@ -723,7 +723,7 @@ pub fn negotiate(body: str, defaults: str, relaxed: bool) -> hemium.Reply {
     negotiate_for(body, defaults, relaxed, false, false)
 }
 
-pub fn negotiate_for(body: str, defaults: str, relaxed: bool, require_driver: bool, backend: bool, enabled: Vec<str> = []) -> hemium.Reply {
+pub fn negotiate_for(body: str, defaults: str, relaxed: bool, require_driver: bool, backend: bool, enabled: Vec<str> = [], backends: Map<str,u16> = Map.new()) -> hemium.Reply {
     if hemium.kind(body) != "object" {
         return hemium.err("invalid argument", "The capabilities argument must be a JSON object")
     }
@@ -736,7 +736,7 @@ pub fn negotiate_for(body: str, defaults: str, relaxed: bool, require_driver: bo
     if promoted.status != 200 { return promoted }
     let with_defaults = inject_defaults(promoted.body.clone(), defaults)
     if with_defaults.status != 200 { return with_defaults }
-    let chosen = select_candidate(with_defaults.body, server_constraints(), require_driver, backend, enabled)
+    let chosen = select_candidate(with_defaults.body, server_constraints(), require_driver, backend, enabled, backends)
     if chosen.status != 200 { return chosen }
     let values = hemium.obj(chosen.body)
     for name in ["noReset", "fullReset", "printPageSourceOnFindFailure", "webSocketUrl"] {

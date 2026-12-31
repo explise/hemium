@@ -177,7 +177,11 @@ pub fn Peer.pump_driver(mut peer: Peer, mut server: Server, now: u64) needs { st
     let link = std.mem.replace(mut peer.link, .None)
     if link is .None {
         close_driver_socket(move link)
-        link = open_driver_socket(server.options.backend, peer.state.relay.target, now)
+        let .Some(owner) = server.sessions.get_view(peer.state.session) else {
+            peer.state.finish_socket(1001)
+            return
+        }
+        link = open_driver_socket(owner.endpoint(server.options), peer.state.relay.target, now)
     }
     match move link {
         .Some(driver) => {

@@ -7,6 +7,7 @@ pub struct Options {
     pub port: u16 = 4723
     pub base: str = ""
     pub backend: u16 = 0
+    pub backends: Map<str,u16> = Map.new()
     pub cors: bool = false
     pub discover: bool = false
     pub override_sessions: bool = false
@@ -39,6 +40,7 @@ pub struct Session {
     pub created: u64
     pub last: u64
     pub remote: str = ""
+    pub driver_port: u16 = 0
     pub driver_path: str = ""
     pub in_flight: u64 = 0
     pub state: Map<str,str> = Map.new()
@@ -71,6 +73,15 @@ pub fn Server.new(move options: Options) -> Server {
     let plugin = hemium.plugins.new_fake_plugin("fake", obj(options.fake_plugin_args))
     if options.plugins.contains("fake") { let _ = hemium.plugins.fake_update_server(mut plugin) }
     Server { options: move options, routes: hemium.routes.compile(), logger: move logger, fake_plugin: move plugin }
+}
+
+pub fn Options.negotiate(options: Options, body: str) -> Reply {
+    hemium.caps.negotiate_for(body, options.defaults, options.relaxed,
+        true, options.backend != 0, options.drivers, options.backends)
+}
+
+pub fn Session.endpoint(s: Session, options: Options) -> u16 {
+    if s.driver_port != 0 { s.driver_port } else { options.backend }
 }
 
 pub fn Server.discover(server: Server) -> Reply {
@@ -108,7 +119,7 @@ pub fn Server.release_sessions(mut server: Server, ids: Vec<str>) needs { http.C
     for id in ids {
         if server.sessions.remove(id) is .Some(s) {
             if !s.remote.is_empty() {
-                let _ = hemium.backend.request(server.options.backend, "DELETE",
+                let _ = hemium.backend.request(s.endpoint(server.options), "DELETE",
                     hemium.backend.session_path(s.remote, ""), "{}")
             }
         }
@@ -123,6 +134,7 @@ pub fn Session.attach_backend(mut s: Session, port: u16, body: str) -> Reply nee
         return err("session not created", "Driver supplied no usable session ID")
     }
     s.remote = move remote
+    s.driver_port = port
     let caps = field(result.body, "capabilities")
     if kind(caps) == "object" {
         s.driver_path = driver_target(text(caps, "webSocketUrl"), port)
@@ -141,22 +153,23 @@ pub fn Session.forward(s: Session, port: u16, method: str, path: str, body: str)
 /// Native Android and iOS XML use different names. Web views keep their original DOM.
 pub fn Session.remote_command(mut s: Session, options: Options, method: str, path: str, cmd: str, body: str)
     -> Reply needs { http.Client } {
+    let port = s.endpoint(options)
     let platform = lower(text(read(s.state, "caps"), "platformName"))
     let translate = options.plugins.contains("universal-xml") && read(s.state, "xmlEnabled") != "false" &&
         (platform == "android" || platform == "ios")
     let xpath = (cmd == "findElement" || cmd == "findElements") && lower(text(body, "using")) == "xpath"
     if translate && (xpath || cmd == "getPageSource") {
-        let ctx = s.forward(options.backend, "GET", "/session/${s.id}/appium/context", "{}")
+        let ctx = s.forward(port, "GET", "/session/${s.id}/appium/context", "{}")
         if ctx.status == 200 && string(ctx.body) == "NATIVE_APP" {
             if xpath {
                 let payload = obj(body)
                 payload.insert("value", quote(hemium.xml.xpath(text(body, "value"), platform)))
-                return s.forward(options.backend, method, path, pack(payload))
+                return s.forward(port, method, path, pack(payload))
             }
-            let result = s.forward(options.backend, method, path, body)
+            let result = s.forward(port, method, path, body)
             if result.status != 200 || kind(result.body) != "string" { return result }
             return ok(quote(hemium.xml.transform(string(result.body), platform)))
         }
     }
-    s.forward(options.backend, method, path, body)
+    s.forward(port, method, path, body)
 }

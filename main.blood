@@ -13,7 +13,8 @@ Hemium • local WebDriver automation
   --fixture FILE                 Load local Fake driver XML or a ZIP fixture
   --fixtures JSON                Map appium:app names to local XML or ZIP fixtures
   --screenshot FILE              Use a PNG for the Fake driver screenshot
-  --driver-port N                Forward non-Fake sessions to a local WebDriver
+  --driver-port N                Default local WebDriver for non-Fake sessions
+  --driver-ports JSON            Map automation names to local WebDriver ports
   --use-plugins LIST             Comma-separated fake, images, storage, relaxed-caps, universal-xml
   --allow-insecure LIST          Enable *:session_discovery explicitly
   --deny-insecure LIST           Deny specific features even if enabled
@@ -96,6 +97,9 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
     let port = std.num.parse_u64(field(raw, "port")) ?? 4723
     let backend = std.num.parse_u64(field(raw, "driverPort")) ?? 0
     if port == backend { return diagnostic("The backend and listener need distinct ports") }
+    let .Ok(backends) = hemium.backend.driver_ports(field(raw, "driverPorts"), port.to_u16()) else {
+        return diagnostic("Invalid driver port mapping")
+    }
     let base = text(raw, "basePath")
     if base.ends_with("/") { base = base[0..base.len()-1].clone() }
     let plugins = configured_plugins(string_list(raw, "usePlugins"))
@@ -117,7 +121,7 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
     if level.is_empty() { level = "info" }
     if level.contains(":") { level = level.split(":")[0].clone() }
     let options = Options {
-        port: port.to_u16(), backend: backend.to_u16(), base: base.clone(), discover: discover,
+        port: port.to_u16(), backend: backend.to_u16(), backends: move backends, base: base.clone(), discover: discover,
         cors: field(raw, "allowCors") == "true", relaxed: plugins.contains("relaxed-caps"),
         plugins: move plugins, drivers: move drivers, override_sessions: field(raw, "sessionOverride") == "true",
         appium_home: std.sys.Env.var_non_empty("APPIUM_HOME") ?? "",

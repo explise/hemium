@@ -4,8 +4,7 @@ namespace hemium
 
 priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
     needs { std.sys.Random, http.Client } {
-    let chosen = hemium.caps.negotiate_for(body, server.options.defaults, server.options.relaxed,
-        true, server.options.backend != 0, server.options.drivers)
+    let chosen = server.options.negotiate(body)
     if chosen.status != 200 { return chosen }
     let policy = app_policy(chosen.body, server.options.app_rules)
     if policy.status != 200 { return policy }
@@ -36,6 +35,7 @@ priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
     if server.sessions.len() >= 128 { return err("session not created", "Session capacity reached") }
     let .Ok(uuid) = try std.Uuid.v4() else { return err("session not created", "Session ID unavailable") }
     let id = uuid.text()
+    if server.sessions.contains(id) { return err("session not created", "Session ID unavailable") }
     let session = Session { id: id.clone(), created: wall, last: now }
     session.state.insert("caps", caps.clone())
     session.state.insert("sessionId", id.clone())
@@ -67,7 +67,8 @@ priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
         session.state.insert("screenshot", server.options.screenshot.clone())
         session.state.insert("orientation", "PORTRAIT")
     } else {
-        let attached = session.attach_backend(server.options.backend, hemium.caps.downstream_request(caps))
+        let port = server.options.backends.get(driver) ?? server.options.backend
+        let attached = session.attach_backend(port, hemium.caps.downstream_request(caps))
         if attached.status != 200 { return attached }
         session.advertise_bidi(server.options)
     }

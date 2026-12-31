@@ -8,6 +8,7 @@ priv const EXTRA: str = """
   "config-file": {"type":"string"},
   "show-config": {"type":"boolean"},
   "show-build-info": {"type":"boolean"},
+  "driver-ports": {"type":"object"},
   "driver-port": {"type":"integer","minimum":1,"maximum":65535},
   "fixture": {"type":"string"},
   "fixtures": {"type":"object"},
@@ -240,6 +241,12 @@ priv fn parse_options(args: Vec<str>, config: str) -> hemium.Reply needs { Argum
     if !error.is_empty() { return hemium.err("invalid argument", error) }
     error = command_line(mut state, schema, args)
     if !error.is_empty() { return hemium.err("invalid argument", error) }
+    let port = std.num.parse_u64(hemium.read(state, "port")) ?? 4723
+    if port == (std.num.parse_u64(hemium.read(state, "driverPort")) ?? 0) {
+        return hemium.err("invalid argument", "The backend and listener need distinct ports")
+    }
+    let ports = hemium.backend.driver_ports(hemium.read(state, "driverPorts"), port.to_u16())
+    if ports is .Err(message) { return hemium.err("invalid argument", message) }
     let plugins = hemium.array(hemium.read(state, "usePlugins"))
     if plugins.len() > 1 && plugins.contains("\"all\"") {
         return hemium.err("invalid argument", "The reserved plugin name 'all' must be used alone")

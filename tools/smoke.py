@@ -268,7 +268,7 @@ def check_backend(binary):
         thread = threading.Thread(target=upstream.serve_forever, kwargs={"poll_interval": 0.05})
         thread.start()
         try:
-            with running(binary, "--driver-port", str(upstream.server_port),
+            with running(binary, "--driver-ports", json.dumps({"UiAutomator2": upstream.server_port}),
                          "--default-capabilities", '{"noReset":true}', "--allow-insecure", "*:session_discovery",
                          "--use-plugins", "universal-xml,relaxed-caps") as port:
                 caps = {"platformName": "Android", "automationName": "UiAutomator2", "demo:flag": 5}
