@@ -219,3 +219,119 @@ test "pkgport restores hoisted dependencies and honors denials across extensions
     let skipped = installed_policy(project, packages, "a")
     assert hemium.field(skipped, "@team/native@1.2.3") == "true"
 }
+
+priv fn snapshot_releases() -> str {
+    """
+    {
+      "name":"pkg", "dist-tags":{"latest":"3.0.0","next":"4.0.0-beta.1","old":"1.0.0"},
+      "versions":{
+        "1.0.0":{"allowScripts":[{"bad":true}]},
+        "1.1.0":{"allowScripts":{"native":true,"bad":"yes"}},
+        "1.2.0":{"deprecated":"withdrawn"},
+        "2.0.0":{"dependencies":{"appium":">=3"},"allowScripts":{"native":false}},
+        "2.1.0":{"allowScripts":{"extra":true}},
+        "3.0.0":{"peerDependencies":{"appium":"^5.0.0"},"allowScripts":{"latest":true}},
+        "4.0.0-beta.1":{"allowScripts":{"experimental":true}}
+      },
+      "time":{
+        "1.0.0":"2020-01-01","1.1.0":"2021-01-01","1.2.0":"2021-06-01",
+        "2.0.0":"2022-01-01","2.1.0":"2025-12-30","3.0.0":"2023-01-01","4.0.0-beta.1":"2025-12-30"
+      }
+    }
+    """
+}
+
+priv fn snapshot_spec(version: str) -> InstallSpec {
+    let argument = if version.is_empty() { "pkg" } else { "pkg@$version" }
+    InstallSpec { source: "npm", name: "pkg", version: version.clone(), spec: argument.clone(), argument: move argument }
+}
+
+test "npmport selects exact tags and range versions with matching policy from a registry snapshot" {
+    let doc = snapshot_releases()
+    for selector in ["1.1.0", "1", "^1", "1.x", "1.1", ">=1 <2", "1.0 - 1.2", "1 || 9"] {
+        let .Ok(target) = resolve_install_release(snapshot_spec(selector), doc, "4.0.0") else { assert false; return }
+        assert target.name == "pkg" && target.version == "1.1.0"
+        assert target.allow_scripts == r#"{"native":true}"#
+    }
+    let .Ok(old) = resolve_install_release(snapshot_spec("old"), doc, "4.0.0") else { assert false; return }
+    assert old.version == "1.0.0" && old.allow_scripts == "{}"
+    let .Ok(beta) = resolve_install_release(snapshot_spec("next"), doc, "4.0.0") else { assert false; return }
+    assert beta.version == "4.0.0-beta.1" && beta.allow_scripts == r#"{"experimental":true}"#
+    let .Ok(tagged) = resolve_install_release(snapshot_spec("latest"), doc, "5.0.1") else { assert false; return }
+    assert tagged.version == "3.0.0" && tagged.allow_scripts == r#"{"latest":true}"#
+    assert resolve_install_release(snapshot_spec("unpublished"), doc, "4.0.0").is_err()
+    assert resolve_install_release(snapshot_spec("^4"), doc, "4.0.0").is_err()
+    assert resolve_install_release(snapshot_spec(""), "{}", "4.0.0").is_err()
+}
+
+test "npmport only implicit latest falls back to a compatible major under the release cutoff" {
+    let doc = snapshot_releases()
+    let spec = snapshot_spec("")
+    let before = ReleaseSettings { before: "2024-01-01" }
+    let age = ReleaseSettings { now: "2025-12-31T00:00:00Z", min_release_age_days: 30 }
+    for settings in [before, age] {
+        let .Ok(target) = resolve_install_release(spec, doc, "4.0.0", settings) else { assert false; return }
+        assert target.version == "2.0.0" && target.allow_scripts == r#"{"native":false}"#
+        assert resolve_install_release(snapshot_spec("next"), doc, "4.0.0", settings).is_err()
+        assert resolve_install_release(snapshot_spec("2.1.0"), doc, "4.0.0", settings).is_err()
+    }
+    let .Ok(newer) = resolve_install_release(spec, doc, "4.0.0") else { assert false; return }
+    assert newer.version == "2.1.0"
+    assert resolve_install_release(spec, doc, "6.0.0").is_err()
+    for selector in ["3.0.0", "^3", "latest"] {
+        let message = resolve_install_release(snapshot_spec(selector), doc, "4.0.0").err() ?? ""
+        assert message.contains("^5.0.0") && message.contains("4.0.0")
+    }
+}
+
+test "npmport update plans keep incompatible latest diagnostics and only cross majors when enabled" {
+    let record = r#"{"installType":"npm","pkgName":"pkg","version":"1.0.0"}"#
+    let doc = snapshot_releases()
+    let settings = ReleaseSettings { before: "2024-01-01" }
+    let .Ok(safe) = plan_update(record, doc, "4.0.0", false, settings) else { assert false; return }
+    let .Some(patch) = safe.target else { assert false; return }
+    assert patch.version == "1.1.0" && patch.allow_scripts == r#"{"native":true}"#
+    assert safe.available.safe_update == "1.1.0" && safe.available.unsafe_update == "2.0.0"
+    assert safe.available.incompatible_version == "3.0.0" && safe.available.server_range == "^5.0.0"
+    let .Ok(major) = plan_update(record, doc, "4.0.0", true, settings) else { assert false; return }
+    let .Some(target) = major.target else { assert false; return }
+    assert target.version == "2.0.0" && target.allow_scripts == r#"{"native":false}"#
+    let .Ok(current) = plan_update(record.replace("1.0.0", "3.0.0"), doc, "5.0.0", true) else { assert false; return }
+    assert current.target.is_none()
+    assert plan_update(record.replace("npm", "local"), doc, "4.0.0").is_err()
+    assert plan_update(record.replace("1.0.0", "invalid"), doc, "4.0.0").is_err()
+}
+
+test "npmport refuses mismatched registry identities or exact version pins" {
+    let spec = snapshot_spec("1.1.0")
+    for doc in [
+        r#"{"name":"wrong","versions":{"1.1.0":{}}}"#,
+        r#"{"versions":{"1.1.0":{"version":"1.2.0"}}}"#,
+        r#"{"versions":{"1.1.0":{"name":"other"}}}"#,
+        r#"{"versions":{"1.1.0":{"name":false}}}"#,
+    ] {
+        assert resolve_install_release(spec, doc, "4.0.0").is_err()
+    }
+    let wrong = ResolvedPackage { name: "pkg", version: "1.2.0", allow_scripts: r#"{"native":true}"# }
+    let command = install_plan("/app", spec, false, false, .Some(wrong))
+    assert command.allow_scripts == "{}" && command.argv.contains("pkg@1.1.0")
+    let packed = r#"{"name":"pkg","version":"1.1.0"}"#
+    assert resolve_registry_package(packed, r#"[{"name":"pkg"},{"name":"other"}]"#).is_none()
+}
+
+test "npmport extension receipt validates metadata and derives reserved fields from the package" {
+    let spec = snapshot_spec("1.1.0")
+    let pkg = """
+    {"name":"pkg","version":"1.1.0","appium":{
+        "driverName":"demo","automationName":"Example","platformNames":["Test"],"mainClass":"Demo",
+        "pkgName":"ignored","version":"9.9.9","installPath":"/wrong","appiumVersion":"^99"
+    }}
+    """
+    let .Ok(record) = installation_receipt("driver", spec, "/app/driver", pkg) else { assert false; return }
+    assert hemium.text(record, "pkgName") == "pkg" && hemium.text(record, "version") == "1.1.0"
+    assert hemium.text(record, "installPath") == "/app/driver" && hemium.field(record, "appiumVersion").is_empty()
+    for invalid in [pkg.replace("Example", ""), pkg.replace("Test", " "), pkg.replace("1.1.0", "1.2.0"),
+                    pkg.replace("pkg", "other"), "$pkg extra"] {
+        assert installation_receipt("driver", spec, "/app/driver", invalid).is_err()
+    }
+}

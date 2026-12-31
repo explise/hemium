@@ -1,0 +1,278 @@
+// packages/appium/test/unit/utils/{npm,npm-registry}.spec.ts, with recorded command outputs.
+namespace hemium.npm_plan
+
+priv fn package_spec() -> hemium.registry.InstallSpec {
+    hemium.registry.InstallSpec { name: "pkg", version: "^1", spec: "pkg@^1", argument: "pkg@^1", source: "npm" }
+}
+
+priv fn packed(version: str) -> Output {
+    Output { stdout: "{\"pkg\":{\"name\":\"pkg\",\"version\":${hemium.quote(version)}}}" }
+}
+
+test "npmport dry-run latest and safe lookups keep npm flags as separate arguments" {
+    let .Ok(latest) = plan_version("pkg") else { assert false; return }
+    assert std.text.join(latest.command.argv, " ") == "pack pkg@latest --dry-run --json"
+    assert latest.command.lock_path.is_empty()
+    let .Ok(available) = resolve_version(latest, packed("2.0.0")) else { assert false; return }
+    assert (available ?? "") == "2.0.0"
+    let .Ok(query) = plan_safe_upgrade("pkg", "10") else { assert false; return }
+    assert query.command.argv[1] == "pkg@^10"
+    let .Ok(safe) = resolve_version(query, packed("10.1.0")) else { assert false; return }
+    assert (safe ?? "") == "10.1.0"
+    let .Ok(scoped) = plan_version("@scope/demo", "^3") else { assert false; return }
+    assert scoped.command.argv[1] == "@scope/demo@^3"
+    assert plan_version("--invalid").is_err()
+    assert plan_version("pkg", "file:demo").is_err()
+    assert plan_safe_upgrade("pkg", "").is_err()
+}
+
+test "npmport no-version and downgrade results are empty without discarding an equal version" {
+    let .Ok(query) = plan_safe_upgrade("pkg", "1.1.0") else { assert false; return }
+    for output in [Output { stdout: "[]" }, packed("1.0.9"), packed("1.2.0-beta.0"), packed("2.0.0")] {
+        let .Ok(candidate) = resolve_version(query, output) else { assert false; return }
+        assert candidate.is_none()
+    }
+    let .Ok(same) = resolve_version(query, packed("1.1.0")) else { assert false; return }
+    assert (same ?? "") == "1.1.0"
+}
+
+test "npmport distinguishes missing release codes from unrelated errors and package names" {
+    let .Ok(query) = plan_version("E404") else { assert false; return }
+    for code in ["E404", "ETARGET", "ENOVERSIONS"] {
+        let output = Output { code: .Some(1), stderr: "npm error code $code\nNo matching version found" }
+        let .Ok(candidate) = resolve_version(query, output) else { assert false; return }
+        assert candidate.is_none()
+    }
+    for code in ["ECONNREFUSED", "E4040", "XETARGET", "ENOVERSIONS_RETRY", "éxE404"] {
+        let output = Output { code: .Some(2), stderr: " $code \n", stdout: " log\n" }
+        let .Err(message) = resolve_version(query, output) else { assert false; return }
+        assert message.contains("failed with code 2") && message.ends_with("STDOUT:\nlog\n\nSTDERR:\n$code")
+    }
+    let failure = Output { failure: "offline" }
+    assert (resolve_version(query, failure).err() ?? "") == "offline"
+    assert command_error(query.command, Output { code: .None }).contains("code null")
+    assert resolve_version(query, packed("1.0.0")).is_err()
+}
+
+test "npmport info unwraps one object while keeping primitive arrays and propagating failures" {
+    let .Ok(command) = plan_info("pkg@1.0.0", ["peerDependencies", "dependencies"]) else { assert false; return }
+    assert std.text.join(command.argv, " ") == "info pkg@1.0.0 peerDependencies dependencies --json"
+    let wrapped = Output { stdout: r#"[{"dependencies":{"appium":"^4"}}]"# }
+    let .Ok(info) = read_info(command, wrapped) else { assert false; return }
+    assert hemium.registry.server_requirement(info) == "^4"
+    assert (read_info(command, Output { stdout: r#"["1.0.0"]"# }).ok() ?? "") == r#"["1.0.0"]"#
+    assert (read_info(command, Output {}).ok() ?? "") == "{}"
+    assert read_info(command, Output { failure: "E404" }).is_err()
+    assert plan_info("pkg", ["--flag"]).is_err()
+}
+
+test "npmport policy lookup plans pack then exact-version view and remains optional" {
+    let view_result = Output { stdout: r#"[{"allowScripts":{"native":true,"broken":"yes"}}]"# }
+    let lookup = lookup_policy(package_spec(), packed("1.2.0"), view_result)
+    assert lookup.commands.len() == 2
+    assert std.text.join(lookup.commands[0].argv, " ") == "pack pkg@^1 --dry-run --json"
+    assert std.text.join(lookup.commands[1].argv, " ") == "view pkg@1.2.0 --json"
+    let .Some(resolved) = lookup.resolved else { assert false; return }
+    assert resolved.allow_scripts == r#"{"native":true}"#
+    let failed = Output { failure: "offline" }
+    let no_pack = lookup_policy(package_spec(), failed, view_result)
+    assert no_pack.commands.len() == 1 && no_pack.resolved.is_none()
+    let no_view = lookup_policy(package_spec(), packed("1.1.0"), failed)
+    assert no_view.commands.len() == 2 && no_view.resolved.is_none()
+    for kind in ["git", "github", "local", ""] {
+        let spec = package_spec()
+        spec.source = kind.clone()
+        let skip = lookup_policy(spec, packed("1.0.0"), view_result)
+        assert skip.commands.is_empty() && skip.resolved.is_none()
+    }
+}
+
+priv fn native_lookup() -> Lookup {
+    let viewed = Output { stdout: r#"{"allowScripts":{"native":true,"user@1.0.0":false}}"# }
+    lookup_policy(package_spec(), packed("1.2.0"), viewed)
+}
+
+priv fn valid_package() -> str {
+    r#"{"name":"pkg","version":"1.2.0","appium":{"pluginName":"demo","mainClass":"DemoPlugin"},"dependencies":{"native":"*"},"allowScripts":{"native":true}}"#
+}
+
+test "npmport stages only temporary approvals and produces a receipt from the completed snapshot" {
+    let state = Project.new("/home/app")
+    let options = InstallOptions { approvals: "user\nundefined", omit_peer: true }
+    let .Ok(plan) = state.begin_install(package_spec(), native_lookup(), options) else { assert false; return }
+    assert state.is_locked()
+    assert plan.lookups.len() == 3 && plan.lookups[0].lock_path.is_empty()
+    assert std.text.join(plan.lookups[2].argv, " ") == "config get allow-scripts"
+    assert plan.lookups[2].lock_path == plan.action.lock_path
+    assert plan.action.argv.contains("pkg@1.2.0") && plan.action.argv.contains("--omit=peer")
+    let expected = r#"{"user":true,"native":true}"#
+    assert hemium.field(state.package_json ?? "", "allowScripts") == expected
+    assert hemium.field(state.journal, "added") == expected
+    assert state.journal_path() == "/home/app/node_modules/.cache/appium/allow-scripts.pending.json"
+    assert state.begin_uninstall("pkg").is_err()
+    assert state.begin_install(package_spec()).is_err()
+    assert hemium.field(state.journal, "added") == expected
+    state.packages.insert("node_modules/pkg", valid_package())
+    state.package_json = .Some(r#"{"allowScripts":{"user":true,"native":true},"devDependencies":{"pkg":"1.2.0"}}"#)
+    let .Ok(receipt) = state.finish(Output {}) else { assert false; return }
+    let .Some(installed) = receipt else { assert false; return }
+    assert installed.pkg == valid_package() && installed.install_path == "/home/app/node_modules/pkg"
+    assert hemium.registry.installation_receipt("plugin", package_spec(), installed.install_path, installed.pkg).is_ok()
+    assert !state.is_locked() && state.journal.is_empty() && state.warnings.is_empty()
+    assert (state.package_json ?? "") == r#"{"devDependencies":{"pkg":"1.2.0"}}"#
+    let .Ok(uninstall) = state.begin_uninstall("pkg") else { assert false; return }
+    assert uninstall.lock_path == plan.action.lock_path
+    assert state.begin_install(package_spec()).is_err()
+    let .Ok(empty) = state.finish(Output {}) else { assert false; return }
+    assert empty.is_none() && !state.is_locked()
+    assert state.finish(Output {}).is_err()
+}
+
+test "npmport leaves a user's package policy intact without asking for npm config" {
+    let state = Project.new("/app")
+    let original = r#"{"allowScripts":{"native@2.0.0":false,"user":true}}"#
+    state.package_json = .Some(original.clone())
+    let .Ok(plan) = state.begin_install(package_spec(), native_lookup()) else { assert false; return }
+    assert plan.lookups.len() == 2 && state.journal.is_empty()
+    assert (state.package_json ?? "") == original
+    let .Err(error) = state.finish(Output { code: .Some(3), stderr: "npm failed" }) else { assert false; return }
+    assert error.contains("npm failed") && !state.is_locked() && (state.package_json ?? "") == original
+    state.package_json = .Some("[]")
+    assert state.begin_install(package_spec()).is_err()
+    assert !state.is_locked() && (state.package_json ?? "") == "[]"
+    assert state.begin_uninstall("../invalid").is_err()
+}
+
+test "npmport failed installs revoke temporary entries and preserve concurrent changes" {
+    let state = Project.new("/app")
+    assert state.begin_install(package_spec(), native_lookup()).is_ok()
+    state.package_json = .Some(r#"{"allowScripts":{"user@1.0.0":false,"native":false,"new":true},"name":"edited"}"#)
+    let output = Output { stdout: r#"{"error":"denied"}"# }
+    assert (state.finish(output).err() ?? "") == "denied"
+    assert (state.package_json ?? "") == r#"{"allowScripts":{"native":false,"new":true},"name":"edited"}"#
+    assert state.journal.is_empty() && !state.is_locked()
+    let second = Project.new("/app")
+    assert second.begin_install(package_spec(), native_lookup()).is_ok()
+    assert (second.finish(Output { failure: "offline" }).err() ?? "") == "offline"
+    assert (second.package_json ?? "") == "{}" && second.journal.is_empty()
+}
+
+test "npmport preserves the original result on cleanup failure and blocks further mutation until recovery" {
+    let state = Project.new("/app")
+    state.package_json = .Some(r#"{"allowScripts":{"my-policy":false}}"#)
+    state.packages.insert("node_modules/pkg", valid_package())
+    assert state.begin_install(package_spec(), native_lookup()).is_ok()
+    assert state.finish(Output {}, "read only").is_ok()
+    assert !state.is_locked() && !state.journal.is_empty()
+    assert state.warnings.len() == 1
+    assert state.warnings[0].contains("read only") && state.warnings[0].contains("native")
+    let snapshot = (state.package_json ?? "").clone()
+    let journal = state.journal.clone()
+    let .Err(failed) = state.begin_uninstall("pkg", "read only") else { assert false; return }
+    assert failed.contains(state.journal_path()) && failed.contains("read only")
+    assert !state.is_locked() && state.journal == journal && (state.package_json ?? "") == snapshot
+    assert state.begin_uninstall("pkg").is_ok()
+    assert (state.package_json ?? "") == r#"{"allowScripts":{"my-policy":false}}"#
+    assert state.journal.is_empty()
+    assert state.finish(Output {}).is_ok()
+    assert state.begin_install(package_spec(), native_lookup()).is_ok()
+    assert (state.finish(Output { failure: "original error" }, "cleanup error").err() ?? "") == "original error"
+    assert state.warnings.len() == 2 && !state.journal.is_empty()
+}
+
+test "npmport ignores corrupted journals and validates the installed package before returning a receipt" {
+    let state = Project.new("/app")
+    state.journal = "malformed"
+    assert state.begin_install(package_spec(), native_lookup()).is_ok()
+    assert state.warnings.len() == 1 && state.warnings[0].contains("corrupted journal")
+    let missing = state.finish(Output {}).err() ?? ""
+    assert missing.contains("/app/node_modules/pkg/package.json")
+    assert state.journal.is_empty()
+    for raw in ["{}", "[]", "broken", r#"{"name":"other","version":"1.2.0"}"#, r#"{"name":"pkg","version":"1.1.0"}"#] {
+        state.packages.insert("node_modules/pkg", raw.clone())
+        assert state.begin_install(package_spec(), native_lookup()).is_ok()
+        assert (state.finish(Output {}).err() ?? "").contains("/app/node_modules/pkg/package.json")
+        assert state.journal.is_empty() && !state.is_locked()
+    }
+}
+
+test "npmport a local link keeps its absolute source and skips registry metadata" {
+    let state = Project.new("/app")
+    let .Ok(spec) = hemium.registry.resolve_install_spec("plugin", "../src", "local", "", "/app") else { assert false; return }
+    let .Ok(plan) = state.begin_install(spec) else { assert false; return }
+    assert plan.action.argv.contains("--install-links=false") && plan.lookups.is_empty()
+    assert (state.package_json ?? "") == "{}" && state.journal.is_empty()
+    state.packages.insert("/src", valid_package())
+    let .Ok(receipt) = state.finish(Output { stdout: r#"{"error":false}"# }) else { assert false; return }
+    let .Some(installed) = receipt else { assert false; return }
+    assert installed.install_path == "/src" && installed.pkg == valid_package()
+}
+
+test "npmport the next install reads newly installed dependencies after acquiring the lock" {
+    let state = Project.new("/app")
+    let .Ok(other) = hemium.registry.resolve_install_spec("driver", "other", "npm", "", "/app") else { assert false; return }
+    let failed_lookup = lookup_policy(other, Output { failure: "offline" }, Output {})
+    assert state.begin_install(package_spec(), native_lookup()).is_ok()
+    assert state.begin_install(other, failed_lookup).is_err()
+    state.packages.insert("node_modules/pkg", valid_package())
+    state.packages.insert("node_modules/native", r#"{"name":"native","version":"2.0.0"}"#)
+    state.package_json = .Some(r#"{"devDependencies":{"pkg":"1.2.0"},"allowScripts":{"native":true,"user@1.0.0":false}}"#)
+    assert state.finish(Output {}).is_ok()
+    let .Ok(plan) = state.begin_install(other, failed_lookup) else { assert false; return }
+    assert plan.action.argv.contains("other")
+    assert hemium.field(state.journal, "added") == r#"{"native@2.0.0":true}"#
+    assert state.finish(Output { code: .Some(1) }).is_err()
+    assert state.journal.is_empty() && (state.package_json ?? "") == r#"{"devDependencies":{"pkg":"1.2.0"}}"#
+    assert state.begin_install(package_spec()).is_ok()
+    assert state.journal.is_empty()
+    assert state.finish(Output {}).is_ok()
+}
+
+test "npmport stale lookup data cannot pin another version or authorize its dependencies" {
+    let spec = package_spec()
+    let policy = Output { stdout: r#"{"allowScripts":{"native":true}}"# }
+    for response in [
+        packed("2.0.0"), packed("1.9.0-alpha.1"),
+        Output { stdout: r#"{"other":{"version":"1.2.0"}}"# },
+        Output { stdout: r#"{"other":{"name":"pkg","version":"1.2.0"}}"# },
+        Output { stdout: r#"[{"version":"1.2.0"},{"version":"1.3.0"}]"# },
+    ] {
+        let lookup = lookup_policy(spec, response, policy)
+        assert lookup.commands.len() == 1 && lookup.resolved.is_none()
+    }
+    let state = Project.new("/app")
+    let lookup = Lookup { resolved: .Some(hemium.registry.ResolvedPackage {
+        name: "pkg", version: "2.0.0", allow_scripts: r#"{"native":true}"#,
+    }) }
+    let .Ok(plan) = state.begin_install(spec, lookup) else { assert false; return }
+    assert plan.action.argv.contains("pkg@^1") && plan.action.allow_scripts == "{}"
+    assert state.journal.is_empty()
+    state.packages.insert("node_modules/pkg", valid_package().replace("1.2.0", "2.0.0"))
+    assert state.finish(Output {}).is_err()
+}
+
+test "npmport captured selectors distinguish tags, prereleases, exact versions and major zero" {
+    assert hemium.registry.version_fits_selector("next", "1.3.0-beta.1")
+    assert hemium.registry.version_fits_selector("^0", "0.7.0")
+    assert hemium.registry.version_fits_selector("0.7", "0.7.1")
+    assert hemium.registry.version_fits_selector("^1 || ^3", "3.5.0")
+    assert !hemium.registry.version_fits_selector("^1 || ^3", "2.5.0")
+    assert !hemium.registry.version_fits_selector("1.2.0", "1.2.1")
+    assert !hemium.registry.version_fits_selector("0.7", "0.8.0")
+    assert !hemium.registry.version_fits_selector("^0", "0.7.0-beta.1")
+    assert !hemium.registry.version_fits_selector(">=2 <1", "1.4.0")
+}
+
+test "npmport list and info plans accept scoped package names and default to full output" {
+    let .Ok(all) = plan_list() else { assert false; return }
+    assert std.text.join(all.argv, " ") == "list --json"
+    let .Ok(one) = plan_list("@scope/pkg") else { assert false; return }
+    assert std.text.join(one.argv, " ") == "list @scope/pkg --json"
+    assert plan_list("--help").is_err()
+    let .Ok(info) = plan_info("@scope/pkg") else { assert false; return }
+    assert std.text.join(info.argv, " ") == "info @scope/pkg --json"
+    let unnamed = Output { stdout: r#"[{"version":"1.2.0"}]"# }
+    let lookup = lookup_policy(package_spec(), unnamed, Output { stdout: "{}" })
+    let .Some(resolved) = lookup.resolved else { assert false; return }
+    assert resolved.name == "pkg" && resolved.version == "1.2.0"
+}

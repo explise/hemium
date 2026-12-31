@@ -122,12 +122,26 @@ pub fn package_info(raw: str) -> str {
 }
 
 priv fn packed_entry(raw: str) -> str {
-    let entry = if hemium.kind(raw) == "array" { hemium.array(raw).get_cloned(0) ?? "" } else { raw.clone() }
+    let entry = raw.clone()
+    if hemium.kind(raw) == "array" {
+        let rows = hemium.array(raw)
+        if rows.len() != 1 { return "" }
+        entry = rows[0].clone()
+    }
     if hemium.kind(entry) != "object" { return "" }
     if hemium.kind(hemium.field(entry, "version")) == "string" { return entry }
     let data = hemium.obj(entry)
+    if data.len() != 1 { return "" }
     for key in data.keys_view() {
-        return hemium.read(data, key)
+        let value = hemium.read(data, key)
+        if !valid_package_name(key) || hemium.kind(value) != "object" { return "" }
+        let fields = hemium.obj(value)
+        if fields.contains("name") {
+            if hemium.text(value, "name") != key { return "" }
+            return value
+        }
+        fields.insert("name", hemium.quote(key))
+        return hemium.pack(fields)
     }
     ""
 }
@@ -160,12 +174,15 @@ pub fn resolve_registry_package(packed: str, view_result: str) -> Option<Resolve
     let version = exact_version(hemium.text(entry, "version"))
     if version.is_empty() { return .None }
     let manifest = package_info(view_result)
+    if hemium.kind(manifest) != "object" { return .None }
     let package_name = hemium.text(entry, "name")
     let view_name = hemium.text(manifest, "name")
+    if !hemium.field(entry, "name").is_empty() && !valid_package_name(package_name) { return .None }
+    if !hemium.field(manifest, "name").is_empty() && !valid_package_name(view_name) { return .None }
     if !package_name.is_empty() && !view_name.is_empty() && package_name != view_name { return .None }
     let name = if package_name.is_empty() { view_name.clone() } else { package_name.clone() }
     let declared = hemium.text(manifest, "version")
-    if !declared.is_empty() && exact_version(declared) != version { return .None }
+    if !hemium.field(manifest, "version").is_empty() && exact_version(declared) != version { return .None }
     let policy = sanitize_allow_scripts(hemium.field(manifest, "allowScripts"))
     .Some(ResolvedPackage { name: move name, version: move version, allow_scripts: move policy })
 }
@@ -191,7 +208,8 @@ pub fn install_plan(cwd: str, spec: InstallSpec, has_appium: bool, omit_peer: bo
     if spec.source == "npm" {
         if resolved is .Some(pkg) {
             let version = exact_version(pkg.version)
-            if !version.is_empty() && (pkg.name.is_empty() || pkg.name == spec.name) {
+            if version_fits_selector(spec.version, version) &&
+                (pkg.name.is_empty() || pkg.name == spec.name) {
                 argument = "${spec.name}@$version"
                 policy = sanitize_allow_scripts(pkg.allow_scripts)
             }
@@ -211,12 +229,17 @@ pub fn uninstall_plan(cwd: str, name: str) -> Option<Command> {
 }
 
 pub fn installation_receipt(kind: str, spec: InstallSpec, path: str, pkg: str) -> Result<str,str> {
+    if hemium.kind(pkg) != "object" { return .Err("Invalid package.json") }
     let appium = hemium.field(pkg, "appium")
     if kind != "driver" && kind != "plugin" { return .Err("Unknown extension type") }
     let name = hemium.text(pkg, "name")
     if !valid_package_name(name) { return .Err("Invalid or missing package name") }
     let version = hemium.text(pkg, "version")
-    if version.is_empty() { return .Err("Missing package version") }
+    if version.trim().is_empty() { return .Err("Missing package version") }
+    if spec.source != "local" && name != spec.name { return .Err("Unexpected package name '$name'") }
+    if spec.source == "npm" && !version_fits_selector(spec.version, version) {
+        return .Err("Unexpected package version '$version' for '${spec.argument}'")
+    }
     if hemium.kind(appium) != "object" { return .Err("Missing appium extension metadata") }
     for key in ["${kind}Name", "mainClass"] {
         if hemium.text(appium, key).trim().is_empty() { return .Err("Missing appium.$key") }
@@ -224,6 +247,10 @@ pub fn installation_receipt(kind: str, spec: InstallSpec, path: str, pkg: str) -
     if kind == "driver" {
         let problems = hemium.extensions.driver_problems(appium)
         if !problems.is_empty() { return .Err(hemium.extensions.describe_errors(problems)) }
+        if hemium.text(appium, "automationName").trim().is_empty() { return .Err("Missing appium.automationName") }
+        for platform in hemium.array(hemium.field(appium, "platformNames")) {
+            if hemium.string(platform).trim().is_empty() { return .Err("Empty platform name") }
+        }
     }
     let record = hemium.obj(appium)
     record.insert("pkgName", hemium.quote(name))
@@ -232,6 +259,7 @@ pub fn installation_receipt(kind: str, spec: InstallSpec, path: str, pkg: str) -
     record.insert("installSpec", hemium.quote(spec.spec))
     record.insert("installPath", hemium.quote(path))
     let required = hemium.text(hemium.field(pkg, "peerDependencies"), "appium")
+    let _ = record.shift_remove("appiumVersion")
     if !required.is_empty() { record.insert("appiumVersion", hemium.quote(required)) }
     .Ok(hemium.pack(record))
 }
@@ -533,4 +561,146 @@ pub fn installed_policy(project: str, packages: Map<str,str>, exclude: str) -> s
         }
     }
     hemium.pack(result)
+}
+
+// Test an intersection with the existing npm dependency bounds parser. Repeating the
+// constraint for each alternative keeps "1 || 2" from accepting an unrelated release.
+priv fn range_intersects(range: str, constraint: str) -> bool {
+    for alternative in range.split("||") {
+        let terms = std.text.join(std.text.split_whitespace(alternative), " ")
+        if terms.contains(" - ") {
+            let ends = terms.split(" - ")
+            if ends.len() != 2 { continue }
+            terms = ">=${ends[0]} <=${ends[1]}"
+        }
+        if !hemium.environment.minimum_dependency_version("$terms $constraint").is_empty() { return true }
+    }
+    false
+}
+
+/// Captured pack outputs must honor numeric ranges. Tag bindings are supplied by npm
+/// or checked against the dist-tags map when a registry snapshot is available.
+pub fn version_fits_selector(selector: str, raw: str) -> bool {
+    let version = exact_version(raw)
+    if version.is_empty() { return false }
+    let range = selector.trim()
+    if range.is_empty() { return true }
+    let requested = exact_version(range)
+    if !requested.is_empty() { return requested == version }
+    if hemium.environment.minimum_dependency_version(range).is_empty() {
+        return valid_name_part(range) && (range.byte(0) < 48 || range.byte(0) > 57)
+    }
+    if version.contains("-") {
+        let base = version.split("-")[0].clone()
+        if !range.contains("$base-") { return false }
+    }
+    range_intersects(range, "=$version")
+}
+
+priv fn choose_release(releases: Releases, tags: str, selector: str) -> str {
+    let range = selector.trim()
+    if range.is_empty() || range == "latest" { return releases.latest.clone() }
+    let exact = exact_version(range)
+    if !exact.is_empty() { return if releases.manifests.contains(exact) { exact } else { "" } }
+    let tagged = exact_version(hemium.text(tags, range))
+    if !tagged.is_empty() { return if releases.manifests.contains(tagged) { tagged } else { "" } }
+    let best = ""
+    for candidate in releases.manifests.keys_view() {
+        // A prerelease qualifies only when the range names its exact base.
+        if candidate.contains("-") {
+            let base = candidate.split("-")[0].clone()
+            if !range.contains("$base-") { continue }
+        }
+        if !range_intersects(range, "=$candidate") { continue }
+        if prefer_release(candidate, best, releases.manifests) { best = candidate.clone() }
+    }
+    best
+}
+
+priv fn package_at(releases: Releases, name: str, version: str) -> Result<ResolvedPackage,str> {
+    let manifest = hemium.read(releases.manifests, version)
+    if manifest.is_empty() { return .Err("Missing manifest for $name@$version") }
+    let id = hemium.field(manifest, "name")
+    if !id.is_empty() && hemium.string(id) != name { return .Err("Unexpected package name for $name@$version") }
+    let declared = hemium.field(manifest, "version")
+    if !declared.is_empty() && exact_version(hemium.string(declared)) != version {
+        return .Err("Unexpected package version for $name@$version")
+    }
+    .Ok(ResolvedPackage {
+        name: name.clone(), version: version.clone(),
+        allow_scripts: sanitize_allow_scripts(hemium.field(manifest, "allowScripts")),
+    })
+}
+
+priv fn validate_document(name: str, document: str) -> str {
+    if !valid_package_name(name) { return "Invalid package name" }
+    if hemium.kind(document) != "object" { return "Invalid registry response for $name" }
+    let id = hemium.field(document, "name")
+    if !id.is_empty() && hemium.string(id) != name { return "Unexpected registry package for $name" }
+    ""
+}
+
+/// Resolve a captured registry document without invoking npm. With an unversioned spec
+/// only, a newer server requirement may trigger a fallback to an older compatible major.
+pub fn resolve_install_release(spec: InstallSpec, document: str, server: str,
+        settings: ReleaseSettings = ReleaseSettings {}) -> Result<ResolvedPackage,str> {
+    if spec.source != "npm" { return .Err("Only npm packages have registry releases") }
+    let error = validate_document(spec.name, document)
+    if !error.is_empty() { return .Err(error) }
+    let releases = select_releases(document, settings)
+    let selected = choose_release(releases, hemium.field(document, "dist-tags"), spec.version)
+    if selected.is_empty() { return .Err("No eligible release for ${spec.argument}") }
+    let required = server_requirement(hemium.read(releases.manifests, selected))
+    if hemium.extensions.appium_compatible(required, server) {
+        return package_at(releases, spec.name, selected)
+    }
+    if !spec.version.is_empty() || !range_intersects(required, ">$server") {
+        return .Err("${spec.name}@$selected requires Appium $required, installed version is $server")
+    }
+    let .Some(latest) = hemium.support.coerce_version(selected) else { return .Err("Invalid latest version") }
+    let best = ""
+    for major in releases.by_major.keys_view() {
+        if major >= latest.major { continue }
+        let candidate = releases.by_major.get(major) ?? ""
+        let range = server_requirement(hemium.read(releases.manifests, candidate))
+        if hemium.extensions.appium_compatible(range, server) &&
+            (best.is_empty() || hemium.support.compare_versions(candidate, ">", best)) {
+            best = candidate.clone()
+        }
+    }
+    if best.is_empty() { return .Err("No eligible version of ${spec.name} supports Appium $server") }
+    package_at(releases, spec.name, best)
+}
+
+pub struct UpdatePlan {
+    pub available: Updates
+    pub target: Option<ResolvedPackage> = .None
+}
+
+/// Pick an update for an installed manifest record, retaining incompatible-version
+/// diagnostics even when an eligible safe or explicitly enabled major upgrade exists.
+pub fn plan_update(record: str, document: str, server: str, allow_major: bool = false,
+        settings: ReleaseSettings = ReleaseSettings {}) -> Result<UpdatePlan,str> {
+    if hemium.kind(record) != "object" || hemium.text(record, "installType") != "npm" {
+        return .Err("Only npm-installed extensions can be updated")
+    }
+    let name = hemium.text(record, "pkgName")
+    let error = validate_document(name, document)
+    if !error.is_empty() { return .Err(error) }
+    let releases = select_releases(document, settings)
+    let current = hemium.text(record, "version")
+    let .Ok(available) = check_updates(releases, current, server) else {
+        return .Err("Could not parse current version '$current'")
+    }
+    let version = if allow_major && !available.unsafe_update.is_empty() {
+        available.unsafe_update.clone()
+    } else { available.safe_update.clone() }
+    if version.is_empty() { return .Ok(UpdatePlan { available: move available }) }
+    let required = server_requirement(hemium.read(releases.manifests, version))
+    if !hemium.extensions.appium_compatible(required, server) {
+        return .Err("$name@$version requires Appium $required, installed version is $server")
+    }
+    let target = package_at(releases, name, version)
+    if target is .Err(message) { return .Err(message.clone()) }
+    .Ok(UpdatePlan { available: move available, target: target.ok() })
 }

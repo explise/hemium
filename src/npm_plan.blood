@@ -1,0 +1,313 @@
+// In-memory command plans and captured npm outputs from packages/appium/lib/utils/npm.ts.
+// This module does not invoke a process or access the host environment.
+namespace hemium.npm_plan
+
+pub struct Output {
+    pub stdout: str = ""
+    pub stderr: str = ""
+    pub code: Option<i64> = .Some(0)
+    pub failure: str = ""
+}
+
+priv fn read_only(argv: Vec<str>) -> hemium.registry.Command {
+    hemium.registry.Command { argv: argv.clone(), lock_path: "" }
+}
+
+pub fn command_error(command: hemium.registry.Command, output: Output) -> str {
+    if !output.failure.is_empty() { return output.failure.clone() }
+    let status = "null"
+    if output.code is .Some(code) {
+        if code == 0 { return "" }
+        status = "$code"
+    }
+    let args = std.text.join(command.argv, " ")
+    "npm command '$args' failed with code $status.\n\nSTDOUT:\n${output.stdout.trim()}\n\nSTDERR:\n${output.stderr.trim()}"
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+/// npm uses these three codes for a missing package, tag, or matching release.
+pub fn missing_release(message: str) -> bool {
+    let start: u64 = 0
+    for i in 0..=message.len() {
+        if i < message.len() && is_word_byte(message.byte(i)) { continue }
+        if start < i {
+            let token = message[start..i]
+            if token == "E404" || token == "ETARGET" || token == "ENOVERSIONS" { return true }
+        }
+        start = i + 1
+    }
+    false
+}
+
+pub struct VersionQuery {
+    pub command: hemium.registry.Command
+    pub name: str
+    pub selector: str = ""
+    pub current: str = ""
+}
+
+pub fn plan_version(name: str, selector: str = "latest") -> Result<VersionQuery,str> {
+    if !hemium.registry.valid_package_name(name) { return .Err("Invalid package name") }
+    let argument = if selector.is_empty() { name.clone() } else { "$name@$selector" }
+    let .Ok(spec) = hemium.registry.resolve_install_spec("driver", argument, "npm", "", "") else {
+        return .Err("Invalid registry selector")
+    }
+    .Ok(VersionQuery {
+        command: read_only(["pack", spec.argument.clone(), "--dry-run", "--json"]),
+        name: name.clone(), selector: selector.clone(),
+    })
+}
+
+pub fn plan_safe_upgrade(name: str, current: str) -> Result<VersionQuery,str> {
+    let .Some(parsed) = hemium.support.coerce_version(current) else {
+        return .Err("Could not parse current version '$current'")
+    }
+    let .Ok(query) = plan_version(name, "^${parsed.major}") else { return .Err("Invalid package name") }
+    query.current = current.clone()
+    .Ok(query)
+}
+
+/// Missing releases are ordinary empty results. Other failures retain their diagnostics.
+pub fn resolve_version(query: VersionQuery, output: Output) -> Result<Option<str>,str> {
+    let failure = command_error(query.command, output)
+    if !failure.is_empty() {
+        if missing_release(output.failure) || missing_release(output.stdout) || missing_release(output.stderr) {
+            return .Ok(.None)
+        }
+        return .Err(failure)
+    }
+    let .Some(pkg) = hemium.registry.resolve_registry_package(output.stdout, "{}") else { return .Ok(.None) }
+    if !pkg.name.is_empty() && pkg.name != query.name { return .Err("Unexpected package in npm pack output") }
+    if !hemium.registry.version_fits_selector(query.selector, pkg.version) { return .Ok(.None) }
+    if !query.current.is_empty() {
+        let .Some(current) = hemium.support.coerce_version(query.current) else { return .Err("Invalid current version") }
+        let .Some(candidate) = hemium.support.coerce_version(pkg.version) else { return .Ok(.None) }
+        if candidate.major != current.major || !candidate.prerelease.is_empty() ||
+            !hemium.support.compare_versions(pkg.version, ">=", query.current) { return .Ok(.None) }
+    }
+    .Ok(.Some(pkg.version.clone()))
+}
+
+pub fn plan_list(name: str = "") -> Result<hemium.registry.Command,str> {
+    if name.is_empty() { return .Ok(read_only(["list", "--json"])) }
+    if !hemium.registry.valid_package_name(name) { return .Err("Invalid package name") }
+    .Ok(read_only(["list", name.clone(), "--json"]))
+}
+
+pub fn plan_info(spec: str, fields: Vec<str> = []) -> Result<hemium.registry.Command,str> {
+    if hemium.registry.resolve_install_spec("driver", spec, "npm", "", "").is_err() {
+        return .Err("Invalid registry specification")
+    }
+    let argv: Vec<str> = ["info", spec.clone()]
+    for field in fields {
+        if field.is_empty() || field.starts_with("-") || field.trim() != field {
+            return .Err("Invalid npm info field")
+        }
+        argv.push(field.clone())
+    }
+    argv.push("--json")
+    .Ok(read_only(argv))
+}
+
+pub fn read_info(command: hemium.registry.Command, output: Output) -> Result<str,str> {
+    let failure = command_error(command, output)
+    if !failure.is_empty() { return .Err(failure) }
+    .Ok(hemium.registry.package_info(output.stdout))
+}
+
+pub struct Lookup {
+    pub commands: Vec<hemium.registry.Command> = []
+    pub resolved: Option<hemium.registry.ResolvedPackage> = .None
+}
+
+/// The read-only policy lookup is best effort. A failed lookup leaves the original argument intact.
+pub fn lookup_policy(spec: hemium.registry.InstallSpec, packed: Output, viewed: Output) -> Lookup {
+    let lookup = Lookup {}
+    if spec.source != "npm" { return lookup }
+    let .Ok(query) = plan_version(spec.name, spec.version) else { return lookup }
+    lookup.commands.push(query.command.clone())
+    let .Ok(candidate) = resolve_version(query, packed) else { return lookup }
+    let .Some(version) = candidate else { return lookup }
+    let command = read_only(["view", "${spec.name}@$version", "--json"])
+    lookup.commands.push(command.clone())
+    if !command_error(command, viewed).is_empty() { return lookup }
+    let .Some(resolved) = hemium.registry.resolve_registry_package(packed.stdout, viewed.stdout) else { return lookup }
+    if !resolved.name.is_empty() && resolved.name != spec.name { return lookup }
+    resolved.name = spec.name.clone()
+    lookup.resolved = .Some(move resolved)
+    lookup
+}
+
+pub struct InstallOptions {
+    pub has_appium: bool = false
+    pub omit_peer: bool = false
+    // Only the captured comma-separated list from "config get allow-scripts".
+    pub approvals: str = ""
+    pub recovery_error: str = ""
+}
+
+pub struct InstallPlan {
+    pub lookups: Vec<hemium.registry.Command>
+    pub action: hemium.registry.Command
+}
+
+pub struct Receipt {
+    pub install_path: str
+    pub pkg: str
+}
+
+priv struct Pending {
+    command: hemium.registry.Command
+    package_dir: str = ""
+    name: str = ""
+    version: str = ""
+    selector: str = ""
+}
+
+/// A caller-owned snapshot. One mutation can be pending at a time.
+/// Package keys are node_modules directories relative to cwd or absolute local source directories.
+pub struct Project {
+    pub cwd: str
+    pub package_json: Option<str> = .None
+    pub packages: Map<str,str> = Map.new()
+    pub journal: str = ""
+    pub warnings: Vec<str> = []
+    priv active: Option<Pending> = .None
+}
+
+pub fn Project.new(cwd: str) -> Project { Project { cwd: cwd.clone() } }
+
+pub fn Project.is_locked(project: Project) -> bool { project.active.is_some() }
+
+pub fn Project.journal_path(project: Project) -> str {
+    std.path.join(project.cwd, "node_modules/.cache/appium/allow-scripts.pending.json")
+}
+
+priv fn recover(mut project: Project, failure: str) -> str {
+    if project.is_locked() { return "Another change to ${project.cwd} is in progress" }
+    if project.journal.is_empty() { return "" }
+    if hemium.kind(project.journal).is_empty() {
+        let warning = "Ignoring the corrupted journal '${project.journal_path()}'"
+        project.warnings.push(move warning)
+        project.journal = ""
+        return ""
+    }
+    let problem = failure.clone()
+    if project.package_json is .Some(raw) {
+        if hemium.kind(raw) != "object" { problem = "Unreadable package.json" }
+    }
+    if !problem.is_empty() {
+        return "Could not remove the leftover install script policy from '${project.cwd}/package.json': $problem. Retry or check '${project.journal_path()}'"
+    }
+    if project.package_json is .Some(raw) {
+        let cleaned = hemium.registry.revoke_policy(raw, project.journal)
+        project.package_json = .Some(move cleaned)
+    }
+    project.journal = ""
+    ""
+}
+
+/// Read-only policy lookups can precede the lock. Recovery and installed dependency scans
+/// always use the current project snapshot, even for lookups prepared during another install.
+pub fn Project.begin_install(mut project: Project, spec: hemium.registry.InstallSpec,
+        lookup: Lookup = Lookup {}, options: InstallOptions = InstallOptions {}) -> Result<InstallPlan,str> {
+    if spec.source == "local" {
+        if !std.path.is_abs(spec.name) { return .Err("Missing absolute local package path") }
+    } else if !hemium.registry.valid_package_name(spec.name) { return .Err("Invalid package name") }
+    let error = recover(mut project, options.recovery_error)
+    if !error.is_empty() { return .Err(error) }
+    let pkg = project.package_json ?? "{}"
+    if hemium.kind(pkg) != "object" { return .Err("Unreadable package.json in ${project.cwd}") }
+    let command = hemium.registry.install_plan(project.cwd, spec, options.has_appium, options.omit_peer, lookup.resolved)
+    let queries = lookup.commands.clone()
+    let installed = hemium.registry.installed_policy(pkg, project.packages, spec.name)
+    let existing = hemium.registry.sanitize_allow_scripts(hemium.field(pkg, "allowScripts"))
+    if existing == "{}" && (installed != "{}" || command.allow_scripts != "{}") {
+        queries.push(hemium.registry.Command {
+            argv: ["config", "get", "allow-scripts"], lock_path: command.lock_path.clone(),
+        })
+    }
+    let change = hemium.registry.apply_policy(pkg, options.approvals, installed, command.allow_scripts)
+    let pending = Pending { command: command.clone(), package_dir: "node_modules/${spec.name}", name: spec.name.clone() }
+    if spec.source == "local" {
+        pending.package_dir = spec.name.clone()
+        pending.name = ""
+    } else if spec.source == "npm" {
+        pending.selector = spec.version.clone()
+        pending.version = hemium.registry.exact_version(spec.version)
+        if lookup.resolved is .Some(resolved) {
+            let version = hemium.registry.exact_version(resolved.version)
+            if command.argv.contains("${spec.name}@$version") { pending.version = move version }
+        }
+    }
+    project.active = .Some(move pending)
+    project.journal = change.journal.clone()
+    project.package_json = .Some(change.package_json.clone())
+    .Ok(InstallPlan { lookups: move queries, action: move command })
+}
+
+pub fn Project.begin_uninstall(mut project: Project, name: str, recovery_error: str = "") -> Result<hemium.registry.Command,str> {
+    let .Some(command) = hemium.registry.uninstall_plan(project.cwd, name) else { return .Err("Invalid package name") }
+    let error = recover(mut project, recovery_error)
+    if !error.is_empty() { return .Err(error) }
+    project.active = .Some(Pending { command: command.clone() })
+    .Ok(command)
+}
+
+priv fn cleanup(mut project: Project, failure: str) {
+    if project.journal.is_empty() { return }
+    let reason = failure.clone()
+    if project.package_json is .Some(pkg) {
+        if hemium.kind(pkg) != "object" { reason = "Unreadable package.json" }
+        if reason.is_empty() {
+            let cleaned = hemium.registry.revoke_policy(pkg, project.journal)
+            project.package_json = .Some(move cleaned)
+        }
+    }
+    if reason.is_empty() { project.journal = ""; return }
+    let entries = hemium.obj(hemium.field(project.journal, "added"))
+    let names: Vec<str> = []
+    for key in entries.keys_view() { names.push(key.clone()) }
+    let warning = "Could not remove the install script policy from '${project.cwd}/package.json': $reason. Remaining entries: ${std.text.join(names, ", ")}"
+    project.warnings.push(move warning)
+}
+
+priv fn json_error(raw: str) -> str {
+    if hemium.kind(raw) != "object" { return "" }
+    let error = hemium.field(raw, "error")
+    if error.is_empty() || error == "false" || error == "null" || error == "0" { return "" }
+    if hemium.kind(error) == "string" { return hemium.string(error) }
+    error
+}
+
+/// The caller supplies npm's captured package changes before finishing. Revocation
+/// runs on failure as well as success and preserves edits made since begin_install.
+pub fn Project.finish(mut project: Project, output: Output, cleanup_error: str = "") -> Result<Option<Receipt>,str> {
+    let .Some(pending) = project.active.clone() else { return .Err("No installation or removal in progress") }
+    cleanup(mut project, cleanup_error)
+    project.active = .None
+    let failure = command_error(pending.command, output)
+    if !failure.is_empty() { return .Err(failure) }
+    if pending.package_dir.is_empty() { return .Ok(.None) }
+    let error = json_error(output.stdout)
+    if !error.is_empty() { return .Err(error) }
+    let path = if std.path.is_abs(pending.package_dir) { pending.package_dir.clone() }
+        else { std.path.join(project.cwd, pending.package_dir) }
+    let pkg = hemium.read(project.packages, pending.package_dir)
+    if hemium.kind(pkg) != "object" {
+        return .Err("The package was not downloaded correctly. Missing or unreadable $path/package.json")
+    }
+    if !pending.name.is_empty() && hemium.text(pkg, "name") != pending.name {
+        return .Err("Unexpected package name in $path/package.json")
+    }
+    if !pending.version.is_empty() && hemium.registry.exact_version(hemium.text(pkg, "version")) != pending.version {
+        return .Err("Expected version ${pending.version} in $path/package.json")
+    }
+    if !pending.selector.is_empty() && !hemium.registry.version_fits_selector(pending.selector, hemium.text(pkg, "version")) {
+        return .Err("Expected a release matching ${pending.selector} in $path/package.json")
+    }
+    .Ok(.Some(Receipt { install_path: move path, pkg: move pkg }))
+}
