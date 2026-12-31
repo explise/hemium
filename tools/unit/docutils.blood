@@ -1,0 +1,226 @@
+// Native calls for packages/docutils/test/unit. The only host data is from the
+// upstream test's mock responses or a fixture map supplied by the caller.
+namespace hemium.unit_api
+
+priv fn docutils_value(replies: str, key: str) -> str {
+    hemium.field(hemium.field(replies, key), "value")
+}
+
+priv fn docutils_command_args(cmd: hemium.docutils.Command) -> str {
+    "[${hemium.quote(cmd.executable)},${std.json.encode(cmd.args)}]"
+}
+
+priv fn docutils_host(raw: str) -> hemium.docutils.Host {
+    let host = hemium.docutils.Host {
+        cwd: hemium.text(raw, "cwd"),
+        python: hemium.text(raw, "python"),
+        python3: hemium.text(raw, "python3"),
+        virtual_env: hemium.text(raw, "virtualEnv"),
+        windows: hemium.field(raw, "windows") == "true",
+        mkdocs: hemium.text(raw, "mkdocs"),
+        mkdocs_module: hemium.field(raw, "module") == "true",
+        directories: std.json.decode<Vec<str>>(hemium.field(raw, "directories")) ?? [],
+    }
+    let files = hemium.obj(hemium.field(raw, "files"))
+    for path in files.keys_view() { host.files.insert(path.clone(), hemium.string(hemium.read(files, path))) }
+    host
+}
+
+priv fn docutils_mock_host(raw: str) -> hemium.docutils.Host {
+    let replies = hemium.field(raw, "replies")
+    let opts = hemium.field(raw, "opts")
+    let python = hemium.text(opts, "pythonPath")
+    if python.is_empty() { python = hemium.string(docutils_value(replies, "python")) }
+    let host = hemium.docutils.Host {
+        cwd: hemium.text(raw, "cwd"),
+        python3: move python,
+        python_error: hemium.text(hemium.field(replies, "python"), "error"),
+        mkdocs_module: docutils_value(replies, "installed") == "true",
+        mike: hemium.string(docutils_value(replies, "mike")),
+    }
+    let doc = hemium.field(replies, "config")
+    if !doc.is_empty() {
+        let path = hemium.string(hemium.array(hemium.field(doc, "args")).get(0) ?? "")
+        if hemium.kind(hemium.field(doc, "value")) == "object" {
+            host.files.insert(path.clone(), hemium.field(doc, "value"))
+        } else if hemium.text(doc, "code") != "ENOENT" {
+            host.read_errors.insert(path.clone(), hemium.text(doc, "error"))
+        }
+    }
+    host
+}
+
+priv fn docutils_config(opts: str, replies: str) -> str {
+    let explicit = hemium.text(opts, "mkdocsYml")
+    if !explicit.is_empty() { return explicit }
+    hemium.string(docutils_value(replies, "path"))
+}
+
+// Return the next unanswered host operation. Replaying the native plan after
+// each reply lets validation failures and early returns control all later calls.
+priv fn docutils_request(actions: Vec<hemium.docutils.Action>, commands: Vec<hemium.docutils.Command>,
+                     input: str, validating: bool) -> Option<hemium.Reply> {
+    let replies = hemium.obj(hemium.field(input, "replies"))
+    let index: u64 = 0
+    for action in actions {
+        let (key, method, args) = match action {
+            .FindPython => ("python", "findPython", "[]"),
+            .RequirePython => ("python", "requirePython", "[]"),
+            .CheckMkdocs => ("installed", "isMkDocsInstalled", "[]"),
+            .FindMike => ("mike", "findMike", "[]"),
+            .FindConfig(path) => ("path", "findMkDocsYml", "[${hemium.quote(path)}]"),
+            .ReadConfig(path) => ("config", "readMkDocsYml", "[${hemium.quote(path)}]"),
+            .ReadRequirements => ("requirements", "readFile", "[${hemium.field(input, "requirementsPath")},\"utf8\"]"),
+            .Run => {
+                let cmd = commands[index]
+                let id = "exec$index"
+                index += 1
+                if validating {
+                    (id, "exec", docutils_command_args(cmd))
+                } else {
+                    let api = if cmd.background { "spawnBackgroundProcess" } else { "execWithErrorHandling" }
+                    (id, api, "[${hemium.quote(cmd.executable)},${std.json.encode(cmd.args)},${cmd.options}]")
+                }
+            },
+        }
+        if !replies.contains(key) {
+            return .Some(hemium.ok("{\"request\":[${hemium.quote(key)},${hemium.quote(method)},$args]}"))
+        }
+    }
+    .None
+}
+
+priv fn docutils_probe(replies: str, key: str) -> hemium.docutils.Probe {
+    let result = hemium.field(replies, key)
+    hemium.docutils.Probe {
+        stdout: hemium.text(hemium.field(result, "value"), "stdout"),
+        error: hemium.text(result, "error"),
+    }
+}
+
+priv fn docutils_validate(input: str) -> hemium.Reply {
+    let opts = hemium.field(input, "opts")
+    let replies = hemium.field(input, "replies")
+    let python = hemium.field(opts, "python") == "true"
+    let checks = hemium.docutils.Checks {
+        cwd: hemium.text(opts, "cwd"),
+        mkdocs_yml: docutils_config(opts, replies),
+        python_path: hemium.text(opts, "pythonPath"),
+        python, mkdocs: hemium.field(opts, "mkdocs") == "true",
+        python_version: docutils_probe(replies, "exec0"),
+        pip_list: docutils_probe(replies, "exec1"),
+        mkdocs_version: docutils_probe(replies, if python { "exec2" } else { "exec0" }),
+        requirements: hemium.string(docutils_value(replies, "requirements")),
+    }
+    let state = hemium.docutils.Validator { requirements: hemium.text(input, "cache") }
+    let result = state.validate(docutils_mock_host(input), checks)
+    if docutils_request(result.actions, result.commands, input, true) is .Some(request) { return request }
+    let events = Vec.new<str>()
+    for event in result.events {
+        events.push(match event {
+            .Begin(kinds) => "[\"begin\",${std.json.encode(kinds)}]",
+            .End(count) => "[\"end\",$count]",
+            .Failure(message) => "[\"fail\",${hemium.quote(message)}]",
+            .Success(message) => "[\"ok\",${hemium.quote(message)}]",
+        })
+    }
+    hemium.ok("{\"events\":${hemium.list(events)},\"error\":${hemium.quote(result.aborted)},\"cache\":${hemium.quote(state.requirements)}}")
+}
+
+priv fn docutils_build_opts(raw: str) -> hemium.docutils.BuildOptions {
+    let opts = hemium.docutils.BuildOptions {
+        cwd: hemium.text(raw, "cwd"), package_json: hemium.text(raw, "packageJson"),
+        prefixed_major: hemium.field(raw, "usePrefixedMajorVersion") == "true",
+        site_dir: hemium.text(raw, "siteDir"), serve: hemium.field(raw, "serve") == "true",
+        port: hemium.support.parse_u64_strict(hemium.field(raw, "port")),
+        push: hemium.field(raw, "push") == "true", deploy_prefix: hemium.text(raw, "deployPrefix"),
+        message: hemium.text(raw, "message"), deploy_version: hemium.text(raw, "deployVersion"),
+        alias: hemium.text(raw, "alias"),
+    }
+    let fields = hemium.obj(raw)
+    if fields.contains("host") { opts.host = .Some(hemium.text(raw, "host")) }
+    if fields.contains("execOpts") { opts.exec_options = hemium.field(raw, "execOpts") }
+    if fields.contains("serveOpts") { opts.serve_options = hemium.field(raw, "serveOpts") }
+    if fields.contains("branch") { opts.branch = hemium.text(raw, "branch") }
+    if fields.contains("remote") { opts.remote = hemium.text(raw, "remote") }
+    if fields.contains("aliasType") { opts.alias_type = hemium.text(raw, "aliasType") }
+    opts
+}
+
+priv fn docutils_plan(input: str, deploying: bool) -> hemium.Reply {
+    let raw = hemium.field(input, "opts")
+    let replies = hemium.field(input, "replies")
+    let opts = docutils_build_opts(raw)
+    opts.mkdocs_yml = docutils_config(raw, replies)
+    let host = docutils_mock_host(input)
+    let process_error = hemium.text(hemium.field(replies, "exec0"), "error")
+    let plan = if deploying { hemium.docutils.deploy(host, opts) }
+               else { hemium.docutils.build_site(host, opts, process_error) }
+    if docutils_request(plan.actions, [plan.command.clone()], input, false) is .Some(request) { return request }
+    let elapsed = hemium.support.parse_u64_strict(hemium.field(input, "elapsed")) ?? 0
+    hemium.ok("{\"error\":${hemium.quote(plan.error)},\"warning\":${hemium.quote(plan.warning)},\"success\":${hemium.quote(plan.site_success(elapsed))}}")
+}
+
+priv fn docutils_scaffold(name: str, args: Vec<str>) -> hemium.Reply {
+    let host = docutils_host(args[0])
+    let raw = args[1].clone()
+    let opts = hemium.docutils.ScaffoldOptions {
+        cwd: hemium.text(raw, "cwd"), package_json: hemium.text(raw, "packageJson"),
+        dest: hemium.text(raw, "dest"), dry_run: hemium.field(raw, "dryRun") == "true",
+        overwrite: hemium.field(raw, "overwrite") == "true",
+        site_name: hemium.text(raw, "siteName"), site_description: hemium.text(raw, "siteDescription"),
+        repo_name: hemium.text(raw, "repoName"), repo_url: hemium.text(raw, "repoUrl"),
+    }
+    if name == "transformArgs" {
+        let pkg = hemium.docutils.scaffold_package(host, opts)
+        if !pkg.error.is_empty() { return hemium.err("invalid argument", pkg.error) }
+        return hemium.ok("[${hemium.docutils.scaffold_transform_options(raw)},${pkg.content}]")
+    }
+    let doc = if name == "initMkDocs" { hemium.docutils.init_mkdocs(mut host, opts) }
+              else { hemium.docutils.scaffold(mut host, opts, hemium.string(args[2]), args[3], args[4] == "true") }
+    if !doc.error.is_empty() { return hemium.err("invalid argument", doc.error) }
+    let written = if doc.written { hemium.quote(hemium.read(host.files, doc.path)) } else { "null" }
+    hemium.ok("{\"result\":{\"path\":${hemium.quote(doc.path)},\"content\":${doc.content}},\"written\":$written}")
+}
+
+pub fn test_docutils(name: str, args: Vec<str>) -> hemium.Reply {
+    let a = args.get(0) ?? "{}"
+    let b = args.get(1) ?? "{}"
+    match name {
+        "argify" => hemium.ok(std.json.encode(hemium.docutils.argify(a))),
+        "relative" => hemium.ok(hemium.quote(hemium.docutils.relative(hemium.string(a), hemium.string(b)))),
+        "validate" => docutils_validate(a),
+        "buildSite" | "deploy" => docutils_plan(a, name == "deploy"),
+        "initPython" => {
+            let plan = hemium.docutils.init_python(docutils_host(a), hemium.text(a, "requirementsPath"),
+                hemium.text(b, "pythonPath"), hemium.field(b, "upgrade") == "true",
+                hemium.field(b, "dryRun") == "true", hemium.field(a, "env"))
+            if !plan.error.is_empty() { return hemium.err("invalid argument", plan.error) }
+            if plan.command.executable.is_empty() { return hemium.ok("null") }
+            hemium.ok("[${hemium.quote(plan.command.executable)},${std.json.encode(plan.command.args)},{\"env\":${plan.command.environment}}]")
+        },
+        "findPython" => hemium.ok(hemium.quote(hemium.docutils.find_python(docutils_host(a)))),
+        "mkdocsProbe" => {
+            let .Some(cmd) = hemium.docutils.mkdocs_probe(docutils_host(a)) else { return hemium.ok("null") }
+            hemium.ok(docutils_command_args(cmd))
+        },
+        "isMkDocsInstalled" => hemium.ok(std.json.encode(hemium.docutils.is_mkdocs_installed(docutils_host(a)))),
+        "findDeployVersion" => match hemium.docutils.find_deploy_version(docutils_host(a), docutils_build_opts(b)) {
+            .Ok(version) => hemium.ok(hemium.quote(version)),
+            .Err(reason) => hemium.err("invalid argument", reason),
+        },
+        "stringifyYaml" => hemium.ok(hemium.quote(hemium.docutils.stringify_yaml(a))),
+        "parseYaml" => {
+            let raw = hemium.yml.to_json(hemium.string(a), true)
+            if raw.is_empty() { return hemium.err("invalid argument", "Invalid YAML document") }
+            hemium.ok(raw)
+        },
+        "readMkDocsYml" => {
+            let doc = hemium.docutils.read_mkdocs_yml(docutils_host(a), hemium.string(b))
+            if !doc.error.is_empty() { return hemium.err("invalid argument", doc.error) }
+            hemium.ok(doc.content)
+        },
+        "transformArgs" | "scaffold" | "initMkDocs" => docutils_scaffold(name, args),
+        _ => hemium.err("unknown command", name),
+    }
+}

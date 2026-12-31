@@ -9,9 +9,11 @@ pub const MKDOCS_MISSING: str = "Could not find MkDocs executable; please run \"
 pub struct Host {
     pub cwd: str = "/"
     pub files: Map<str,str> = Map.new()
+    pub read_errors: Map<str,str> = Map.new()
     pub directories: Vec<str> = []
     pub python: str = ""
     pub python3: str = ""
+    pub python_error: str = ""
     pub virtual_env: str = ""
     pub windows: bool = false
     pub mkdocs: str = ""
@@ -29,11 +31,24 @@ pub struct Command {
     pub environment: str = "{}"
 }
 
+/// Host operations in execution order. Each Run corresponds to the next
+/// command in a validation report, or the single command in a build plan.
+pub enum Action {
+    FindPython, RequirePython, CheckMkdocs, FindMike, FindConfig(str),
+    ReadConfig(str), ReadRequirements, Run,
+}
+
 pub struct Plan {
+    pub actions: Vec<Action> = []
     pub command: Command = Command {}
     pub output_dir: str = ""
     pub warning: str = ""
     pub error: str = ""
+}
+
+pub fn Plan.site_success(plan: Plan, elapsed_ms: u64) -> str {
+    if plan.output_dir.is_empty() || !plan.error.is_empty() { return "" }
+    "Finished building site into ${plan.output_dir} (${elapsed_ms}ms)"
 }
 
 pub struct BuildOptions {
@@ -107,8 +122,15 @@ pub fn find_python(host: Host, explicit: str = "") -> str {
 
 pub fn mkdocs_version_args() -> Vec<str> { ["-m", "mkdocs", "--version"] }
 
+pub fn mkdocs_probe(host: Host) -> Option<Command> {
+    if !host.mkdocs.is_empty() { return .None }
+    let python = find_python(host)
+    if python.is_empty() { return .None }
+    .Some(Command { executable: move python, args: mkdocs_version_args() })
+}
+
 pub fn is_mkdocs_installed(host: Host) -> bool {
-    !host.mkdocs.is_empty() || (!find_python(host).is_empty() && host.mkdocs_module)
+    !host.mkdocs.is_empty() || (mkdocs_probe(host).is_some() && host.mkdocs_module)
 }
 
 pub fn find_mike(host: Host) -> str {
@@ -161,7 +183,7 @@ pub fn init_python(host: Host, requirements: str, python_path: str = "", upgrade
     if upgrade { args.push("--upgrade") }
     let env = hemium.obj(environment)
     env.insert("PIP_BREAK_SYSTEM_PACKAGES", "\"1\"")
-    Plan { command: Command { executable: move python, args: move args, environment: hemium.pack(env) } }
+    Plan { actions: [.Run], command: Command { executable: move python, args: move args, environment: hemium.pack(env) } }
 }
 
 pub fn find_deploy_version(host: Host, opts: BuildOptions) -> Result<str,str> {
@@ -185,14 +207,18 @@ priv fn config_missing(cwd: str) -> str {
     "Could not find mkdocs.yml from $cwd; please run \"appium-docs init\""
 }
 
-priv fn build_config(host: Host, opts: BuildOptions, deploying: bool) -> Result<str,str> {
+priv fn build_config(host: Host, opts: BuildOptions, deploying: bool, mut actions: Vec<Action>) -> Result<str,str> {
+    actions.push(.RequirePython)
+    if !host.python_error.is_empty() { return .Err(host.python_error.clone()) }
     if find_python(host).is_empty() { return .Err(PYTHON_MISSING.clone()) }
+    actions.push(.CheckMkdocs)
     if !is_mkdocs_installed(host) { return .Err(MKDOCS_MISSING.clone()) }
     if !opts.mkdocs_yml.is_empty() {
         if deploying { return .Ok(opts.mkdocs_yml.clone()) }
         return .Ok(resolve(host.cwd, opts.mkdocs_yml))
     }
     let cwd = resolve(host.cwd, opts.cwd)
+    actions.push(.FindConfig(cwd.clone()))
     let path = find_mkdocs_yml(host, cwd)
     if path.is_empty() { return .Err(config_missing(cwd)) }
     .Ok(move path)
@@ -207,8 +233,9 @@ priv fn address(opts: BuildOptions, mike: bool) -> str {
 
 /// Build the argv and evaluate an optional simulated process failure before reading the site directory.
 pub fn build_site(host: Host, opts: BuildOptions, process_error: str = "") -> Plan {
-    let path = match build_config(host, opts, false) {
-        .Err(error) => return Plan { error: move error },
+    let actions = Vec.new<Action>()
+    let path = match build_config(host, opts, false, mut actions) {
+        .Err(error) => return Plan { actions: move actions, error: move error },
         .Ok(value) => value,
     }
     let action = if opts.serve { "serve" } else { "build" }
@@ -230,13 +257,15 @@ pub fn build_site(host: Host, opts: BuildOptions, process_error: str = "") -> Pl
         command.args.push("-d")
         command.args.push(opts.site_dir.clone())
     }
+    actions.push(.Run)
     if opts.serve || !process_error.is_empty() {
-        return Plan { command: move command, warning: move warning, error: process_error.clone() }
+        return Plan { actions: move actions, command: move command, warning: move warning, error: process_error.clone() }
     }
     let site = opts.site_dir.clone()
     if site.is_empty() {
+        actions.push(.ReadConfig(path.clone()))
         let doc = read_mkdocs_yml(host, path)
-        if !doc.error.is_empty() { return Plan { command: move command, error: doc.error.clone() } }
+        if !doc.error.is_empty() { return Plan { actions: move actions, command: move command, error: doc.error.clone() } }
         site = hemium.text(doc.content, "site_dir")
         if site.is_empty() {
             site = "site"
@@ -244,7 +273,7 @@ pub fn build_site(host: Host, opts: BuildOptions, process_error: str = "") -> Pl
         }
     }
     let output = relative(resolve(host.cwd, opts.cwd), resolve(directory(path), site))
-    Plan { command: move command, output_dir: move output, warning: move warning }
+    Plan { actions: move actions, command: move command, output_dir: move output, warning: move warning }
 }
 
 priv fn mike_option(mut args: Vec<str>, name: str, value: str) {
@@ -255,19 +284,21 @@ priv fn mike_option(mut args: Vec<str>, name: str, value: str) {
 }
 
 pub fn deploy(host: Host, opts: BuildOptions) -> Plan {
-    let path = match build_config(host, opts, true) {
-        .Err(error) => return Plan { error: move error },
+    let actions = Vec.new<Action>()
+    let path = match build_config(host, opts, true, mut actions) {
+        .Err(error) => return Plan { actions: move actions, error: move error },
         .Ok(value) => value,
     }
     let version = opts.deploy_version.clone()
     if version.is_empty() {
         version = match find_deploy_version(host, opts) {
-            .Err(error) => return Plan { error: move error },
+            .Err(error) => return Plan { actions: move actions, error: move error },
             .Ok(value) => value,
         }
     }
+    actions.push(.FindMike)
     let mike = find_mike(host)
-    if mike.is_empty() { return Plan { error: "Could not find mike executable; please run \"appium-docs init\"" } }
+    if mike.is_empty() { return Plan { actions: move actions, error: "Could not find mike executable; please run \"appium-docs init\"" } }
     let args = Vec.new<str>()
     args.push(if opts.serve { "serve" } else { "deploy" })
     mike_option(mut args, "config-file", path)
@@ -291,7 +322,8 @@ pub fn deploy(host: Host, opts: BuildOptions) -> Plan {
         args.push(move version)
         if !opts.alias.is_empty() { args.push(opts.alias.clone()) }
     }
-    Plan { command: Command {
+    actions.push(.Run)
+    Plan { actions: move actions, command: Command {
         executable: move mike, args: move args, background: opts.serve,
         options: if opts.serve { opts.serve_options.clone() } else { opts.exec_options.clone() },
     } }

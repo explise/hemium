@@ -172,3 +172,13 @@ test "docutils custom initialization writes selected project metadata" {
     assert hemium.text(raw, "repo_url") == "https://github.com/custom/repo"
     assert hemium.text(raw, "repo_name") == "custom/repo"
 }
+
+test "docutils scaffold transformer receives the selected package and only its task options" {
+    let package = scaffold_package(docs_host(), ScaffoldOptions { cwd: "/project/sub" })
+    assert hemium.text(package.content, "name") == "demo"
+    let supplied = """
+    {"cwd":"/project","dryRun":true,"dest":"target","overwrite":false,
+     "suffix":"-docs","packageJson":"/project/package.json","languages":["en"]}
+    """
+    assert scaffold_transform_options(supplied) == "{\"suffix\":\"-docs\",\"languages\":[\"en\"]}"
+}

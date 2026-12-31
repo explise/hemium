@@ -194,3 +194,45 @@ test "docutils validation distinguishes missing, malformed and unnamed config" {
     assert unnamed.failures[0].contains("site_name")
     assert !unnamed.successes.contains("MkDocs config at /elsewhere/docs.yml OK")
 }
+
+test "docutils validator retains requirements but clears transient failures between validation runs" {
+    let host = docs_host()
+    let state = Validator {}
+    let checks = docs_checks()
+    checks.python_version.error = "spawn failed"
+    let first = state.validate(host, checks)
+    assert first.events.len() == 6
+    assert first.events[0] is .Begin(_)
+    assert first.events[1] is .Failure(_)
+    assert first.events[2] is .Success(_)
+    let .End(count) = first.events[5] else { assert false; return }
+    assert count == 1
+    assert first.actions[3] is .ReadRequirements
+    checks.requirements = "mike==0.0.0"
+    checks.python_version.error = ""
+    let second = state.validate(host, checks)
+    assert second.failures.is_empty() && second.aborted.is_empty()
+    for action in second.actions { assert !(action is .ReadRequirements) }
+    assert !validate(host, checks).aborted.is_empty()
+}
+
+test "docutils aborted validation reports earlier events and retries unreadable requirements" {
+    let state = Validator {}
+    let checks = docs_checks()
+    checks.requirements = ""
+    let report = state.validate(docs_host(), checks)
+    assert !report.aborted.is_empty()
+    assert report.events.len() == 2 && report.events[1] is .Success(_)
+    assert state.requirements.is_empty()
+    assert state.validate(docs_host(), docs_checks()).aborted.is_empty()
+}
+
+test "docutils configuration diagnostics retain host parse errors separately from missing files" {
+    let host = docs_host()
+    host.read_errors.insert("/project/mkdocs.yml", "Nested mappings are not allowed")
+    let report = validate(host, docs_checks())
+    assert report.failures.len() == 1
+    assert report.failures[0].contains("/project/mkdocs.yml")
+    assert report.failures[0].contains("Nested mappings are not allowed")
+    assert !report.failures[0].contains("--mkdocs-yml")
+}

@@ -246,3 +246,21 @@ test "docutils init dry run previews config with no queued install or virtual wr
     assert hemium.text(result.config.content, "site_name") == "demo"
     assert !host.files.contains("/project/demo.yml")
 }
+
+test "docutils plans request configuration only after a successful foreground build" {
+    let host = docs_host()
+    let plan = build_site(host, BuildOptions {})
+    assert plan.actions.len() == 5
+    assert plan.actions[0] is .RequirePython && plan.actions[1] is .CheckMkdocs
+    assert plan.actions[2] is .FindConfig(_) && plan.actions[3] is .Run && plan.actions[4] is .ReadConfig(_)
+    assert plan.site_success(123) == "Finished building site into ./site (123ms)"
+    let serve = build_site(host, BuildOptions { serve: true })
+    let failed = build_site(host, BuildOptions {}, "mkdocs build failed")
+    assert serve.site_success(4).is_empty() && failed.site_success(9).is_empty()
+    assert serve.actions.len() == 4 && failed.actions.len() == 4
+    let unavailable = build_site(Host {}, BuildOptions {})
+    assert unavailable.actions.len() == 1 && unavailable.actions[0] is .RequirePython
+    host.python_error = "Could not find Python 3.x in PATH"
+    let failed_lookup = build_site(host, BuildOptions {})
+    assert failed_lookup.error == host.python_error && failed_lookup.actions.len() == 1
+}

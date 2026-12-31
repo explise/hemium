@@ -27,8 +27,17 @@ pub struct Checks {
     pub requirements: str = REQUIREMENTS
 }
 
+pub enum ValidationEvent { Begin(Vec<str>), Success(str), Failure(str), End(u64) }
+
+/// Requirements are loaded lazily and retained for the lifetime of a validator.
+pub struct Validator {
+    pub requirements: str = ""
+}
+
 pub struct Validation {
     pub kinds: Vec<str> = []
+    pub actions: Vec<Action> = []
+    pub events: Vec<ValidationEvent> = []
     pub commands: Vec<Command> = []
     pub successes: Vec<str> = []
     pub failures: Vec<str> = []
@@ -36,7 +45,25 @@ pub struct Validation {
 }
 
 priv fn report_failure(mut report: Validation, reason: str) {
-    if !report.failures.contains(reason) { report.failures.push(reason.clone()) }
+    if !report.failures.contains(reason) {
+        report.failures.push(reason.clone())
+        report.events.push(.Failure(reason.clone()))
+    }
+}
+
+priv fn report_success(mut report: Validation, reason: str) {
+    report.successes.push(reason.clone())
+    report.events.push(.Success(reason.clone()))
+}
+
+priv fn load_requirements(mut state: Validator, mut report: Validation, checks: Checks) -> Map<str,str> {
+    if state.requirements.is_empty() {
+        report.actions.push(.ReadRequirements)
+        state.requirements = checks.requirements.clone()
+    }
+    let required = parse_requirements(state.requirements)
+    if required.is_empty() { report.aborted = "Could not find requirements.txt. This is a bug" }
+    required
 }
 
 pub fn parse_requirements(raw: str) -> Map<str,str> {
@@ -88,52 +115,61 @@ pub fn parse_mkdocs_version(stdout: str) -> str {
     ""
 }
 
-priv fn validate_python(mut report: Validation, python: str, checks: Checks, required: Map<str,str>) {
+priv fn validate_python(mut report: Validation, python: str, checks: Checks, mut state: Validator) {
     if python.is_empty() { report_failure(mut report, PYTHON_MISSING); return }
+    report.actions.push(.Run)
     report.commands.push(Command { executable: python.clone(), args: ["--version"] })
     if !checks.python_version.error.is_empty() {
         report_failure(mut report, "Could not retrieve Python version")
     } else if !checks.python_version.stdout.contains("Python 3.") {
         report_failure(mut report, "Could not find Python 3.x in PATH; found ${checks.python_version.stdout}")
-    } else { report.successes.push("Python version OK") }
+    } else { report_success(mut report, "Python version OK") }
 
+    report.actions.push(.Run)
     report.commands.push(Command { executable: python.clone(), args: ["-m", "pip", "list", "--format", "json"] })
     if !checks.pip_list.error.is_empty() {
         report_failure(mut report, "Could not find pip installation for Python at $python. Is it installed?")
     } else if hemium.kind(checks.pip_list.stdout) != "array" {
         report_failure(mut report, "Could not parse output of \"pip list\" as JSON: ${checks.pip_list.stdout}")
-    } else if required.is_empty() {
-        report.aborted = "Could not find requirements.txt. This is a bug"
     } else {
+        let required = load_requirements(mut state, mut report, checks)
+        if required.is_empty() { return }
         let reason = dependency_error(checks.pip_list.stdout, required)
-        if reason.is_empty() { report.successes.push("Python dependencies OK") }
+        if reason.is_empty() { report_success(mut report, "Python dependencies OK") }
         else { report_failure(mut report, reason) }
     }
 }
 
-priv fn validate_mkdocs(mut report: Validation, host: Host, python: str, checks: Checks, required: Map<str,str>) {
+priv fn validate_mkdocs(mut report: Validation, host: Host, python: str, checks: Checks, mut state: Validator) {
     if python.is_empty() { report_failure(mut report, PYTHON_MISSING); return }
+    report.actions.push(.CheckMkdocs)
     if !is_mkdocs_installed(host) { report_failure(mut report, MKDOCS_MISSING); return }
+    report.actions.push(.Run)
     report.commands.push(Command { executable: python.clone(), args: mkdocs_version_args() })
     let actual = parse_mkdocs_version(checks.mkdocs_version.stdout)
-    let wanted = hemium.read(required, "mkdocs")
     if !checks.mkdocs_version.error.is_empty() {
         report_failure(mut report, "Failed to get MkDocs version: ${checks.mkdocs_version.error}")
+        return
     } else if actual.is_empty() {
         report_failure(mut report, "Could not parse MkDocs version. Output was ${checks.mkdocs_version.stdout}")
-    } else if required.is_empty() {
-        report.aborted = "Could not find requirements.txt. This is a bug"
-    } else if wanted.is_empty() {
+        return
+    }
+    let required = load_requirements(mut state, mut report, checks)
+    if required.is_empty() { return }
+    let wanted = hemium.read(required, "mkdocs")
+    if wanted.is_empty() {
         report.aborted = "No mkdocs package in requirements.txt. This is a bug"
     } else if actual != wanted {
         report_failure(mut report, "MkDocs v$actual is installed, but v$wanted is required")
-    } else { report.successes.push("MkDocs install OK") }
+    } else { report_success(mut report, "MkDocs install OK") }
 }
 
 priv fn validate_config(mut report: Validation, host: Host, checks: Checks) {
     let cwd = resolve(host.cwd, checks.cwd)
+    if checks.mkdocs_yml.is_empty() { report.actions.push(.FindConfig(cwd.clone())) }
     let path = if checks.mkdocs_yml.is_empty() { find_mkdocs_yml(host, cwd) } else { checks.mkdocs_yml.clone() }
     if path.is_empty() { report_failure(mut report, config_missing(cwd)); return }
+    report.actions.push(.ReadConfig(path.clone()))
     let doc = read_mkdocs_yml(host, path)
     if doc.missing {
         report_failure(mut report, "Could not find mkdocs.yml at $path. Use --mkdocs-yml to specify a different path.")
@@ -141,22 +177,30 @@ priv fn validate_config(mut report: Validation, host: Host, checks: Checks) {
         report_failure(mut report, doc.error)
     } else if hemium.text(doc.content, "site_name").is_empty() {
         report_failure(mut report, "Could not find required property \"site_name\" in $path")
-    } else { report.successes.push("MkDocs config at $path OK") }
+    } else { report_success(mut report, "MkDocs config at $path OK") }
 }
 
 /// Each call starts a fresh report. Normal failures accumulate, while missing
 /// internal requirements abort the run and are reported separately.
-pub fn validate(host: Host, checks: Checks) -> Validation {
+pub fn Validator.validate(mut state: Validator, host: Host, checks: Checks) -> Validation {
     let report = Validation {}
     if checks.python { report.kinds.push("python") }
     if checks.mkdocs { report.kinds.push("mkdocs") }
-    if report.kinds.is_empty() { return report }
-    let python = find_python(host, checks.python_path)
-    let required = parse_requirements(checks.requirements)
-    if checks.python { validate_python(mut report, python, checks, required) }
-    if checks.mkdocs && report.aborted.is_empty() {
-        validate_mkdocs(mut report, host, python, checks, required)
-        if report.aborted.is_empty() { validate_config(mut report, host, checks) }
+    report.events.push(.Begin(report.kinds.clone()))
+    if !report.kinds.is_empty() {
+        if checks.python_path.is_empty() { report.actions.push(.FindPython) }
+        let python = find_python(host, checks.python_path)
+        if checks.python { validate_python(mut report, python, checks, mut state) }
+        if checks.mkdocs && report.aborted.is_empty() {
+            validate_mkdocs(mut report, host, python, checks, mut state)
+            if report.aborted.is_empty() { validate_config(mut report, host, checks) }
+        }
     }
+    if report.aborted.is_empty() { report.events.push(.End(report.failures.len())) }
     report
+}
+
+pub fn validate(host: Host, checks: Checks) -> Validation {
+    let validator = Validator {}
+    validator.validate(host, checks)
 }

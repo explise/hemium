@@ -118,7 +118,7 @@ if (!selected || selected === 'core') {
     errors,
   });
 }
-const groups = ['logger', 'manifest', 'objects', 'proxy', 'timeouts', 'util', 'xml'];
+const groups = ['docutils', 'logger', 'manifest', 'objects', 'proxy', 'timeouts', 'util', 'xml'];
 if (selected && selected !== 'core' && !groups.includes(selected)) throw new Error(`Unknown group ${selected}`);
 for (const group of groups) {
   if (selected && selected !== group) continue;

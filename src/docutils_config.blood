@@ -35,6 +35,9 @@ pub fn read_mkdocs_yml(host: Host, filepath: str) -> Document {
             return Document { path: path.clone(), error: "Circular MkDocs inheritance at $current" }
         }
         seen.push(current.clone())
+        if host.read_errors.get_view(current) is .Some(reason) {
+            return Document { path: path.clone(), error: "Could not parse $current: $reason" }
+        }
         let .Some(source) = host.files.get_view(current) else {
             return Document { path: path.clone(), error: "Could not find $current", missing: true }
         }
@@ -108,7 +111,7 @@ pub fn stringify_yaml(raw: str) -> str {
     "${yaml_value(raw, 0)}\n"
 }
 
-priv fn package_for(host: Host, opts: ScaffoldOptions) -> Document {
+pub fn scaffold_package(host: Host, opts: ScaffoldOptions) -> Document {
     let dir = if opts.package_json.is_empty() { resolve(host.cwd, opts.cwd) }
               else { directory(resolve(host.cwd, opts.package_json)) }
     let root = find_package_root(host, dir)
@@ -119,6 +122,19 @@ priv fn package_for(host: Host, opts: ScaffoldOptions) -> Document {
     let pkg = hemium.read(host.files, path)
     if hemium.kind(pkg) != "object" { return Document { error: "Could not parse $path" } }
     Document { path: move path, content: move pkg }
+}
+
+/// Only task-specific options are visible to the caller's defaults transformer.
+pub fn scaffold_transform_options(raw: str) -> str {
+    let fields = hemium.obj(raw)
+    let options = Map.new<str,str>()
+    for key in fields.keys_view() {
+        match key {
+            "cwd" | "packageJson" | "dest" | "dryRun" | "overwrite" => continue,
+            _ => { options.insert(key.clone(), hemium.read(fields, key)) },
+        }
+    }
+    hemium.pack(options)
 }
 
 priv fn directory_exists(host: Host, path: str) -> bool {
@@ -160,7 +176,7 @@ priv fn apply_scaffold(mut host: Host, opts: ScaffoldOptions, package_path: str,
 
 /// Defaults are a JSON object. The destination may be either JSON or YAML.
 pub fn scaffold(mut host: Host, opts: ScaffoldOptions, filename: str, defaults: str, as_yaml: bool = false) -> Document {
-    let pkg = package_for(host, opts)
+    let pkg = scaffold_package(host, opts)
     if !pkg.error.is_empty() { return pkg }
     apply_scaffold(mut host, opts, pkg.path, filename, defaults, as_yaml)
 }
@@ -174,7 +190,7 @@ priv fn repo_slug(url: str) -> str {
 }
 
 pub fn init_mkdocs(mut host: Host, opts: ScaffoldOptions) -> Document {
-    let pkg = package_for(host, opts)
+    let pkg = scaffold_package(host, opts)
     if !pkg.error.is_empty() { return pkg }
     let fields = Map.new<str,str>()
     fields.insert("INHERIT", hemium.quote("./node_modules/@appium/docutils/base-mkdocs.yml"))
