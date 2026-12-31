@@ -1,0 +1,52 @@
+// Test entry point only. A single JSON input calls one native library function.
+// No listener, file paths, runtime extension loading or dynamic evaluation.
+namespace hemium.unit_api
+
+priv fn rect(raw: str) -> hemium.Reply {
+    let points = Vec.new<hemium.images.Point>()
+    for value in hemium.array(raw) {
+        let .Ok(x) = try std.num.parse_f64(hemium.field(value, "x")) else { return hemium.err("invalid argument", "Expected x") }
+        let .Ok(y) = try std.num.parse_f64(hemium.field(value, "y")) else { return hemium.err("invalid argument", "Expected y") }
+        points.push(hemium.images.Point { x, y })
+    }
+    let r = hemium.images.calculate_matched_rect(points)
+    hemium.ok("{\"x\":${r.x},\"y\":${r.y},\"width\":${r.width},\"height\":${r.height}}")
+}
+
+priv fn run(raw: str) -> hemium.Reply {
+    let name = hemium.text(raw, "name")
+    let args = hemium.array(hemium.field(raw, "args"))
+    let a = args.get(0) ?? "null"
+    let b = args.get(1) ?? "{}"
+    let c = args.get(2) ?? "{}"
+    match name {
+        "calculateMatchedRect" => rect(a),
+        "checkParams" => hemium.payload.check_params(a, b, hemium.field(c, "ensureSessionArgs") != "false"),
+        "validateSetUrl" => {
+            let error = hemium.payload.validate_set_url("{\"url\":$a}")
+            if !error.is_empty() { return hemium.err("invalid argument", error) }
+            hemium.ok("null")
+        },
+        "markResponseEnvelope" => hemium.ok(hemium.payload.mark_response_envelope(a)),
+        "isProtocolResponseEnvelope" => hemium.ok(if hemium.payload.is_protocol_response_envelope(a) { "true" } else { "false" }),
+        "parseCapsForInnerDriver" => hemium.caps.parse_caps_for_inner_driver(a, b, c),
+        "insertAppiumPrefixes" => hemium.ok(hemium.caps.insert_appium_prefixes(a)),
+        "removeAppiumPrefixes" => hemium.ok(hemium.caps.remove_appium_prefixes(a)),
+        "pullSettings" => {
+            let caps = hemium.obj(a)
+            let settings = hemium.caps.pull_settings(mut caps)
+            hemium.ok("{\"settings\":$settings,\"caps\":${hemium.pack(caps)}}")
+        },
+        _ => hemium.err("unknown command", name),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let .Ok(raw) = try std.os.args().get(0) else { return 1 }
+        let result = run(raw)
+        let json = "{\"status\":${result.status},\"value\":${result.body}}\n"
+        if (try std.sys.Stdio.write_out(json)).is_err() { return 1 }
+        0
+    }
+}

@@ -1,4 +1,4 @@
-// Shared harness for the pinned TypeScript HTTP suites.
+// Shared harness for the pinned TypeScript suites.
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';

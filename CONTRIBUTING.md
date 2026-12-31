@@ -37,10 +37,11 @@ Use a clean, trusted [Appium checkout at the pinned commit](https://github.com/a
 )
 ```
 
-Omit the final prefix and its npm install to skip the published driver and server comparisons. The five client runners cover different parts of the server.
+Omit the final prefix and its npm install to skip the published driver and server comparisons. The following runners exercise native functions and the server.
 
 | Runner | What it exercises |
 | --- | --- |
+| [Unit suites](tools/upstream-unit.mjs) | Original assertions from digest-pinned TypeScript suites call a separately built [Blood entry point](tools/unit_api.blood) with JSON arguments. The adapter maps JavaScript errors, mutations and symbols. No test-only endpoint is exposed by the server. |
 | [Appium Python client](tools/appium_client.py) | Session creation, timeouts, settings, interactions, alerts, frames and isolation across overlapping and replacement sessions. The timeout check reads the wire value directly because Appium includes `command` alongside standard W3C fields. |
 | [Fake driver suites](tools/upstream-fake.mjs) | Five SHA-256-checked TypeScript suites from Appium with their original fixtures, assertions and skip markers. A session helper connects WebdriverIO to Hemium. The same cases can be rerun through the published Fake driver using the optional [driver host](tools/driver-host.mjs). |
 | [Server and plugin suites](tools/upstream-server.mjs) | HTTP-facing sections from Appium's driver and plugin suites, pinned by file digest and line ranges. The adapter starts the compiled server and uses a local HTTP client. It omits a Node prototype stub and uses a wire-level driver clock check in place of one class metadata assertion. |

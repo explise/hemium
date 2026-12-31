@@ -25,7 +25,7 @@ if [[ "$mode" == --release ]]; then
 fi
 temp_dir="$(mktemp -d)"
 cleanup_hemium_check() {
-    rm -f -- "$temp_dir/hemium"
+    rm -f -- "$temp_dir/hemium" "$temp_dir/unit-api"
     rmdir -- "$temp_dir"
 }
 trap cleanup_hemium_check EXIT
@@ -39,6 +39,8 @@ else
     echo "Skipping the HTTPS and WSS check because the openssl command is unavailable" >&2
 fi
 if [[ "$clients" == 1 ]]; then
+    blood build hemium.unit_api.main --offline --frozen "$mode" -o "$temp_dir/unit-api"
+    node tools/upstream-unit.mjs "$upstream" "$temp_dir/unit-api"
     python3 -B tools/appium_client.py "$temp_dir/hemium"
     node tools/upstream-fake.mjs "$upstream" "$temp_dir/hemium" "$webdriverio_prefix"
     node tools/upstream-server.mjs "$upstream" "$temp_dir/hemium" "$webdriverio_prefix"
