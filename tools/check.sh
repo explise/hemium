@@ -3,10 +3,17 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mode=--dev
-if [[ $# == 1 && "$1" == --release ]]; then
+clients=0
+if [[ "${1:-}" == --release ]]; then
     mode=--release
+    shift
+fi
+if [[ $# == 3 && "$1" == --clients ]]; then
+    clients=1
+    upstream="$2"
+    webdriverio_prefix="$3"
 elif [[ $# != 0 ]]; then
-    echo "usage: bash tools/check.sh [--release]" >&2
+    echo "usage: bash tools/check.sh [--release] [--clients APPIUM_CHECKOUT WDIO_PREFIX]" >&2
     exit 2
 fi
 export BLOOD_JOBS="${BLOOD_JOBS:-2}"
@@ -24,4 +31,8 @@ trap cleanup_hemium_check EXIT
 blood check --offline --frozen
 blood test --offline --frozen "$mode"
 blood build --offline --frozen "$mode" -o "$temp_dir/hemium"
-python3 tools/smoke.py "$temp_dir/hemium"
+python3 -B tools/smoke.py "$temp_dir/hemium"
+if [[ "$clients" == 1 ]]; then
+    python3 -B tools/appium_client.py "$temp_dir/hemium"
+    node tools/upstream-fake.mjs "$upstream" "$temp_dir/hemium" "$webdriverio_prefix"
+fi
