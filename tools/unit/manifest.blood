@@ -1,0 +1,95 @@
+// Serialization for the pinned Appium manifest and extension config suites.
+namespace hemium.unit_api
+
+priv fn manifest_envelope(raw: str) -> hemium.Reply {
+    let issues = hemium.manifest.envelope_errors(raw)
+    let errors: Vec<str> = []
+    for issue in issues {
+        let params = Map.new<str,str>()
+        if !issue.missing_property.is_empty() { params.insert("missingProperty", hemium.quote(issue.missing_property)) }
+        let error = Map.new<str,str>()
+        error.insert("params", hemium.pack(params))
+        error.insert("instancePath", hemium.quote(issue.instance_path))
+        error.insert("keyword", hemium.quote(issue.keyword))
+        error.insert("message", hemium.quote(issue.message))
+        errors.push(hemium.pack(error))
+    }
+    hemium.ok("{\"valid\":${issues.is_empty()},\"errors\":${hemium.list(errors)}}")
+}
+
+priv fn manifest_describe_errors(raw: str) -> hemium.Reply {
+    let errors = Vec.new<hemium.manifest.ValidationError>()
+    for error in hemium.array(raw) {
+        errors.push(hemium.manifest.ValidationError {
+            keyword: hemium.text(error, "keyword"),
+            instance_path: hemium.text(error, "instancePath"),
+            message: hemium.text(error, "message"),
+            missing_property: hemium.text(hemium.field(error, "params"), "missingProperty"),
+        })
+    }
+    hemium.ok(hemium.quote(hemium.manifest.describe_validation_errors(errors)))
+}
+
+priv fn manifest_problems(issues: Vec<hemium.manifest.Problem>) -> str {
+    let result: Vec<str> = []
+    for issue in issues {
+        let item = Map.new<str,str>()
+        item.insert("err", hemium.quote(issue.err))
+        // JS restores an undefined property when the offending value was absent.
+        if !issue.val.is_empty() { item.insert("val", issue.val.clone()) }
+        result.push(hemium.pack(item))
+    }
+    hemium.list(result)
+}
+
+priv fn manifest_config(method: str, kind: str, record: str, name: str, known: str) -> hemium.Reply {
+    let schema = hemium.schema.Schema {}
+    let seen = Set.new<str>()
+    for key in hemium.array(known) { seen.insert(hemium.string(key)) }
+    let issues = match method {
+        "getConfigProblems" => hemium.extensions.config_entry_problems(kind, record, mut seen),
+        "getSchemaProblems" => hemium.extensions.schema_entry_problems(mut schema, kind, name, record, Map.new()),
+        "getProblems" => hemium.extensions.entry_problems(kind, name, record, mut seen, mut schema, Map.new()),
+        _ => return hemium.err("unknown command", method),
+    }
+    let keys = hemium.extensions.json_string_array(seen.items())
+    hemium.ok("{\"problems\":${manifest_problems(issues)},\"seen\":$keys}")
+}
+
+priv fn manifest_change(result: Result<hemium.manifest.SyncResult,str>) -> hemium.Reply {
+    match result {
+        .Ok(change) => hemium.ok("{\"data\":${change.data},\"changed\":${change.changed}}"),
+        .Err(reason) => hemium.err("invalid argument", reason),
+    }
+}
+
+pub fn test_manifest(name: str, args: Vec<str>) -> hemium.Reply {
+    let a = args.get(0) ?? "null"
+    let b = args.get(1) ?? "null"
+    let c = args.get(2) ?? "null"
+    let d = args.get(3) ?? "null"
+    match name {
+        "appiumVersion" => hemium.ok(hemium.quote(hemium.UPSTREAM_VERSION)),
+        "initialData" => hemium.ok(hemium.manifest.initial_data()),
+        "validateManifestEnvelope" => manifest_envelope(a),
+        "describeValidationErrors" => manifest_describe_errors(a),
+        "getCommonManifestProblems" => hemium.ok(manifest_problems(hemium.manifest.common_problems(a))),
+        "getDriverManifestProblems" => hemium.ok(manifest_problems(hemium.manifest.driver_problems(a))),
+        "getExtensionData" => hemium.ok(hemium.pack(hemium.extensions.manifest_section(a, hemium.string(b)))),
+        "setExtension" => manifest_change(hemium.manifest.set_extension(a, hemium.manifest.Entry {
+            kind: hemium.string(b), name: hemium.string(c), record: d.clone(),
+        })),
+        "addExtensionFromPackage" => manifest_change(hemium.manifest.add_extension_from_package(a, b, hemium.string(c))),
+        "hasExtension" => hemium.ok(std.json.encode(hemium.manifest.has_extension(a, hemium.string(b), hemium.string(c)))),
+        "setSchemaRev" => {
+            let .Some(rev) = hemium.support.parse_u64_strict(b) else { return hemium.err("invalid argument", "Invalid revision") }
+            hemium.ok(hemium.manifest.set_schema_rev(a, rev))
+        },
+        "migrate" => hemium.ok(hemium.extensions.migrate_manifest_meta(a)),
+        "resolveEsmEntryPoint" => hemium.ok(hemium.quote(hemium.packages.resolve_esm_entry_point(a))),
+        "getConfigProblems" | "getSchemaProblems" | "getProblems" => manifest_config(name, hemium.string(a), b, hemium.string(c), d),
+        "getWarnings" => hemium.ok(hemium.extensions.json_string_array(hemium.extensions.extension_warnings(a))),
+        "extensionDesc" => hemium.ok(hemium.quote(hemium.extensions.describe_extension(hemium.string(a), hemium.string(b), c))),
+        _ => hemium.err("unknown command", name),
+    }
+}

@@ -370,3 +370,36 @@ test "extport update all reserves installed and retains independent source failu
     assert preview_updates(raw, "plugin", "missing", versions).is_err()
     assert run(raw, ["plugin", "update", "installed", "--version=2.0.0"]).status == 400
 }
+
+test "extport entry diagnostics preserve raw values and track duplicates across one driver pass" {
+    let seen = Set.new<str>()
+    let schema = hemium.schema.Schema {}
+    let valid = r#"{"pkgName":"one","version":"1","mainClass":"Main","automationName":"Test","platformNames":["OS"]}"#
+    assert entry_problems("driver", "one", valid, mut seen, mut schema, Map.new()).is_empty()
+    let duplicate = r#"{"automationName":"TEST","platformNames":[false],"schema":7}"#
+    let issues = entry_problems("driver", "two", duplicate, mut seen, mut schema, Map.new())
+    assert issues.len() == 6 && issues[0].val.is_empty()
+    assert issues[3].val == "false" && issues[3].err.contains("platformName")
+    assert issues[4].val == r#""TEST""# && issues[4].err.contains("Multiple drivers")
+    assert issues[5].val == "7" && issues[5].err.contains("schema field")
+    assert config_entry_problems("plugin", duplicate, mut seen).is_empty()
+    assert config_entry_problems("driver", "null", mut seen).len() == 2
+    assert seen.len() == 1 && seen.contains("test")
+}
+
+test "extport schema diagnostics resolve supplied snapshots and avoid filesystem guesses for the CLI" {
+    let record = r#"{"pkgName":"demo","version":"1","mainClass":"Demo","installPath":"/package","schema":"args.json"}"#
+    let files = Map.new<str,str>()
+    let schema = hemium.schema.Schema {}
+    let missing = schema_entry_problems(mut schema, "plugin", "demo", record, files)
+    assert missing.len() == 1 && missing[0].val == r#""args.json""#
+    assert missing[0].err.contains("Unable to register schema at path args.json")
+    let raw = "{\"drivers\":{},\"plugins\":{\"demo\":$record}}"
+    assert validate_config(raw, "plugin").accepted.contains("demo")
+    files.insert("/package/args.json", r#"{"type":"object","properties":{"enabled":{"type":"boolean"}}}"#)
+    assert schema_entry_problems(mut schema, "plugin", "demo", record, files).is_empty()
+    let unsupported = r#"{"schema":{"$async":true}}"#
+    let errors = schema_entry_problems(mut schema, "plugin", "other", unsupported, files)
+    assert errors.len() == 1 && errors[0].err.contains("Unsupported schema")
+    assert errors[0].val == hemium.field(unsupported, "schema")
+}

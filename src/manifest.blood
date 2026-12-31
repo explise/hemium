@@ -2,6 +2,16 @@
 // All paths and package metadata below are caller-supplied snapshots.
 namespace hemium.manifest
 
+pub fn initial_data() -> str {
+    "{\"drivers\":{},\"plugins\":{},\"schemaRev\":${hemium.extensions.current_schema_rev()}}"
+}
+
+pub fn set_schema_rev(manifest: str, revision: u64) -> str {
+    let fields = hemium.obj(manifest)
+    fields.insert("schemaRev", "$revision")
+    hemium.pack(fields)
+}
+
 pub struct ValidationError {
     pub keyword: str
     pub instance_path: str = ""
@@ -137,18 +147,7 @@ pub struct SyncResult {
 
 priv fn merge_entry(mut section: Map<str,str>, entry: Entry) -> bool {
     let old = hemium.read(section, entry.name)
-    if hemium.kind(old) == "object" {
-        let previous = hemium.obj(old)
-        let next = hemium.obj(entry.record)
-        let same = previous.len() == next.len()
-        for key in next.keys_view() {
-            if !hemium.support.is_equal(hemium.read(previous, key), hemium.read(next, key)) {
-                same = false
-                break
-            }
-        }
-        if same { return false }
-    }
+    if !old.is_empty() && hemium.support.is_equal(old, entry.record) { return false }
     section.insert(entry.name.clone(), entry.record.clone())
     true
 }
@@ -158,6 +157,42 @@ priv fn combine(manifest: str, drivers: Map<str,str>, plugins: Map<str,str>) -> 
     data.insert("drivers", hemium.pack(drivers))
     data.insert("plugins", hemium.pack(plugins))
     hemium.pack(data)
+}
+
+/// Store a single entry without running discovery or modifying the original snapshot.
+/// Damaged JSON values are preserved for the subsequent per-extension validation pass.
+pub fn set_extension(manifest: str, entry: Entry) -> Result<SyncResult,str> {
+    let errors = envelope_errors(manifest)
+    if !errors.is_empty() { return .Err(describe_validation_errors(errors)) }
+    if entry.kind != "driver" && entry.kind != "plugin" { return .Err("Unknown extension type '${entry.kind}'") }
+    if hemium.kind(entry.record).is_empty() { return .Err("Invalid extension JSON") }
+    let section = hemium.extensions.manifest_section(manifest, entry.kind)
+    if !merge_entry(mut section, entry) {
+        return .Ok(SyncResult { data: manifest.clone(), changed: false })
+    }
+    let fields = hemium.obj(manifest)
+    fields.insert("${entry.kind}s", hemium.pack(section))
+    .Ok(SyncResult { data: hemium.pack(fields), changed: true })
+}
+
+pub fn add_extension_from_package(manifest: str, pkg: str, path: str, install_type: str = "npm") -> Result<SyncResult,str> {
+    match from_package(pkg, path, install_type) {
+        .Ok(entry) => set_extension(manifest, entry),
+        .Err(reason) => .Err(reason.clone()),
+    }
+}
+
+/// Manifest.hasDriver and hasPlugin check the stored value. ExtensionConfig.isInstalled
+/// separately reports whether a key exists, even if that entry needs repair.
+pub fn has_extension(manifest: str, kind: str, name: str) -> bool {
+    let value = hemium.extensions.extension_record(manifest, kind, name)
+    match hemium.kind(value) {
+        "object" | "array" => true,
+        "boolean" => value == "true",
+        "number" => (std.num.parse_f64(value) ?? 0.0) != 0.0,
+        "string" => !hemium.string(value).is_empty(),
+        _ => false,
+    }
 }
 
 /// Keys are normalized package.json paths. Only the project and direct, non-hidden
@@ -198,7 +233,7 @@ pub struct CachePlan {
 /// Model Manifest.read after YAML parsing. Cache recovery is distinct from CLI validation:
 /// invalid user-provided documents must never be silently replaced by an empty manifest.
 pub fn prepare_cache(raw: Option<str>, home: str, packages: Map<str,str>, has_appium_dependency: bool = false, package_changed: bool = false) -> Result<CachePlan,str> {
-    let data = r#"{"drivers":{},"plugins":{},"schemaRev":4}"#
+    let data = initial_data()
     let should_write = true
     let warning = ""
     if raw is .Some(document) {

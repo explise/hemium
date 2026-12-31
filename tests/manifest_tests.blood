@@ -164,3 +164,53 @@ test "extport later project names take precedence without concealing duplicate p
     assert hemium.text(prior[1].record, "installPath") == "/home/old"
     assert hemium.extensions.duplicate_automation_problems(view.visible).len() == 1
 }
+
+test "extport a single package registration preserves unrelated fields and skips an identical entry" {
+    let data = r#"{"drivers":{},"plugins":{"other":{"custom":1}},"schemaRev":4,"extra":{"enabled":true}}"#
+    let pkg = driver_package("demo", "Example")
+    let .Ok(first) = add_extension_from_package(data, pkg, "/project/package.json", "dev") else { assert false; return }
+    assert first.changed && !has_extension(data, "driver", "demo")
+    let stored = hemium.extensions.extension_record(first.data, "driver", "demo")
+    assert hemium.text(stored, "installType") == "dev" && hemium.text(stored, "installPath") == "/project"
+    assert hemium.field(first.data, "extra") == hemium.field(data, "extra")
+    assert hemium.field(first.data, "plugins") == hemium.field(data, "plugins")
+    let .Ok(same) = add_extension_from_package(first.data, pkg, "/project/package.json", "dev") else { assert false; return }
+    assert !same.changed && same.data == first.data
+    let .Ok(next) = add_extension_from_package(first.data, pkg, "/node_modules/demo/package.json") else { assert false; return }
+    assert next.changed
+    assert hemium.text(hemium.extensions.extension_record(next.data, "driver", "demo"), "installType") == "npm"
+    assert add_extension_from_package(data, "{}", "/bad/package.json").is_err()
+}
+
+test "extport manifest setters distinguish damaged values from empty objects and report invalid input" {
+    let before = set_schema_rev(initial_data(), 3)
+    let entry = Entry { kind: "plugin", name: "example", record: "{}" }
+    let .Ok(first) = set_extension(before, entry) else { assert false; return }
+    assert first.changed && has_extension(first.data, "plugin", "example")
+    assert !has_extension(first.data, "driver", "example")
+    assert hemium.field(first.data, "schemaRev") == "3"
+    for raw in ["null", "false", "0", r#""""#] {
+        entry.record = raw.clone()
+        let .Ok(next) = set_extension(first.data, entry) else { assert false; return }
+        assert next.changed && !has_extension(next.data, "plugin", "example")
+        assert hemium.extensions.is_installed(next.data, "plugin", "example")
+        let .Ok(same) = set_extension(next.data, entry) else { assert false; return }
+        assert !same.changed
+    }
+    entry.record = "{broken"
+    assert set_extension(first.data, entry).is_err()
+    entry.record = "{}"
+    assert set_extension("{}", entry).is_err()
+    entry.kind = "invalid"
+    assert set_extension(first.data, entry).is_err()
+}
+
+test "extport nested manifest comparison ignores key order and preserves the original representation" {
+    let raw = r#"{"drivers":{"same":{"properties":{"foo":true,"x":1},"platformNames":["iOS"]}},"plugins":{}}"#
+    let entry = Entry { kind: "driver", name: "same", record: r#"{"platformNames":["iOS"],"properties":{"x":1.0,"foo":true}}"# }
+    let .Ok(same) = set_extension(raw, entry) else { assert false; return }
+    assert !same.changed && same.data == raw
+    entry.record = entry.record.replace("iOS", "Android")
+    let .Ok(changed) = set_extension(raw, entry) else { assert false; return }
+    assert changed.changed && changed.data.contains("Android")
+}

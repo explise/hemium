@@ -271,7 +271,7 @@ pub fn schema_problems(entry: str) -> Vec<str> {
     let schema = hemium.field(entry, "schema")
     if schema.is_empty() || schema == "null" { return [] }
     if hemium.kind(schema) == "object" {
-        if hemium.field(schema, r"$async") == "true" { return ["Async extension schemas are unsupported"] }
+        if hemium.field(schema, r"$async") == "true" { return ["Unsupported schema. Extension validation must be synchronous"] }
         return []
     }
     if hemium.kind(schema) != "string" {
@@ -300,6 +300,26 @@ pub fn register_extension_schema(mut schema: hemium.schema.Schema, kind: str, na
         if document.is_empty() { return .Err("Unable to register schema at path $path. No schema data for $file") }
     }
     schema.register_extension(kind, name, document)
+}
+
+/// Schema diagnostics retain the declaration, including the original path for a
+/// file the caller did not provide. No module or file is loaded during validation.
+pub fn schema_entry_problems(mut schema: hemium.schema.Schema, kind: str, name: str,
+        record: str, files: Map<str,str>, resolve_paths: bool = true) -> Vec<hemium.manifest.Problem> {
+    let value = hemium.field(record, "schema")
+    if value.is_empty() || value == "null" { return [] }
+    let issues = schema_problems(record)
+    if !issues.is_empty() { return [hemium.manifest.Problem { err: describe_errors(issues), val: move value }] }
+    if !resolve_paths && hemium.kind(value) == "string" { return [] }
+    if register_extension_schema(mut schema, kind, name, record, files) is .Err(reason) {
+        let message = reason.clone()
+        if hemium.kind(value) == "object" { message = "Unable to register embedded schema. $reason" }
+        else if !reason.starts_with("Unable to register schema at path ") {
+            message = "Unable to register schema at path ${hemium.string(value)}. $reason"
+        }
+        return [hemium.manifest.Problem { err: move message, val: move value }]
+    }
+    []
 }
 
 pub fn extension_problems(entry: str, ext_type: str) -> Vec<str> {
@@ -357,9 +377,7 @@ pub fn migrate_manifest_meta(manifest: str) -> str {
     let refresh = old || (valid && migration_refresh(manifest))
     let updated = manifest.clone()
     if old {
-        let top = hemium.obj(manifest)
-        top.insert("schemaRev", "${current_schema_rev()}")
-        updated = hemium.pack(top)
+        updated = hemium.manifest.set_schema_rev(manifest, current_schema_rev())
     }
     result.insert("manifest", hemium.quote(updated))
     result.insert("refresh", if refresh { "true" } else { "false" })
@@ -388,6 +406,25 @@ priv fn duplicate_driver(record: str, mut seen: Set<str>) -> bool {
 }
 
 priv const DUPLICATE_DRIVER: str = "Multiple drivers claim support for the same automationName"
+
+/// Maintain one set of normalized automation names across a validation pass.
+pub fn config_entry_problems(kind: str, record: str, mut seen: Set<str>) -> Vec<hemium.manifest.Problem> {
+    if kind != "driver" { return [] }
+    let issues = hemium.manifest.driver_problems(record)
+    if duplicate_driver(record, mut seen) {
+        issues.push(hemium.manifest.Problem { err: DUPLICATE_DRIVER.clone(), val: hemium.field(record, "automationName") })
+    }
+    issues
+}
+
+/// Full diagnostics for a single entry with a caller-supplied schema snapshot.
+pub fn entry_problems(kind: str, name: str, record: str, mut seen: Set<str>,
+        mut schema: hemium.schema.Schema, files: Map<str,str>, resolve_paths: bool = true) -> Vec<hemium.manifest.Problem> {
+    let issues = hemium.manifest.common_problems(record)
+    for item in config_entry_problems(kind, record, mut seen) { issues.push(item.clone()) }
+    for item in schema_entry_problems(mut schema, kind, name, record, files, resolve_paths) { issues.push(item.clone()) }
+    issues
+}
 
 pub fn duplicate_automation_problems(manifest: str) -> Vec<str> {
     let section = manifest_section(manifest, "driver")
@@ -429,12 +466,10 @@ pub fn validate_config(manifest: str, ext_type: str) -> Validation {
     let schema = hemium.schema.Schema {}
     for name in section.keys_view() {
         let rec = hemium.read(section, name)
-        let problems = extension_problems(rec, ext_type)
-        if ext_type == "driver" && duplicate_driver(rec, mut seen) { problems.push(DUPLICATE_DRIVER.clone()) }
-        if problems.is_empty() && hemium.kind(hemium.field(rec, "schema")) == "object" {
-            if register_extension_schema(mut schema, ext_type, name, rec, Map.new()) is .Err(reason) {
-                problems.push("Unable to register embedded schema. $reason")
-            }
+        let problems = Vec.new<str>()
+        // The CLI sees the manifest only. Check path syntax without claiming files are absent.
+        for issue in entry_problems(ext_type, name, rec, mut seen, mut schema, Map.new(), false) {
+            problems.push(issue.err.clone())
         }
         let warnings = extension_warnings(rec)
         if !warnings.is_empty() { result.warnings.insert(name.clone(), move warnings) }
