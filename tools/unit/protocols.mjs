@@ -204,6 +204,7 @@ export function routeAdapter(invoke, invokeFor, {preserveIdempotentSessionRespon
   }
   return {
     jsonParseErrors, deprecatedCommandsLogged, routeConfiguringFunction, driverShouldDoWdProxy, tryWdProxy,
+    runWithProxyReq: (req, callback) => proxyRequest.run(req, callback),
     getProxyReq: () => proxyRequest.getStore(), withoutProxyReq: callback => proxyRequest.run(undefined, callback),
     markResponseEnvelope: value => invokeFor('core', 'markResponseEnvelope', record(value)),
     errors: {NoSuchElementError, ProxyRequestError},

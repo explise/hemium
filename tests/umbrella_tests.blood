@@ -1,0 +1,120 @@
+// AppiumDriver routing and lifecycle from packages/appium/test/unit/appiumdriver.spec.ts.
+namespace hemium
+
+priv fn routed(cmd: str, id: str, sessions: Vec<str>, request: str) -> umbrella.Command {
+    let plan = umbrella.route(cmd, id, sessions, request)
+    assert plan.is_ok()
+    match plan {
+        .Ok(command) => command,
+        .Err(_) => umbrella.Command { command: "" },
+    }
+}
+
+test "umbrella routes session commands and scopes deferred proxy arguments" {
+    let ids: Vec<str> = ["live"]
+    assert umbrella.route("execute", "gone", ids, "").is_err()
+    let req = r#"{"originalUrl":"/session/live/source","method":"GET"}"#
+    let proxy = routed("getPageSource", "live", ids, req)
+    assert proxy.driver && proxy.command == "proxyCommand" && proxy.proxy_args.len() == 3
+    assert string(proxy.proxy_args[1]) == "GET" && proxy.proxy_args[2].is_empty()
+    let nested = routed("getWindowHandle", "live", ids, "")
+    assert nested.driver && nested.proxy_args.is_empty() && nested.command == "getWindowHandle"
+    let delete = routed("deleteSession", "live", ids, "")
+    assert !delete.driver && !delete.restart
+    let create = routed("createSession", "", ids, "")
+    assert create.create && create.session.is_empty() && !create.driver
+    let status = routed("getStatus", "live", ids, "")
+    assert status.session.is_empty() && !status.driver
+}
+
+test "umbrella plugins prefer named commands to handle and isolate sessions" {
+    let hooks = umbrella.handlers("click", [["handle"], ["execute"], ["click", "handle"]])
+    assert hooks.len() == 2 && hooks[0].generic && hooks[0].index == 0
+    assert hooks[1].method == "click" && !hooks[1].generic && hooks[1].index == 2
+    assert umbrella.plugin_scope("a", ["a"], [], false) == "newSession"
+    assert umbrella.plugin_scope("a", ["a"], ["a"], false) == "cached"
+    assert umbrella.plugin_scope("b", ["a"], ["a"], false) == "missing"
+    let args = r#"{"plugin":{"sample":{"array":[]}}}"#
+    assert umbrella.plugin_args(args, "sample") == r#"{"array":[]}"#
+    assert umbrella.plugin_args(args, "other") == "{}"
+}
+
+test "umbrella retries and late completions release all unreturned sessions once" {
+    let start = umbrella.Creation {}
+    let first = r#"{"value":["first",{}]}"#
+    let second = r#"{"value":["second",{}]}"#
+    let late = r#"{"value":["late",{}]}"#
+    assert umbrella.record(mut start, first, false).cleanup.is_empty()
+    assert umbrella.record(mut start, first, false).cleanup.is_empty()
+    assert umbrella.record(mut start, second, false).cleanup.is_empty()
+    let done = umbrella.record(mut start, second, true)
+    assert done.retain == "second" && done.cleanup.len() == 1 && done.cleanup[0] == "first"
+    let release = umbrella.record(mut start, late, false)
+    assert release.cleanup.len() == 1 && release.cleanup[0] == "late"
+    let failed = umbrella.Creation {}
+    let _ = umbrella.record(mut failed, first, false)
+    let discarded = umbrella.record(mut failed, r#"{"error":{"message":"failed"}}"#, true)
+    assert discarded.error.is_empty() && discarded.cleanup.len() == 1 && discarded.cleanup[0] == "first"
+}
+
+test "umbrella response envelopes keep script data and error-like values intact" {
+    let script = r#"{"protocol":"W3C","value":{"error":"no such element","message":"data"}}"#
+    let response = umbrella.response(script, false)
+    assert payload.is_protocol_response_envelope(response)
+    assert field(response, "value") == script
+    assert field(umbrella.response(response, false), "value") == script
+    let error = umbrella.response(r#"{"message":"plugin failed"}"#, true)
+    assert text(field(error, "error"), "message") == "plugin failed"
+}
+
+test "umbrella shutdown and override preserve teardowns in progress" {
+    for force in [true, false] {
+        let work = umbrella.drain(["a", "b"], ["b", "c"], force)
+        assert work.len() == 3
+        assert work[0].action == (if force { "startUnexpectedShutdown" } else { "deleteSession" })
+        assert work[1].action == "wait" && work[1].id == "b"
+        assert work[2].action == "wait" && work[2].id == "c"
+    }
+}
+
+test "umbrella BiDi relay never transmits an unsendable close code" {
+    for code in [1000u64, 1001u64, 1014u64, 3000u64, 4999u64] {
+        assert umbrella.sendable_close_code(code) == code
+    }
+    for code in [0u64, 1004u64, 1005u64, 1006u64, 1015u64, 2999u64, 5000u64] {
+        assert umbrella.sendable_close_code(code) == 1011
+    }
+}
+
+test "umbrella native BiDi relay preserves driver close reasons and translates abnormal statuses" {
+    let ws = SocketState { session: "driver" }
+    ws.driver_closed(.Clean(.Status { code: 4001, reason: "driver closed" }))
+    let .Frame { frame, .. } = http.ws_decode_frame(ws.tx.view_of(), 125) else { assert false; return }
+    assert frame.opcode == 8 && !frame.masked && frame.payload.len() == 15
+    assert frame.payload[0] == 15 && frame.payload[1] == 161
+    assert (std.text.from_utf8_slice(frame.payload[2..frame.payload.len()]) ?? "") == "driver closed"
+    let statuses: Vec<http.WsClosed> = [.Abnormal, .Clean(.NoStatus)]
+    for status in statuses {
+        let lost = SocketState { session: "driver" }
+        lost.driver_closed(status)
+        let .Frame { frame, .. } = http.ws_decode_frame(lost.tx.view_of(), 125) else { assert false; return }
+        assert frame.opcode == 8 && frame.payload.len() == 2
+        assert frame.payload[0] == 3 && frame.payload[1] == 243
+    }
+}
+
+test "umbrella native BiDi relay forwards only valid client close statuses and reasons" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options {})
+        let ws = SocketState { session: "driver" }
+        assert ws.driver_close_code == 1011
+        ws.process_frame(mut server, http.WsFrame { opcode: 8, fin: true, masked: true, payload: [3, 232, 111, 107] }, 0)
+        assert ws.closing && ws.driver_close_code == 1000 && ws.driver_close_reason == "ok"
+        let reserved = SocketState { session: "driver" }
+        reserved.process_frame(mut server, http.WsFrame { opcode: 8, fin: true, masked: true, payload: [3, 238] }, 0)
+        assert reserved.driver_close_code == 1011
+        let .Frame { frame, .. } = http.ws_decode_frame(reserved.tx.view_of(), 125) else { assert false; return }
+        assert frame.opcode == 8 && frame.payload.len() == 2
+        assert frame.payload[0] == 3 && frame.payload[1] == 234
+    }
+}

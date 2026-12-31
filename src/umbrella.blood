@@ -1,0 +1,141 @@
+// AppiumDriver routing and driver ownership, adapted from packages/appium/lib/appium.ts.
+namespace hemium.umbrella
+
+/// Missing sessions fail before a plugin is entered. A deferred proxy request
+/// belongs to this invocation only, including when a plugin calls next twice.
+@derive(std.Json)
+pub struct Command {
+    pub session: str = ""
+    pub driver: bool = false
+    pub command: str
+    pub create: bool = false
+    pub restart: bool = true
+    pub proxy_args: Vec<str> = []
+}
+
+pub fn route(command: str, id: str, sessions: Vec<str>, proxy: str) -> Result<Command,str> {
+    let scoped = hemium.proxy.is_session_command(command)
+    if scoped && !sessions.contains(id) {
+        return .Err("The session with id '$id' does not exist")
+    }
+    let inner = scoped && command != "deleteSession" && command != "listCommands" && command != "listExtensions"
+    let result = Command {
+        session: if scoped { id.clone() } else { "" }, driver: inner, command: command.clone(),
+        create: command == "createSession", restart: command != "deleteSession"
+    }
+    if hemium.kind(proxy) == "object" {
+        result.command = "proxyCommand"
+        for field in ["originalUrl", "method", "body"] {
+            result.proxy_args.push(hemium.field(proxy, field))
+        }
+    }
+    .Ok(move result)
+}
+
+/// Candidate order is registration order. Wrapping in that order invokes
+/// the most recently registered plugin first. Prefer specific methods.
+@derive(std.Json)
+pub struct Handler {
+    pub index: u64
+    pub method: str
+    pub generic: bool
+}
+
+pub fn handlers(command: str, methods: Vec<Vec<str>>) -> Vec<Handler> {
+    let selected = Vec.new<Handler>()
+    for i in 0..methods.len() {
+        let specific = methods[i].contains(command)
+        if specific || methods[i].contains("handle") {
+            selected.push(Handler {
+                index: i, method: if specific { command.clone() } else { "handle" }, generic: !specific
+            })
+        }
+    }
+    selected
+}
+
+pub fn plugin_scope(id: str, sessions: Vec<str>, cached: Vec<str>, shared: bool) -> str {
+    if id.is_empty() { return if shared { "shared" } else { "newShared" } }
+    if cached.contains(id) { return "cached" }
+    if sessions.contains(id) { return "newSession" }
+    "missing"
+}
+
+/// Use the explicit options passed to the driver. Schema defaults are
+/// applied by argument parsing, never synthesized by plugin construction.
+pub fn plugin_args(options: str, name: str) -> str {
+    hemium.obj(hemium.field(options, "plugin")).get(name) ?? "{}"
+}
+
+pub fn response(raw: str, failed: bool) -> str {
+    if !failed && hemium.payload.is_protocol_response_envelope(raw) { return hemium.payload.mark_response_envelope(raw) }
+    let fields = Map.new<str,str>()
+    fields.insert("protocol", hemium.quote("W3C"))
+    fields.insert(if failed { "error" } else { "value" }, raw.clone())
+    hemium.payload.mark_response_envelope(hemium.pack(fields))
+}
+
+/// Each top-level create request owns its own set of successful starts.
+/// A plugin may retry or return before the driver's promise has resolved.
+/// Once settled, late arrivals are released immediately.
+@derive(std.Json)
+pub struct Creation {
+    pending: Vec<str> = []
+    settled: bool = false
+}
+
+@derive(std.Json)
+pub struct Ownership {
+    pub cleanup: Vec<str> = []
+    pub retain: str = ""
+    pub error: str = ""
+}
+
+pub fn record(mut creation: Creation, response: str, settle: bool) -> Ownership {
+    let outcome = Ownership {}
+    let failed = hemium.kind(hemium.field(response, "error")) == "object"
+    let values = hemium.array(hemium.field(response, "value"))
+    let first = values.get(0) ?? ""
+    let id = if !failed && hemium.kind(first) == "string" { hemium.string(first) } else { "" }
+    if !settle {
+        if !id.is_empty() {
+            if creation.settled { outcome.cleanup.push(id.clone()) }
+            else if !creation.pending.contains(id) { creation.pending.push(id.clone()) }
+        }
+        return outcome
+    }
+    creation.settled = true
+    for started in creation.pending {
+        if started != id { outcome.cleanup.push(started.clone()) }
+    }
+    creation.pending.clear()
+    outcome.retain = id.clone()
+    if id.is_empty() && !failed { outcome.error = "A createSession plugin did not return a session ID" }
+    outcome
+}
+
+@derive(std.Json)
+pub struct Teardown {
+    pub id: str
+    pub action: str
+}
+
+/// Teardowns already in progress are barriers for both override and
+/// shutdown. The caller awaits every barrier, even if a sibling fails.
+pub fn drain(sessions: Vec<str>, pending: Vec<str>, force: bool) -> Vec<Teardown> {
+    let work = Vec.new<Teardown>()
+    for id in sessions {
+        if !pending.contains(id) {
+            work.push(Teardown { id: id.clone(), action: if force { "startUnexpectedShutdown" } else { "deleteSession" } })
+        }
+    }
+    for id in pending { work.push(Teardown { id: id.clone(), action: "wait" }) }
+    work
+}
+
+/// A socket may report a reserved close code locally. Only legal wire
+/// codes can be forwarded to the other endpoint of a BiDi proxy.
+pub fn sendable_close_code(code: u64) -> u64 {
+    if code <= 65535 && http.WsClose.is_valid_send_code(code.to_u16()) { return code }
+    1011
+}

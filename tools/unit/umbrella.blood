@@ -72,6 +72,49 @@ pub fn test_umbrella(name: str, args: Vec<str>) -> hemium.Reply needs { std.sys.
     let b = args.get(1) ?? "{}"
     let c = args.get(2) ?? "null"
     match name {
+        "fakeCommand" => {
+            let state = fake_state(a)
+            let result = hemium.fake.handle(mut state, hemium.string(b), Map.new(), c)
+            if result.status != 200 { return result }
+            hemium.ok("{\"state\":${fake_snapshot(state)},\"result\":${result.body}}")
+        },
+        "route" => {
+            let ids = std.json.decode<Vec<str>>(hemium.field(c, "sessions")) ?? []
+            match hemium.umbrella.route(hemium.string(a), hemium.string(b), ids, hemium.field(c, "proxy")) {
+                .Ok(command) => hemium.ok(std.json.encode(command)),
+                .Err(message) => hemium.err("invalid session id", message),
+            }
+        },
+        "plugins" => {
+            let cached = std.json.decode<Vec<str>>(hemium.field(b, "cached")) ?? []
+            let sessions = std.json.decode<Vec<str>>(hemium.field(b, "sessions")) ?? []
+            let scope = hemium.umbrella.plugin_scope(hemium.string(a), sessions, cached, hemium.field(b, "shared") == "true")
+            hemium.ok(hemium.quote(scope))
+        },
+        "pluginArgs" => hemium.ok(hemium.umbrella.plugin_args(a, hemium.string(b))),
+        "handlers" => {
+            let methods = std.json.decode<Vec<Vec<str>>>(b) ?? []
+            hemium.ok(std.json.encode(hemium.umbrella.handlers(hemium.string(a), methods)))
+        },
+        "wrapped" => hemium.ok(hemium.umbrella.response(a, b == "true")),
+        "creation" => {
+            let tracker = std.json.decode<hemium.umbrella.Creation>(a) ?? hemium.umbrella.Creation {}
+            let outcome = hemium.umbrella.record(mut tracker, b, c == "true")
+            hemium.ok("{\"state\":${std.json.encode(tracker)},\"outcome\":${std.json.encode(outcome)}}")
+        },
+        "drain" => {
+            let sessions = std.json.decode<Vec<str>>(a) ?? []
+            let deleting = std.json.decode<Vec<str>>(b) ?? []
+            hemium.ok(std.json.encode(hemium.umbrella.drain(sessions, deleting, c == "true")))
+        },
+        "closeCode" => hemium.ok(std.json.encode(hemium.umbrella.sendable_close_code(std.num.parse_u64(a) ?? 0))),
+        "idle" => {
+            let state = events_state(a)
+            if hemium.string(b) == "suspend" { hemium.timeouts.begin_command(mut state) }
+            else { hemium.timeouts.finish_command(mut state, std.num.parse_u64(c) ?? 0, hemium.string(b) == "resume") }
+            hemium.ok(events_snapshot(state))
+        },
+        "buildFailure" => hemium.ok(hemium.quote("Cannot fetch Appium build info: ${hemium.string(a)}")),
         "global" => {
             let f = feature_flags(a)
             match hemium.features.configure(f.allowed, f.denied, f.relaxed) {
@@ -107,7 +150,10 @@ pub fn test_umbrella(name: str, args: Vec<str>) -> hemium.Reply needs { std.sys.
         "settings" => setting_calls(hemium.string(a), b, c == "true"),
         "list" => umbrella_sessions(a, feature_flags(b)),
         "status" => {
-            provide { http.Client.Stub(http.ClientStubConfig {}) } {
+            if a == "true" {
+                return hemium.ok("{\"ready\":false,\"message\":\"The server is shutting down\",\"build\":${hemium.build_info()}}")
+            }
+            provide { std.sys.Process.Test, http.Client.Stub(http.ClientStubConfig {}) } {
                 let server = hemium.Server.new(hemium.Options {})
                 server.dispatch("GET", "/status", "{}", 0, 0)
             }

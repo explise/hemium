@@ -114,7 +114,7 @@ class BidiUpstreamError extends Error {
   }
 }
 
-function createBindings(invoke, invokeFor) {
+export function createBindings(invoke, invokeFor) {
   const sources = new WeakMap();
   const connections = new WeakMap();
   let nextConsumer = 1;
@@ -291,9 +291,16 @@ function createBindings(invoke, invokeFor) {
     } finally { driver.idle('resume'); }
   }
 
-  function attachRelay(appium, ws, driver, plugins, send) {
+  function attachRelay(appium, ws, driver, plugins, send, id) {
     const upstream = new WebSocket(driver.bidiProxyUrl);
     const key = channelKeyOf(driver);
+    const wireCode = code => invokeFor('umbrella', 'closeCode', code);
+    const clients = appium.bidiProxyClients ??= {};
+    clients[id] = upstream;
+    upstream.once('close', (code, reason) => {
+      if (clients[id] === upstream) delete clients[id];
+      if (ws.readyState === WebSocket.OPEN) ws.close(wireCode(code), reason);
+    });
     const channel = new BidiUpstreamChannel(upstream, data => upstream.send(data), send, driver, key);
     let snapshot;
     function step(input) {
@@ -324,10 +331,11 @@ function createBindings(invoke, invokeFor) {
     const publish = event => step({op: 'event', event});
     for (const ext of [driver, ...plugins]) ext.eventEmitter.on(BIDI_EVENT_NAME, publish);
     ws.on('message', bytes => step({op: 'plan', raw: bytes.toString()}));
-    return ended => {
+    return (ended, code = 1000, reason) => {
       step({op: 'close', ended});
       for (const ext of [driver, ...plugins]) ext.eventEmitter.off(BIDI_EVENT_NAME, publish);
-      upstream.close();
+      channel.releaseClientCommands();
+      if (upstream.readyState === WebSocket.OPEN) upstream.close(wireCode(code), reason);
     };
   }
 
@@ -342,7 +350,7 @@ function createBindings(invoke, invokeFor) {
     };
     let dispose;
     if (driver.bidiProxyUrl) {
-      dispose = attachRelay(this, ws, driver, plugins, send);
+      dispose = attachRelay(this, ws, driver, plugins, send, id);
     } else {
       dispose = startEventDelivery({ws, driver, plugins, send, guard});
       ws.on('message', async data => {
@@ -353,8 +361,8 @@ function createBindings(invoke, invokeFor) {
     const sockets = this.bidiSockets[id] ??= [];
     sockets.push(ws);
     connections.set(ws, dispose);
-    ws.once('close', () => {
-      connections.get(ws)?.(false);
+    ws.once('close', (code, reason) => {
+      connections.get(ws)?.(false, code, reason);
       connections.delete(ws);
       const index = sockets.indexOf(ws);
       if (index >= 0) sockets.splice(index, 1);
@@ -362,11 +370,14 @@ function createBindings(invoke, invokeFor) {
   }
 
   function cleanupBidiSockets(id) {
-    for (const ws of [...this.bidiSockets[id]]) {
+    for (const ws of [...(this.bidiSockets[id] ?? [])]) {
       connections.get(ws)?.(true);
       connections.delete(ws);
-      ws.close();
+      ws.close(1001);
     }
+    delete this.bidiSockets[id];
+    this.bidiProxyClients?.[id]?.close(1000);
+    delete this.bidiProxyClients?.[id];
   }
 
   class AppiumDriver {

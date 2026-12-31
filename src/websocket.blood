@@ -28,6 +28,10 @@ pub struct SocketState {
     pub fragments: std.bytes.Bytes = std.bytes.Bytes.new()
     pub partial: bool = false
     pub closing: bool = false
+    // A disconnected client may not have sent any close frame. In that
+    // case the driver receives a legal internal error status instead.
+    pub driver_close_code: u16 = 1011
+    pub driver_close_reason: str = ""
     pub last_progress: u64 = 0
     pub last_event: u64 = 0
     pub last_ping: u64 = 0
@@ -140,15 +144,19 @@ pub fn connect_peer(mut peers: Vec<Peer>, pending: Handshake, move detached: htt
     peers.push(Peer { fd: move fd, state: move state, link: .None })
 }
 
-priv fn shutdown_peer(move peer: Peer) needs { std.sys.Net } {
-    let Peer { fd, state: _, link } = move peer
-    close_driver_socket(move link)
+priv fn shutdown_peer(move peer: Peer) needs { std.sys.Net, std.sys.Random } {
+    let Peer { fd, state, link } = move peer
+    close_driver_socket(move link, state.driver_close_code, state.driver_close_reason)
     std.sys.Net.close_quiet(move fd)
 }
 
-pub fn shutdown_peers(move store: Mutex<Vec<Peer>>) needs { std.sys.Net } {
+pub fn shutdown_peers(move store: Mutex<Vec<Peer>>) needs { std.sys.Net, std.sys.Random } {
     let peers = std.sync.Mutex.into_inner(move store)
-    peers.drain_with { move peer => shutdown_peer(move peer) }
+    peers.drain_with { move peer =>
+        peer.state.driver_close_code = 1000
+        peer.state.driver_close_reason = ""
+        shutdown_peer(move peer)
+    }
 }
 
 pub fn SocketState.send_text(mut ws: SocketState, raw: str) {
@@ -160,10 +168,11 @@ pub fn SocketState.send_text(mut ws: SocketState, raw: str) {
     http.ws_encode_frame_into(mut ws.tx, true, 1, raw, .None)
 }
 
-pub fn SocketState.finish_socket(mut ws: SocketState, code: u16) {
+pub fn SocketState.finish_socket(mut ws: SocketState, code: u16, reason: str = "") {
     if ws.closing { return }
     let payload = Vec.new<u8>()
     payload.push_u16_be(code)
+    if reason.len() <= 123 { payload.push_str(reason) }
     http.ws_encode_frame_into(mut ws.tx, true, 8, payload, .None)
     ws.closing = true
 }
@@ -191,15 +200,16 @@ pub fn SocketState.process_frame(mut ws: SocketState, mut server: Server, frame:
         if frame.payload.len() == 1 { ws.finish_socket(1002); return }
         if frame.payload.len() >= 2 {
             let code = frame.payload[0].to_u16() * 256 + frame.payload[1].to_u16()
-            if code < 1000 || code == 1004 || code == 1005 || code == 1006 ||
-               (code >= 1015 && code < 3000) || code >= 5000 {
+            if !http.WsClose.is_valid_send_code(code) {
                 ws.finish_socket(1002)
                 return
             }
-            if (try std.text.from_utf8_slice(frame.payload[2..frame.payload.len()])).is_err() {
+            let .Ok(reason) = try std.text.from_utf8_slice(frame.payload[2..frame.payload.len()]) else {
                 ws.finish_socket(1007)
                 return
             }
+            ws.driver_close_code = code
+            ws.driver_close_reason = move reason
         }
         if ws.writer { ws.upload_chunk(mut server, b"", now, true) }
         if ws.closing { return }
@@ -267,7 +277,8 @@ pub fn SocketState.check_flow(mut ws: SocketState, options: Options, now: u64) -
 priv fn pump_peer(mut peer: Peer, mut server: Server, now: u64) -> bool
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, http.Client } {
     if !peer.state.closing && !peer.state.session.is_empty() && !server.sessions.contains(peer.state.session) {
-        peer.state.finish_socket(1000)
+        peer.state.driver_close_code = 1000
+        peer.state.finish_socket(1001)
     }
     if !peer.state.closing && peer.state.writer { let _ = peer.state.claim_upload(mut server, now) }
     if !peer.state.closing && peer.state.tx.len() < WS_MAX {

@@ -49,21 +49,19 @@ class Reply extends EventEmitter {
   send(body) { this.body = body; }
 }
 
-function simulatedServer(invoke, invokeFor) {
-  const listeners = new Map(), issued = [];
+export function simulatedServer(invoke, invokeFor) {
+  const listeners = new Map();
+  let requested = 0;
   const machine = 'appium-fixture.local';
   const network = (name, ...args) => invokeFor('network', name, ...args);
   const middleware = (name, ...args) => invokeFor('middleware', name, ...args);
   const protocol = (name, ...args) => invokeFor('protocols', name, ...args);
   const adapter = routeAdapter(protocol, invokeFor, replayAdapter(protocol));
-  const getTestPort = async () => {
-    const port = network('getFreePort', issued, {});
-    issued.push(port);
-    return port;
-  };
+  const getTestPort = async () => network('getTestPort', ++requested).at(-1);
   function bind(port, host, handler) {
-    const selected = network('bindFixture', [...listeners.keys()], {port, host});
-    listeners.set(selected, handler);
+    const bindings = Array.from(listeners, ([port, {host}]) => ({port, host}));
+    const selected = network('bindFixture', bindings, {port, host});
+    listeners.set(selected, {host, handler});
     return selected;
   }
   function routeConfiguringFunction(driver) {
@@ -133,12 +131,19 @@ function simulatedServer(invoke, invokeFor) {
   async function server({port, hostname, cliArgs = {}, serverUpdaters = [], routeConfiguringFunction: addRoutes,
                          basePath, extraMethodMap, allowCors}) {
     const app = new Router(), frontRouter = new Router();
-    const listener = {frontRouter, async close() { assert.ok(listeners.delete(port)); }};
+    const listener = Object.assign(new EventEmitter(), {
+      frontRouter,
+      address: () => listeners.has(port) ? {address: hostname, port} : null,
+      async close() { assert.ok(listeners.delete(port)); },
+    });
     const names = invoke('allowedHosts', {hostname, cliArgs}, machine);
     const isAllowedHost = names && createHostValidator(names);
     configureServer({app, addRoutes, frontRouter, basePath, extraMethodMap, allowCors, isAllowedHost});
     for (const update of serverUpdaters) await update(app, listener, cliArgs);
-    bind(port, hostname, req => dispatch(app, req));
+    port = bind(port, hostname, req => {
+      listener.emit('request', req);
+      return dispatch(app, req);
+    });
     return listener;
   }
 
@@ -148,7 +153,7 @@ function simulatedServer(invoke, invokeFor) {
     const {port, pathname, search, host} = new URL(url);
     const requestHeaders = new Headers(headers);
     if (!requestHeaders.has('host')) requestHeaders.set('host', host);
-    const reply = await listeners.get(Number(port))({
+    const reply = await listeners.get(Number(port)).handler({
       method, originalUrl: pathname + search, body, headers: Object.fromEntries(requestHeaders),
     });
     return new Response(reply.body || null, {status: reply.status, headers: reply.headers});
@@ -158,7 +163,7 @@ function simulatedServer(invoke, invokeFor) {
       const req = new EventEmitter();
       req.end = async () => {
         try {
-          const reply = await listeners.get(port)({method: 'GET', originalUrl: path, headers, body: ''});
+          const reply = await listeners.get(port).handler({method: 'GET', originalUrl: path, headers, body: ''});
           callback(Object.assign(Readable.from([reply.body]), {statusCode: reply.status}));
         } catch (error) { req.emit('error', error); }
       };
@@ -197,6 +202,7 @@ function simulatedServer(invoke, invokeFor) {
     }
   }
   return {
+    runWithProxyReq: adapter.runWithProxyReq, getProxyReq: adapter.getProxyReq, withoutProxyReq: adapter.withoutProxyReq,
     createSandbox, getTestPort, errors: adapter.errors, WebDriverProxy, routeConfiguringFunction, configureServer,
     createHostValidator, server, fetch, http, net, os: {hostname: () => machine}, express: {Router: () => new Router()},
     normalizeBasePath: value => invoke('normalizeBasePath', value), cleanup: () => assert.equal(listeners.size, 0),

@@ -111,10 +111,22 @@ pub linear struct DriverSocket {
     pub progress: u64
 }
 
-pub fn close_driver_socket(move link: Option<DriverSocket>) needs { std.sys.Net } {
+/// Propagate client closure before releasing the driver's descriptor. The
+/// reactor may be draining, so the final nonblocking write is best effort.
+pub fn close_driver_socket(move link: Option<DriverSocket>, code: u16 = 1000, reason: str = "")
+    needs { std.sys.Net, std.sys.Random } {
     match move link {
         .Some(driver) => {
-            let DriverSocket { fd, wire: _, progress: _ } = move driver
+            let DriverSocket { fd, wire, progress: _ } = move driver
+            if wire.phase() is .Open {
+                if random_mask() is .Some(mask) {
+                    let safe = hemium.umbrella.sendable_close_code(code.to_u64()).to_u16()
+                    let status = http.WsClose.Status { code: safe, reason: reason.clone() }
+                    if (try wire.close(status, mask)).is_ok() {
+                        let _ = try std.sys.Net.send_vectored2(fd, wire.tx_view(), b"")
+                    }
+                }
+            }
             std.sys.Net.close_quiet(move fd)
         },
         .None => (),
@@ -147,6 +159,18 @@ priv fn random_mask() -> Option<[u8;4]> needs { std.sys.Random } {
     .Some([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
+/// NoStatus and Abnormal are local outcomes (1005 and 1006), never legal
+/// wire statuses. Preserve the driver's reason on a normal close frame.
+pub fn SocketState.driver_closed(mut ws: SocketState, status: http.WsClosed) {
+    if status is .Clean(close) {
+        if close is .Status { code, reason } {
+            ws.finish_socket(hemium.umbrella.sendable_close_code(code.to_u64()).to_u16(), reason)
+            return
+        }
+    }
+    ws.finish_socket(1011)
+}
+
 priv fn DriverSocket.advance(mut driver: DriverSocket, mut ws: SocketState, mut server: Server, now: u64)
     -> bool needs { std.sys.Net, std.sys.Random } {
     if now > driver.progress {
@@ -168,7 +192,7 @@ priv fn DriverSocket.advance(mut driver: DriverSocket, mut ws: SocketState, mut 
                                 .Binary(_) => ws.finish_socket(1003),
                             }
                         },
-                        .Closed(_) => ws.finish_socket(1000),
+                        .Closed(status) => ws.driver_closed(status),
                         _ => (),
                     }
                     if ws.closing { break }
