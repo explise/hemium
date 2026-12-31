@@ -1,0 +1,374 @@
+// Adapted from packages/images-plugin/test/unit/{plugin,image-element,finder}.spec.ts.
+namespace hemium.images
+
+priv fn solid(w: u64, h: u64, value: u8) -> Image {
+  let image = blank_image(w, h)
+  fill_image(mut image, value, value, value)
+  image
+}
+
+priv fn action_log(state: Map<str,str>) -> Vec<str> {
+  let log = hemium.array(hemium.read(state, "actionLog"))
+  assert !log.is_empty()
+  hemium.array(log[log.len() - 1])
+}
+
+test "imageport action origins use device points and default offsets and preserve native actions" {
+  let state = Map.new<str,str>()
+  let rect = Rect { x: 20, y: 12, width: 8, height: 6 }
+  let el = make_image_element(solid(8, 6, 180), rect, 1.0, blank_image(0, 0), rect, 2.0, 3.0, true)
+  register_element(mut state, el)
+  let origin = element_as_web_element(el)
+  let native = "{\"type\":\"pointerMove\",\"origin\":{\"ELEMENT\":\"native\"},\"x\":4}"
+  let pointer = "{\"type\":\"pointer\",\"actions\":[{\"type\":\"pointerMove\",\"origin\":$origin},$native]}"
+  let wheel = "{\"type\":\"wheel\",\"actions\":[{\"type\":\"scroll\",\"origin\":$origin,\"x\":-2,\"y\":1,\"deltaX\":50}]}"
+  assert handle(mut state, "performActions", Map.new(), "{\"actions\":[$pointer,$wheel]}").status == 200
+  let out = action_log(state)
+  let moves = hemium.array(hemium.field(out[0], "actions"))
+  assert moves[1] == native
+  assert hemium.field(moves[0], "origin") == ""
+  assert parse_f64(hemium.field(moves[0], "x")) == 12.0
+  assert parse_f64(hemium.field(moves[0], "y")) == 5.0
+  let scroll = hemium.array(hemium.field(out[1], "actions"))
+  assert parse_f64(hemium.field(scroll[0], "x")) == 10.0
+  assert parse_f64(hemium.field(scroll[0], "y")) == 6.0
+  assert hemium.field(scroll[0], "deltaX") == "50"
+  clear_image_elements(mut state)
+  assert handle(mut state, "performActions", Map.new(), "[$pointer]").status == 404
+  assert hemium.array(hemium.read(state, "actionLog")).len() == 1
+}
+
+priv fn image_request(template: Image) -> str {
+  "{\"using\":\"-image\",\"value\":${hemium.quote(image_to_base64(template))}}"
+}
+
+priv fn image_state(shot: Image, settings: str = "{}") -> Map<str,str> {
+  let state = Map.new<str,str>()
+  state.insert("screenshot", image_to_base64(shot))
+  state.insert("settings", settings.clone())
+  state
+}
+
+priv fn image_params(id: str) -> Map<str,str> {
+  let params = Map.new<str,str>()
+  params.insert("elementId", id.clone())
+  params
+}
+
+test "imageport finder returns retrievable references and a null visualization by default" {
+  let shot = solid(8, 6, 0)
+  let template = solid(2, 2, 255)
+  blit_image(mut shot, template, 4, 2)
+  let state = image_state(shot)
+  let request = image_request(template)
+  let found = handle(mut state, "findElement", Map.new(), request)
+  assert found.status == 200
+  let id = hemium.text(found.body, "ELEMENT")
+  let params = image_params(id)
+  params.insert("name", "visual")
+  assert handle(mut state, "getAttribute", params, "{}").body == "null"
+  assert hemium.string(handle(mut state, "getElementScreenshot", params, "{}").body) == image_to_base64(template)
+  let reply = handle(mut state, "click", params, "{}")
+  assert reply.status == 200 && reply.body == "null"
+  let movements = hemium.array(hemium.field(action_log(state)[0], "actions"))
+  assert movements.len() == 4
+  assert parse_f64(hemium.field(movements[0], "x")) == 5.0
+  assert hemium.field(movements[2], "duration") == "125"
+}
+
+priv fn find_image(mut state: Map<str,str>, template: Image, parent: str = "") -> str {
+  let cmd = if parent.is_empty() { "findElement" } else { "findElementFromElement" }
+  let found = handle(mut state, cmd, image_params(parent), image_request(template))
+  assert found.status == 200
+  let id = hemium.text(found.body, "ELEMENT")
+  assert id.starts_with("appium-image-element-") && hemium.text(found.body, "element-6066-11e4-a52e-4f735466cecf") == id
+  id
+}
+
+priv fn device_rect(mut state: Map<str,str>, id: str) -> RectF {
+  let res = handle(mut state, "getElementRect", image_params(id), "{}")
+  assert res.status == 200
+  RectF {
+    x: parse_f64(hemium.field(res.body, "x")), y: parse_f64(hemium.field(res.body, "y")),
+    width: parse_f64(hemium.field(res.body, "width")), height: parse_f64(hemium.field(res.body, "height"))
+  }
+}
+
+test "imageport template scaling preserves aspect ratio, tolerates near-one factors and enforces pixel limits" {
+  let template = solid(8, 4, 150)
+  let fit = ensure_template_size(template, 6, 2)
+  assert fit.width == 4 && fit.height == 2
+  assert ensure_template_size(template, 20, 20).width == 8
+  assert fix_template_scale(template, 0.999999, false, 0.5, 0.25).width == 8
+  assert fix_template_scale(template, 0.0, true, 0.5, 0.25).width == 8
+  let first = fix_template_scale(template, 0.5, false, 0.5, 0.25)
+  assert first.width == 4 && first.height == 2
+  let combined = fix_template_scale(template, 2.0, true, 0.5, 0.25)
+  assert combined.width == 8 && combined.height == 2
+  assert fix_template_scale(template, 999999.0, true, 1.0, 1.0).width == 0
+  assert scale_image(template, 4096, 4096).width == 0
+}
+
+test "imageport normalizes density, preserves extra screen bars and calculates portrait and landscape ratios" {
+  let sample = solid(4, 4, 0)
+  let same = screen_layout(sample, 6, 6, true)
+  assert same.width == 6 && same.height == 6
+  assert same.x_scale == 1.5 && same.y_scale == 1.5
+  let portrait = screen_layout(sample, 8, 12, true)
+  assert portrait.width == 8 && portrait.height == 12
+  assert approx(portrait.x_scale, 8.0 / 3.0) && portrait.y_scale == 4.0
+  let landscape = screen_layout(sample, 12, 8, true)
+  assert landscape.x_scale == 4.0 && approx(landscape.y_scale, 8.0 / 3.0)
+  let bars = screen_layout(solid(4, 10, 0), 4, 8, true)
+  assert bars.width == 4 && bars.height == 10
+  assert bars.density_x == 1.0 && bars.density_y == 1.0
+  let raw = screen_layout(sample, 2, 2, false)
+  assert raw.width == 4 && raw.density_x == 2.0 && raw.x_scale == 1.0
+}
+
+test "imageport clips fractional and off-screen containers outward and offsets each match" {
+  let crop = clipped_rect("{\"x\":10.6,\"y\":20.2,\"width\":50.6,\"height\":40.4}", 1.0, 1.0, 100, 200)
+  assert rect_equals(crop, Rect { x: 10, y: 20, width: 52, height: 41 })
+  let partial = clipped_rect("{\"x\":-1.5,\"y\":2,\"width\":3,\"height\":4}", 1.0, 1.0, 4, 4)
+  assert rect_equals(partial, Rect { x: 0, y: 2, width: 2, height: 2 })
+  let needle = solid(2, 2, 255)
+  let shot = solid(14, 8, 0)
+  blit_image(mut shot, needle, 1, 1)
+  blit_image(mut shot, needle, 5, 3)
+  blit_image(mut shot, needle, 9, 4)
+  let state = image_state(shot, "{\"imageMatchThreshold\":1,\"getMatchedImageResult\":true}")
+  let body = hemium.obj(image_request(needle))
+  body.insert("container", "{\"x\":5.3,\"y\":3.2,\"width\":5.7,\"height\":3}")
+  let result = handle_find(mut state, hemium.pack(body), true)
+  let found = hemium.array(result.body)
+  assert found.len() == 2
+  let first = hemium.text(found[0], "ELEMENT")
+  let second = hemium.text(found[1], "ELEMENT")
+  assert device_rect(mut state, first).x == 5.0 && device_rect(mut state, second).x == 9.0
+  let p = image_params(first)
+  p.insert("name", "visual")
+  let visual = image_from_base64(hemium.string(handle(mut state, "getAttribute", p, "{}").body))
+  assert visual.width == 6 && visual.height == 4
+  assert visual.pixels[0] == 255 && visual.pixels[1] == 0
+  for rect in ["{\"x\":30,\"y\":2,\"width\":10,\"height\":4}", "{\"x\":1,\"y\":1,\"width\":1,\"height\":1}", "{\"width\":0,\"height\":4}"] {
+    body.insert("container", rect.clone())
+    assert handle_find(mut state, hemium.pack(body), true).body == "[]"
+    assert handle_find(mut state, hemium.pack(body), false).status == 404
+  }
+}
+
+test "imageport image and comparison thresholds reject poor matches and accept a partial match at its exact score" {
+  let white = solid(2, 2, 255)
+  let partial = clone_image(white)
+  set_pixel(mut partial, 1, 1, 0, 0, 0)
+  let state = image_state(partial, "{\"imageMatchThreshold\":0.751}")
+  let request = image_request(white)
+  assert handle_find(mut state, request, false).status == 404
+  assert handle_find(mut state, request, true).body == "[]"
+  state.insert("settings", "{\"imageMatchThreshold\":0.75}")
+  let params = image_params(find_image(mut state, white))
+  params.insert("name", "score")
+  assert parse_f64(handle(mut state, "getAttribute", params, "{}").body) == 0.75
+  let compare = Map.new<str,str>()
+  compare.insert("firstImage", hemium.quote(image_to_base64(partial)))
+  compare.insert("secondImage", hemium.quote(image_to_base64(white)))
+  compare.insert("mode", "\"MATCHTEMPLATE\"")
+  compare.insert("options", "{\"threshold\":0.8}")
+  assert handle_compare(hemium.pack(compare)).body.contains("Cannot find any occurrences")
+  compare.insert("options", "{\"threshold\":0.8,\"multiple\":true}")
+  assert handle_compare(hemium.pack(compare)).status == 500
+  compare.insert("options", "{\"threshold\":0.75}")
+  assert parse_f64(hemium.field(handle_compare(hemium.pack(compare)).body, "score")) == 0.75
+}
+
+test "imageport native bounds crop raw pixels, scale taps and convert nested lookups after settings changes" {
+  let shot = solid(24, 12, 0)
+  let template = solid(6, 6, 255)
+  blit_image(mut shot, template, 0, 0)
+  blit_image(mut shot, template, 12, 3)
+  let state = image_state(shot, "{\"fixImageFindScreenshotDims\":false,\"imageMatchThreshold\":1,\"fixImageTemplateSize\":true}")
+  state.insert("width", "8")
+  state.insert("height", "4")
+  state.insert("imageNativeRect:parent", "{\"x\":4,\"y\":1,\"width\":2,\"height\":2}")
+  let id = find_image(mut state, solid(12, 12, 255), "parent")
+  assert native_container(state, id) == "parent"
+  let d = device_rect(mut state, id)
+  assert d.x == 4.0 && d.y == 1.0 && d.width == 2.0 && d.height == 2.0
+  let stored = decode_element(hemium.read(state, "imgel:$id"))
+  assert stored.rect.width == 6 && stored.template.width == 6 && stored.rect_in_pixels
+  let click = actions_for_driver(mut state, "click", image_params(id), "{}")
+  assert click.status == 200
+  let seq = hemium.array(hemium.field(click.body, "actions"))
+  let steps = hemium.array(hemium.field(seq[0], "actions"))
+  assert parse_f64(hemium.field(steps[0], "x")) == 5.0 && parse_f64(hemium.field(steps[0], "y")) == 2.0
+  let child = find_image(mut state, template, id)
+  assert device_rect(mut state, child).x == 4.0
+  state.insert("settings", "{\"imageMatchThreshold\":1}")
+  let normalized = find_image(mut state, solid(2, 2, 255), id)
+  assert device_rect(mut state, normalized).x == 4.0
+  state.insert("settings", "{\"imageMatchThreshold\":1,\"fixImageFindScreenshotDims\":false}")
+  let raw = find_image(mut state, template, normalized)
+  assert device_rect(mut state, raw).x == 4.0
+  let stale = handle(mut state, "findElementFromElement", image_params(id), "{\"using\":\"id\",\"value\":\"button\"}")
+  assert hemium.text(stale.body, "error") == "invalid selector"
+}
+
+test "imageport native fake element supplies bounds and excludes a stronger match outside its crop" {
+  let shot = solid(10, 10, 0)
+  let needle = solid(2, 2, 255)
+  blit_image(mut shot, needle, 0, 0)
+  blit_image(mut shot, solid(2, 2, 230), 6, 5)
+  let s = image_state(shot, "{\"imageMatchThreshold\":0.9}")
+  s.insert("source", "<app><view id='v' left='5' top='4' width='4' height='4'/></app>")
+  let found = hemium.elements.handle(mut s, "findElement", Map.new(), "{\"using\":\"id\",\"value\":\"v\"}")
+  let parent = hemium.text(found.body, "ELEMENT")
+  let id = find_image(mut s, needle, parent)
+  let rect = device_rect(mut s, id)
+  assert rect.x == 6.0 && rect.y == 5.0
+  s.insert("source", "<app><view id='v' left='0' top='0' width='4' height='4'/></app>")
+  s.insert("settings", "{\"autoUpdateImageElementPosition\":true,\"imageMatchThreshold\":0.9}")
+  assert handle(mut s, "click", image_params(id), "{}").status == 200
+  assert device_rect(mut s, id).x == 0.0
+}
+
+test "imageport cache overflow returns a resolvable prefix or fails atomically under throw policy" {
+  let template = solid(1, 1, 255)
+  let state = image_state(solid(3, 1, 255), "{\"elementsCacheOverflowPolicy\":\" THROW \"}")
+  state.insert("imageCacheItems", "2")
+  let before = find_image(mut state, template)
+  let query = image_request(template)
+  let failed = handle_find(mut state, query, true)
+  assert failed.status == 400 && failed.body.contains("Found 3 elements")
+  assert failed.body.contains("elementsCacheOverflowPolicy")
+  assert state.contains("imgel:$before") && hemium.read(state, "imageSerial") == "1"
+  state.insert("settings", "{\"elementsCacheOverflowPolicy\":\"other\"}")
+  let kept = hemium.array(handle_find(mut state, query, true).body)
+  assert kept.len() == 2
+  assert !state.contains("imgel:$before")
+  let first = hemium.text(kept[0], "ELEMENT")
+  let second = hemium.text(kept[1], "ELEMENT")
+  assert first != second && first != before
+  assert device_rect(mut state, second).width == 1.0
+  assert device_rect(mut state, first).height == 1.0
+  let latest = find_image(mut state, template)
+  assert state.contains("imgel:$first") && state.contains("imgel:$latest")
+  assert !state.contains("imgel:$second")
+  let unknown = handle(mut state, "getElementRect", image_params(second), "{}")
+  assert hemium.text(unknown.body, "error") == "no such element"
+  assert handle(mut state, "deleteSession", Map.new(), "{}").status == 200
+  assert !state.contains("imgel:$latest")
+}
+
+test "imageport serialized byte limits never return a handle that cannot fit" {
+  let state = image_state(solid(3, 1, 255))
+  let template = solid(1, 1, 255)
+  let one = find_image(mut state, template)
+  let bytes = hemium.read(state, "imgel:$one").len()
+  state.insert("imageCacheBytes", "${bytes + 2}")
+  let found = hemium.array(handle_find(mut state, image_request(template), true).body)
+  assert found.len() == 1
+  let id = hemium.text(found[0], "ELEMENT")
+  assert device_rect(mut state, id).x == 0.0
+  state.insert("imageCacheBytes", "1")
+  let invalid = handle_find(mut state, image_request(template), false)
+  assert invalid.status == 500 && invalid.body.contains("Use a smaller template image")
+  assert state.contains("imgel:$id")
+}
+
+test "imageport stale checks re-read session screenshots and preserve or update positions without new references" {
+  let needle = solid(2, 2, 255)
+  let initial = solid(8, 8, 0)
+  blit_image(mut initial, needle, 2, 2)
+  let state = image_state(initial, "{\"imageMatchThreshold\":1}")
+  let id = find_image(mut state, needle)
+  let params = image_params(id)
+  state.insert("screenshot", image_to_base64(solid(8, 8, 0)))
+  let stale = handle(mut state, "click", params, "{}")
+  assert hemium.text(stale.body, "error") == "stale element reference"
+  assert !state.contains("actionLog")
+  let moved = solid(8, 8, 0)
+  blit_image(mut moved, needle, 5, 3)
+  state.insert("screenshot", image_to_base64(moved))
+  assert handle(mut state, "click", params, "{}").status == 200
+  assert device_rect(mut state, id).x == 2.0
+  state.insert("settings", "{\"autoUpdateImageElementPosition\":true,\"checkForImageElementStaleness\":false,\"imageMatchThreshold\":1}")
+  assert handle(mut state, "click", params, "{}").status == 200
+  assert device_rect(mut state, id).x == 5.0
+  assert hemium.read(state, "imageSerial") == "1"
+  let actions = hemium.array(hemium.field(action_log(state)[0], "actions"))
+  assert parse_f64(hemium.field(actions[0], "x")) == 6.0 && parse_f64(hemium.field(actions[0], "y")) == 4.0
+  state.insert("screenshot", "broken")
+  assert handle(mut state, "click", params, "{}").status == 404
+  state.insert("settings", "{\"imageElementTapStrategy\":\"bad\"}")
+  assert handle(mut state, "click", params, "{}").body.contains("Incorrect imageElementTapStrategy")
+  state.insert("settings", "{\"checkForImageElementStaleness\":false,\"imageElementTapStrategy\":\"touchActions\"}")
+  assert handle(mut state, "click", params, "{}").status == 200
+  let tap = action_log(state)
+  assert hemium.text(tap[0], "action") == "tap"
+  assert parse_f64(hemium.field(hemium.field(tap[0], "options"), "x")) == 6.0
+}
+
+test "imageport stale verification never scales an already prepared template twice" {
+  let shot = solid(12, 12, 0)
+  blit_image(mut shot, solid(4, 4, 255), 4, 6)
+  let state = image_state(shot, "{\"imageMatchThreshold\":1,\"fixImageTemplateScale\":true,\"defaultImageTemplateScale\":2}")
+  state.insert("width", "6")
+  state.insert("height", "6")
+  let id = find_image(mut state, solid(2, 2, 255))
+  assert device_rect(mut state, id).width == 2.0
+  assert handle(mut state, "click", image_params(id), "{}").status == 200
+  state.insert("settings", "{\"imageMatchThreshold\":1,\"defaultImageTemplateScale\":3}")
+  assert handle(mut state, "click", image_params(id), "{}").status == 200
+  assert hemium.read(state, "imageSerial") == "1"
+}
+
+test "imageport ranked candidate retention favors late high scores and keeps scan order for ties" {
+  let shot = solid(12, 1, 180)
+  set_pixel(mut shot, 9, 0, 255, 255, 255)
+  set_pixel(mut shot, 11, 0, 255, 255, 255)
+  let matches = find_all_matches(shot, solid(1, 1, 255), 0.4, 3)
+  assert matches.len() == 3
+  assert matches[0].rect.x == 9 && matches[1].rect.x == 11 && matches[2].rect.x == 0
+  assert matches[0].score == 1.0
+  assert approx(matches[2].score, 180.0 / 255.0)
+}
+
+test "imageport default cache detects the first match beyond capacity and invalid thresholds fail without registration" {
+  let state = image_state(solid(101, 1, 255), "{\"elementsCacheOverflowPolicy\":\"throw\"}")
+  let needle = solid(1, 1, 255)
+  let request = image_request(needle)
+  let overflow = handle_find(mut state, request, true)
+  assert overflow.status == 400 && overflow.body.contains("Found 101 elements")
+  let query = hemium.obj(request)
+  for bad in ["-0.01", "1.01", "\"zero\""] {
+    query.insert("threshold", bad.clone())
+    assert handle_find(mut state, hemium.pack(query), true).status == 400
+  }
+  assert !state.contains("imageSerial")
+}
+
+test "imageport references are unique across sessions and retain exact source PNG bytes" {
+  let first = image_state(image_from_base64(hemium.fixture.PNG))
+  first.insert("sessionId", "first")
+  let second = first.clone()
+  second.insert("sessionId", "second")
+  let request = "{\"using\":\"-image\",\"value\":${hemium.quote(hemium.fixture.PNG)}}"
+  let a = hemium.text(handle_find(mut first, request, false).body, "ELEMENT")
+  let b = hemium.text(handle_find(mut second, request, false).body, "ELEMENT")
+  assert a != b
+  let p = image_params(a)
+  assert handle(mut second, "getElementRect", p, "{}").status == 404
+  assert hemium.string(handle(mut first, "getElementScreenshot", p, "{}").body) == hemium.fixture.PNG
+  assert handle(mut first, "getName", p, "{}").status == 405
+}
+
+test "imageport driver action conversion preserves unmodified sequences and never logs proxy work" {
+  let state = image_state(solid(2, 2, 255))
+  let untouched = "{\"actions\":[{\"type\":\"pointer\",\"actions\":[{\"type\":\"pointerMove\",\"origin\":\"viewport\",\"x\":2}]}]}"
+  let result = actions_for_driver(mut state, "performActions", Map.new(), untouched)
+  assert result.status == 200 && result.body == untouched
+  let id = find_image(mut state, solid(2, 2, 255))
+  let click = actions_for_driver(mut state, "click", image_params(id), "{}")
+  assert click.status == 200 && click.body.contains("pointerDown") && click.body.contains("pointerUp")
+  assert !state.contains("actionLog")
+}

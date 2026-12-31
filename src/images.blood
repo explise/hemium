@@ -46,6 +46,8 @@ pub struct ImageElement {
   pub pixel_scale_x: f64
   pub pixel_scale_y: f64
   pub rect_in_pixels: bool
+  pub native_id: str = ""
+  pub original: str = ""
 }
 
 pub fn image_strategy() -> str {
@@ -72,7 +74,7 @@ priv fn reasonable_size(w: u64, h: u64) -> bool {
 }
 
 priv fn within_budget(source: Image, template: Image, max_matches: u64) -> bool {
-  if max_matches > 100 || !reasonable_size(template.width, template.height) { return false }
+  if max_matches > 100 || !reasonable_size(source.width, source.height) || !reasonable_size(template.width, template.height) { return false }
   if template.width > source.width || template.height > source.height { return true }
   let positions = (source.width - template.width + 1) * (source.height - template.height + 1)
   positions <= MAX_SAMPLES / (template.width * template.height)
@@ -244,10 +246,10 @@ pub fn crop_image(img: Image, rect: Rect) -> Image {
 }
 
 pub fn scale_image(img: Image, new_width: u64, new_height: u64) -> Image {
-  if img.width == 0 || img.height == 0 || new_width == 0 || new_height == 0 {
+  if !reasonable_size(img.width, img.height) || !reasonable_size(new_width, new_height) {
     return blank_image(0, 0)
   }
-  let out = Vec.new<u8>()
+  let out = Vec.with_capacity<u8>(new_width * new_height * 4)
   let y: u64 = 0
   while y < new_height {
     let x: u64 = 0
@@ -364,7 +366,7 @@ pub fn template_score(hay_gray: Vec<u8>, hw: u64, hh: u64, tpl_gray: Vec<u8>, tw
 
 pub fn find_best_match(haystack: Image, needle: Image) -> Match {
   let zero = Rect { x: 0, y: 0, width: 0, height: 0 }
-  if haystack.width == 0 || haystack.height == 0 || needle.width == 0 || needle.height == 0 {
+  if !within_budget(haystack, needle, 1) {
     return Match { rect: zero, score: 0.0 }
   }
   if needle.width > haystack.width || needle.height > haystack.height {
@@ -415,7 +417,7 @@ pub fn find_all_matches(haystack: Image, needle: Image, threshold: f64, max_matc
   if max_matches == 0 {
     return results
   }
-  if haystack.width == 0 || haystack.height == 0 || needle.width == 0 || needle.height == 0 {
+  if !within_budget(haystack, needle, 1) {
     return results
   }
   if needle.width > haystack.width || needle.height > haystack.height {
@@ -426,23 +428,30 @@ pub fn find_all_matches(haystack: Image, needle: Image, threshold: f64, max_matc
   let tg = gray_pixels(needle)
   let max_y = haystack.height - needle.height
   let max_x = haystack.width - needle.width
-  let cands: Vec<Match> = Vec.new<Match>()
-  let oy = 0
-  while oy <= max_y {
-    let ox = 0
-    while ox <= max_x {
-      let sc = template_score(hg, haystack.width, haystack.height, tg, needle.width, needle.height, ox, oy)
-      if sc >= th && cands.len() < 65536 {
-        cands.push(Match { rect: Rect { x: ox, y: oy, width: needle.width, height: needle.height }, score: sc })
-      }
-      ox += 1
+  // Rank by integer error, breaking ties by raster order. The bounded heap
+  // admits a stronger late match even after a long run of weak candidates.
+  let stride = max_x + 1
+  let positions = stride * (max_y + 1)
+  let denominator = (needle.width * needle.height * 255).to_f64()
+  // One accepted placement can suppress at most this many other origins.
+  let nearby = (2 * needle.width - 1) * (2 * needle.height - 1)
+  let capacity = std.num.min(65536, 1 + nearby * (std.num.min(max_matches, 65536) - 1))
+  let candidates = std.BinaryHeap.new<u64>()
+  for oy in 0..=max_y {
+    for ox in 0..=max_x {
+      let score = template_score(hg, haystack.width, haystack.height, tg, needle.width, needle.height, ox, oy)
+      if score < th { continue }
+      let error = ((1.0 - score) * denominator).round().to_u64()
+      let rank = error * positions + oy * stride + ox
+      if candidates.len() < capacity { candidates.push(rank) }
+      else if rank < (candidates.peek_cloned() ?? 0) { candidates.replace_top(rank) }
     }
-    oy += 1
   }
-  cands.sort_by { a, b =>
-    if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal }
-  }
-  for candidate in cands {
+  for rank in std.BinaryHeap.into_sorted_vec(move candidates) {
+    let index = rank % positions
+    let score = 1.0 - (rank / positions).to_f64() / denominator
+    let rect = Rect { x: index % stride, y: index / stride, width: needle.width, height: needle.height }
+    let candidate = Match { rect: rect, score: score }
     let overlap = false
     for selected in results {
       if rects_overlap(candidate.rect, selected.rect) { overlap = true; break }
@@ -649,7 +658,7 @@ pub fn element_reply(el: ImageElement, cmd: str, attr: str) -> hemium.Reply {
     return hemium.ok("{\"x\":${d.x},\"y\":${d.y},\"width\":${d.width},\"height\":${d.height}}")
   }
   if cmd == "getElementScreenshot" {
-    let b = image_to_base64(el.template)
+    let b = if el.original.is_empty() { image_to_base64(el.template) } else { el.original.clone() }
     return hemium.ok(hemium.quote(b))
   }
   if cmd == "getAttribute" {
@@ -663,7 +672,7 @@ pub fn element_reply(el: ImageElement, cmd: str, attr: str) -> hemium.Reply {
     if attr == "score" {
       return hemium.ok("${el.score}")
     }
-    return hemium.err("not yet implemented", "Unsupported image element attribute")
+    return hemium.err("unknown method", "Method has not yet been implemented")
   }
   if cmd == "click" {
     let d = element_device_rect(el)
@@ -671,17 +680,17 @@ pub fn element_reply(el: ImageElement, cmd: str, attr: str) -> hemium.Reply {
     let cy = d.y + d.height / 2.0
     return hemium.ok("{\"x\":${cx},\"y\":${cy}}")
   }
-  hemium.err("not yet implemented", cmd)
+  hemium.err("unknown method", "Method has not yet been implemented")
 }
 
 pub fn encode_element(el: ImageElement) -> str {
-  let tpl = image_to_base64(el.template)
+  let tpl = if el.original.is_empty() { image_to_base64(el.template) } else { el.original.clone() }
   let mi = if el.match_image.width > 0 { image_to_base64(el.match_image) } else { "" }
   let rip = if el.rect_in_pixels { "true" } else { "false" }
   let rid = hemium.quote(el.id)
   let rtpl = hemium.quote(tpl)
   let rmi = hemium.quote(mi)
-  "{\"id\":$rid,\"template\":$rtpl,\"match\":$rmi,\"x\":${el.rect.x},\"y\":${el.rect.y},\"width\":${el.rect.width},\"height\":${el.rect.height},\"score\":${el.score},\"cx\":${el.container_rect.x},\"cy\":${el.container_rect.y},\"cw\":${el.container_rect.width},\"ch\":${el.container_rect.height},\"sx\":${el.pixel_scale_x},\"sy\":${el.pixel_scale_y},\"pixels\":$rip}"
+  "{\"id\":$rid,\"native\":${hemium.quote(el.native_id)},\"x\":${el.rect.x},\"y\":${el.rect.y},\"width\":${el.rect.width},\"height\":${el.rect.height},\"score\":${el.score},\"cx\":${el.container_rect.x},\"cy\":${el.container_rect.y},\"cw\":${el.container_rect.width},\"ch\":${el.container_rect.height},\"sx\":${el.pixel_scale_x},\"sy\":${el.pixel_scale_y},\"pixels\":$rip,\"template\":$rtpl,\"match\":$rmi}"
 }
 
 pub fn parse_u64(s: str) -> u64 {
@@ -693,12 +702,8 @@ pub fn parse_f64(s: str) -> f64 {
   if value.is_finite() { value } else { 0.0 }
 }
 
-pub fn decode_element(raw: str) -> ImageElement {
+priv fn decode_metadata(raw: str) -> ImageElement {
   let id = hemium.text(raw, "id")
-  let tpl_b64 = hemium.text(raw, "template")
-  let template = image_from_base64(tpl_b64)
-  let match_b64 = hemium.text(raw, "match")
-  let match_image = if match_b64 == "" { blank_image(0, 0) } else { image_from_base64(match_b64) }
   let rect = Rect {
     x: parse_u64(hemium.field(raw, "x")),
     y: parse_u64(hemium.field(raw, "y")),
@@ -715,7 +720,18 @@ pub fn decode_element(raw: str) -> ImageElement {
   let sx = parse_f64(hemium.field(raw, "sx"))
   let sy = parse_f64(hemium.field(raw, "sy"))
   let rip = hemium.field(raw, "pixels") == "true"
-  assemble_image_element(id, template, rect, score, match_image, cont, sx, sy, rip)
+  let el = assemble_image_element(id, blank_image(0, 0), rect, score, blank_image(0, 0), cont, sx, sy, rip)
+  el.native_id = hemium.text(raw, "native")
+  return el
+}
+
+pub fn decode_element(raw: str) -> ImageElement {
+  let el = decode_metadata(raw)
+  el.original = hemium.text(raw, "template")
+  el.template = image_from_base64(el.original)
+  let match_b64 = hemium.text(raw, "match")
+  if !match_b64.is_empty() { el.match_image = image_from_base64(match_b64) }
+  return el
 }
 
 pub fn rect_json(rect: Rect) -> str {
@@ -768,74 +784,6 @@ pub fn body_option_bool(body: str, key: str, default: bool) -> bool {
   default
 }
 
-pub fn register_element(mut state: Map<str, str>, el: ImageElement) {
-  let key = "imgel:${el.id}"
-  let enc = encode_element(el)
-  let keys = state.keys()
-  let size = enc.len()
-  let count: u64 = 1
-  for entry in keys {
-    if entry.starts_with("imgel:") && entry != key {
-      size += hemium.read(state, entry).len()
-      count += 1
-    }
-  }
-  for entry in keys {
-    if count <= 128 && size <= 33554432 { break }
-    if entry.starts_with("imgel:") && entry != key {
-      if state.remove(entry) is .Some(old) {
-        size -= old.len()
-        count -= 1
-      }
-    }
-  }
-  state.insert(move key, move enc)
-}
-
-pub fn find_elements_in_region(mut state: Map<str, str>, full: Image, crop_area: Image, template: Image, offset_x: u64, offset_y: u64, container: Rect, threshold: f64, max_matches: u64, multiple: bool, pixel_scale_x: f64, pixel_scale_y: f64, rect_in_pixels: bool) -> hemium.Reply {
-  if !within_budget(crop_area, template, max_matches) {
-    return hemium.err("invalid argument", "Image element search exceeds the comparison limit")
-  }
-  if template.width == 0 || template.height == 0 || crop_area.width == 0 || crop_area.height == 0 {
-    if multiple {
-      return hemium.ok("[]")
-    }
-    return hemium.err("no such element", "No image element found")
-  }
-  if multiple {
-    let ms = find_all_matches(crop_area, template, threshold, max_matches)
-    let out = "["
-    let added: u64 = 0
-    let i = 0
-    while i < ms.len() {
-      let m = ms[i]
-      if m.score >= threshold && m.rect.width > 0 {
-        let r = Rect { x: m.rect.x + offset_x, y: m.rect.y + offset_y, width: m.rect.width, height: m.rect.height }
-        let mi = crop_image(full, r)
-        let el = make_image_element(template, r, m.score, mi, container, pixel_scale_x, pixel_scale_y, rect_in_pixels)
-        register_element(mut state, el)
-        if added > 0 {
-          out.push(",")
-        }
-        out.push(element_as_web_element(el))
-        added += 1
-      }
-      i += 1
-    }
-    out.push("]")
-    return hemium.ok(out)
-  }
-  let m = find_best_match(crop_area, template)
-  if m.score < threshold || m.rect.width == 0 {
-    return hemium.err("no such element", "No image element found")
-  }
-  let r = Rect { x: m.rect.x + offset_x, y: m.rect.y + offset_y, width: m.rect.width, height: m.rect.height }
-  let mi = crop_image(full, r)
-  let el = make_image_element(template, r, m.score, mi, container, pixel_scale_x, pixel_scale_y, rect_in_pixels)
-  register_element(mut state, el)
-  hemium.ok(element_as_web_element(el))
-}
-
 pub fn handle_compare(body: str) -> hemium.Reply {
   let mode = hemium.text(body, "mode")
   let first_b64 = hemium.text(body, "firstImage")
@@ -846,10 +794,11 @@ pub fn handle_compare(body: str) -> hemium.Reply {
     return hemium.err("invalid argument", "Images must be valid PNG files up to 4 megapixels")
   }
   let m = hemium.lower(mode)
-  let threshold = body_option_f64(body, "threshold", 0.85)
+  let threshold = match_threshold(body, 0.5)
   let multiple = body_option_bool(body, "multiple", false)
-  let max_matches = body_option_u64(body, "maxMatches", 10)
+  let max_matches = body_option_u64(body, "maxMatches", 100)
   if m == "matchtemplate" {
+    if threshold < 0.0 || threshold > 1.0 { return hemium.err("invalid argument", "The match threshold must be in [0, 1]") }
     if !within_budget(first, second, max_matches) {
       return hemium.err("invalid argument", "Template search exceeds the comparison limit")
     }
@@ -857,11 +806,12 @@ pub fn handle_compare(body: str) -> hemium.Reply {
       return hemium.err("invalid argument", "Template is larger than the source")
     }
     let visualize = body_option_bool(body, "visualize", false)
-    if visualize && multiple && max_matches * first.width * first.height > MAX_PIXELS {
-      return hemium.err("invalid argument", "Requested visualizations exceed the image limit")
-    }
     if multiple {
       let ms = find_all_matches(first, second, threshold, max_matches)
+      if visualize && ms.len() * first.width * first.height > MAX_PIXELS {
+        return hemium.err("invalid argument", "Requested visualizations exceed the image limit")
+      }
+      if ms.is_empty() { return hemium.err("unknown error", "Cannot find any occurrences of the partial image in the full image. Match threshold: $threshold") }
       let out = "["
       let i = 0
       while i < ms.len() {
@@ -875,6 +825,7 @@ pub fn handle_compare(body: str) -> hemium.Reply {
       return hemium.ok(out)
     }
     let best = find_best_match(first, second)
+    if best.score < threshold { return hemium.err("unknown error", "Cannot find any occurrences of the partial image in the full image. Match threshold: $threshold. Highest match value found was ${best.score}") }
     return hemium.ok(occurrence_json(first, best, visualize))
   }
   if m == "getsimilarity" {
@@ -886,100 +837,6 @@ pub fn handle_compare(body: str) -> hemium.Reply {
     return hemium.ok("{\"count\":$count}")
   }
   hemium.err("invalid argument", "'$mode' images comparison mode is unknown")
-}
-
-pub fn handle_find(mut state: Map<str, str>, body: str, multiple: bool) -> hemium.Reply {
-  let strategy = hemium.text(body, "strategy")
-  if strategy.is_empty() { strategy = hemium.text(body, "using") }
-  if strategy != image_strategy() {
-    return hemium.err("invalid selector", "Only '-image' strategy is supported")
-  }
-  let selector = hemium.text(body, "selector")
-  if selector.is_empty() { selector = hemium.text(body, "value") }
-  let template = image_from_base64(selector)
-  if template.width == 0 || template.height == 0 {
-    return hemium.err("invalid argument", "Image template is empty or invalid")
-  }
-  let shot_b64 = hemium.text(body, "screenshot")
-  if shot_b64.is_empty() { shot_b64 = hemium.read(state, "screenshot") }
-  let full = image_from_base64(shot_b64)
-  if full.width == 0 || full.height == 0 {
-    return hemium.err("invalid argument", "Screenshot is empty or invalid")
-  }
-  let cont_raw = hemium.field(body, "container")
-  let has_cont = hemium.kind(cont_raw) == "object"
-  let container = if has_cont {
-    Rect {
-      x: parse_u64(hemium.field(cont_raw, "x")),
-      y: parse_u64(hemium.field(cont_raw, "y")),
-      width: parse_u64(hemium.field(cont_raw, "width")),
-      height: parse_u64(hemium.field(cont_raw, "height"))
-    }
-  } else {
-    Rect { x: 0, y: 0, width: 0, height: 0 }
-  }
-  let crop_area = if has_cont && container.width > 0 && container.height > 0 {
-    crop_image(full, container)
-  } else {
-    clone_image(full)
-  }
-  let ox = if has_cont { container.x } else { 0 }
-  let oy = if has_cont { container.y } else { 0 }
-  let fallback = body_option_f64(hemium.read(state, "settings"), "imageMatchThreshold", 0.85)
-  let threshold = body_option_f64(body, "threshold", fallback)
-  let max_matches = body_option_u64(body, "maxMatches", 10)
-  let ps = body_option_f64(body, "pixelScale", 1.0)
-  let psx = body_option_f64(body, "pixelScaleX", ps)
-  let psy = body_option_f64(body, "pixelScaleY", ps)
-  let rip = body_option_bool(body, "rectInPixels", true)
-  find_elements_in_region(mut state, full, crop_area, template, ox, oy, container, threshold, max_matches, multiple, psx, psy, rip)
-}
-
-pub fn handle_find_from(mut state: Map<str, str>, params: Map<str, str>, body: str, multiple: bool) -> hemium.Reply {
-  let id = params.lookup("elementId") ?? ""
-  if id == "" {
-    id = hemium.text(body, "elementId")
-  }
-  if id == "" {
-    return hemium.err("invalid argument", "elementId is required")
-  }
-  let key = "imgel:$id"
-  let raw = hemium.read(state, key)
-  if raw == "" {
-    return hemium.err("stale element reference", "Image element is unknown")
-  }
-  let el = decode_element(raw)
-  let strategy = hemium.text(body, "strategy")
-  if strategy.is_empty() { strategy = hemium.text(body, "using") }
-  if strategy != image_strategy() {
-    return hemium.err("invalid selector", "Only '-image' strategy is supported")
-  }
-  let selector = hemium.text(body, "selector")
-  if selector.is_empty() { selector = hemium.text(body, "value") }
-  let template = image_from_base64(selector)
-  if template.width == 0 || template.height == 0 {
-    return hemium.err("invalid argument", "Image template is empty or invalid")
-  }
-  let shot_b64 = hemium.text(body, "screenshot")
-  if shot_b64.is_empty() { shot_b64 = hemium.read(state, "screenshot") }
-  let full = image_from_base64(shot_b64)
-  if full.width == 0 || full.height == 0 {
-    return hemium.err("invalid argument", "Screenshot is empty or invalid")
-  }
-  let crop_area = crop_image(full, el.rect)
-  if crop_area.width == 0 || crop_area.height == 0 {
-    if multiple {
-      return hemium.ok("[]")
-    }
-    return hemium.err("no such element", "No image element found")
-  }
-  let fallback = body_option_f64(hemium.read(state, "settings"), "imageMatchThreshold", 0.85)
-  let threshold = body_option_f64(body, "threshold", fallback)
-  let max_matches = body_option_u64(body, "maxMatches", 10)
-  let psx = body_option_f64(body, "pixelScaleX", el.pixel_scale_x)
-  let psy = body_option_f64(body, "pixelScaleY", el.pixel_scale_y)
-  let rip = body_option_bool(body, "rectInPixels", el.rect_in_pixels)
-  find_elements_in_region(mut state, full, crop_area, template, el.rect.x, el.rect.y, el.rect, threshold, max_matches, multiple, psx, psy, rip)
 }
 
 pub fn param_or_body(params: Map<str, str>, body: str, key: str) -> str {
@@ -1001,11 +858,7 @@ pub fn handle_element_command(mut state: Map<str, str>, cmd: str, params: Map<st
   if id == "" {
     return hemium.err("invalid argument", "elementId is required")
   }
-  let raw = hemium.read(state, "imgel:$id")
-  if raw == "" {
-    return hemium.err("stale element reference", "Image element is unknown")
-  }
-  let el = decode_element(raw)
+  let .Some(el) = cached_element(mut state, id, cmd == "click") else { return hemium.err("no such element", "") }
   let attr = if cmd == "getAttribute" {
     let a = param_or_body(params, body, "name")
     if a == "" {
@@ -1016,39 +869,24 @@ pub fn handle_element_command(mut state: Map<str, str>, cmd: str, params: Map<st
   } else {
     ""
   }
-  if cmd == "click" {
-    let shot = hemium.text(body, "screenshot")
-    if shot != "" {
-      let full = image_from_base64(shot)
-      if full.width > 0 && full.height > 0 {
-        let hay = if el.container_rect.width > 0 && el.container_rect.height > 0 {
-          crop_image(full, el.container_rect)
-        } else {
-          clone_image(full)
-        }
-        let ox = if el.container_rect.width > 0 { el.container_rect.x } else { 0 }
-        let oy = if el.container_rect.width > 0 { el.container_rect.y } else { 0 }
-        let m = find_best_match(hay, el.template)
-        if m.score < 0.5 || m.rect.width == 0 {
-          return hemium.err("stale element reference", "Image element is no longer on screen")
-        }
-        let new_rect = Rect { x: m.rect.x + ox, y: m.rect.y + oy, width: m.rect.width, height: m.rect.height }
-        if rect_equals(el.rect, new_rect) == false {
-          let auto_update = body_option_bool(body, "autoUpdateImageElementPosition", false)
-          if auto_update {
-            el.rect = new_rect
-            el.score = m.score
-            el.match_image = crop_image(full, new_rect)
-            register_element(mut state, el)
-          }
-        }
-      }
+  if cmd == "getElementScreenshot" || (cmd == "getAttribute" && attr == "visual") {
+    let key = if cmd == "getElementScreenshot" { "template" } else { "match" }
+    if state.get_view("imgel:$id") is .Some(raw) {
+      let value = hemium.field(raw, key)
+      if value.is_empty() || value == "\"\"" { return hemium.ok("null") }
+      return hemium.ok(value)
     }
+  }
+  if cmd == "click" {
+    let checked = check_click(mut state, mut el, body)
+    if checked.status != 200 { return checked }
   }
   element_reply(el, cmd, attr)
 }
 
 pub fn handle(mut state: Map<str, str>, cmd: str, params: Map<str, str>, body: str) -> hemium.Reply {
+  if cmd == "performActions" || cmd == "click" { return perform_actions(mut state, cmd, params, body) }
+  if cmd == "deleteSession" { clear_image_elements(mut state); return hemium.ok("null") }
   if cmd == "compareImages" {
     return handle_compare(body)
   }
@@ -1064,7 +902,7 @@ pub fn handle(mut state: Map<str, str>, cmd: str, params: Map<str, str>, body: s
   if cmd == "findElementsFromElement" {
     return handle_find_from(mut state, params, body, true)
   }
-  if cmd == "click" || cmd == "elementDisplayed" || cmd == "getSize" || cmd == "getLocation" || cmd == "getLocationInView" || cmd == "getElementRect" || cmd == "getElementScreenshot" || cmd == "getAttribute" {
+  if hemium.read(params, "elementId").starts_with("appium-image-element-") || cmd == "elementDisplayed" || cmd == "getSize" || cmd == "getLocation" || cmd == "getLocationInView" || cmd == "getElementRect" || cmd == "getElementScreenshot" || cmd == "getAttribute" {
     return handle_element_command(mut state, cmd, params, body)
   }
   hemium.err("unknown command", cmd)
