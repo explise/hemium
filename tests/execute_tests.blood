@@ -1,0 +1,90 @@
+// From the host, child-env, and execute-child suites in execute-driver-plugin.
+namespace hemium.execute
+
+test "execute_adapter recognizes URL-normalized loopbacks and wildcards" {
+    for host in ["localhost", "LOCALHOST", "127.0.0.1", "127.0.0.2", "127.1",
+                 "0x7f.1", "2130706433", "0177.0.1", "::1", "[::1]", "::", "0.0.0.0",
+                 "::ffff:127.0.0.1", "::ffff:7f00:2"] {
+        assert is_local_server_host(host)
+    }
+    for host in ["192.168.1.5", "128.0.0.1", "::ffff:c0a8:105", "example.com", "not a host",
+                 "127.0.0.256", "127.0.0.1:", "127.0.0.1/ok", "4294967296", ".1", "127.0.0.1%2F"] {
+        assert !is_local_server_host(host)
+    }
+}
+
+test "execute_adapter only substitutes localhost when a bound address is available" {
+    assert connect_host("localhost", "::1") == "::1"
+    assert connect_host("localhost") == "localhost"
+    assert connect_host("127.0.0.1", "::1") == "127.0.0.1"
+}
+
+test "execute_adapter merges the child environment without changing parent entries" {
+    let env = Map.new<str,str>()
+    env.insert("NO_PROXY", "LOCALHOST")
+    env.insert("NODE_USE_ENV_PROXY", "1")
+    env.insert("NODE_OPTIONS", "--max-old-space-size=4096 --use-env-proxy")
+    let .Ok(opts) = child_options("localhost", env, ["--use-env-proxy", "--abc", "--use_env_proxy"]) else { assert false; return }
+    assert hemium.read(opts.env, "NO_PROXY") == "LOCALHOST,localhost"
+    assert !opts.env.contains("NODE_USE_ENV_PROXY")
+    assert hemium.read(opts.env, "NODE_OPTIONS") == "--max-old-space-size=4096"
+    assert opts.args.len() == 1 && opts.args[0] == "--abc"
+    assert env.contains("NODE_USE_ENV_PROXY") && hemium.read(env, "NO_PROXY") == "LOCALHOST"
+    assert child_options("remote.example.org", env, []).is_err()
+}
+
+test "execute_adapter keeps escaped values and spaces in unaffected Node options" {
+    for opt in [r#""--use-env-proxy""#, r#"--use-env"-proxy""#, r#"--"use-env-proxy""#,
+                r#"--use-env\"-proxy""#, r#"--use-env\"-proxy\""#, "--use_env_proxy", "--use-env_proxy"] {
+        let keep = r#"--title="a\"b" --require "./my path/x.js""#
+        assert filter_options("--max-old-space-size=4096 $opt $keep") == "--max-old-space-size=4096 $keep"
+        assert filter_options(opt).is_empty()
+    }
+}
+
+test "execute_adapter handles Windows case folding and absent options" {
+    let env = Map.new<str,str>()
+    env.insert("node_options", "--use_env_proxy")
+    env.insert("node_use_env_proxy", "1")
+    let .Ok(opts) = child_options("127.0.0.1", env, [], true) else { assert false; return }
+    assert hemium.read(opts.env, "NO_PROXY") == "127.0.0.1" && opts.env.len() == 1
+    let .Ok(unix) = child_options("127.0.0.1", env, []) else { assert false; return }
+    assert unix.env.len() == 3
+}
+
+test "execute_adapter preserves nested values and projects both element dialects" {
+    let key = hemium.support.w3c_element_id()
+    let raw = "{\"items\":[{\"ELEMENT\":\"a\",\"$key\":\"b\",\"driver\":123},{\"$key\":\"c\",\"extra\":false},null,42]}"
+    let items = hemium.array(hemium.field(coerce_script_result(raw), "items"))
+    assert items.len() == 4
+    assert hemium.text(items[0], "ELEMENT") == "a" && hemium.text(items[0], key) == "b"
+    assert hemium.obj(items[0]).len() == 2 && hemium.obj(items[1]).len() == 1
+    assert items[2] == "null" && items[3] == "42"
+    assert coerce_script_result("") == "null" && coerce_script_result("{") == "null"
+}
+
+test "execute_adapter logs preserve JSON, descriptions and fallback text" {
+    let logs = ScriptLogs {}
+    for raw in ["\"text\"", "1", "null", "{\"a\":[true]}"] {
+        assert logs.append("log", raw)
+    }
+    assert logs.append("warn", "", "10n")
+    assert logs.append("error", "")
+    let raw = logs.success("\"done\"")
+    let payload = hemium.field(raw, "success")
+    assert hemium.text(payload, "result") == "done"
+    let entries = hemium.field(payload, "logs")
+    assert hemium.field(entries, "log") == "[\"text\",1,null,{\"a\":[true]}]"
+    assert hemium.field(entries, "warn") == "[\"10n\"]"
+    assert hemium.field(entries, "error") == "[\"The script logged a value that cannot be described\"]"
+}
+
+test "execute_adapter rejects log overflow without committing a partial entry" {
+    let logs = ScriptLogs {}
+    assert logs.append("log", "1", "", 2)
+    assert !logs.append("log", "2", "", 2)
+    assert !logs.append("debug", "true")
+    assert logs.success("null").contains("\"log\":[1]")
+    assert hemium.field(script_error("boom", "trace"), "error").contains("\"stack\":\"trace\"")
+    assert script_error("").contains("cannot be described")
+}

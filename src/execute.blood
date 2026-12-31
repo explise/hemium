@@ -1,0 +1,183 @@
+// Adapted from packages/execute-driver-plugin/lib/{host,child-env,execute-child}.ts.
+// Data conversion for an adapter. This module never interprets a script, starts
+// a process, changes the parent environment, or alters the server's bind policy.
+namespace hemium.execute
+
+// A numeric URL host may consist of one to four parts. Only its last part
+// can occupy more than a byte. Examples include 127.1 and 2130706433.
+priv fn numeric_host(host: str) -> Option<u64> {
+    let parts = host.split(".")
+    if parts.is_empty() || parts.len() > 4 { return .None }
+    let value: u64 = 0
+    let place: u64 = 16777216
+    for i in 0..parts.len() {
+        let part = parts[i].clone()
+        if part.is_empty() { return .None }
+        let radix: u64 = 10
+        let start: u64 = 0
+        if part.starts_with("0x") { radix = 16; start = 2 }
+        else if part.len() > 1 && part.starts_with("0") { radix = 8; start = 1 }
+        if start == part.len() { return .None }
+        let n: u64 = 0
+        for j in start..part.len() {
+            let code = part.byte(j).to_u64()
+            let digit: u64 = if code >= 48 && code <= 57 { code-48 }
+                else if code >= 97 && code <= 102 { code-87 } else { return .None }
+            if digit >= radix { return .None }
+            n = n * radix + digit
+            if n > 4294967295 { return .None }
+        }
+        if i + 1 == parts.len() {
+            if n >= place * 256 { return .None }
+            return .Some(value + n)
+        }
+        if n > 255 { return .None }
+        value += n * place
+        place /= 256
+    }
+    .None
+}
+
+pub fn is_local_server_host(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 255 || raw.contains("%") { return false }
+    let host = hemium.lower(raw)
+    if host == "localhost" { return true }
+    if host.contains(":") {
+        if host.starts_with("[") && host.ends_with("]") { host = host[1..host.len()-1].clone() }
+        let .Some(groups) = hemium.policy.parse_ipv6(host) else { return false }
+        for i in 0..5 { if groups[i] != 0 { return false } }
+        if groups[5] == 65535 { return groups[6] / 256 == 127 }
+        return groups[5] == 0 && groups[6] == 0 && groups[7] <= 1
+    }
+    if host.ends_with(".") { host = host[0..host.len()-1].clone() }
+    let .Some(ip) = numeric_host(host) else { return false }
+    ip == 0 || ip / 16777216 == 127
+}
+
+pub fn connect_host(host: str, bound_address: str = "") -> str {
+    if hemium.lower(host) == "localhost" && !bound_address.is_empty() { return bound_address.clone() }
+    host.clone()
+}
+
+priv fn proxy_flag(token: str) -> bool {
+    token.replace("\\", "").replace("\"", "").replace("_", "-") == "--use-env-proxy"
+}
+
+// Tokenize only for filtering. Retain the exact quoting of every other option.
+priv fn filter_options(raw: str) -> str {
+    let kept = Vec.new<str>()
+    let quoted = false
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let ch = raw.byte(i)
+        if ch == 92 && quoted && i+1 < raw.len() { i += 2; continue }
+        if ch == 34 { quoted = !quoted }
+        // Some Node versions preserve a backslash on a surrounding quote.
+        // A complete flag may therefore end while still in quoted mode.
+        if ch == 32 && quoted && proxy_flag(raw[start..i]) { quoted = false }
+        if ch == 32 && !quoted {
+            if i > start && !proxy_flag(raw[start..i]) { kept.push(raw[start..i].clone()) }
+            start = i+1
+        }
+        i += 1
+    }
+    if start < i && !proxy_flag(raw[start..i]) { kept.push(raw[start..i].clone()) }
+    std.text.join(kept, " ")
+}
+
+pub struct ChildOptions {
+    pub env: Map<str,str> = Map.new<str,str>()
+    pub args: Vec<str> = Vec.new<str>()
+}
+
+/// Transform only caller-provided entries. Supply an explicit allowlist of
+/// values for a local adapter, never the entire parent environment.
+pub fn child_options(host: str, env: Map<str,str>, args: Vec<str>, windows: bool = false) -> Result<ChildOptions,str> {
+    if !is_local_server_host(host) { return .Err("A local server host is required") }
+    let result = ChildOptions {}
+    let existing = hemium.read(env, "NO_PROXY")
+    for key in env.keys_view() {
+        let name = if windows { hemium.lower(key) } else { key.clone() }
+        if name == (if windows { "node_use_env_proxy" } else { "NODE_USE_ENV_PROXY" }) { continue }
+        let value = hemium.read(env, key)
+        if name == (if windows { "no_proxy" } else { "NO_PROXY" }) {
+            if existing.is_empty() { existing = value.clone() }
+            continue
+        }
+        if name == (if windows { "node_options" } else { "NODE_OPTIONS" }) {
+            value = filter_options(value)
+            if value.is_empty() { continue }
+        }
+        result.env.insert(key.clone(), move value)
+    }
+    result.env.insert("NO_PROXY", if existing.is_empty() { host.clone() } else { "$existing,$host" })
+    for arg in args {
+        if !proxy_flag(arg) { result.args.push(arg.clone()) }
+    }
+    .Ok(move result)
+}
+
+priv fn project(raw: str, depth: u64) -> str {
+    if depth > 64 { return "null" }
+    let t = hemium.kind(raw)
+    if t.is_empty() { return "null" }
+    if t == "array" {
+        let out = Vec.new<str>()
+        for item in hemium.array(raw) { out.push(project(item, depth+1)) }
+        return hemium.list(out)
+    }
+    if t != "object" { return raw.clone() }
+    let obj = hemium.obj(raw)
+    let out = Map.new<str,str>()
+    for key in ["ELEMENT", hemium.support.w3c_element_id()] {
+        let id = hemium.read(obj, key)
+        if !hemium.string(id).is_empty() { out.insert(key.clone(), id.clone()) }
+    }
+    if out.is_empty() {
+        for key in obj.keys_view() { out.insert(key.clone(), project(hemium.read(obj, key), depth+1)) }
+    }
+    hemium.pack(out)
+}
+
+/// Unserializable values (including cycles in a JS host) have no JSON representation.
+pub fn coerce_script_result(serialized: str) -> str { project(serialized, 0) }
+
+pub struct ScriptLogs {
+    log: Vec<str> = Vec.new<str>()
+    warn: Vec<str> = Vec.new<str>()
+    error: Vec<str> = Vec.new<str>()
+    size: u64 = 0
+}
+
+pub fn ScriptLogs.append(mut logs: ScriptLogs, level: str, serialized: str, description: str = "",
+                         max_bytes: u64 = 4194304) -> bool {
+    let value = serialized.clone()
+    if hemium.kind(value).is_empty() {
+        value = hemium.quote(if description.is_empty() { "The script logged a value that cannot be described" }
+                             else { description.clone() })
+    }
+    let cost = value.len() + 1
+    if logs.size + cost > max_bytes { return false }
+    match level {
+        "log" => logs.log.push(move value),
+        "warn" => logs.warn.push(move value),
+        "error" => logs.error.push(move value),
+        _ => return false,
+    }
+    logs.size += cost
+    true
+}
+
+pub fn ScriptLogs.success(logs: ScriptLogs, serialized: str) -> str {
+    let values = "{\"log\":${hemium.list(logs.log)},\"warn\":${hemium.list(logs.warn)},\"error\":${hemium.list(logs.error)}}"
+    "{\"success\":{\"result\":${coerce_script_result(serialized)},\"logs\":$values}}"
+}
+
+pub fn script_error(message: str, stack: str = "") -> str {
+    let detail = Map.new<str,str>()
+    let msg = if message.is_empty() { "The script threw a value that cannot be described" } else { message.clone() }
+    detail.insert("message", hemium.quote(hemium.support.truncate_string(msg, 4096)))
+    if !stack.is_empty() { detail.insert("stack", hemium.quote(hemium.support.truncate_string(stack, 4096))) }
+    "{\"error\":${hemium.pack(detail)}}"
+}

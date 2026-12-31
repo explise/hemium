@@ -292,7 +292,7 @@ fn parse_ipv6_groups(s: str) -> Option<Vec<u64>> {
   return .Some(out)
 }
 
-fn parse_ipv6(s: str) -> Option<Vec<u64>> {
+pub fn parse_ipv6(s: str) -> Option<Vec<u64>> {
   if s.is_empty() { return .None }
   let text = s.clone()
   let pct = byte_index(text, 37)
