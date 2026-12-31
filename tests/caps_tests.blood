@@ -2,7 +2,7 @@
 // appium/helpers/capability.spec.ts and relaxed-caps-plugin/plugin.spec.ts.
 namespace hemium.caps
 
-test "standard capabilities stay unprefixed, providers retain their namespace" {
+test "capport standard capabilities stay unprefixed, providers retain their namespace" {
     for name in ["platformName", "browserName", "timeouts", "webSocketUrl", "unhandledPromptBehavior"] {
         assert is_standard_cap(name)
     }
@@ -13,7 +13,7 @@ test "standard capabilities stay unprefixed, providers retain their namespace" {
     assert hemium.text(caps, "app") == "A"
 }
 
-test "nested options override top-level values with the same name" {
+test "capport nested options override top-level values with the same name" {
     let raw = "{\"platformName\":\"fake\",\"appium:automationName\":\"old\",\"appium:options\":{\"automationName\":\"Fake\",\"app\":\"a\"}}"
     let result = negotiate("{\"capabilities\":{\"alwaysMatch\":$raw}}", "{}", false)
     assert result.status == 200
@@ -22,7 +22,7 @@ test "nested options override top-level values with the same name" {
     assert hemium.field(result.body, "options") == ""
 }
 
-test "firstMatch picks the first complete candidate without mutating defaults" {
+test "capport firstMatch picks the first complete candidate without mutating defaults" {
     let body = "{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"Android\"},\"firstMatch\":[{\"appium:automationName\":\"Fake\"},{\"appium:automationName\":\"Other\"}]}}"
     let result = negotiate(body, "{\"deviceName\":\"phone\",\"platformName\":\"other\"}", false)
     assert result.status == 200
@@ -31,13 +31,13 @@ test "firstMatch picks the first complete candidate without mutating defaults" {
     assert hemium.text(result.body, "platformName") == "Android"
 }
 
-test "relaxed capabilities are opt-in" {
+test "capport relaxed capabilities are opt-in" {
     let raw = "{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"Fake\",\"automationName\":\"Fake\"}}}"
     assert negotiate(raw, "{}", false).status == 400
     assert negotiate(raw, "{}", true).status == 200
 }
 
-test "reject missing capabilities, invalid firstMatch and conflicting keys" {
+test "capport reject missing capabilities, invalid firstMatch and conflicting keys" {
     for raw in ["null", "[]", "{}", "{\"capabilities\":{}}", "{\"capabilities\":{\"firstMatch\":[]}}",
                 "{\"capabilities\":{\"firstMatch\":[false]}}", "{\"capabilities\":{\"firstMatch\":{}}}"] {
         assert negotiate(raw, "{}", false).status == 400
@@ -46,7 +46,7 @@ test "reject missing capabilities, invalid firstMatch and conflicting keys" {
     assert promote_appium_options("{\"appium:options\":12}").status == 500
 }
 
-test "type and presence constraints apply before starting a session" {
+test "capport type and presence constraints apply before starting a session" {
     let rules = "{\"mode\":{\"presence\":true,\"isString\":true,\"inclusionCaseInsensitive\":[\"Fake\"]}}"
     assert validate_caps("{}", rules, true).status == 200
     assert validate_caps("{}", rules, false).status == 400
@@ -55,7 +55,7 @@ test "type and presence constraints apply before starting a session" {
     assert validate_caps("{\"mode\":\"invalid\"}", rules, false).status == 400
 }
 
-test "caps negotiation skips unavailable drivers when selecting firstMatch" {
+test "capport caps negotiation skips unavailable drivers when selecting firstMatch" {
     let android = "{\"platformName\":\"Android\",\"appium:automationName\":\"UiAutomator2\"}"
     let fake = "{\"platformName\":\"Fake\",\"appium:automationName\":\"Fake\"}"
     let body = "{\"capabilities\":{\"firstMatch\":[$android,$fake]}}"
@@ -65,7 +65,7 @@ test "caps negotiation skips unavailable drivers when selecting firstMatch" {
     assert hemium.text(external.body, "automationName") == "UiAutomator2"
 }
 
-test "caps sent to a backend include defaults and preserve vendor namespaces" {
+test "capport caps sent to a backend include defaults and preserve vendor namespaces" {
     let body = "{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"Android\",\"automationName\":\"UiAutomator2\",\"cloud:option\":1}}}"
     let caps = negotiate_for(body, "{\"noReset\":true}", true, true, true)
     assert caps.status == 200
@@ -78,7 +78,7 @@ test "caps sent to a backend include defaults and preserve vendor namespaces" {
     assert hemium.field(values, "automationName") == ""
 }
 
-test "caps use Appium base constraints and reject conflicting reset options" {
+test "capport caps use Appium base constraints and reject conflicting reset options" {
     for extra in ["\"appium:app\":12", "\"appium:platformVersion\":[]", "\"webSocketUrl\":7",
                   "\"appium:fullReset\":true,\"appium:noReset\":true", "\"appium:noReset\":{}"] {
         let body = "{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"Fake\",\"appium:automationName\":\"Fake\",$extra}}}"
@@ -86,7 +86,7 @@ test "caps use Appium base constraints and reject conflicting reset options" {
     }
 }
 
-test "pull settings combines the batch and single forms and removes consumed caps" {
+test "capport pull settings combines the batch and single forms and removes consumed caps" {
     let caps = hemium.obj("{\"appium:settings[a]\":false,\"settings[b]\":3,\"settings\":{\"a\":true,\"c\":\"yes\"},\"platformName\":\"Fake\"}")
     let settings = pull_settings(mut caps)
     assert hemium.field(settings, "a") == "false"
@@ -95,13 +95,13 @@ test "pull settings combines the batch and single forms and removes consumed cap
     assert hemium.pack(caps) == "{\"platformName\":\"Fake\"}"
 }
 
-test "pull settings ignores non-object settings and malformed keys" {
+test "capport pull settings ignores non-object settings and malformed keys" {
     let caps = hemium.obj("{\"settings\":null,\"settings[]\":3,\"appium:settings[two words]\":1}")
     assert pull_settings(mut caps) == "{}"
     assert caps.len() == 3
 }
 
-test "startup_options expands default appium options and gives explicit capabilities precedence" {
+test "capport startup_options expands default appium options and gives explicit capabilities precedence" {
     let defaults = r#"{"platformName":"Fake","appium:options":{"automationName":"Fake","deviceName":"Fake","app":"app.xml"}}"#
     let a = negotiate_for(r#"{"capabilities":{"alwaysMatch":{},"firstMatch":[{}]}}"#, defaults, false, true, false)
     assert a.status == 200
@@ -112,4 +112,97 @@ test "startup_options expands default appium options and gives explicit capabili
     assert b.status == 200
     assert hemium.text(b.body, "app") == "explicit" && hemium.text(b.body, "deviceName") == "phone"
     assert inject_defaults("{}", r#"{"appium:options":{"platformName":"invalid"}}"#).status != 200
+}
+
+test "capport inner driver applies valid defaults independently to each matching candidate" {
+    let defaults = r#"{"appium:newCommandTimeout":60,"appium:deviceName":"default"}"#
+    let always = r#"{"appium:deviceName":"Pixel"}"#
+    let first = r#"[{"platformName":"iOS","appium:newCommandTimeout":120},{"platformName":"aNdRoId"}]"#
+    let input = "{\"alwaysMatch\":$always,\"firstMatch\":$first}"
+    let parsed = parse_caps_for_inner_driver(input, ANDROID_RULES, defaults)
+    assert parsed.status == 200
+    let desired = hemium.field(parsed.body, "desiredCaps")
+    assert hemium.text(desired, "platformName") == "aNdRoId"
+    assert hemium.text(desired, "deviceName") == "Pixel"
+    assert hemium.field(desired, "newCommandTimeout") == "60"
+    let processed = hemium.field(parsed.body, "processedW3CCapabilities")
+    assert hemium.field(processed, "firstMatch") == "[{}]"
+    let inner = hemium.field(processed, "alwaysMatch")
+    assert hemium.field(inner, "appium:newCommandTimeout") == "60"
+    assert hemium.text(inner, "appium:deviceName") == "Pixel"
+    let explicit = input.replace("iOS", "Android")
+    let kept = parse_caps_for_inner_driver(explicit, ANDROID_RULES, defaults)
+    assert hemium.field(hemium.field(kept.body, "desiredCaps"), "newCommandTimeout") == "120"
+    let invalid = parse_caps_for_inner_driver(input, ANDROID_RULES, r#"{"foo":1,"appium:bar":2}"#)
+    assert invalid.status == 400 && invalid.body.contains("vendor prefix")
+    assert parse_caps_for_inner_driver(r#"{"platformName":"Fake"}"#).body.contains("W3C")
+}
+
+test "capport standard names are case sensitive while other vendor extension keys survive round trips" {
+    for name in ["browserName", "browserVersion", "platformName", "acceptInsecureCerts", "pageLoadStrategy",
+            "proxy", "setWindowRect", "timeouts", "strictFileInteractability", "unhandledPromptBehavior",
+            "userAgent", "webSocketUrl"] {
+        assert is_standard_cap(name)
+    }
+    for bad in ["PlatformName", "platformname", "BrowserName", "TIMEOUTS"] {
+        assert !is_standard_cap(bad)
+        for raw in ["{\"alwaysMatch\":{\"$bad\":1}}", "{\"firstMatch\":[{}, {\"$bad\":1}]}"] {
+            assert process_capabilities(raw).body.contains("vendor prefix")
+        }
+    }
+    let caps = r#"{"platformName":"aNdRoId","appium:PlatformName":"custom","vendor:BrowserName":"Chrome","appium:deviceName":"Phone"}"#
+    let bare = remove_appium_prefixes(caps)
+    assert hemium.text(bare, "PlatformName") == "custom"
+    assert hemium.text(bare, "platformName") == "aNdRoId"
+    assert hemium.text(bare, "vendor:BrowserName") == "Chrome"
+    assert insert_appium_prefixes(bare) == caps
+    assert insert_appium_prefixes(caps) == caps
+    let raw = r#"{"platformName":null,"appium:platformName":"Android"}"#
+    assert hemium.text(strip_appium_prefixes(raw), "platformName") == "Android"
+    assert find_non_prefixed_caps(r#"{"extra":true,"browserName":"x"}"#,
+        r#"[{"extra":false,"deviceName":"phone"},{"deviceName":"other","foo":1}]"#) == "extra, deviceName, foo"
+}
+
+test "capport relaxed caps prefixes mixed firstMatch entries without changing standard or vendor names" {
+    let mixed = r#"{"browserName":"chrome","browserVersion":"89","platformName":"Windows","automationName":"XCUITest","wdaLaunchTimeout":12000}"#
+    let adjusted = r#"{"browserName":"chrome","browserVersion":"89","platformName":"Windows","appium:automationName":"XCUITest","appium:wdaLaunchTimeout":12000}"#
+    let vendor = r#"{"platformName":"iOS","appium:automationName":"XCUITest","otherVendor:deviceName":"iPhone 500","platformVersion":3}"#
+    let standard = r#"{"browserName":"chrome","platformName":"Windows"}"#
+    let raw = "{\"alwaysMatch\":$vendor,\"firstMatch\":[$mixed,$standard,$mixed]}"
+    let fixed = fix_relaxed_caps(raw)
+    let always = hemium.field(fixed, "alwaysMatch")
+    assert hemium.text(always, "otherVendor:deviceName") == "iPhone 500"
+    assert hemium.text(always, "appium:automationName") == "XCUITest"
+    assert hemium.field(always, "appium:platformVersion") == "3"
+    assert hemium.field(fixed, "firstMatch") == "[$adjusted,$standard,$adjusted]"
+    assert fix_relaxed_caps(fixed) == fixed
+    let malformed = "{\"alwaysMatch\":$vendor,\"firstMatch\":[]}"
+    assert fix_relaxed_caps(malformed) == malformed
+}
+
+test "capport appium options promote in each candidate before named endpoint selection" {
+    let raw = r#"{"firstMatch":[{"platformName":"Android","appium:automationName":"UiAutomator2"},{"platformName":"iOS","appium:deviceName":"old","appium:options":{"automationName":"XCUITest","appium:deviceName":"new","app":"test.app"}}]}"#
+    let body = "{\"capabilities\":$raw}"
+    let endpoints = Map.new<str,u16>()
+    endpoints.insert("xcuitest", 9101)
+    let defaults = r#"{"appium:options":{"deviceName":"default","newCommandTimeout":"3.5"}}"#
+    let result = negotiate_for(body, defaults, false, true, false, ["uiautomator2","xcuitest"], endpoints)
+    assert result.status == 200
+    assert hemium.text(result.body, "automationName") == "XCUITest"
+    assert hemium.text(result.body, "deviceName") == "new"
+    assert hemium.text(result.body, "app") == "test.app"
+    assert hemium.field(result.body, "newCommandTimeout") == "3.5"
+    assert hemium.field(result.body, "options").is_empty()
+    let rejected = negotiate_for(body, defaults, false, true, false, ["uiautomator2"], endpoints)
+    assert hemium.text(rejected.body, "error") == "session not created"
+    let invalid = promote_w3c_options(r#"{"firstMatch":[{},{"appium:options":{"platformName":"iOS"}}]}"#)
+    assert invalid.status == 500 && invalid.body.contains("vendor-specific")
+}
+
+test "capport settings support object values while preserving malformed whitespace and similar names" {
+    let caps = hemium.obj(r#"{"settings":{"a":1},"appium:settings[a]":{"color":"blue"},"settings[two\u00a0words]":true,"setting[x]":1,"appium:settings":{"b":false}}"#)
+    let settings = pull_settings(mut caps)
+    assert hemium.field(settings, "a") == r#"{"color":"blue"}"#
+    assert hemium.field(settings, "b") == "false"
+    assert caps.len() == 2 && caps.contains("setting[x]")
 }

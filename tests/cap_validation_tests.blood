@@ -1,0 +1,229 @@
+// Adapted from packages/base-driver/test/unit/basedriver/{capabilities,capability,
+// capability-timeouts}.spec.ts.
+namespace hemium.caps
+
+priv const ANDROID_RULES: str = r#"{"platformName":{"presence":true,"isString":true,"inclusionCaseInsensitive":["Android"]}}"#
+
+test "capport valid W3C shape must precede default capability injection" {
+    let defaults = r#"{"platformName":"Fake","automationName":"Fake"}"#
+    for raw in ["null", "[]", "{}", r#"{"desiredCapabilities":{"platformName":"Android"}}"#,
+            r#"{"alwaysMatch":[]}"#, r#"{"alwaysMatch":null}"#, r#"{"firstMatch":[]}"#,
+            r#"{"alwaysMatch":null,"firstMatch":[{}]}"#, r#"{"firstMatch":[null]}"#,
+            r#"{"firstMatch":[{},false]}"#, r#"{"firstMatch":null}"#, r#"{"firstMatch":{}}"#] {
+        assert !is_w3c_caps(raw)
+        assert negotiate("{\"capabilities\":$raw}", defaults, true).status == 400
+        assert parse_caps_for_inner_driver(raw).status == 400
+        assert fix_relaxed_caps(raw) == raw
+    }
+    for raw in [r#"{"alwaysMatch":{}}"#, r#"{"firstMatch":[{}]}"#, r#"{"firstMatch":[{}],"alaysMatch":{}}"#] {
+        assert is_w3c_caps(raw)
+        assert negotiate("{\"capabilities\":$raw}", defaults, false).status == 200
+    }
+}
+
+test "capport parser retains original candidates and normalized matches in order" {
+    let raw = r#"{"alwaysMatch":{"appium:deviceName":"Pixel","appium:unused":null},"firstMatch":[{"platformName":"iOS"},{"platformName":"aNdRoId","appium:num":1},{"platformName":"Android","appium:num":2}]}"#
+    let parsed = parse_caps_details(raw, ANDROID_RULES)
+    assert parsed.status == 200
+    assert hemium.field(parsed.body, "requiredCaps") == hemium.field(raw, "alwaysMatch")
+    assert hemium.field(parsed.body, "allFirstMatchCaps") == hemium.field(raw, "firstMatch")
+    let valid = hemium.array(hemium.field(parsed.body, "validatedFirstMatchCaps"))
+    assert valid.len() == 2
+    assert hemium.field(valid[0], "num") == "1" && hemium.field(valid[1], "num") == "2"
+    let chosen = hemium.field(parsed.body, "matchedCaps")
+    assert chosen == process_capabilities(raw, ANDROID_RULES).body
+    assert hemium.text(chosen, "platformName") == "aNdRoId"
+    assert hemium.text(chosen, "deviceName") == "Pixel"
+    assert hemium.field(chosen, "unused").is_empty()
+    assert hemium.array(hemium.field(parsed.body, "validationErrors")).len() == 1
+    let empty = parse_caps_details("{}", ANDROID_RULES)
+    assert hemium.field(empty.body, "requiredCaps") == "{}"
+    assert hemium.field(empty.body, "allFirstMatchCaps") == "[{}]"
+    assert hemium.field(empty.body, "matchedCaps") == "null"
+    assert hemium.field(empty.body, "validatedFirstMatchCaps") == "[]"
+    assert hemium.field(empty.body, "validationErrors").contains("required")
+}
+
+test "capport timeout candidate validation ignores opaque fields and precedes merging" {
+    for invalid in ["false", "100", "\"100\"", "[]", r#"{"script":"100"}"#, r#"{"pageLoad":true}"#,
+            r#"{"implicit":-1}"#, r#"{"implicit":9007199254740992}"#, r#"{"script":{}}"#] {
+        let entry = "{\"timeouts\":$invalid}"
+        for caps in ["{\"alwaysMatch\":$entry}", "{\"firstMatch\":[$entry,{}]}", "{\"firstMatch\":[{},$entry]}"] {
+            let result = process_capabilities(caps)
+            assert result.status == 400
+            assert hemium.text(result.body, "error") == "invalid argument"
+        }
+    }
+    let later = r#"{"alwaysMatch":{"platformName":"Android"},"firstMatch":[{"platformName":"Android"},{"timeouts":{"implicit":-1}}]}"#
+    assert process_capabilities(later).body.contains("Invalid implicit timeout")
+    let custom = r#"{"script":null,"implicit":0,"pageLoad":9007199254740991,"custom":"unchanged","command":false}"#
+    let raw = "{\"firstMatch\":[{\"timeouts\":$custom},{\"timeouts\":{}},{\"timeouts\":null}]}"
+    let details = parse_caps_details(raw)
+    assert details.status == 200
+    assert hemium.array(hemium.field(details.body, "validatedFirstMatchCaps")).len() == 3
+    assert hemium.field(hemium.field(details.body, "matchedCaps"), "timeouts") == custom
+    assert process_capabilities(r#"{"alwaysMatch":{"vendor:timeouts":{"script":"custom"}}}"#).status == 200
+}
+
+test "capport duplicate and prefix checks survive explicit validation opt out" {
+    let invalid = r#"{"firstMatch":[{},{"timeouts":[]}]}"#
+    assert process_capabilities(invalid, "{}", false).body == "{}"
+    let duplicate = r#"{"alwaysMatch":{"appium:custom":"a"},"firstMatch":[{},{"appium:custom":"a"}]}"#
+    for enabled in [true, false] {
+        let result = process_capabilities(duplicate, "{}", enabled)
+        assert result.status == 400 && result.body.contains("should not exist on both")
+        assert process_capabilities(r#"{"firstMatch":[{},{"bad":1}]}"#, "{}", enabled).status == 400
+    }
+    assert merge_caps().body == "{}"
+    assert merge_caps(r#"{"hello":"world"}"#).body == r#"{"hello":"world"}"#
+}
+
+test "capport numeric string coercion follows declared constraints only" {
+    let caps = r#"{"platformName":"Fake","appium:automationName":"Fake","appium:newCommandTimeout":"1.1","appium:platformVersion":"1","appium:noReset":"true","appium:runClock":"false","custom:opaque":"true"}"#
+    let reply = negotiate("{\"capabilities\":{\"alwaysMatch\":$caps}}", "{}", false)
+    assert reply.status == 200
+    assert hemium.field(reply.body, "newCommandTimeout") == "1.1"
+    assert hemium.field(reply.body, "noReset") == "true"
+    assert hemium.field(reply.body, "runClock") == "false"
+    assert hemium.text(reply.body, "platformVersion") == "1"
+    assert hemium.text(reply.body, "custom:opaque") == "true"
+    for invalid in ["1.2.3", "10e", "3+4", "--4", "1abc", "NaN"] {
+        let input = caps.replace("1.1", invalid)
+        assert negotiate("{\"capabilities\":{\"alwaysMatch\":$input}}", "{}", false).status == 400
+    }
+    for timeout in ["-1", "\"-1\""] {
+        let input = caps.replace("\"1.1\"", timeout)
+        let result = negotiate("{\"capabilities\":{\"alwaysMatch\":$input}}", "{}", false)
+        assert result.status == 400 && result.body.contains("Invalid newCommandTimeout value '-1'")
+    }
+    let cast = fix_caps(r#"{"a":"TRUE","b":"1","c":"true","d":"12"}"#,
+        r#"{"a":{"isBoolean":true},"b":{"isNumber":true},"c":{"isString":true}}"#)
+    assert hemium.field(cast, "a") == "true" && hemium.field(cast, "b") == "1"
+    assert hemium.text(cast, "c") == "true" && hemium.text(cast, "d") == "12"
+}
+
+test "capport presence and inclusion constraints distinguish scalar values, blank data and types" {
+    let required = r#"{"foo":{"presence":true}}"#
+    for raw in ["0", "8080", "false", "true"] {
+        assert validate_caps("{\"foo\":$raw}", required).status == 200
+    }
+    for raw in ["null", "\"\"", "{}", "[]", "\"  \""] {
+        let input = "{\"foo\":$raw}"
+        assert validate_caps(input, required).status == 400
+        assert validate_caps(input, required, true).status == 200
+        assert validate_caps(input, r#"{"foo":{"presence":false}}"#).status == 200
+    }
+    assert validate_caps(r#"{"foo":""}"#, r#"{"foo":{"presence":{"allowEmpty":true}}}"#).status == 200
+    assert validate_caps(r#"{"foo":1.0}"#, r#"{"foo":{"inclusion":[1,2]}}"#).status == 200
+    assert validate_caps(r#"{"foo":"1"}"#, r#"{"foo":{"inclusion":[1,2]}}"#).status == 400
+    assert validate_caps(r#"{"foo":"one"}"#, r#"{"foo":{"inclusionCaseInsensitive":"ONE"}}"#).status == 200
+    let rules = r#"{"dict":{"isObject":true},"array":{"isArray":true},"check":{"isBoolean":false}}"#
+    let result = validate_caps(r#"{"dict":[],"array":{},"check":true}"#, rules)
+    assert result.status == 400 && result.body.contains("'dict' must be a plain object")
+    assert result.body.contains("'array' must be of type array")
+    assert result.body.contains("'check' must not be of type boolean")
+}
+
+test "capport every value is validated before platform matching and duplicate checks" {
+    for name in ["pageLoadStrategy", "appium:unlockStrategy"] {
+        let key = remove_appium_prefix(name)
+        let rules = "{\"$key\":{\"isString\":true,\"inclusionCaseInsensitive\":[\"allowed\"]}}"
+        let raw = "{\"firstMatch\":[{\"$name\":\"allowed\"},{\"$name\":\"invalid\"}]}"
+        assert process_capabilities(raw, rules).status == 400
+    }
+    for inclusion in ["inclusion", "inclusionCaseInsensitive"] {
+        let rules = ANDROID_RULES.replace("inclusionCaseInsensitive", inclusion)
+        for entries in [r#"[{"platformName":"iOS"},{"platformName":"Android"}]"#,
+                r#"[{"platformName":"Android"},{"platformName":"iOS"}]"#] {
+            let selected = process_capabilities("{\"firstMatch\":$entries}", rules)
+            assert hemium.text(selected.body, "platformName") == "Android"
+        }
+        let unused = r#"{"firstMatch":[{"platformName":"Android"},{"platformName":"iOS","timeouts":{"script":-1}}]}"#
+        assert process_capabilities(unused, rules).body.contains("Invalid script timeout")
+        let malformed = r#"{"alwaysMatch":{"platformName":"iOS"},"firstMatch":[{},{"platformName":7}]}"#
+        assert process_capabilities(malformed, rules).body.contains("must be of type string")
+        let duplicate = r#"{"alwaysMatch":{"appium:deviceName":"phone"},"firstMatch":[{"platformName":"Android"},{"platformName":"iOS","appium:deviceName":"tablet"}]}"#
+        assert process_capabilities(duplicate, rules).body.contains("should not exist on both")
+        let unmatched = process_capabilities(r#"{"firstMatch":[{"platformName":"iOS"},{}]}"#, rules)
+        assert unmatched.status == 400 && unmatched.body.contains("Could not find matching capabilities")
+        assert unmatched.body.contains("must be contained") && unmatched.body.contains("is required")
+    }
+}
+
+test "capport top level nulls disappear before prefix checks, required fields and merges" {
+    let raw = r#"{"alwaysMatch":{"platformName":null,"appium:foo":null,"unprefixed":null,"timeouts":{"script":null}},"firstMatch":[{"platformName":"Android","appium:foo":false,"appium:count":0,"appium:text":""}]}"#
+    let result = process_capabilities(raw, ANDROID_RULES)
+    assert result.status == 200
+    assert hemium.field(result.body, "foo") == "false" && hemium.field(result.body, "count") == "0"
+    assert hemium.field(result.body, "text") == "\"\""
+    assert hemium.field(result.body, "timeouts") == r#"{"script":null}"#
+    assert !hemium.obj(result.body).contains("unprefixed")
+    for key in ["browserName", "appium:custom"] {
+        for fields in ["{\"alwaysMatch\":{\"$key\":null},\"firstMatch\":[{\"$key\":\"v\"}]}",
+                "{\"alwaysMatch\":{\"$key\":\"v\"},\"firstMatch\":[{\"$key\":null}]}"] {
+            assert hemium.text(process_capabilities(fields).body, remove_appium_prefix(key)) == "v"
+        }
+    }
+}
+
+test "capport new session initializes exactly the selected timeouts and normalized capabilities" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = hemium.Server.new(hemium.Options {})
+        let always = r#"{"platformName":"Fake","appium:automationName":"Fake","appium:newCommandTimeout":"1.1","appium:noReset":"false"}"#
+        let first = r#"[{"timeouts":{"script":null,"implicit":123,"pageLoad":0,"extra":"opaque","command":3}},{"timeouts":{"implicit":456}}]"#
+        let payload = "{\"capabilities\":{\"alwaysMatch\":$always,\"firstMatch\":$first}}"
+        let session = server.dispatch("POST", "/session", payload, 0, 1)
+        assert session.status == 200
+        let caps = hemium.field(session.body, "capabilities")
+        assert hemium.field(caps, "newCommandTimeout") == "1.1"
+        assert hemium.field(caps, "noReset") == "false"
+        let route = "/session/${hemium.text(session.body, "sessionId")}"
+        let timeouts = server.dispatch("GET", "$route/timeouts", "{}", 1, 2)
+        assert hemium.field(timeouts.body, "script") == "null"
+        assert hemium.field(timeouts.body, "pageLoad") == "0"
+        assert hemium.field(timeouts.body, "implicit") == "123"
+        assert hemium.field(timeouts.body, "command") == "1100"
+        assert !hemium.obj(timeouts.body).contains("extra")
+        assert server.dispatch("DELETE", route, "{}", 2, 3).status == 200
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "capport invalid later timeout or command timeout cannot evict a live session" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = hemium.Server.new(hemium.Options { override_sessions: true })
+        let always = r#"{"platformName":"Fake","appium:automationName":"Fake","appium:newCommandTimeout":""}"#
+        let payload = "{\"capabilities\":{\"alwaysMatch\":$always}}"
+        let session = server.dispatch("POST", "/session", payload, 0, 1)
+        assert session.status == 200
+        let id = hemium.text(session.body, "sessionId")
+        let timeouts = server.dispatch("GET", "/session/$id/timeouts", "{}", 1, 2)
+        assert hemium.field(timeouts.body, "command") == "60000"
+        for invalid in [r#"{"timeouts":{"pageLoad":true}}"#, r#"{"timeouts":{"script":"100"}}"#,
+                r#"{"timeouts":{"implicit":9007199254740992}}"#] {
+            let bad = "{\"capabilities\":{\"alwaysMatch\":$always,\"firstMatch\":[{},$invalid]}}"
+            let result = server.dispatch("POST", "/session", bad, 2, 3)
+            assert result.status == 400 && hemium.text(result.body, "error") == "invalid argument"
+            assert server.sessions.len() == 1 && server.sessions.contains(id)
+        }
+        for invalid in ["-1", "1e308", "\"\",\"webSocketUrl\":\"\"", "\"\",\"appium:runClock\":1"] {
+            let bad = payload.replace("\"\"", invalid)
+            assert server.dispatch("POST", "/session", bad, 3, 4).status == 400
+            assert server.sessions.contains(id)
+        }
+        assert server.dispatch("DELETE", "/session/$id", "{}", 4, 5).status == 200
+    }
+}
+
+test "capport driver warnings suggest only close names and honor deprecated flags" {
+    let constraints = r#"{"noReset":{"isBoolean":true},"lynx-version":{"deprecated":true},"supported":{"deprecated":false}}"#
+    let values = r#"{"noReest":true,"qqqqqq":"private-value","lynx-version":5,"supported":true,"other":null}"#
+    let lines = capability_warnings(values, constraints)
+    assert lines.len() == 4
+    assert lines[1] == "  noReest (did you mean 'noReset'?)"
+    assert lines[2] == "  qqqqqq"
+    assert lines[3].contains("lynx-version") && lines[3].contains("deprecated")
+    assert !std.text.join(lines, " ").contains("private-value")
+    assert capability_warnings(r#"{"supported":true}"#, constraints).is_empty()
+    assert process_capabilities(r#"{"alwaysMatch":{"":1}}"#).status == 400
+}

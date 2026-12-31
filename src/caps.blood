@@ -1,3 +1,5 @@
+// Adapted from packages/base-driver/lib/basedriver/capabilities.ts,
+// packages/appium/lib/helpers/capability.ts and packages/relaxed-caps-plugin/lib/plugin.ts.
 namespace hemium.caps
 
 pub fn is_standard_cap(cap: str) -> bool {
@@ -24,57 +26,44 @@ pub fn remove_appium_prefix(key: str) -> str {
 }
 
 priv fn has_vendor_prefix_re(key: str) -> bool {
-    if key.is_empty() { return false }
-    if key.starts_with(":") { return false }
-    return key.contains(":")
+    let seen = false
+    for ch in key.chars() {
+        if ch == ':' && seen { return true }
+        if ch == '\n' || ch == '\r' { return false }
+        seen = true
+    }
+    false
 }
 
 pub fn omit_null_caps(caps_raw: str) -> str {
     if hemium.kind(caps_raw) != "object" { return caps_raw.clone() }
     let caps = hemium.obj(caps_raw)
-    let out: Map<str,str> = Map.new()
-    let ks = caps.keys_view()
-    for i in 0..ks.len() {
-        let key = ks[i].clone()
-        let value = hemium.read(caps, key.clone())
-        if hemium.kind(value.clone()) != "null" {
-            out.insert(key.clone(), value.clone())
+    let out = Map.new<str,str>()
+    for key in caps.keys_view() {
+        let value = hemium.read(caps, key)
+        if value != "null" { out.insert(key.clone(), move value) }
+    }
+    hemium.pack(out)
+}
+
+priv fn collect_non_prefixed(mut names: Vec<str>, raw: str) {
+    let caps = hemium.obj(raw)
+    for name in caps.keys_view() {
+        if !name.contains(":") && !is_standard_cap(name) && !names.contains(name) {
+            names.push(name.clone())
         }
     }
-    return hemium.pack(out)
+}
+
+priv fn non_prefixed(always: str, first: Vec<str>) -> Vec<str> {
+    let names = Vec.new<str>()
+    collect_non_prefixed(mut names, always)
+    for entry in first { collect_non_prefixed(mut names, entry) }
+    names
 }
 
 pub fn find_non_prefixed_caps(always_raw: str, first_raw: str) -> str {
-    let found: Vec<str> = []
-    let amap = hemium.obj(always_raw)
-    let aks = amap.keys_view()
-    for i in 0..aks.len() {
-        let key = aks[i].clone()
-        if !key.contains(":") && !is_standard_cap(key.clone()) {
-            if !found.contains(key.clone()) {
-                found.push(key.clone())
-            }
-        }
-    }
-    if hemium.kind(first_raw) == "array" {
-        let arr = hemium.array(first_raw)
-        for j in 0..arr.len() {
-            let entry = arr[j].clone()
-            if hemium.kind(entry.clone()) == "object" {
-                let emap = hemium.obj(entry)
-                let eks = emap.keys_view()
-                for k in 0..eks.len() {
-                    let key = eks[k].clone()
-                    if !key.contains(":") && !is_standard_cap(key.clone()) {
-                        if !found.contains(key.clone()) {
-                            found.push(key.clone())
-                        }
-                    }
-                }
-            }
-        }
-    }
-    return std.text.join(found, ", ")
+    std.text.join(non_prefixed(always_raw, hemium.array(first_raw)), ", ")
 }
 
 pub fn strip_appium_prefixes(caps_raw: str) -> str {
@@ -94,7 +83,7 @@ pub fn strip_appium_prefixes(caps_raw: str) -> str {
             let value = hemium.read(caps, key.clone())
             let stripped = remove_appium_prefix(key)
             if is_standard_cap(stripped.clone()) {
-                if !out.contains(stripped.clone()) {
+                if !out.contains(stripped) || hemium.read(out, stripped) == "null" {
                     out.insert(stripped.clone(), value.clone())
                 }
             } else {
@@ -173,7 +162,7 @@ pub fn promote_w3c_options(caps_raw: str) -> hemium.Reply {
                 }
             }
             out.insert(key.clone(), hemium.list(nv))
-        } else {
+        } else if key == "alwaysMatch" || key == "firstMatch" {
             out.insert(key.clone(), val.clone())
         }
     }
@@ -207,28 +196,20 @@ priv fn add_vendor_prefixes_to_object(raw: str) -> str {
     return hemium.pack(out)
 }
 
+// Both the umbrella driver and the relaxed-caps plugin use the same shape
+// check. Defaults cannot turn malformed or legacy inputs into a session.
+pub fn is_w3c_caps(raw: str) -> bool {
+    if hemium.kind(raw) != "object" { return false }
+    let always = hemium.field(raw, "alwaysMatch")
+    let first = hemium.field(raw, "firstMatch")
+    if !always.is_empty() && hemium.kind(always) != "object" { return false }
+    if !first.is_empty() && !relaxed_first_match_valid(first) { return false }
+    !always.is_empty() || !first.is_empty()
+}
+
 pub fn fix_relaxed_caps(caps_raw: str) -> str {
-    if hemium.kind(caps_raw) != "object" { return caps_raw.clone() }
+    if !is_w3c_caps(caps_raw) { return caps_raw.clone() }
     let caps = hemium.obj(caps_raw)
-    let has_first = caps.contains("firstMatch")
-    let has_always = caps.contains("alwaysMatch")
-    let first_ok: bool = false
-    if has_first {
-        first_ok = relaxed_first_match_valid(hemium.read(caps, "firstMatch"))
-    }
-    let always_ok: bool = false
-    if has_always {
-        always_ok = hemium.kind(hemium.read(caps, "alwaysMatch")) == "object"
-    }
-    let is_w3c: bool = false
-    if has_first && has_always {
-        is_w3c = first_ok && always_ok
-    } else if has_first {
-        is_w3c = first_ok
-    } else if has_always {
-        is_w3c = always_ok
-    }
-    if !is_w3c { return caps_raw.clone() }
     let out: Map<str,str> = Map.new()
     let ks = caps.keys_view()
     for i in 0..ks.len() {
@@ -266,21 +247,11 @@ priv fn default_cap_key(key: str) -> str {
     return "appium:${key}"
 }
 
-priv fn inject_one_default(entry_raw: str, cap_key: str, value_raw: str) -> str {
-    if hemium.kind(entry_raw) != "object" { return entry_raw.clone() }
-    let entry = hemium.obj(entry_raw)
-    if has_own_capability(entry, cap_key.clone()) { return entry_raw.clone() }
-    let out: Map<str,str> = Map.new()
-    let ks = entry.keys_view()
-    for i in 0..ks.len() {
-        let key = ks[i].clone()
-        out.insert(key.clone(), hemium.read(entry, key.clone()))
-    }
-    out.insert(default_cap_key(cap_key.clone()), value_raw.clone())
-    return hemium.pack(out)
+pub fn inject_defaults(caps_raw: str, defaults_raw: str) -> hemium.Reply {
+    apply_defaults(caps_raw, defaults_raw, true)
 }
 
-pub fn inject_defaults(caps_raw: str, defaults_raw: str) -> hemium.Reply {
+priv fn apply_defaults(caps_raw: str, defaults_raw: str, cli_defaults: bool) -> hemium.Reply {
     if hemium.kind(caps_raw) != "object" {
         return hemium.err("invalid argument", "The capabilities argument must be a JSON object")
     }
@@ -289,417 +260,168 @@ pub fn inject_defaults(caps_raw: str, defaults_raw: str) -> hemium.Reply {
         if hemium.kind(defaults_raw) != "object" {
             return hemium.err("invalid argument", "defaults must be a JSON object")
         }
-        let promoted = promote_appium_options(defaults_raw)
-        if promoted.status != 200 { return promoted }
-        defs = hemium.obj(promoted.body)
+        if cli_defaults {
+            let promoted = promote_appium_options(defaults_raw)
+            if promoted.status != 200 { return promoted }
+            defs = hemium.obj(insert_appium_prefixes(promoted.body))
+        } else {
+            defs = hemium.obj(defaults_raw)
+        }
     }
-    if defs.len() == 0 { return hemium.ok(caps_raw.clone()) }
+    if defs.is_empty() { return hemium.ok(caps_raw) }
     let caps = hemium.obj(caps_raw)
-    let always_raw: str = if caps.contains("alwaysMatch") { hemium.read(caps, "alwaysMatch") } else { "{}" }
-    let always_is_obj = hemium.kind(always_raw.clone()) == "object"
-    let always_map: Map<str,str> = if always_is_obj { hemium.obj(always_raw) } else { Map.new() }
-    let has_first = caps.contains("firstMatch")
-    let first_raw: str = if has_first { hemium.read(caps, "firstMatch") } else { "" }
-    let first_is_array = hemium.kind(first_raw.clone()) == "array"
-    let first_vec: Vec<str> = if first_is_array { hemium.array(first_raw) } else { [] }
-    let first_open = (!has_first) || (hemium.kind(first_raw.clone()) == "null") || (first_is_array && first_vec.len() == 0)
-    let first_created: bool = false
-    let dks = defs.keys_view()
-    for i in 0..dks.len() {
-        let dkey = dks[i].clone()
-        let dval = hemium.read(defs, dkey.clone())
-        if always_is_obj && has_own_capability(always_map, dkey.clone()) { continue }
-        if first_open && first_vec.len() == 0 {
-            first_vec.push("{}")
-            first_created = true
-        }
-        let updated: Vec<str> = []
-        for j in 0..first_vec.len() {
-            let entry = first_vec[j].clone()
-            updated.push(inject_one_default(entry, dkey, dval))
-        }
-        first_vec = updated
+    let always = hemium.obj(hemium.read(caps, "alwaysMatch"))
+    let keys = Vec.new<str>()
+    for key in defs.keys_view() {
+        if !has_own_capability(always, key) { keys.push(key.clone()) }
     }
-    let out: Map<str,str> = Map.new()
-    let cks = caps.keys_view()
-    for i in 0..cks.len() {
-        let key = cks[i].clone()
-        out.insert(key.clone(), hemium.read(caps, key.clone()))
+    if keys.is_empty() { return hemium.ok(caps_raw) }
+    let raw = hemium.read(caps, "firstMatch")
+    if !raw.is_empty() && raw != "null" && hemium.kind(raw) != "array" {
+        return hemium.ok(caps_raw)
     }
-    if first_is_array || first_created {
-        out.insert("firstMatch", hemium.list(first_vec))
-    }
-    return hemium.ok(hemium.pack(out))
-}
-
-priv fn is_non_negative_integer_raw(raw: str) -> bool {
-    let t = raw.trim()
-    if t.is_empty() { return false }
-    for i in 0..t.len() {
-        let b = t.byte(i)
-        if b < 48 || b > 57 { return false }
-    }
-    return true
-}
-
-pub fn validate_timeouts(caps_raw: str) -> str {
-    if hemium.kind(caps_raw) != "object" { return "" }
-    let timeout_raw = hemium.field(caps_raw, "timeouts")
-    if timeout_raw == "" || hemium.kind(timeout_raw.clone()) == "null" { return "" }
-    if hemium.kind(timeout_raw.clone()) != "object" { return "timeouts must be a JSON object" }
-    let timeouts = hemium.obj(timeout_raw)
-    let ks = timeouts.keys_view()
-    for i in 0..ks.len() {
-        let key = ks[i].clone()
-        let val = hemium.read(timeouts, key.clone())
-        if hemium.kind(val.clone()) == "null" { continue }
-        if hemium.kind(val.clone()) != "number" || !is_non_negative_integer_raw(val.clone()) {
-            return "timeouts.${key} must be a non-negative integer"
-        }
-    }
-    return ""
-}
-
-priv fn is_numeric_text(s: str) -> bool {
-    let t = s.trim()
-    if t.is_empty() { return true }
-    let low = hemium.lower(t.clone())
-    if low == "infinity" || low == "+infinity" || low == "-infinity" { return true }
-    let digits: u64 = 0
-    let others: u64 = 0
-    for i in 0..t.len() {
-        let b = t.byte(i)
-        if b >= 48 && b <= 57 {
-            digits += 1
-        } else if b == 46 || b == 101 || b == 69 || b == 43 || b == 45 {
-            others += 1
-        } else {
-            return false
-        }
-    }
-    return digits > 0 && others < t.len()
-}
-
-priv fn is_blank(raw: str) -> bool {
-    let k = hemium.kind(raw)
-    if k == "string" { return hemium.string(raw).trim().is_empty() }
-    if k == "array" { return hemium.array(raw).len() == 0 }
-    if k == "object" { return hemium.obj(raw).len() == 0 }
-    if k == "null" { return true }
-    return false
-}
-
-priv fn check_presence(has_cap: bool, value_raw: str, option_raw: str) -> str {
-    if option_raw == "false" || option_raw == "" || hemium.kind(option_raw.clone()) == "null" { return "" }
-    let allow_empty: bool = if hemium.kind(option_raw.clone()) == "object" {
-        hemium.field(option_raw, "allowEmpty") == "true"
-    } else {
-        false
-    }
-    if !has_cap { return "is required to be present" }
-    if allow_empty { return "" }
-    if is_blank(value_raw.clone()) { return "must not be empty or blank" }
-    return ""
-}
-
-priv fn json_equal(a: str, b: str) -> bool {
-    let ka = hemium.kind(a)
-    let kb = hemium.kind(b)
-    if ka != kb { return false }
-    if ka == "string" { return hemium.string(a) == hemium.string(b) }
-    if ka == "number" { return a.trim() == b.trim() }
-    if ka == "boolean" || ka == "null" { return a.trim() == b.trim() }
-    return false
-}
-
-priv fn ci_text(raw: str) -> str {
-    if hemium.kind(raw) == "string" { return hemium.string(raw) }
-    return raw.clone()
-}
-
-priv fn check_rule(rule: str, value: str, option_raw: str) -> str {
-    if rule == "isString" {
-        if option_raw == "true" {
-            if hemium.kind(value.clone()) == "string" { return "" }
-            return "must be of type string"
-        }
-        if option_raw == "false" {
-            if hemium.kind(value.clone()) == "string" { return "must not be of type string" }
-            return ""
-        }
-        return ""
-    }
-    if rule == "isNumber" {
-        if option_raw == "true" {
-            let k = hemium.kind(value.clone())
-            if k == "number" { return "" }
-            if k == "string" && is_numeric_text(hemium.string(value)) { return "" }
-            return "must be of type number"
-        }
-        if option_raw == "false" {
-            if hemium.kind(value.clone()) == "number" { return "must not be of type number" }
-            return ""
-        }
-        return ""
-    }
-    if rule == "isBoolean" {
-        if option_raw == "true" {
-            if hemium.kind(value.clone()) == "boolean" { return "" }
-            if hemium.kind(value.clone()) == "string" {
-                let s = hemium.string(value)
-                if s == "true" || s == "false" || s == "" { return "" }
+    let entries = hemium.array(raw)
+    if entries.is_empty() { entries.push("{}") }
+    for item in mut entries {
+        if hemium.kind(item) != "object" { continue }
+        let entry = hemium.obj(item)
+        for key in keys {
+            if !has_own_capability(entry, key) {
+                entry.insert(key.clone(), hemium.read(defs, key))
             }
-            return "must be of type boolean"
         }
-        if option_raw == "false" {
-            if hemium.kind(value.clone()) == "boolean" { return "must not be of type boolean" }
-            return ""
-        }
-        return ""
+        item = hemium.pack(entry)
     }
-    if rule == "isObject" {
-        if option_raw == "true" {
-            if hemium.kind(value.clone()) == "object" { return "" }
-            return "must be a plain object"
-        }
-        if option_raw == "false" {
-            if hemium.kind(value.clone()) == "object" { return "must not be a plain object" }
-            return ""
-        }
-        return ""
-    }
-    if rule == "isArray" {
-        if option_raw == "true" {
-            if hemium.kind(value.clone()) == "array" { return "" }
-            return "must be of type array"
-        }
-        if option_raw == "false" {
-            if hemium.kind(value.clone()) == "array" { return "must not be of type array" }
-            return ""
-        }
-        return ""
-    }
-    if rule == "inclusion" {
-        let is_arr = hemium.kind(option_raw.clone()) == "array"
-        let shown = if is_arr { option_raw.clone() } else { "[${option_raw}]" }
-        if is_arr {
-            let arr = hemium.array(option_raw)
-            for i in 0..arr.len() {
-                if json_equal(value, arr[i].clone()) { return "" }
-            }
-        } else {
-            if json_equal(value, option_raw) { return "" }
-        }
-        return "must be contained by ${shown}"
-    }
-    if rule == "inclusionCaseInsensitive" {
-        let is_arr = hemium.kind(option_raw.clone()) == "array"
-        let shown = if is_arr { option_raw.clone() } else { "[${option_raw}]" }
-        let target = hemium.lower(ci_text(value))
-        if is_arr {
-            let arr = hemium.array(option_raw)
-            for i in 0..arr.len() {
-                let other = hemium.lower(ci_text(arr[i].clone()))
-                if target == other { return "" }
-            }
-        } else {
-            if target == hemium.lower(ci_text(option_raw)) { return "" }
-        }
-        return "must be contained by ${shown}"
-    }
-    return ""
+    caps.insert("firstMatch", hemium.list(entries))
+    hemium.ok(hemium.pack(caps))
 }
 
-pub fn validate_caps(caps_raw: str, constraints_raw: str, skip_presence: bool) -> hemium.Reply {
-    if hemium.kind(caps_raw) != "object" {
-        return hemium.err("invalid argument", "must be a JSON object")
-    }
-    let normalized_raw = omit_null_caps(caps_raw)
-    let timeout_error = validate_timeouts(normalized_raw.clone())
-    if timeout_error != "" {
-        return hemium.err("invalid argument", timeout_error)
-    }
-    let caps = hemium.obj(normalized_raw)
-    let constraints: Map<str,str> = if constraints_raw == "" { Map.new() } else { hemium.obj(constraints_raw) }
-    let errors: Vec<str> = []
-    let cks = constraints.keys_view()
-    for i in 0..cks.len() {
-        let ckey = cks[i].clone()
-        let constraint_raw = hemium.read(constraints, ckey.clone())
-        if hemium.kind(constraint_raw.clone()) != "object" { continue }
-        let rules = hemium.obj(constraint_raw)
-        let has_cap = caps.contains(ckey.clone())
-        let value: str = if has_cap { hemium.read(caps, ckey.clone()) } else { "" }
-        let rks = rules.keys_view()
-        for j in 0..rks.len() {
-            let rule = rks[j].clone()
-            let opt = hemium.read(rules, rule.clone())
-            if rule == "deprecated" { continue }
-            if rule == "presence" {
-                if !skip_presence {
-                    let msg = check_presence(has_cap, value, opt)
-                    if msg != "" { errors.push("'${ckey}' ${msg}") }
-                }
-                continue
-            }
-            if !has_cap { continue }
-            let msg = check_rule(rule, value, opt)
-            if msg != "" { errors.push("'${ckey}' ${msg}") }
-        }
-    }
-    if errors.len() > 0 {
-        return hemium.err("invalid argument", std.text.join(errors, "; "))
-    }
-    return hemium.ok(normalized_raw)
-}
-
-pub fn merge_caps(primary_raw: str, secondary_raw: str) -> hemium.Reply {
+pub fn merge_caps(primary_raw: str = "{}", secondary_raw: str = "{}") -> hemium.Reply {
     if hemium.kind(primary_raw) != "object" || hemium.kind(secondary_raw) != "object" {
         return hemium.err("invalid argument", "must be a JSON object")
     }
-    let primary = hemium.obj(primary_raw)
+    let result = hemium.obj(primary_raw)
     let secondary = hemium.obj(secondary_raw)
-    let out: Map<str,str> = Map.new()
-    let pks = primary.keys_view()
-    for i in 0..pks.len() {
-        let key = pks[i].clone()
-        out.insert(key.clone(), hemium.read(primary, key.clone()))
-    }
-    let sks = secondary.keys_view()
-    for i in 0..sks.len() {
-        let key = sks[i].clone()
-        if primary.contains(key.clone()) {
-            return hemium.err("invalid argument", "property '${key}' should not exist on both primary (${primary_raw}) and secondary (${secondary_raw}) object")
+    for key in secondary.keys_view() {
+        if result.contains(key) {
+            return hemium.err("invalid argument", "property '$key' should not exist on both primary ($primary_raw) and secondary ($secondary_raw) object")
         }
-        out.insert(key.clone(), hemium.read(secondary, key.clone()))
+        result.insert(key.clone(), hemium.read(secondary, key))
     }
-    return hemium.ok(hemium.pack(out))
+    hemium.ok(hemium.pack(result))
 }
 
-pub fn process_capabilities(w3c_raw: str, constraints_raw: str) -> hemium.Reply {
-    select_candidate(w3c_raw, constraints_raw, false, false, [])
+pub fn process_capabilities(w3c_raw: str, constraints_raw: str = "{}", should_validate: bool = true) -> hemium.Reply {
+    select_candidate(w3c_raw, constraints_raw, false, false, [], Map.new(), should_validate, false)
 }
 
-priv fn select_candidate(w3c_raw: str, constraints_raw: str, require_driver: bool, backend: bool, enabled: Vec<str>, backends: Map<str,u16> = Map.new()) -> hemium.Reply {
+// Preserve the existing matched-value API. Call parse_caps_details to inspect
+// all original inputs, candidates that passed and individual matching errors.
+pub fn parse_caps(w3c_raw: str, constraints_raw: str = "{}") -> hemium.Reply {
+    process_capabilities(w3c_raw, constraints_raw)
+}
+
+pub fn parse_caps_details(w3c_raw: str, constraints_raw: str = "{}", should_validate: bool = true) -> hemium.Reply {
+    select_candidate(w3c_raw, constraints_raw, false, false, [], Map.new(), should_validate, true)
+}
+
+priv fn value_constraints(raw: str) -> str {
+    let constraints = hemium.obj(raw)
+    if constraints.contains("platformName") {
+        let rules = hemium.obj(hemium.read(constraints, "platformName"))
+        let _ = rules.remove("inclusion")
+        let _ = rules.remove("inclusionCaseInsensitive")
+        constraints.insert("platformName", hemium.pack(rules))
+    }
+    hemium.pack(constraints)
+}
+
+priv fn select_candidate(w3c_raw: str, constraints_raw: str, require_driver: bool, backend: bool,
+        enabled: Vec<str>, backends: Map<str,u16>, should_validate: bool = true, report: bool = false) -> hemium.Reply {
     if hemium.kind(w3c_raw) != "object" {
         return hemium.err("invalid argument", "The capabilities argument must be a JSON object")
     }
-    let w3c = hemium.obj(w3c_raw)
-    let always_raw: str = "{}"
-    if w3c.contains("alwaysMatch") {
-        let a = hemium.read(w3c, "alwaysMatch")
-        if hemium.kind(a.clone()) == "object" { always_raw = a.clone() }
+    let input = hemium.obj(w3c_raw)
+    let always = input.get("alwaysMatch") ?? "{}"
+    let first = input.get("firstMatch") ?? "[{}]"
+    if hemium.kind(always) != "object" {
+        return hemium.err("invalid argument", "The capabilities.alwaysMatch argument must be a JSON object")
     }
-    let first_arr: Vec<str> = []
-    if w3c.contains("firstMatch") {
-        let fraw = hemium.read(w3c, "firstMatch")
-        if hemium.kind(fraw.clone()) != "array" {
-            return hemium.err("invalid argument", "The capabilities.firstMatch argument was not valid: capabilities.firstMatch must be a non-empty JSON array or undefined")
-        }
-        first_arr = hemium.array(fraw)
-        if first_arr.len() == 0 {
-            return hemium.err("invalid argument", "The capabilities.firstMatch argument was not valid: capabilities.firstMatch must be a non-empty JSON array or undefined")
-        }
-    } else {
-        first_arr.push("{}")
+    if hemium.kind(first) != "array" || hemium.array(first).is_empty() {
+        return hemium.err("invalid argument", "The capabilities.firstMatch argument was not valid: capabilities.firstMatch must be a non-empty JSON array or undefined")
     }
-    for i in 0..first_arr.len() {
-        if hemium.kind(first_arr[i].clone()) != "object" {
+    let required = omit_null_caps(always)
+    let candidates = Vec.new<str>()
+    for entry in hemium.array(first) {
+        if hemium.kind(entry) != "object" {
             return hemium.err("invalid argument", "The capabilities.firstMatch argument must contain only JSON objects")
         }
+        candidates.push(omit_null_caps(entry))
     }
-    let required_norm = omit_null_caps(always_raw)
-    let candidates_norm: Vec<str> = []
-    for i in 0..first_arr.len() {
-        candidates_norm.push(omit_null_caps(first_arr[i].clone()))
+    let bad_names = non_prefixed(required, candidates)
+    if !bad_names.is_empty() {
+        let names = std.text.join(bad_names, ", ")
+        return hemium.err("invalid argument", "All non-standard capabilities should have a vendor prefix. The following capabilities did not have one: $names")
     }
-    let first_norm_raw = hemium.list(candidates_norm)
-    let bad_names = find_non_prefixed_caps(required_norm.clone(), first_norm_raw.clone())
-    if bad_names != "" {
-        return hemium.err("invalid argument", "All non-standard capabilities should have a vendor prefix. The following capabilities did not have one: ${bad_names}")
-    }
-    let required_stripped = strip_appium_prefixes(required_norm)
-    let norm_arr = hemium.array(first_norm_raw)
-    let candidates_stripped: Vec<str> = []
-    for i in 0..norm_arr.len() {
-        candidates_stripped.push(strip_appium_prefixes(norm_arr[i].clone()))
-    }
-    let base_constraints: Map<str,str> = if constraints_raw == "" { Map.new() } else { hemium.obj(constraints_raw) }
-    let validation_constraints: Map<str,str> = Map.new()
-    let bks = base_constraints.keys_view()
-    for i in 0..bks.len() {
-        let ckey = bks[i].clone()
-        let cval = hemium.read(base_constraints, ckey.clone())
-        if ckey == "platformName" && hemium.kind(cval.clone()) == "object" {
-            let rules = hemium.obj(cval)
-            let filtered: Map<str,str> = Map.new()
-            let rks = rules.keys_view()
-            for j in 0..rks.len() {
-                let rkey = rks[j].clone()
-                if rkey != "inclusion" && rkey != "inclusionCaseInsensitive" {
-                    filtered.insert(rkey.clone(), hemium.read(rules, rkey.clone()))
-                }
-            }
-            validation_constraints.insert(ckey.clone(), hemium.pack(filtered))
-        } else {
-            validation_constraints.insert(ckey.clone(), cval.clone())
+    let normalized = strip_appium_prefixes(required)
+    for candidate in mut candidates { candidate = strip_appium_prefixes(candidate) }
+
+    // Validate all raw values before merging any candidates. An invalid value
+    // in the last candidate takes priority over an earlier duplicate key.
+    if should_validate {
+        let rules = value_constraints(constraints_raw)
+        let base = validate_caps(normalized, rules, true)
+        if base.status != 200 { return base }
+        for candidate in candidates {
+            let checked = validate_caps(candidate, rules, true)
+            if checked.status != 200 { return checked }
         }
     }
-    let first_constraints_raw = hemium.pack(validation_constraints)
-    let reqv = validate_caps(required_stripped, first_constraints_raw.clone(), true)
-    if reqv.status != 200 { return reqv }
-    let required_checked = reqv.body.clone()
-    let candidates_checked: Vec<str> = []
-    for i in 0..candidates_stripped.len() {
-        let cv = validate_caps(candidates_stripped[i], first_constraints_raw, true)
-        if cv.status != 200 { return cv }
-        candidates_checked.push(cv.body.clone())
+    let merged = Vec.new<str>()
+    for candidate in candidates {
+        let combined = merge_caps(normalized, candidate)
+        if combined.status != 200 { return combined }
+        merged.push(combined.body.clone())
     }
-    let merged: Vec<str> = []
-    for i in 0..candidates_checked.len() {
-        let mr = merge_caps(required_checked, candidates_checked[i])
-        if mr.status != 200 { return mr }
-        merged.push(mr.body.clone())
-    }
-    let full_constraints: str = if constraints_raw == "" { "{}" } else { constraints_raw.clone() }
-    let errors: Vec<str> = []
-    let chosen: str = ""
-    let found: bool = false
+
+    let errors = Vec.new<str>()
+    let validated = Vec.new<str>()
+    let chosen = ""
     let unmatched = ""
     for i in 0..merged.len() {
-        let vr = validate_caps(merged[i], full_constraints, false)
-        if vr.status == 200 {
-            if require_driver {
-                let driver = hemium.lower(hemium.text(vr.body, "automationName"))
-                let platform = hemium.lower(hemium.text(vr.body, "platformName"))
-                if (!enabled.is_empty() && !enabled.contains(driver)) || (driver == "fake" && platform != "fake") || (driver != "fake" && !backend && !backends.contains(driver)) {
-                    unmatched = "No configured driver matches $driver on $platform"
-                    continue
-                }
+        if should_validate {
+            let checked = validate_caps(merged[i], constraints_raw, false)
+            if checked.status != 200 {
+                errors.push(hemium.text(checked.body, "message"))
+                continue
             }
-            if !found {
-                chosen = vr.body.clone()
-                found = true
-            }
-        } else {
-            errors.push(hemium.text(vr.body.clone(), "message"))
         }
+        if require_driver {
+            let driver = hemium.lower(hemium.text(merged[i], "automationName"))
+            let platform = hemium.lower(hemium.text(merged[i], "platformName"))
+            if (!enabled.is_empty() && !enabled.contains(driver)) || (driver == "fake" && platform != "fake") ||
+                (driver != "fake" && !backend && !backends.contains(driver)) {
+                unmatched = "No configured driver matches $driver on $platform"
+                continue
+            }
+        }
+        if chosen.is_empty() { chosen = merged[i].clone() }
+        if report { validated.push(candidates[i].clone()) }
     }
-    if found { return hemium.ok(chosen) }
+    if report {
+        let fields = Map.new<str,str>()
+        fields.insert("requiredCaps", move always)
+        fields.insert("allFirstMatchCaps", move first)
+        fields.insert("validatedFirstMatchCaps", hemium.list(validated))
+        fields.insert("matchedCaps", if chosen.is_empty() { "null" } else { chosen.clone() })
+        fields.insert("validationErrors", std.json.encode(errors))
+        return hemium.ok(hemium.pack(fields))
+    }
+    if !chosen.is_empty() { return hemium.ok(chosen) }
     if !unmatched.is_empty() { return hemium.err("session not created", unmatched) }
-    if errors.len() > 0 {
-        if first_arr.len() > 1 {
-            let joined = std.text.join(errors, "; ")
-            let msg = "Could not find matching capabilities from ${w3c_raw}: ${joined}"
-            return hemium.err("invalid argument", msg)
-        }
-        return hemium.err("invalid argument", errors[0].clone())
-    }
-    return hemium.err("invalid argument", "Could not find matching capabilities")
-}
-
-pub fn parse_caps(w3c_raw: str, constraints_raw: str) -> hemium.Reply {
-    return process_capabilities(w3c_raw, constraints_raw)
+    if errors.len() == 1 { return hemium.err("invalid argument", errors[0]) }
+    let joined = std.text.join(errors, "\n")
+    hemium.err("invalid argument", "Could not find matching capabilities from $w3c_raw:\n $joined")
 }
 
 pub fn server_constraints() -> str {
@@ -708,15 +430,43 @@ pub fn server_constraints() -> str {
     hemium.pack(out)
 }
 
-/// Reconstruct a W3C envelope after options, defaults and firstMatch have been resolved.
-pub fn downstream_request(caps: str) -> str {
+pub fn insert_appium_prefixes(caps: str) -> str {
     let data = hemium.obj(caps)
     let out = Map.new<str,str>()
     for key in data.keys_view() {
-        let name = if is_standard_cap(key) || key.contains(":") { key.clone() } else { "appium:$key" }
-        out.insert(move name, hemium.read(data, key))
+        out.insert(default_cap_key(key), hemium.read(data, key))
     }
-    "{\"capabilities\":{\"alwaysMatch\":${hemium.pack(out)},\"firstMatch\":[{}]}}"
+    hemium.pack(out)
+}
+
+pub fn remove_appium_prefixes(caps: str) -> str {
+    let data = hemium.obj(caps)
+    let out = Map.new<str,str>()
+    for key in data.keys_view() {
+        out.insert(remove_appium_prefix(key), hemium.read(data, key))
+    }
+    hemium.pack(out)
+}
+
+/// Reconstruct a W3C envelope after options, defaults and firstMatch have been resolved.
+pub fn downstream_request(caps: str) -> str {
+    "{\"capabilities\":{\"alwaysMatch\":${insert_appium_prefixes(caps)},\"firstMatch\":[{}]}}"
+}
+
+priv fn invalid_w3c_request() -> hemium.Reply {
+    hemium.err("invalid argument", "Session capabilities format must comply to the W3C standard. Specify an alwaysMatch object or a non-empty firstMatch array of objects.")
+}
+
+/// The inner-driver helper consumes already namespaced default capabilities.
+/// CLI-specific promotion and relaxed prefixes belong to negotiate_for.
+pub fn parse_caps_for_inner_driver(raw: str, constraints: str = "{}", defaults: str = "{}") -> hemium.Reply {
+    if !is_w3c_caps(raw) { return invalid_w3c_request() }
+    let request = apply_defaults(raw, defaults, false)
+    if request.status != 200 { return request }
+    let chosen = process_capabilities(request.body, constraints)
+    if chosen.status != 200 { return chosen }
+    let processed = hemium.field(downstream_request(chosen.body), "capabilities")
+    hemium.ok("{\"desiredCaps\":${chosen.body},\"processedW3CCapabilities\":$processed}")
 }
 
 pub fn negotiate(body: str, defaults: str, relaxed: bool) -> hemium.Reply {
@@ -731,25 +481,41 @@ pub fn negotiate_for(body: str, defaults: str, relaxed: bool, require_driver: bo
     if caps_raw == "" || hemium.kind(caps_raw.clone()) != "object" {
         return hemium.err("invalid argument", "capabilities must be a JSON object")
     }
+    if !is_w3c_caps(caps_raw) { return invalid_w3c_request() }
     let fixed: str = if relaxed { fix_relaxed_caps(caps_raw) } else { caps_raw.clone() }
     let promoted = promote_w3c_options(fixed)
     if promoted.status != 200 { return promoted }
     let with_defaults = inject_defaults(promoted.body.clone(), defaults)
     if with_defaults.status != 200 { return with_defaults }
-    let chosen = select_candidate(with_defaults.body, server_constraints(), require_driver, backend, enabled, backends)
+    let rules = server_constraints()
+    let chosen = select_candidate(with_defaults.body, rules, require_driver, backend, enabled, backends)
     if chosen.status != 200 { return chosen }
-    let values = hemium.obj(chosen.body)
-    for name in ["noReset", "fullReset", "printPageSourceOnFindFailure", "webSocketUrl"] {
-        let value = hemium.read(values, name)
-        if hemium.kind(value) == "string" {
-            let raw = hemium.string(value)
-            if raw == "true" || raw == "false" { values.insert(name.clone(), raw.clone()) }
+    let constraints = hemium.obj(rules)
+    let fake = hemium.lower(hemium.text(chosen.body, "automationName")) == "fake"
+    if fake {
+        constraints.insert("runClock", "{\"isBoolean\":true}")
+    }
+    let fixed_values = fix_caps(chosen.body, hemium.pack(constraints))
+    // Reject invalid local options before the server releases an old session.
+    if fake {
+        for name in ["webSocketUrl", "runClock"] {
+            let flag = hemium.field(fixed_values, name)
+            if !flag.is_empty() && hemium.kind(flag) != "boolean" {
+                return hemium.err("invalid argument", "${default_cap_key(name)} must be a boolean")
+            }
         }
     }
-    if hemium.read(values, "noReset") == "true" && hemium.read(values, "fullReset") == "true" {
+    if hemium.field(fixed_values, "noReset") == "true" && hemium.field(fixed_values, "fullReset") == "true" {
         return hemium.err("invalid argument", "noReset and fullReset are mutually exclusive")
     }
-    hemium.ok(hemium.pack(values))
+    let timeout = hemium.field(fixed_values, "newCommandTimeout")
+    if hemium.kind(timeout) == "number" {
+        let value = std.num.parse_f64(timeout) ?? -1.0
+        if value < 0.0 || !(value * 1000.0).is_finite() {
+            return hemium.err("invalid argument", "Invalid newCommandTimeout value '$timeout'")
+        }
+    }
+    hemium.ok(fixed_values)
 }
 
 /// Port of Appium's pullSettings. Explicit bracket keys always win, even
@@ -767,7 +533,11 @@ pub fn pull_settings(mut caps: Map<str,str>) -> str {
             let _ = caps.remove(original)
         } else if name.starts_with("settings[") && name.ends_with("]") && name.len() > 10 {
             let inner = name[9..name.len() - 1].clone()
-            if inner.contains(" ") || inner.contains("\t") || inner.contains("\r") || inner.contains("\n") { continue }
+            let whitespace = false
+            for ch in inner.chars() {
+                if std.text.is_whitespace(ch) { whitespace = true; break }
+            }
+            if whitespace { continue }
             singles.insert(move inner, hemium.read(caps, original))
             let _ = caps.remove(original)
         }

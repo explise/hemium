@@ -1,0 +1,172 @@
+// Adapted from packages/base-driver/lib/basedriver/{validation,capabilities}.ts
+// and packages/base-driver/lib/helpers/capabilities.ts.
+namespace hemium.caps
+
+pub fn validate_timeouts(caps_raw: str) -> str {
+    hemium.timeouts.validate_timeout_capability(hemium.field(caps_raw, "timeouts"))
+}
+
+priv fn blank(raw: str) -> bool {
+    match hemium.kind(raw) {
+        "string" => hemium.string(raw).trim().is_empty(),
+        "array" => hemium.array(raw).is_empty(),
+        "object" => hemium.obj(raw).is_empty(),
+        "null" => true,
+        _ => false,
+    }
+}
+
+priv fn numeric_value(value: str) -> Option<f64> {
+    let .Ok(n) = try std.num.parse_f64(value.trim()) else { return .None }
+    if !n.is_finite() { return .None }
+    .Some(n)
+}
+
+priv fn number_json(n: f64) -> str {
+    let encoded = std.json.encode(n)
+    if encoded.ends_with(".0") { return encoded[0..encoded.len() - 2].clone() }
+    encoded
+}
+
+priv fn comparable(raw: str) -> str {
+    if hemium.kind(raw) == "string" { return hemium.string(raw) }
+    if hemium.kind(raw) == "number" {
+        if numeric_value(raw) is .Some(n) { return number_json(n) }
+    }
+    raw.clone()
+}
+
+priv fn included(value: str, option: str, insensitive: bool) -> bool {
+    if insensitive {
+        return std.text.lower(comparable(value)) == std.text.lower(comparable(option))
+    }
+    let kind = hemium.kind(value)
+    if kind != hemium.kind(option) || kind == "object" || kind == "array" { return false }
+    comparable(value) == comparable(option)
+}
+
+priv fn check_rule(rule: str, value: str, option: str) -> str {
+    if option.is_empty() || option == "null" { return "" }
+    if rule == "presence" {
+        if option == "false" { return "" }
+        if value.is_empty() { return "is required to be present" }
+        if hemium.field(option, "allowEmpty") != "true" && blank(value) {
+            return "must not be empty or blank"
+        }
+        return ""
+    }
+    if value.is_empty() { return "" }
+    if rule == "inclusion" || rule == "inclusionCaseInsensitive" {
+        if option == "false" || option == "0" || option == "\"\"" { return "" }
+        let options = if hemium.kind(option) == "array" { option.clone() } else { "[$option]" }
+        for item in hemium.array(options) {
+            if included(value, item, rule == "inclusionCaseInsensitive") { return "" }
+        }
+        return "must be contained by $options"
+    }
+    let expected = match rule {
+        "isString" => "string",
+        "isNumber" => "number",
+        "isBoolean" => "boolean",
+        "isObject" => "object",
+        "isArray" => "array",
+        _ => "",
+    }
+    if expected.is_empty() { return "" }
+    let kind = hemium.kind(value)
+    let label = if expected == "object" { "a plain object" } else { "of type $expected" }
+    if option == "false" {
+        return if kind == expected { "must not be $label" } else { "" }
+    }
+    if kind == expected { return "" }
+    if kind == "string" {
+        let text = hemium.string(value)
+        if expected == "number" && (text.trim().is_empty() || numeric_value(text).is_some()) { return "" }
+        if expected == "boolean" && (text == "true" || text == "false" || text == "") { return "" }
+    }
+    "must be $label"
+}
+
+/// Reject malformed values even when a candidate lacks the driver-specific
+/// required fields. Presence is evaluated on the merged candidate.
+pub fn validate_caps(caps_raw: str, constraints_raw: str = "{}", skip_presence: bool = false) -> hemium.Reply {
+    if hemium.kind(caps_raw) != "object" {
+        return hemium.err("invalid argument", "must be a JSON object")
+    }
+    let normalized = omit_null_caps(caps_raw)
+    let timeout_error = validate_timeouts(normalized)
+    if !timeout_error.is_empty() { return hemium.err("invalid argument", timeout_error) }
+    let caps = hemium.obj(normalized)
+    let constraints = hemium.obj(constraints_raw)
+    let errors = Vec.new<str>()
+    for key in constraints.keys_view() {
+        let rules = hemium.obj(hemium.read(constraints, key))
+        let value = hemium.read(caps, key)
+        for rule in rules.keys_view() {
+            if skip_presence && rule == "presence" { continue }
+            let problem = check_rule(rule, value, hemium.read(rules, rule))
+            if !problem.is_empty() { errors.push("'$key' $problem") }
+        }
+    }
+    if !errors.is_empty() { return hemium.err("invalid argument", std.text.join(errors, "; ")) }
+    hemium.ok(normalized)
+}
+
+/// Convert only keys that the selected driver's constraints declare numeric
+/// or boolean. String capabilities and unknown vendor namespaces stay opaque.
+pub fn fix_caps(raw: str, constraints_raw: str) -> str {
+    let caps = hemium.obj(raw)
+    let constraints = hemium.obj(constraints_raw)
+    for key in constraints.keys_view() {
+        let value = hemium.read(caps, key)
+        if hemium.kind(value) != "string" { continue }
+        let rules = hemium.read(constraints, key)
+        let text = hemium.string(value)
+        if hemium.field(rules, "isBoolean") == "true" {
+            let lower = hemium.lower(text)
+            if lower == "true" || lower == "false" { caps.insert(key.clone(), move lower) }
+        } else if hemium.field(rules, "isNumber") == "true" {
+            if numeric_value(text) is .Some(n) { caps.insert(key.clone(), number_json(n)) }
+        }
+    }
+    hemium.pack(caps)
+}
+
+// Driver.logExtraCaps emits one line per unknown capability. Restrict spelling
+// hints to short near-matches and keep capability values out of diagnostics.
+pub fn capability_warnings(caps_raw: str, constraints_raw: str) -> Vec<str> {
+    let caps = hemium.obj(caps_raw)
+    let constraints = hemium.obj(constraints_raw)
+    let known = constraints.keys()
+    known.sort()
+    let warnings = Vec.new<str>()
+    let announced = false
+    for key in caps.keys_view() {
+        if hemium.read(caps, key) == "null" { continue }
+        let escaped = hemium.quote(key)
+        let shown = escaped[1..escaped.len() - 1].clone()
+        if constraints.contains(key) {
+            if hemium.field(hemium.read(constraints, key), "deprecated") == "true" {
+                warnings.push("The '$shown' capability has been deprecated and must not be used anymore.")
+            }
+            continue
+        }
+        if !announced {
+            warnings.push("The following provided capabilities were not recognized by this driver:")
+            announced = true
+        }
+        let best: u64 = 3
+        let hint = ""
+        for name in known {
+            if key.len() > name.len() + 2 { continue }
+            if std.text.damerau_levenshtein(key, name, 2) is .Some(distance) {
+                if distance < best {
+                    best = distance
+                    hint = " (did you mean '$name'?)"
+                }
+            }
+        }
+        warnings.push("  $shown$hint")
+    }
+    warnings
+}
