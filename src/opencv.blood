@@ -1,0 +1,22 @@
+// Optional external OpenCV binding initialization, from packages/opencv/lib/index.ts.
+// Hemium's built-in image operations have no dependency on this host module.
+namespace hemium.opencv
+
+/// The bindings can finish importing before their WebAssembly runtime has
+/// published its methods. Each host reports what is currently available and
+/// performs the next requested operation asynchronously.
+@derive(std.Json)
+pub struct Initialization {
+    pub module_name: str = ""
+    pub probe: str = "getBuildInformation"
+    pub wait_ms: u64 = 0
+    pub ready: bool = false
+    pub remove_abort_event: str = ""
+}
+
+pub fn init_opencv(imported: bool, probe_available: bool) -> Initialization {
+    if !imported { return Initialization { module_name: "opencv-bindings" } }
+    if !probe_available { return Initialization { wait_ms: 500 } }
+    // Remove only the handler installed during binding initialization.
+    Initialization { ready: true, remove_abort_event: "unhandledRejection" }
+}

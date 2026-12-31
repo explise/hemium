@@ -200,6 +200,7 @@ pub fn test_images(name: str, args: Vec<str>) -> hemium.Reply needs { std.sys.Ra
   let c = args.get(2) ?? "null"
   let d = args.get(3) ?? "null"
   match name {
+    "initOpenCv" => hemium.ok(std.json.encode(hemium.opencv.init_opencv(a == "true", b == "true"))),
     "createPng" => images_png(a),
     "metadata" => images_metadata(hemium.string(a)),
     "ensureTemplateSize" => images_resize(hemium.string(a), b, true),

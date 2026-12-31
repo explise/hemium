@@ -1,0 +1,15 @@
+namespace hemium.opencv
+
+test "opencvunit initialization awaits a callable probe without importing the bindings twice" {
+    let loading = init_opencv(false, false)
+    assert loading.module_name == "opencv-bindings" && loading.probe == "getBuildInformation"
+    assert !loading.ready && loading.wait_ms == 0 && loading.remove_abort_event.is_empty()
+    for _ in 0..3 {
+        let waiting = init_opencv(true, false)
+        assert waiting.module_name.is_empty() && waiting.probe == loading.probe
+        assert waiting.wait_ms == 500 && !waiting.ready && waiting.remove_abort_event.is_empty()
+    }
+    let complete = init_opencv(true, true)
+    assert complete.ready && complete.wait_ms == 0 && complete.module_name.is_empty()
+    assert complete.remove_abort_event == "unhandledRejection"
+}

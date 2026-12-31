@@ -1,6 +1,9 @@
 // Native bindings for the original packages/images-plugin/test/unit suites.
-import {mock} from 'node:test';
+import {createRequire, registerHooks} from 'node:module';
+import {after, mock} from 'node:test';
 import {resolve} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
+import {pathToFileURL} from 'node:url';
 import {loadSuite} from '../suites.mjs';
 import {timeoutDriver} from './timeouts.mjs';
 
@@ -276,7 +279,41 @@ function imageBindings(invoke, invokeFor, compare) {
   return {BaseDriver, ImageElement, ImageElementFinder, ImageElementPlugin, util};
 }
 
+// Resolve both imports to the same real binding. Only the synthetic suite
+// needs a resolver because it has no filesystem parent for Node's lookup.
+function openCvHost(invoke, packages) {
+  const require = createRequire(resolve(process.env.OPENCV_PREFIX ?? packages, 'package.json'));
+  return async function initOpenCv() {
+    let cv;
+    let step = invoke('initOpenCv', false, false);
+    const name = step.module_name;
+    const url = pathToFileURL(require.resolve(name)).href;
+    const hooks = registerHooks({
+      resolve(specifier, context, next) {
+        if (specifier === name && context.parentURL === 'hemium:unit-images') return {shortCircuit: true, url};
+        return next(specifier, context);
+      },
+    });
+    after(() => hooks.deregister());
+    const before = new Map(['unhandledRejection', 'uncaughtException'].map(event => [event, process.listeners(event)]));
+    ({default: cv} = await import(url));
+    const added = new Map([...before].map(([event, prior]) =>
+      [event, process.listeners(event).filter(fn => !prior.includes(fn))]));
+    const cleanup = event => {
+      for (const fn of added.get(event) ?? []) process.removeListener(event, fn);
+    };
+    after(() => { for (const event of added.keys()) cleanup(event); });
+    while (!step.ready) {
+      if (step.wait_ms) await delay(step.wait_ms);
+      step = invoke('initOpenCv', true, typeof cv[step.probe] === 'function');
+    }
+    cleanup(step.remove_abort_event);
+  };
+}
+
 export default async function register({pinned, invoke, packages, invokeFor, errors}) {
+  const opencv = await pinned('opencv/test/unit/opencv.spec.ts',
+    '86d20ef2b0a50fc3ab7ea05cb2622cd054a1f1891c1a862b754ca4c1f9f650f2');
   const finder = await pinned('images-plugin/test/unit/finder.spec.ts',
     'c9f2a824711e7965d6a822f2eaf8cec71fe19a9735ba236f9e25fa0a56c76e1d');
   const element = await pinned('images-plugin/test/unit/image-element.spec.ts',
@@ -293,7 +330,8 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import {afterEach, before, beforeEach, describe, it} from 'node:test';
 
-export default function run({invoke, createSandbox, bindings, FIXTURES_DIR, sharp, errors, NoImageOccurrencesError}) {
+export default function run({invoke, initOpenCv, createSandbox, bindings, FIXTURES_DIR, sharp, errors, NoImageOccurrencesError}) {
+  ${opencv(44, 52)}
   const {IMAGE_STRATEGY, IMAGE_ELEMENT_PREFIX, GET_SIMILARITY_MODE, MATCH_FEATURES_MODE, MATCH_TEMPLATE_MODE} = invoke('constants');
   const {BaseDriver, ImageElement, ImageElementFinder, ImageElementPlugin, util} = bindings();
   const getImgElFromArgs = args => invoke('getImgElFromArgs', args) ?? undefined;
@@ -309,6 +347,7 @@ export default function run({invoke, createSandbox, bindings, FIXTURES_DIR, shar
 }
 `);
   run({
+    initOpenCv: openCvHost(invoke, packages),
     invoke, createSandbox, bindings: compare => imageBindings(invoke, invokeFor, compare), FIXTURES_DIR: fixtures,
     sharp: input => pngFixture(invoke, input), errors: {...errors, InvalidElementStateError}, NoImageOccurrencesError,
   });
