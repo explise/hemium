@@ -1,0 +1,152 @@
+// packages/appium/lib/bidi/upstream.ts. This transport-independent channel
+// accepts opaque client frames and correlates browser replies with callbacks.
+namespace hemium.relay
+
+pub fn channel_key(raw: str) -> str {
+    let key = hemium.string(raw)
+    match key {
+        "id" | "type" | "method" | "params" | "result" | "error" | "message" | "stacktrace" | "context" => "",
+        _ => key.clone(),
+    }
+}
+
+pub fn channel_of(key: str, frame: str) -> str {
+    if key.is_empty() { return "null" }
+    let value = hemium.field(frame, key)
+    if hemium.kind(value) != "string" { return "null" }
+    value
+}
+
+pub fn tag(key: str, frame: str, channel: str) -> str {
+    if key.is_empty() || hemium.kind(channel) != "string" { return frame.clone() }
+    let fields = hemium.obj(frame)
+    fields.insert(key.clone(), channel.clone())
+    hemium.pack(fields)
+}
+
+@derive(std.Json)
+pub struct Ticket {
+    pub token: u64
+    pub wire_id: str
+    pub original: str = ""
+    pub internal: bool = false
+    pub observe: bool = false
+    pub waiting: str = ""
+}
+
+@derive(std.Json)
+pub struct Channel {
+    pub key: str = ""
+    pub next: u64 = 9007199254740991
+    pub pending: Vec<Ticket> = []
+    pub closed: bool = false
+}
+
+@derive(std.Json)
+pub struct Effect {
+    pub op: str
+    pub token: u64 = 0
+    pub data: str = ""
+}
+
+priv fn allocate(mut channel: Channel) -> str {
+    loop {
+        if channel.next == 0 { channel.next = 9007199254740991 }
+        let id = "${channel.next}"
+        channel.next -= 1
+        let used = false
+        for ticket in channel.pending {
+            if ticket.wire_id == id { used = true; break }
+        }
+        if !used { return id }
+    }
+}
+
+priv fn replace_id(raw: str, id: str) -> str {
+    let fields = hemium.obj(raw)
+    fields.insert("id", id.clone())
+    hemium.pack(fields)
+}
+
+priv fn send_client(mut channel: Channel, mut effects: Vec<Effect>, token: u64, raw: str, observe: bool) {
+    let id = hemium.field(raw, "id")
+    if hemium.kind(id) != "number" || hemium.kind(raw) != "object" {
+        effects.push(Effect { op: "send", token, data: raw.clone() })
+        effects.push(Effect { op: "finish", token })
+        return
+    }
+    let translate = false
+    let hold = false
+    for prior in channel.pending {
+        if prior.wire_id == id {
+            if prior.internal { hold = true; break }
+            if observe || prior.observe || !prior.original.is_empty() { translate = true }
+        }
+    }
+    if hold {
+        channel.pending.push(Ticket { token, wire_id: id.clone(), observe, waiting: raw.clone() })
+        return
+    }
+    let wire_id = if translate { allocate(mut channel) } else { id.clone() }
+    let data = if translate { replace_id(raw, wire_id) } else { raw.clone() }
+    let original = if translate { id.clone() } else { "" }
+    channel.pending.push(Ticket { token, wire_id: move wire_id, original: move original, observe })
+    effects.push(Effect { op: "send", token, data: move data })
+}
+
+priv fn receive(mut channel: Channel, mut effects: Vec<Effect>, raw: str) {
+    let id = hemium.field(raw, "id")
+    let kind = hemium.text(raw, "type")
+    if (kind == "error" || kind == "success") && hemium.kind(id) == "number" && hemium.kind(raw) == "object" {
+        for i in 0..channel.pending.len() {
+            if channel.pending[i].wire_id != id || !channel.pending[i].waiting.is_empty() { continue }
+            let .Some(ticket) = channel.pending.try_remove(i) else { break }
+            effects.push(Effect { op: if ticket.internal { "answer" } else { "finish" }, token: ticket.token, data: raw.clone() })
+            if !ticket.internal {
+                let message = if ticket.original.is_empty() { raw.clone() } else { replace_id(raw, ticket.original) }
+                effects.push(Effect { op: "client", data: move message })
+                return
+            }
+            let waiting = Vec.new<Ticket>()
+            let j: u64 = 0
+            while j < channel.pending.len() {
+                if channel.pending[j].wire_id == id && !channel.pending[j].waiting.is_empty() {
+                    if channel.pending.try_remove(j) is .Some(item) { waiting.push(move item) }
+                } else { j += 1 }
+            }
+            for item in waiting { send_client(mut channel, mut effects, item.token, item.waiting, item.observe) }
+            return
+        }
+    }
+    effects.push(Effect { op: "client", data: raw.clone() })
+}
+
+/// Token is the embedding application's callback handle. It never appears
+/// in a WebDriver frame and remains distinct from the client's possibly reused id.
+pub fn Channel.step(mut channel: Channel, op: str, token: u64, raw: str, observe: bool = false, channel_name: str = "") -> Vec<Effect> {
+    let effects = Vec.new<Effect>()
+    if op == "close" || op == "release" {
+        let left = Vec.new<Ticket>()
+        for ticket in channel.pending {
+            if !ticket.internal { effects.push(Effect { op: "finish", token: ticket.token }) }
+            else if op == "close" {
+                effects.push(Effect { op: "reject", token: ticket.token, data: "The upstream BiDi socket has been closed" })
+            } else { left.push(ticket.clone()) }
+        }
+        channel.pending = move left
+        if op == "close" { channel.closed = true }
+    } else if channel.closed {
+        if op == "execute" { effects.push(Effect { op: "reject", token, data: "The upstream BiDi socket has been closed" }) }
+        if op == "forward" { effects.push(Effect { op: "finish", token }) }
+    } else if op == "forward" {
+        send_client(mut channel, mut effects, token, raw, observe)
+    } else if op == "execute" {
+        let id = allocate(mut channel)
+        let data = tag(channel.key, replace_id(raw, id), channel_name)
+        channel.pending.push(Ticket { token, wire_id: move id, internal: true })
+        effects.push(Effect { op: "send", token, data: move data })
+    } else if op == "receive" {
+        receive(mut channel, mut effects, raw)
+    }
+    effects
+}

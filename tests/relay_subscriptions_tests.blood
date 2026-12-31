@@ -112,14 +112,36 @@ test "relay_subscriptions a pass-through subscription keeps the original ID and 
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
         let server = bridge_server()
         let ws = bridge_socket(1)
-        let raw = r#"{"id":5,"method":"session.subscribe","channel":"r","params":{"events":["network"]}}"#
+        let raw = r#"{"id": 5,  "method":"session.subscribe","channel":"r","params":{"events":["network"]}}"#
         ws.bidi_command(mut server, raw, 1)
+        assert ws.relay.outgoing[0] == raw
         let seq = field(ws.relay.outgoing[0], "id")
         ws.driver_reply(mut server, "{\"type\":\"success\",\"id\":$seq,\"result\":{\"subscription\":\"original\"}}", 2)
         let reply = relay_frame(mut ws)
         assert field(reply, "id") == "5" && text(reply, "channel") == "r"
         assert text(field(reply, "result"), "subscription") == "original"
         assert ws.tx.len() == 0 && !ws.has_local_subscribers() && ws.relay.receipts.is_empty()
+        assert hemium.subscriptions.reservation_count(ws.relay.subscriptions) == 0
+    }
+}
+
+test "bidigraph observed replies preserve original frames and isolate duplicate IDs" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = bridge_server()
+        let ws = bridge_socket(1)
+        let raw = r#"{"id":  9,  "method":"session.subscribe","params":{"events":["network"]}}"#
+        ws.bidi_command(mut server, raw, 1)
+        ws.bidi_command(mut server, raw, 2)
+        assert ws.relay.outgoing[0] == raw
+        let private_id = field(ws.relay.outgoing[1], "id")
+        assert private_id != "9" && ws.relay.receipts.len() == 2
+        ws.driver_reply(mut server, "{\"id\":$private_id,\"type\":\"error\",\"error\":\"unknown error\"}", 3)
+        assert field(relay_frame(mut ws), "id") == "9"
+        assert hemium.subscriptions.reservation_count(ws.relay.subscriptions) == 1
+        let answer = r#"{"type":"success", "id":9,  "result":{}}"#
+        ws.driver_reply(mut server, answer, 4)
+        assert relay_frame(mut ws) == answer
+        assert ws.relay.pending.is_empty() && ws.relay.receipts.is_empty()
         assert hemium.subscriptions.reservation_count(ws.relay.subscriptions) == 0
     }
 }

@@ -1,16 +1,19 @@
 // Appium BiDi subscription routing. Actions separate bookkeeping from transport I/O.
 namespace hemium.subscriptions
 
+@derive(std.Json)
 pub struct EventScope {
   pub name: str
   pub contexts: Vec<str>
 }
 
+@derive(std.Json)
 pub struct ContextOverride {
   pub name: str
   pub contexts: Vec<str>
 }
 
+@derive(std.Json)
 pub struct Owned {
   pub id: str
   pub channel: str
@@ -24,6 +27,7 @@ pub struct Owned {
   pub partner_scope_contexts: Vec<str>
 }
 
+@derive(std.Json)
 pub struct RawRecord {
   pub missing: Vec<str> = []
   pub key: str
@@ -33,17 +37,20 @@ pub struct RawRecord {
   pub user_contexts: Vec<str>
 }
 
+@derive(std.Json)
 pub struct Reservation {
   pub key: str
   pub count: u64
 }
 
+@derive(std.Json)
 pub struct RemovedBatch {
   pub key: str
   pub removed: Vec<str>
   pub owners: Vec<str>
 }
 
+@derive(std.Json)
 pub struct NameRetry {
   pub restored: Vec<Coverage> = []
   pub key: str
@@ -53,12 +60,14 @@ pub struct NameRetry {
   pub missing: Vec<str>
 }
 
+@derive(std.Json)
 pub struct RemovedName {
   pub channel: str
   pub events: Vec<str>
   pub contexts: Vec<str>
 }
 
+@derive(std.Json)
 pub struct RestorePending {
   pub exclude: bool = false
   pub users: Vec<str> = []
@@ -70,6 +79,7 @@ pub struct RestorePending {
   pub contexts: Vec<str>
 }
 
+@derive(std.Json)
 pub struct RefCount {
   pub channel: str
   pub event: str
@@ -77,6 +87,7 @@ pub struct RefCount {
   pub count: u64
 }
 
+@derive(std.Json)
 pub struct FlowState {
   pub congested: bool = false
   pub skipping: Map<str,Skipped> = Map.new()
@@ -92,6 +103,7 @@ pub struct FlowState {
   pub consumer: str
 }
 
+@derive(std.Json)
 pub struct Pending {
   pub candidates: Vec<u64> = []
   pub seq: u64
@@ -111,7 +123,11 @@ pub struct Pending {
   pub failure: str
 }
 
+@derive(std.Json)
 pub struct Action {
+  // A mixed subscribe must publish the acknowledgement before the next
+  // upstream event. Other operations may wait for the send to settle.
+  pub on_response: bool = false
   pub seq: u64
   pub kind: str
   pub target: str
@@ -120,10 +136,12 @@ pub struct Action {
   pub body: str
 }
 
+@derive(std.Json)
 pub struct QueuedEvent {
   pub event: str
 }
 
+@derive(std.Json)
 pub struct State {
   pub declared: Vec<str> = ["log.entryAdded"]
   pub removal: Removal = Removal {}
@@ -206,7 +224,9 @@ priv fn sorted_unique(v: Vec<str>) -> Vec<str> {
   let sorted = clone_strings(v)
   sorted.sort()
   let out = Vec.new<str>()
-  for i in 0..sorted.len() { push_unique(mut out, sorted[i]) }
+  for i in 0..sorted.len() {
+    if i == 0 || sorted[i] != sorted[i - 1] { out.push(sorted[i].clone()) }
+  }
   out
 }
 
@@ -399,14 +419,10 @@ priv fn release_reserved(mut state: State, key: str) {
 }
 
 priv fn unique_key_count(state: State, extra: Vec<str>) -> u64 {
-  let all = Vec.new<str>()
-  for i in 0..state.raw.len() {
-    if state.raw[i].key != "" { push_unique(mut all, state.raw[i].key) }
-  }
-  for i in 0..state.reserved.len() {
-    if state.reserved[i].count > 0 { push_unique(mut all, state.reserved[i].key) }
-  }
-  for i in 0..extra.len() { push_unique(mut all, extra[i]) }
+  let all = Map.new<str,bool>()
+  for row in state.raw { if !row.key.is_empty() { all.insert(row.key.clone(), true) } }
+  for item in state.reserved { if item.count > 0 { all.insert(item.key.clone(), true) } }
+  for key in extra { all.insert(key.clone(), true) }
   all.len()
 }
 
@@ -449,6 +465,15 @@ priv fn active_owned_count(state: State) -> u64 {
   let n = 0
   for i in 0..state.owned.len() { if state.owned[i].id != "" { n += 1 } }
   n
+}
+
+// A retained upstream ID can outlive all of its local event scopes.
+// It remains removable, but no longer consumes a slot in BaseDriver.
+priv fn occupied_driver_slots(state: State) -> u64 {
+  let count: u64 = 0
+  for entry in state.owned { count += entry.driver_ids.len() }
+  for entry in state.orphans { count += entry.driver_ids.len() }
+  count
 }
 
 priv fn active_removed_batches(state: State) -> u64 {
@@ -765,10 +790,6 @@ priv fn handle_subscribe(mut state: State, mut out: Vec<Action>, id: str, channe
     let u = decode_strings(u_raw)
     for i in 0..u.len() { push_str(mut user, u[i]) }
   }
-  let bad = check_events(events)
-  if bad != "" { send_error(mut out, channel, id, "invalid argument", bad); return }
-  let badc = check_contexts(contexts)
-  if badc != "" { send_error(mut out, channel, id, "invalid argument", badc); return }
   let local = Vec.new<str>()
   let remote = Vec.new<str>()
   let local_only = hemium.kind(u_raw) == "array"
@@ -798,10 +819,8 @@ priv fn handle_subscribe(mut state: State, mut out: Vec<Action>, id: str, channe
       for i in 0..state.raw.len() {
         if !state.raw[i].key.is_empty() && !state.raw[i].contexts.is_empty() { request.candidates.push(i) }
       }
-      if request.candidates.is_empty() {
-        send_error(mut out, channel, id, "invalid argument", "Too many subscriptions")
-        return
-      }
+      // Even if no records can be evicted, the lookup lets a concurrent
+      // subscription establish that this server returns IDs.
       emit_action(mut out, request.seq, "execute", "upstream", "browsingContext.getTree", channel, "{}")
       state.next_seq += 1
       state.pending.push(move request)
@@ -821,7 +840,13 @@ priv fn handle_subscribe(mut state: State, mut out: Vec<Action>, id: str, channe
     emit_action(mut out, seq, "forward", "upstream", "session.subscribe", channel, raw)
     return
   }
-  if active_owned_count(state) >= state.max_subs && evictable(state).is_none() {
+  // Only names with a local route consume the driver's entry budget.
+  // A pass-through subscription has its own browser-side validation.
+  let bad = check_events(events)
+  if bad != "" { send_error(mut out, channel, id, "invalid argument", bad); return }
+  let badc = check_contexts(contexts)
+  if badc != "" { send_error(mut out, channel, id, "invalid argument", badc); return }
+  if occupied_driver_slots(state) >= state.max_subs {
     send_error(mut out, channel, id, "invalid argument", "Too many subscriptions")
     return
   }
@@ -1011,7 +1036,9 @@ pub fn complete(mut state: State, seq: u64, ok: bool, body: str) -> Vec<Action> 
   let .Some(i) = pending_find(state, seq) else { return out }
   let .Some(request) = state.pending.try_remove(i) else { return out }
   if state.closed || state.flow.guard_closed {
-    if !state.session_ended && ok && (request.kind == "subscribe_local" || request.kind == "renew_driver") {
+    // Subscriptions returned after close were absent from the session's
+    // teardown snapshot. They must be released even on session deletion.
+    if ok && (request.kind == "subscribe_local" || request.kind == "renew_driver") {
       let id = hemium.text(body, "subscription")
       if !id.is_empty() {
         emit_action(mut out, 0, "local", "driver", "session.unsubscribe", request.channel, params_unsubscribe_ids([id.clone()]))
@@ -1080,7 +1107,9 @@ priv fn complete_into(mut state: State, mut out: Vec<Action>, request: Pending, 
     p2.contexts = clone_strings(contexts)
     p2.user_contexts = clone_strings(user)
     state.pending.push(p2)
-    emit_action(mut out, ns, "execute", "upstream", "session.subscribe", channel, params_subscribe(remote, contexts, user))
+    let action = new_action(ns, "execute", "upstream", "session.subscribe", channel, params_subscribe(remote, contexts, user))
+    action.on_response = true
+    out.push(move action)
     return
   }
   if kind == "subscribe_upstream" {
@@ -1219,23 +1248,27 @@ pub fn serialize_event(event_json: str) -> str {
 // Mirror the socket's soft and resume thresholds. A zero byte limit disables
 // congestion. A skipped chain still needs a sync point to resume.
 pub fn update_buffer(mut state: State, buffered: u64, limit: u64) -> bool {
-  let soft = std.num.min(2097152, limit / 2)
-  state.flow.congested = limit > 0 && (if state.flow.congested { buffered > soft / 2 } else { buffered >= soft })
-  state.flow.congested
+  buffer_congestion(mut state.flow, buffered, limit)
 }
 
-priv fn admit(mut state: State, method: str, delivery: str) -> bool {
+priv fn buffer_congestion(mut flow: FlowState, buffered: u64, limit: u64) -> bool {
+  let soft = std.num.min(2097152, limit / 2)
+  flow.congested = limit > 0 && (if flow.congested { buffered > soft / 2 } else { buffered >= soft })
+  flow.congested
+}
+
+priv fn admit(mut flow: FlowState, method: str, delivery: str) -> bool {
   if hemium.text(delivery, "policy") != "droppable" { return true }
   let chain = hemium.field(delivery, "chain")
   let key = if chain.is_empty() { "method:$method" } else { "chain:$chain" }
   let sync = hemium.field(delivery, "syncPoint") == "true"
-  if !state.flow.congested && (!state.flow.skipping.contains(key) || chain.is_empty() || sync) {
-    let _ = state.flow.skipping.remove(key)
+  if !flow.congested && (!flow.skipping.contains(key) || chain.is_empty() || sync) {
+    let _ = flow.skipping.remove(key)
     return true
   }
-  let previous = state.flow.skipping.remove(key) ?? Skipped { method: method.clone(), count: 0 }
+  let previous = flow.skipping.remove(key) ?? Skipped { method: method.clone(), count: 0 }
   previous.count += 1
-  state.flow.skipping.insert(key.clone(), move previous)
+  flow.skipping.insert(key.clone(), move previous)
   false
 }
 
@@ -1291,7 +1324,7 @@ priv fn deliver_now(mut state: State, mut out: Vec<Action>, event_json: str) {
       }
     }
   }
-  if channels.is_empty() || !admit(mut state, method, hemium.field(event_json, "delivery")) {
+  if channels.is_empty() || !admit(mut state.flow, method, hemium.field(event_json, "delivery")) {
     state.flow.dropped += 1
     return
   }
@@ -1339,7 +1372,7 @@ pub fn close(mut state: State, session_ended: bool) -> Vec<Action> {
   while i > 0 {
     i -= 1
     let kind = state.pending[i].kind.clone()
-    if session_ended || (kind != "subscribe_local" && kind != "renew_driver") {
+    if kind != "subscribe_local" && kind != "renew_driver" {
       let _ = state.pending.try_remove(i)
     }
   }

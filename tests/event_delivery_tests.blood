@@ -1,0 +1,34 @@
+// Adapted from packages/appium/test/unit/bidi/{event-delivery,upstream,flow-control}.spec.ts.
+namespace hemium.subscriptions
+
+test "bidigraph subscriptions survive serialization during an upstream acknowledgement" {
+    let state = new_state()
+    let one = plan(mut state, r#"{"id":1,"method":"session.subscribe","params":{"events":["log.entryAdded"]}}"#)
+    let next = complete(mut state, one[0].seq, true, r#"{"subscription":"local"}"#)
+    let .Ok(restored) = try std.json.decode<State>(std.json.encode(state)) else { assert false; return }
+    let final = complete(mut restored, next[0].seq, true, r#"{"subscription":"remote"}"#)
+    assert final.len() == 1 && restored.owned[0].partner == "remote"
+    assert !restored.busy
+}
+
+test "bidigraph watchdog distinguishes a transient backlog from a stalled peer" {
+    let guard = guard_from_options(r#"{"bidiMaxBufferedBytes":100,"bidiMaxBufferedMs":1000}"#)
+    assert guard.advance("check", 0, 150, 1).allowed
+    assert guard.deadline == 1000
+    assert guard.advance("check", 500, 0, 1).allowed && guard.deadline == 0
+    assert guard.advance("check", 600, 201, 1).close_code == 1013
+    assert !guard.advance("tick", 5599, 0, 2).terminate
+    assert guard.advance("tick", 5600, 0, 2).terminate
+}
+
+test "bidigraph private wire IDs delay colliding commands without losing raw client frames" {
+    let channel = hemium.relay.Channel { key: "x:channel" }
+    let internal = channel.step("execute", 1, r#"{"method":"session.subscribe","params":{}}"#, false, "\"a\"")
+    assert hemium.text(internal[0].data, "x:channel") == "a"
+    let id = hemium.field(internal[0].data, "id")
+    let raw = "{\"id\":  $id, \"method\":\"x.y\"}"
+    assert channel.step("forward", 2, raw).is_empty()
+    let work = channel.step("receive", 0, "{\"type\":\"success\",\"id\":$id,\"result\":{}}")
+    assert work[0].op == "answer" && work[1].data == raw
+    assert channel.step("close", 0, "")[0].token == 2
+}

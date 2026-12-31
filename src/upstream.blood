@@ -55,7 +55,10 @@ pub fn SocketState.queue_driver(mut ws: SocketState, mut server: Server, raw: st
         return
     }
     let original = field(raw, "id")
-    let rewrite = internal || seq > 0 || ws.relay.receipts.contains(original)
+    // Observing a pass-through reply only needs a receipt. Preserve the
+    // client's exact frame unless a pending command owns its wire ID.
+    let rewrite = internal || ws.relay.receipts.contains(original) ||
+        (seq > 0 && ws.relay.pending.contains(original))
     let id = if rewrite { ws.relay.next_id() } else { original.clone() }
     let payload = if rewrite {
         let fields = obj(raw)
@@ -63,7 +66,7 @@ pub fn SocketState.queue_driver(mut ws: SocketState, mut server: Server, raw: st
         pack(fields)
     } else { raw.clone() }
     if ws.relay.queued_bytes + payload.len() > 1048576 { ws.finish_socket(1009); return }
-    if rewrite {
+    if rewrite || seq > 0 {
         ws.relay.receipts.insert(id.clone(), RelayReceipt { seq, original: move original, channel: text(raw, "channel"), internal })
     }
     ws.relay.pending.push(move id)

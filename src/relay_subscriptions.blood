@@ -67,10 +67,15 @@ pub fn SocketState.complete_subscription(mut ws: SocketState, mut server: Server
     // A pass-through command has a client-visible reply. Its completion
     // also lets the planner track legacy driver IDs and failed retries.
     if !receipt.internal {
-        let full = obj(raw)
-        full.insert("id", receipt.original.clone())
-        if !receipt.channel.is_empty() { full.insert("channel", quote(receipt.channel)) }
-        ws.send_text(pack(full))
+        if field(raw, "id") == receipt.original &&
+            (receipt.channel.is_empty() || text(raw, "channel") == receipt.channel) {
+            ws.send_text(raw)
+        } else {
+            let full = obj(raw)
+            full.insert("id", receipt.original.clone())
+            if !receipt.channel.is_empty() { full.insert("channel", quote(receipt.channel)) }
+            ws.send_text(pack(full))
+        }
     }
     if receipt.seq == 0 || ws.closing { return }
     let success = text(raw, "type") == "success"

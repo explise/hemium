@@ -1,7 +1,77 @@
 // Command handling and event scopes from Appium base-driver and fake-driver.
 namespace hemium.bidi
 
-pub fn dispatch(mut state: Map<str,str>, raw: str) -> str {
+pub const MAX_BIDI_SUBSCRIPTIONS: u64 = 100
+pub const MAX_BIDI_SUBSCRIPTION_ENTRIES: u64 = 1000
+pub const MAX_BIDI_NAME_LENGTH: u64 = 256
+
+// The WebSocket driver supplies a UUID. A deterministic ID remains available
+// to callers running the pure dispatcher without a random service.
+pub fn new_subscription_id() -> str needs { std.sys.Random } {
+  let .Ok(uuid) = try std.Uuid.v4() else { return "" }
+  uuid.text()
+}
+
+pub fn clear_subscriptions(mut state: Map<str,str>) {
+  let _ = state.shift_remove("subs")
+}
+
+// BaseDriver exposes the union of browsing contexts per event. Empty arrays
+// still own an event. Preserve first-seen order across overlapping subscriptions.
+pub fn event_subscriptions(state: Map<str,str>) -> Map<str,Vec<str>> {
+  let events = Map.new<str,Vec<str>>()
+  let subscriptions = hemium.obj(hemium.read(state, "subs"))
+  for id in subscriptions.keys_view() {
+    let sub = hemium.obj(hemium.read(subscriptions, id))
+    for event in sub.keys_view() {
+      let contexts = events.get(event) ?? []
+      for raw in hemium.array(hemium.read(sub, event)) {
+        let token = hemium.string(raw)
+        if !token.is_empty() && !token.starts_with("ctx:") { continue }
+        let context = if token.is_empty() { "" } else { token[4..token.len()].clone() }
+        if !contexts.contains(context) { contexts.push(move context) }
+      }
+      events.insert(event.clone(), move contexts)
+    }
+  }
+  events
+}
+
+// Resolve positional arguments before invoking the driver's implementation.
+// In particular, IDs and names occupy distinct argument positions, and an
+// omitted contexts parameter must stay omitted for a user-context override.
+pub struct SubscriptionCall {
+  pub command: str = ""
+  pub keys: Vec<str> = []
+  pub params: Map<str,str> = Map.new()
+  pub error: str = ""
+}
+
+pub fn subscription_call(method: str, params: Map<str,str>) -> SubscriptionCall {
+  if method != "session.subscribe" && method != "session.unsubscribe" {
+    return SubscriptionCall { error: "Unknown subscription command" }
+  }
+  let command = hemium.field(hemium.field(hemium.inspector.BIDI, "session"), method[8..method.len()])
+  let name = hemium.text(command, "command")
+  let spec = hemium.field(command, "params")
+  if name == "bidiUnsubscribe" && params.contains("subscriptions") &&
+      (params.contains("events") || params.contains("contexts")) {
+    return SubscriptionCall { error: "subscriptions cannot be combined with events or contexts" }
+  }
+  let checked = hemium.payload.check_params(spec, hemium.pack(params), false)
+  if checked.status != 200 { return SubscriptionCall { error: hemium.text(checked.body, "message") } }
+  let keys = Vec.new<str>()
+  if name == "bidiUnsubscribe" {
+    keys = ["events", "contexts", "subscriptions"]
+  } else {
+    for field in ["required", "optional"] {
+      for value in hemium.array(hemium.field(spec, field)) { keys.push(hemium.string(value)) }
+    }
+  }
+  SubscriptionCall { command: name, keys, params: hemium.obj(checked.body) }
+}
+
+pub fn dispatch(mut state: Map<str,str>, raw: str, subscription_id: str = "") -> str {
   let topKind: str = hemium.kind(raw)
   if topKind != "object" {
     return error_response("0", "invalid argument", "Could not parse BiDi command")
@@ -24,7 +94,7 @@ pub fn dispatch(mut state: Map<str,str>, raw: str) -> str {
     return error_response(id, "invalid argument", "params must be an object")
   }
   let params: Map<str,str> = hemium.obj(paramsRaw)
-  dispatch_command(mut state, id, method, params)
+  dispatch_command(mut state, id, method, params, subscription_id)
 }
 
 pub fn matches_event(state: Map<str,str>, event_name: str, context: str, user_context: str) -> bool {
@@ -107,15 +177,15 @@ pub fn user_contexts(state: Map<str,str>) -> Vec<str> {
   out
 }
 
-priv fn dispatch_command(mut state: Map<str,str>, id: str, method: str, params: Map<str,str>) -> str {
+priv fn dispatch_command(mut state: Map<str,str>, id: str, method: str, params: Map<str,str>, subscription_id: str) -> str {
   if method == "session.status" {
     return handle_status(state, id, params)
   }
-  if method == "session.subscribe" {
-    return handle_subscribe(mut state, id, params)
-  }
-  if method == "session.unsubscribe" {
-    return handle_unsubscribe(mut state, id, params)
+  if method == "session.subscribe" || method == "session.unsubscribe" {
+    let call = subscription_call(method, params)
+    if !call.error.is_empty() { return error_response(id, "invalid argument", call.error) }
+    if call.command == "bidiSubscribe" { return bidi_subscribe(mut state, id, call.params, subscription_id) }
+    return bidi_unsubscribe(mut state, id, call.params)
   }
   if method == "browser.createUserContext" {
     return handle_create_user_context(mut state, id, params)
@@ -158,53 +228,49 @@ priv fn handle_status(state: Map<str,str>, id: str, params: Map<str,str>) -> str
   success_response(id, "{\"ready\":${readyJson},\"message\":${hemium.quote(msg)}}")
 }
 
-priv fn handle_subscribe(mut state: Map<str,str>, id: str, params: Map<str,str>) -> str {
-  let eventsRaw: str = pval(params, "events")
-  let errE: str = check_string_list(eventsRaw.clone(), "events", true)
-  if errE.len() > 0 {
-    return error_response(id, "invalid argument", errE)
-  }
-  let hasContexts: bool = params.contains("contexts")
-  let hasUserContexts: bool = params.contains("userContexts")
-  if hasContexts && hasUserContexts {
-    return error_response(id, "invalid argument", "contexts and userContexts are mutually exclusive")
-  }
-  let tokens: Vec<str> = Vec.new<str>()
-  if hasUserContexts {
-    let ucRaw: str = pval(params, "userContexts")
-    let errU: str = check_string_list(ucRaw.clone(), "userContexts", true)
-    if errU.len() > 0 {
-      return error_response(id, "invalid argument", errU)
+pub fn bidi_subscribe(mut state: Map<str,str>, id: str, params: Map<str,str>, subscription_id: str) -> str {
+  if params.contains("userContexts") {
+    if params.contains("contexts") {
+      return error_response(id, "invalid argument", "contexts and userContexts are mutually exclusive")
+    }
+    let values = pval(params, "userContexts")
+    // The base driver only checks user-context shape, never stores these IDs.
+    let malformed = "userContexts must be a non-empty array of non-empty strings"
+    let users = hemium.array(values)
+    if hemium.kind(values) != "array" || users.is_empty() {
+      return error_response(id, "invalid argument", malformed)
+    }
+    for user in users {
+      if hemium.string(user).is_empty() { return error_response(id, "invalid argument", malformed) }
     }
     return error_response(id, "unsupported operation", "This driver does not support subscriptions scoped to userContexts")
-  } else {
-    let contextsRaw: str = if hasContexts && pval(params, "contexts") != "null" { pval(params, "contexts") } else { "[\"\"]" }
-    let errC: str = check_string_list(contextsRaw.clone(), "contexts", false)
-    if errC.len() > 0 {
-      return error_response(id, "invalid argument", errC)
-    }
-    let contexts: Vec<str> = unique_plain(contextsRaw.clone())
-    tokens = context_tokens(contexts)
   }
-  let events: Vec<str> = unique_plain(eventsRaw.clone())
+  let eventsRaw = pval(params, "events")
+  let errE = check_string_list(eventsRaw, "events", true)
+  if !errE.is_empty() { return error_response(id, "invalid argument", errE) }
+  let raw = pval(params, "contexts")
+  let contextsRaw = if raw.is_empty() || raw == "null" { "[\"\"]" } else { raw.clone() }
+  let errC = check_string_list(contextsRaw, "contexts", false)
+  if !errC.is_empty() { return error_response(id, "invalid argument", errC) }
+  let tokens = context_tokens(unique_plain(contextsRaw))
+  let events = unique_plain(eventsRaw)
   let subs: Map<str,str> = hemium.obj(hemium.read(state, "subs"))
   let perEvent: u64 = if tokens.len() == 0 { 1 } else { tokens.len() }
   let combos: u64 = events.len() * perEvent
   let existing: u64 = count_entries(subs)
-  if existing + combos > 1000 {
-    return error_response(id, "invalid argument", "The subscriptions cannot cover more than 1000 combinations of an event and a context, unsubscribe from some of them first")
+  if existing + combos > MAX_BIDI_SUBSCRIPTION_ENTRIES {
+    return error_response(id, "invalid argument", "The subscriptions cannot cover more than $MAX_BIDI_SUBSCRIPTION_ENTRIES combinations of an event and a context, unsubscribe from some of them first")
   }
-  if subs.len() >= 100 {
+  if subs.len() >= MAX_BIDI_SUBSCRIPTIONS {
     let released: bool = release_oldest_empty(mut subs)
     if !released {
-      return error_response(id, "invalid argument", "Cannot create more than 100 subscriptions, unsubscribe from some of them first")
+      return error_response(id, "invalid argument", "Cannot create more than $MAX_BIDI_SUBSCRIPTIONS subscriptions, unsubscribe from some of them first")
     }
   }
-  let seq: u64 = next_seq(mut state, "subSeq")
-  let subId: str = "sub-$seq"
-  while subs.contains(subId.clone()) {
-    let again: u64 = next_seq(mut state, "subSeq")
-    subId = "sub-$again"
+  let subId = subscription_id.clone()
+  while subId.is_empty() || subs.contains(subId) {
+    let seq = next_seq(mut state, "subSeq")
+    subId = "sub-$seq"
   }
   let scopeRaw: str = quote_list(tokens.clone())
   let evMap: Map<str,str> = Map.new()
@@ -216,16 +282,16 @@ priv fn handle_subscribe(mut state: Map<str,str>, id: str, params: Map<str,str>)
   success_response(id, "{\"subscription\":${hemium.quote(subId)}}")
 }
 
-priv fn handle_unsubscribe(mut state: Map<str,str>, id: str, params: Map<str,str>) -> str {
+pub fn bidi_unsubscribe(mut state: Map<str,str>, id: str, params: Map<str,str>) -> str {
   let subs: Map<str,str> = hemium.obj(hemium.read(state, "subs"))
   if params.contains("subscriptions") {
-    if params.contains("events") || params.contains("contexts") {
-      return error_response(id, "invalid argument", "subscriptions cannot be combined with events or contexts")
-    }
     let subsRaw: str = pval(params, "subscriptions")
     let errS: str = check_string_list(subsRaw.clone(), "subscriptions", true)
     if errS.len() > 0 {
       return error_response(id, "invalid argument", errS)
+    }
+    if params.contains("events") || params.contains("contexts") {
+      return error_response(id, "invalid argument", "subscriptions cannot be combined with events or contexts")
     }
     let ids: Vec<str> = unique_plain(subsRaw.clone())
     for i in 0..ids.len() {
@@ -234,7 +300,7 @@ priv fn handle_unsubscribe(mut state: Map<str,str>, id: str, params: Map<str,str
       }
     }
     for i in 0..ids.len() {
-      let _ = subs.remove(ids[i].clone())
+      let _ = subs.shift_remove(ids[i].clone())
     }
     state.insert("subs", hemium.pack(subs))
     return success_response(id, "{}")
@@ -271,7 +337,7 @@ priv fn handle_unsubscribe(mut state: Map<str,str>, id: str, params: Map<str,str
           }
         }
         if kept.len() == 0 {
-          let _ = evMap.remove(ev.clone())
+          let _ = evMap.shift_remove(ev.clone())
         } else {
           evMap.insert(ev.clone(), quote_list(kept))
         }
@@ -425,7 +491,7 @@ priv fn release_oldest_empty(mut subs: Map<str,str>) -> bool {
   if target.len() == 0 {
     return false
   }
-  let _ = subs.remove(target.clone())
+  let _ = subs.shift_remove(target.clone())
   true
 }
 
@@ -451,12 +517,13 @@ priv fn check_string_list(raw: str, name: str, require_nonempty: bool) -> str {
     return "$name must be an array of strings"
   }
   let items: Vec<str> = hemium.array(raw)
-  if items.len() > 1000 {
-    return "$name must not have more than 1000 items"
+  if items.len() > MAX_BIDI_SUBSCRIPTION_ENTRIES {
+    return "$name must not have more than $MAX_BIDI_SUBSCRIPTION_ENTRIES items"
   }
   if require_nonempty && items.len() == 0 {
     return "$name must be a non-empty array of non-empty strings"
   }
+  let too_long = false
   for i in 0..items.len() {
     let item: str = items[i].clone()
     if hemium.kind(item.clone()) != "string" {
@@ -469,10 +536,13 @@ priv fn check_string_list(raw: str, name: str, require_nonempty: bool) -> str {
     if require_nonempty && s.len() == 0 {
       return "$name must be a non-empty array of non-empty strings"
     }
-    if hemium.support.utf8_char_count(s) > 256 {
-      return "The items of $name must not be longer than 256 characters"
+    // Appium uses ECMAScript string length (UTF-16 code units).
+    if s.len() > MAX_BIDI_NAME_LENGTH &&
+        (s.len() > MAX_BIDI_NAME_LENGTH * 3 || std.utf16.utf8_to_utf16(s).len() > MAX_BIDI_NAME_LENGTH) {
+      too_long = true
     }
   }
+  if too_long { return "The items of $name must not be longer than $MAX_BIDI_NAME_LENGTH characters" }
   ""
 }
 

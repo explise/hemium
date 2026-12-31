@@ -2,12 +2,14 @@
 // forwarded-subscriptions.ts, subscription-helpers.ts and removal-retry.ts.
 namespace hemium.subscriptions
 
+@derive(std.Json)
 pub struct Group {
   pub events: Vec<str> = []
   pub contexts: Vec<str> = []
   pub missing: Vec<str> = []
 }
 
+@derive(std.Json)
 pub struct Coverage {
   pub event: str
   pub context: str
@@ -17,6 +19,7 @@ pub struct Coverage {
 
 // A serialized removal owns this transaction until all acknowledgements have
 // arrived. Raw forwards are observed independently by sequence number.
+@derive(std.Json)
 pub struct Removal {
   pub by_id: bool = false
   pub id: str = ""
@@ -41,6 +44,7 @@ pub struct Removal {
   pub current: str = ""
 }
 
+@derive(std.Json)
 pub struct Skipped {
   pub method: str
   pub count: u64

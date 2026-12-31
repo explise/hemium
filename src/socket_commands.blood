@@ -86,6 +86,8 @@ priv fn SocketState.command_result(mut ws: SocketState, mut server: Server, raw:
         return hemium.bidi.error_response(id, "invalid session id", "Start or attach to a session first")
     }
     if method == "session.end" {
+        hemium.bidi.clear_subscriptions(mut ws.local)
+        ws.channels.clear()
         let _ = server.dispatch("DELETE", "/session/${ws.session}", "{}", now, wall)
         return hemium.bidi.success_response(id, "{}")
     }
@@ -96,7 +98,8 @@ priv fn SocketState.command_result(mut ws: SocketState, mut server: Server, raw:
     let result = ""
     if method == "session.subscribe" || method == "session.unsubscribe" {
         ws.local.insert("userContexts", read(session.state, "userContexts"))
-        result = hemium.bidi.dispatch(mut ws.local, raw)
+        let subscription_id = if method == "session.subscribe" { hemium.bidi.new_subscription_id() } else { "" }
+        result = hemium.bidi.dispatch(mut ws.local, raw, subscription_id)
         if text(result, "type") == "success" {
             let sub = text(field(result, "result"), "subscription")
             if !sub.is_empty() { ws.channels.insert(sub.clone(), text(raw, "channel")) }

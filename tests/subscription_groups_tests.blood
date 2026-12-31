@@ -288,7 +288,8 @@ test "forwarding reservations protect raw scope slots and quota reclaims only de
   let first = raw_subscription(mut state, "A", [NETWORK], ["dead", "child", "child"])
   assert reservation_count(state) == 2
   let raw = command("session.subscribe", "A", params_subscribe([NETWORK], ["other"], []))
-  answer(plan(mut state, raw), "error")
+  let held = single(plan(mut state, raw), "execute", "browsingContext.getTree")
+  answer(complete(mut state, held.seq, true, "{\"contexts\":[]}"), "error")
   let _ = complete(mut state, first.seq, true, "{}")
   let lookup = single(plan(mut state, raw), "execute", "browsingContext.getTree")
   let tree = "{\"contexts\":[{\"context\":\"root\",\"children\":[{\"context\":\"child\"}]}]}"
@@ -327,8 +328,7 @@ test "forwarding close skips queued commands and cleans up real IDs returned aft
     assert plan(mut state, raw).is_empty()
     assert close(mut state, session_ended).is_empty()
     let late = complete(mut state, first.seq, true, receipt("late"))
-    if session_ended { assert late.is_empty() }
-    else { assert single(late, "local", "session.unsubscribe").body == params_unsubscribe_ids(["late"]) }
+    assert single(late, "local", "session.unsubscribe").body == params_unsubscribe_ids(["late"])
     assert state.pending.is_empty() && state.queue.is_empty()
     assert !state.busy && state.closed
   }
@@ -451,4 +451,99 @@ test "forwarding empty owners are evicted only after a replacement succeeds" {
   assert owned_find(state, "a").is_some()
   subscribe_as(mut state, [CLOCK], [], "b", "")
   assert owned_find(state, "a").is_none() && owned_find(state, "b").is_some()
+}
+
+test "forwarding duplicate legacy browser requests preserve unrelated coverage at capacity" {
+  let state = new_state()
+  let original = raw_subscription(mut state, "A", [RESPONSE], [])
+  let _ = complete(mut state, original.seq, true, "{}")
+  for i in 0..1005 {
+    let params = "{\"events\":[\"$NETWORK\"],\"test:nonce\":$i}"
+    let action = single(plan(mut state, command("session.subscribe", "A", params)), "forward", "session.subscribe")
+    assert complete(mut state, action.seq, true, "{}").is_empty()
+  }
+  assert raw_record_count(state) == 1
+  subscribe_as(mut state, [CLOCK, RESPONSE], [], "mixed", "")
+  let undo = single(remove_ids(mut state, ["mixed"]), "execute", "session.unsubscribe")
+  let restore = single(complete(mut state, undo.seq, true, "{}"), "execute", "session.subscribe")
+  assert restore.body == params_subscribe([RESPONSE], [], [])
+  let local = single(complete(mut state, restore.seq, true, "{}"), "local", "session.unsubscribe")
+  answer(complete(mut state, local.seq, true, "{}"), "success")
+}
+
+test "forwarding expired local subscriptions with retained browser IDs leave all driver slots reusable" {
+  let state = new_state()
+  subscribe_as(mut state, ["log.entryAdded"], [], "mixed", "browser")
+  let upstream = single(remove_names(mut state, ["log.entryAdded"], []), "execute", "session.unsubscribe")
+  let driver = single(complete(mut state, upstream.seq, true, "{}"), "local", "session.unsubscribe")
+  answer(complete(mut state, driver.seq, true, "{}"), "success")
+  for i in 0..100 { subscribe_as(mut state, [CLOCK], [], "s$i", "") }
+  assert occupied_driver_slots(state) == 100
+  let partner = single(remove_ids(mut state, ["mixed"]), "execute", "session.unsubscribe")
+  assert partner.body == params_unsubscribe_ids(["browser"])
+  answer(complete(mut state, partner.seq, true, "{}"), "success")
+  assert event_refcount(state, "A", CLOCK, "") == 100
+}
+
+test "forwarding by-name churn evicts only empty entries and preserves surviving subscriptions" {
+  for shared in [false, true] {
+    let state = new_state()
+    let name = if shared { "log.entryAdded" } else { CLOCK }
+    for i in 0..101 {
+      subscribe_as(mut state, [name.clone()], [], "s$i", "")
+      let result = remove_names(mut state, [name.clone()], [])
+      if shared {
+        let partner = single(result, "execute", "session.unsubscribe")
+        result = complete(mut state, partner.seq, true, "{}")
+      }
+      let driver = single(result, "local", "session.unsubscribe")
+      answer(complete(mut state, driver.seq, true, "{}"), "success")
+    }
+    assert subscription_count(state) == 100 && occupied_driver_slots(state) == 0
+    assert owned_find(state, "s0").is_none() && owned_find(state, "s100").is_some()
+    subscribe_as(mut state, [CLOCK], [], "active", "")
+    let check = single(remove_ids(mut state, ["s0", "active"]), "execute", "session.unsubscribe")
+    assert check.body == params_unsubscribe_ids(["s0"])
+    answer(complete(mut state, check.seq, false, ABSENT), "error")
+    assert event_refcount(state, "A", CLOCK, "") == 1
+  }
+}
+
+test "forwarding failed ID batches retain their original browser removals when full" {
+  let state = new_state()
+  subscribe_as(mut state, [CLOCK], [], "owner", "")
+  subscribe_as(mut state, [PLUGIN], [], "other", "")
+  for i in 0..100 {
+    let batch = single(remove_ids(mut state, ["owner", "browser$i"]), "execute", "session.unsubscribe")
+    let driver = single(complete(mut state, batch.seq, true, "{}"), "local", "session.unsubscribe")
+    answer(complete(mut state, driver.seq, false, FAILURE), "error")
+  }
+  assert active_removed_batches(state) == 100
+  answer(remove_ids(mut state, ["other", "extra"]), "error")
+  let retry = single(remove_ids(mut state, ["owner", "browser0"]), "local", "session.unsubscribe")
+  answer(complete(mut state, retry.seq, true, "{}"), "success")
+  assert active_removed_batches(state) == 0
+  let extra = single(remove_ids(mut state, ["other", "extra"]), "execute", "session.unsubscribe")
+  let last = single(complete(mut state, extra.seq, true, "{}"), "local", "session.unsubscribe")
+  answer(complete(mut state, last.seq, true, "{}"), "success")
+}
+
+test "forwarding pending name removals hold retries at capacity" {
+  let state = new_state()
+  subscribe_as(mut state, [CLOCK], ["x"], "owner", "")
+  for i in 0..100 {
+    let contexts: Vec<str> = ["x", "$i"]
+    let raw = raw_subscription(mut state, "A", [NETWORK], contexts)
+    let _ = complete(mut state, raw.seq, true, "{}")
+    let batch = single(remove_names(mut state, [CLOCK, NETWORK], contexts), "execute", "session.unsubscribe")
+    let driver = single(complete(mut state, batch.seq, true, "{}"), "local", "session.unsubscribe")
+    answer(complete(mut state, driver.seq, false, FAILURE), "error")
+  }
+  assert active_name_retries(state) == 100
+  answer(remove_names(mut state, [CLOCK, NETWORK], ["x", "100"]), "error")
+  let retry = single(remove_names(mut state, [CLOCK, NETWORK], ["x", "0"]), "local", "session.unsubscribe")
+  answer(complete(mut state, retry.seq, true, "{}"), "success")
+  assert active_name_retries(state) == 99
+  let extra = single(remove_names(mut state, [CLOCK, NETWORK], ["x", "100"]), "execute", "session.unsubscribe")
+  answer(complete(mut state, extra.seq, true, "{}"), "success")
 }

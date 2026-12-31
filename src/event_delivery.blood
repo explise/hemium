@@ -1,0 +1,224 @@
+// packages/appium/lib/bidi/{event-routing,event-delivery,flow-control}.ts.
+// An embedding transport owns its sockets and timers. These transitions take
+// observations and return the work to perform, without allocating any handles.
+namespace hemium.subscriptions
+
+pub fn declared_events(maps: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for raw in hemium.array(maps) {
+        if hemium.kind(raw) != "object" { continue }
+        let modules = hemium.obj(raw)
+        for prefix in modules.keys_view() {
+            let items = hemium.read(modules, prefix)
+            if hemium.kind(items) != "object" { continue }
+            let events = hemium.obj(items)
+            for event in events.keys_view() { out.push("$prefix.$event") }
+        }
+    }
+    out
+}
+
+@derive(std.Json)
+pub struct ConnectionGuard {
+    pub limit: u64 = 33554432
+    pub max_ms: u64 = 30000
+    pub heartbeat_ms: u64 = 15000
+    pub missed: u64 = 0
+    pub deadline: u64 = 0
+    pub terminate_at: u64 = 0
+    pub terminated: bool = false
+}
+
+pub fn guard_from_options(args: str) -> ConnectionGuard {
+    ConnectionGuard {
+        limit: std.num.parse_u64(hemium.field(args, "bidiMaxBufferedBytes")) ?? 33554432,
+        max_ms: std.num.parse_u64(hemium.field(args, "bidiMaxBufferedMs")) ?? 30000,
+        heartbeat_ms: (std.num.parse_u64(hemium.field(args, "bidiHeartbeatInterval")) ?? 15) * 1000,
+    }
+}
+
+@derive(std.Json)
+pub struct GuardAction {
+    pub allowed: bool = false
+    pub ping: bool = false
+    pub close_code: u64 = 0
+    pub terminate: bool = false
+    pub reason: str = ""
+}
+
+/// The hard cap is immediate. Sustained overload uses a deadline even when
+/// the connection will see no further packets, followed by a close grace period.
+pub fn ConnectionGuard.advance(mut guard: ConnectionGuard, op: str, now: u64, buffered: u64, ready: u64) -> GuardAction {
+    if op == "closed" {
+        guard.heartbeat_ms = 0
+        guard.terminated = true
+        guard.terminate_at = 0
+        guard.deadline = 0
+    }
+    if guard.terminated {
+        if guard.terminate_at > 0 && now >= guard.terminate_at {
+            guard.terminate_at = 0
+            return GuardAction { terminate: ready != 3 }
+        }
+        return GuardAction {}
+    }
+    if op == "pong" { guard.missed = 0 }
+    if ready != 1 { return GuardAction {} }
+    if guard.limit == 0 || buffered <= guard.limit { guard.deadline = 0 }
+    else {
+        if guard.deadline == 0 { guard.deadline = now + guard.max_ms }
+        if buffered - guard.limit > guard.limit || now >= guard.deadline {
+            guard.terminated = true
+            guard.heartbeat_ms = 0
+            guard.deadline = 0
+            guard.terminate_at = now + 5000
+            return GuardAction { close_code: 1013, reason: "BiDi send buffer overloaded ($buffered bytes)" }
+        }
+    }
+    if op == "heartbeat" && guard.heartbeat_ms > 0 && buffered == 0 {
+        if guard.missed >= 2 {
+            guard.terminated = true
+            guard.heartbeat_ms = 0
+            return GuardAction { terminate: true }
+        }
+        guard.missed += 1
+        return GuardAction { allowed: true, ping: true }
+    }
+    GuardAction { allowed: true }
+}
+
+@derive(std.Json)
+pub struct Episode {
+    pub method: str
+    pub chain: str
+    pub consumers: Vec<str> = []
+    pub maximum: u64 = 0
+}
+
+@derive(std.Json)
+pub struct EventSource {
+    pub counts: Map<str,u64> = Map.new()
+    pub episodes: Map<str,Episode> = Map.new()
+}
+
+@derive(std.Json)
+pub struct EventWrites {
+    pub frames: Vec<str> = []
+    pub signals: Vec<str> = []
+    pub debug: str = ""
+    pub warning: str = ""
+    pub dispose: bool = false
+}
+
+priv fn notification(episode: Episode, kind: str) -> str {
+    let fields = Map.new<str,str>()
+    fields.insert("method", hemium.quote(episode.method))
+    fields.insert("state", hemium.quote(kind))
+    fields.insert("dropped", std.json.encode(episode.maximum))
+    if !episode.chain.is_empty() { fields.insert("chain", episode.chain.clone()) }
+    hemium.pack(fields)
+}
+
+priv fn recover(mut source: EventSource, mut out: EventWrites, consumer: str, key: str) {
+    let .Some(episode) = source.episodes.remove(key) else { return }
+    let .Some(index) = vec_index(episode.consumers, consumer) else {
+        source.episodes.insert(key.clone(), move episode)
+        return
+    }
+    let _ = episode.consumers.try_remove(index)
+    if episode.consumers.is_empty() { out.signals.push(notification(episode, "recovered")) }
+    else { source.episodes.insert(key.clone(), move episode) }
+}
+
+priv fn forget(mut gate: FlowState, mut source: EventSource, mut out: EventWrites, method: str) {
+    for key in gate.skipping.keys() {
+        if gate.skipping.get_view(key) is .Some(item) {
+            if !method.is_empty() && item.method != method { continue }
+        }
+        let _ = gate.skipping.remove(key)
+        recover(mut source, mut out, gate.consumer, key)
+    }
+}
+
+priv fn gate_allows(mut gate: FlowState, mut source: EventSource, mut out: EventWrites,
+                    method: str, delivery: str) -> bool {
+    if hemium.text(delivery, "policy") != "droppable" { return true }
+    let chain = hemium.field(delivery, "chain")
+    let key = if chain.is_empty() { "method:$method" } else { "chain:$chain" }
+    if admit(mut gate, method, delivery) {
+        recover(mut source, mut out, gate.consumer, key)
+        return true
+    }
+    let episode = source.episodes.remove(key) ?? Episode { method: method.clone(), chain: chain.clone() }
+    let first = episode.consumers.is_empty()
+    push_unique(mut episode.consumers, gate.consumer)
+    if gate.skipping.get_view(key) is .Some(item) {
+        if item.count > episode.maximum { episode.maximum = item.count }
+    }
+    if first || hemium.field(delivery, "syncPoint") == "true" {
+        out.signals.push(notification(episode, "dropping"))
+    }
+    source.episodes.insert(key.clone(), move episode)
+    false
+}
+
+pub fn event_frame(raw: str) -> str {
+    let method = hemium.text(raw, "method")
+    let context = hemium.text(raw, "context")
+    let params = hemium.field(raw, "params")
+    if method.is_empty() || params == "null" || params == "false" || params == "0" || params == "\"\"" { return "" }
+    let data = if params.is_empty() { "{}" } else { params.clone() }
+    "{\"type\":\"event\",\"context\":${hemium.quote(context)},\"method\":${hemium.quote(method)},\"params\":$data}"
+}
+
+/// Per-source subscriptions are shared across clients. A forwarded peer may
+/// receive a subset of them, with an independent channel on each output.
+pub fn publish(mut gate: FlowState, mut source: EventSource, event: str, subs: str,
+               channels: str, still_wanted: bool, ready: u64, buffered: u64, limit: u64) -> EventWrites {
+    let out = EventWrites {}
+    if gate.guard_closed { return out }
+    if ready > 1 {
+        gate.guard_closed = true
+        forget(mut gate, mut source, mut out, "")
+        out.dispose = true
+        return out
+    }
+    let frame = event_frame(event)
+    if frame.is_empty() {
+        out.warning = "Malformed BiDi event. Expected method and params."
+        return out
+    }
+    if ready != 1 { return out }
+    let method = hemium.text(event, "method")
+    let context = hemium.text(event, "context")
+    let subscribed = false
+    let wanted = false
+    for key in [method.clone(), event_first(method)] {
+        let contexts = decode_strings(hemium.field(subs, key))
+        if !contexts.is_empty() { wanted = true }
+        if contexts.contains("") || contexts.contains(context) { subscribed = true }
+    }
+    let forwarded = hemium.kind(channels) == "array"
+    let targets: Vec<str> = if forwarded { hemium.array(channels) } else { ["null"] }
+    if !subscribed || targets.is_empty() {
+        if (forwarded && !still_wanted) || (!forwarded && !wanted) {
+            forget(mut gate, mut source, mut out, method)
+        }
+        return out
+    }
+    let hints = hemium.field(event, "delivery")
+    if hemium.text(hints, "policy") == "droppable" {
+        let _ = buffer_congestion(mut gate, buffered, limit)
+    }
+    if !gate_allows(mut gate, mut source, mut out, method, hints) { return out }
+    let count = source.counts.get(method) ?? 0
+    source.counts.insert(method.clone(), count + 1)
+    if count == 0 {
+        let summary = hemium.support.truncate_string(hemium.field(frame, "params"), 1000)
+        out.debug = "<-- BIDI EVENT $method (context: '$context', params: $summary). All further similar events won't be logged."
+    }
+    for channel in targets {
+        out.frames.push(with_channel(frame, hemium.string(channel)))
+    }
+    out
+}
