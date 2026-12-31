@@ -1,5 +1,5 @@
 // Operator-only npm integration for a separate driver host. No server route
-// or manifest loader calls this module. Never install into an existing tree.
+// or manifest loader calls this module. All npm targets are new, private directories.
 namespace hemium.driver_prefix
 
 pub fn requested(args: Vec<str>) -> bool {
@@ -22,8 +22,9 @@ pub struct Action {
 pub fn parse(args: Vec<str>) -> Result<Action,str> {
     if !requested(args) { return .Err("Supply --prefix DIRECTORY") }
     let a = Action { command: args[1].clone() }
-    if a.command != "install" && a.command != "list" && a.command != "doctor" {
-        return .Err("Use --prefix with driver install, list or doctor")
+    if a.command != "install" && a.command != "list" && a.command != "doctor" &&
+        a.command != "update" && a.command != "uninstall" {
+        return .Err("Use --prefix with driver install, update, uninstall, list or doctor")
     }
     let i: u64 = 2
     while i < args.len() {
@@ -61,6 +62,9 @@ pub fn parse(args: Vec<str>) -> Result<Action,str> {
     if a.prefix.is_empty() { return .Err("Supply --prefix DIRECTORY") }
     if a.command == "install" {
         if a.subject.is_empty() { return .Err("Missing driver specification") }
+    } else if a.command == "update" || a.command == "uninstall" {
+        if a.subject.is_empty() { return .Err("Supply the installed driver name") }
+        if !a.source.is_empty() { return .Err("The driver source is fixed by its prefix") }
     } else if a.preview || a.offline || !a.source.is_empty() || (a.command == "list" && !a.subject.is_empty()) {
         return .Err("Unexpected driver ${a.command} options")
     }
@@ -101,10 +105,11 @@ pub fn npm_args(prefix: str, package: str, offline: bool) -> Vec<str> {
     args
 }
 
-priv fn manifest(prefix: str, spec: hemium.registry.InstallSpec) -> Result<str,str> needs { std.sys.Fs } {
+priv fn manifest(prefix: str, destination: str, spec: hemium.registry.InstallSpec) -> Result<str,str> needs { std.sys.Fs } {
     let dir = std.path.join(std.path.join(prefix, "node_modules"), spec.name)
+    let recorded = std.path.join(std.path.join(destination, "node_modules"), spec.name)
     let pkg = hemium.packages.read_package(dir, false)
-    let receipt = match hemium.registry.installation_receipt("driver", spec, dir, pkg) {
+    let receipt = match hemium.registry.installation_receipt("driver", spec, recorded, pkg) {
         .Ok(info) => info,
         .Err(message) => return .Err("Cannot use ${spec.name} in $prefix. $message"),
     }
@@ -124,10 +129,10 @@ priv fn manifest(prefix: str, spec: hemium.registry.InstallSpec) -> Result<str,s
     .Ok("{\"schemaRev\":4,\"drivers\":{${hemium.quote(name)}:$receipt},\"plugins\":{}}")
 }
 
-priv fn install(prefix: str, program: str, spec: hemium.registry.InstallSpec, args: Vec<str>)
+priv fn install(prefix: str, destination: str, program: str, spec: hemium.registry.InstallSpec, args: Vec<str>)
     -> Result<str,str> needs { std.sys.Fs, std.sys.Process } {
     let data = "{\"private\":true,\"hemiumDriver\":${hemium.quote(spec.argument)}}\n"
-    if (try std.sys.Fs.write(std.path.join(prefix, "package.json"), std.bytes.of_str(data))).is_err() {
+    if !create_private(std.path.join(prefix, "package.json"), data) {
         return .Err("Cannot initialize package.json in $prefix")
     }
     let command = std.sys.Command { program: program.clone(), args: args.clone(), cwd: prefix.clone(),
@@ -136,7 +141,117 @@ priv fn install(prefix: str, program: str, spec: hemium.registry.InstallSpec, ar
     if output.timed_out { return .Err("npm install timed out") }
     let .Code(code) = output.status else { return .Err("npm install was interrupted") }
     if code != 0 { return .Err("npm install exited with status $code") }
-    manifest(prefix, spec)
+    manifest(prefix, destination, spec)
+}
+
+priv fn install_fresh(prefix: str, destination: str, spec: hemium.registry.InstallSpec, offline: bool,
+        expected_name: str = "") -> hemium.Reply needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let .Some(npm) = std.sys.which("npm", .AllowScripts) else { return hemium.err("unknown error", "npm missing from PATH") }
+    if (try std.sys.Fs.create_dir_mode(prefix, 0o700)).is_err() {
+        return hemium.err("invalid argument", "Choose a new driver prefix under an existing directory. Cannot create $prefix")
+    }
+    let .Some(created) = private_dir(prefix) else { return hemium.err("unknown error", "Cannot inspect $prefix") }
+    let args = npm_args(prefix, spec.argument, offline)
+    let data = match install(prefix, destination, npm, spec, args) {
+        .Ok(value) => value,
+        .Err(message) => return unfinished(prefix, created, message),
+    }
+    if !expected_name.is_empty() && hemium.field(hemium.field(data, "drivers"), expected_name).is_empty() {
+        return unfinished(prefix, created, "The updated package changed its driver name")
+    }
+    if seal(prefix, destination, created) is .Err(message) { return unfinished(prefix, created, message) }
+    hemium.ok(data)
+}
+
+priv fn target(action: Action, name: str, record: str) -> Result<hemium.registry.InstallSpec,str> {
+    let package = hemium.text(record, "pkgName")
+    let current = hemium.text(record, "version")
+    let .Ok(request) = hemium.registry.resolve_install_spec("driver", action.subject, "npm", "", "")
+        else { return .Err("Supply the installed driver name") }
+    if request.name != name && request.name != package { return .Err("Expected installed driver '$name' ($package)") }
+    if action.command == "uninstall" {
+        if !request.version.is_empty() { return .Err("Specify a driver name without a version for uninstall") }
+        return resolve_spec(package, "npm")
+    }
+    let version = "^$current"
+    if !request.version.is_empty() {
+        version = hemium.registry.exact_version(request.version)
+        if version.is_empty() || hemium.support.compare_versions(version, "<", current) {
+            return .Err("Supply an exact version at least as new as $current")
+        }
+    }
+    resolve_spec("$package@$version", "npm")
+}
+
+priv fn cancel_stage(prefix: str, stage: str, fresh: std.sys.Stat, update: bool, reason: str)
+    -> hemium.Reply needs { std.sys.Fs } {
+    if update {
+        if owned(stage, prefix, fresh) is .Ok(snapshot) {
+            if discard(stage, snapshot) { return hemium.err("unknown error", reason) }
+        }
+    } else if present(stage, fresh) && (try std.sys.Fs.remove(stage)).is_ok() {
+        return hemium.err("unknown error", reason)
+    }
+    hemium.err("unknown error", "$reason. Check staging directory $stage")
+}
+
+// A filesystem without atomic directory exchange keeps its original prefix.
+// The same sibling holds either the validated replacement or, on uninstall,
+// an empty placeholder. Verify the displaced tree again before retiring it.
+priv fn commit(prefix: str, stage: str, old: std.sys.Stat, fresh: std.sys.Stat, update: bool, result: hemium.Reply)
+    -> hemium.Reply needs { std.sys.Fs } {
+    if !present(prefix, old) || !present(stage, fresh) || (try std.sys.Fs.exchange(prefix, stage)).is_err() {
+        return cancel_stage(prefix, stage, fresh, update, "Cannot exchange $prefix with its staging directory")
+    }
+    if owned(stage, prefix, old) is .Ok(snapshot) {
+        let accepted = if update { owned(prefix, prefix, fresh).is_ok() }
+            else { present(prefix, fresh) && (try std.sys.Fs.remove(prefix)).is_ok() }
+        if accepted {
+            if discard(stage, snapshot) { return result.clone() }
+            return hemium.err("unknown error", "Driver change completed. Cannot finish cleanup of $stage")
+        }
+    }
+    if present(stage, old) && present(prefix, fresh) && (try std.sys.Fs.exchange(prefix, stage)).is_ok() {
+        return cancel_stage(prefix, stage, fresh, update, "Driver prefix changed during operation. Restored $prefix")
+    }
+    hemium.err("unknown error", "Cannot safely roll back. Inspect $prefix and $stage")
+}
+
+priv fn change(prefix: str, action: Action, old: std.sys.Stat, data: str)
+    -> hemium.Reply needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let drivers = hemium.extensions.manifest_section(data, "driver")
+    let keys = hemium.extensions.map_keys(drivers)
+    if keys.len() != 1 { return hemium.err("invalid argument", "Expected one installed driver") }
+    let name = keys[0].clone()
+    let record = hemium.read(drivers, name)
+    let spec = match target(action, name, record) {
+        .Ok(value) => value,
+        .Err(message) => return hemium.err("invalid argument", message),
+    }
+    let stage = "$prefix.hemium-stage"
+    let update = action.command == "update"
+    let result = hemium.ok("{\"uninstalled\":${hemium.quote(name)},\"prefix\":${hemium.quote(prefix)}}")
+    if action.preview {
+        let plan = Map.new<str,str>()
+        plan.insert("prefix", hemium.quote(prefix))
+        plan.insert("driver", hemium.quote(name))
+        plan.insert("action", hemium.quote(action.command))
+        plan.insert("dryRun", "true")
+        plan.insert("version", hemium.field(record, "version"))
+        if update {
+            plan.insert("program", hemium.quote("npm"))
+            plan.insert("args", hemium.extensions.json_string_array(npm_args(stage, spec.argument, action.offline)))
+        }
+        return hemium.ok(hemium.pack(plan))
+    }
+    if update {
+        result = install_fresh(stage, prefix, spec, action.offline, name)
+        if result.status != 200 { return result }
+    } else if (try std.sys.Fs.create_dir_mode(stage, 0o700)).is_err() {
+        return hemium.err("invalid argument", "Cannot create staging directory at $stage")
+    }
+    let .Some(fresh) = private_dir(stage) else { return hemium.err("unknown error", "Cannot inspect $stage") }
+    commit(prefix, stage, old, fresh, update, result)
 }
 
 pub fn run(args: Vec<str>) -> hemium.Reply needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
@@ -145,18 +260,36 @@ pub fn run(args: Vec<str>) -> hemium.Reply needs { std.sys.Fs, std.sys.Process, 
         .Err(message) => return hemium.err("invalid argument", message),
     }
     let .Ok(cwd) = try std.sys.Fs.resolve(".") else { return hemium.err("unknown error", "Missing working directory") }
-    let prefix = if std.path.is_abs(action.prefix) { action.prefix.clone() } else { std.path.join(cwd, action.prefix) }
-    let parent = std.path.parent(prefix) ?? ""
-    let name = std.path.file_name(prefix) ?? ""
+    let path = if std.path.is_abs(action.prefix) { action.prefix.clone() } else { std.path.join(cwd, action.prefix) }
+    let parent = std.path.parent(path) ?? ""
+    let name = std.path.file_name(path) ?? ""
     if name.is_empty() || name == "." || name == ".." { return hemium.err("invalid argument", "Expected a driver directory name") }
-    if (try std.sys.Fs.resolve(parent)) is .Ok(base) { prefix = std.path.join(base, name) }
-    if action.command != "install" {
-        let pkg = hemium.packages.read_package(prefix, false)
-        let claim = hemium.text(pkg, "hemiumDriver")
-        let .Ok(spec) = resolve_spec(claim, "npm") else {
-            return hemium.err("invalid argument", "Expected a Hemium driver prefix at $prefix")
+    let prefix = std.path.normalize(path)
+    let changing = action.command == "update" || action.command == "uninstall"
+    if (try std.sys.Fs.resolve(parent)) is .Ok(base) {
+        if changing && std.path.normalize(parent) != base {
+            return hemium.err("invalid argument", "Refusing to modify a prefix through a symbolic link")
         }
-        let data = match manifest(prefix, spec) {
+        prefix = std.path.join(base, name)
+    } else if !action.preview || action.command != "install" {
+        return hemium.err("invalid argument", "Expected an existing parent directory")
+    }
+    if changing {
+        if hemium.support.is_sub_path(prefix, cwd) {
+            return hemium.err("invalid argument", "Run this command from outside the driver prefix")
+        }
+        let .Some(old) = private_dir(prefix) else {
+            return hemium.err("invalid argument", "Expected a private Hemium driver directory at $prefix")
+        }
+        if owned(prefix, prefix, old) is .Err(message) { return hemium.err("invalid argument", message) }
+        let data = match inspect(prefix) {
+            .Ok(value) => value,
+            .Err(message) => return hemium.err("invalid argument", message),
+        }
+        return change(prefix, action, old, data)
+    }
+    if action.command != "install" {
+        let data = match inspect(prefix) {
             .Ok(value) => value,
             .Err(message) => return hemium.err("invalid argument", message),
         }
@@ -168,26 +301,18 @@ pub fn run(args: Vec<str>) -> hemium.Reply needs { std.sys.Fs, std.sys.Process, 
         .Ok(s) => s,
         .Err(message) => return hemium.err("invalid argument", message),
     }
-    let argv = npm_args(prefix, spec.argument, action.offline)
     if action.preview {
+        let argv = npm_args(prefix, spec.argument, action.offline)
         return hemium.ok("{\"dryRun\":true,\"program\":\"npm\",\"args\":${hemium.extensions.json_string_array(argv)}}")
     }
-    let .Some(npm) = std.sys.which("npm", .AllowScripts) else { return hemium.err("unknown error", "npm missing from PATH") }
-    if (try std.sys.Fs.create_dir_mode(prefix, 448u32)).is_err() {
-        return hemium.err("invalid argument", "Choose a new driver prefix under an existing directory")
+    install_fresh(prefix, prefix, spec, action.offline)
+}
+
+priv fn inspect(prefix: str) -> Result<str,str> needs { std.sys.Fs } {
+    let pkg = hemium.packages.read_package(prefix, false)
+    let claim = hemium.text(pkg, "hemiumDriver")
+    let .Ok(spec) = resolve_spec(claim, "npm") else {
+        return .Err("Expected a Hemium driver prefix at $prefix")
     }
-    let .Ok(created) = try std.sys.Fs.lstat(prefix) else { return hemium.err("unknown error", "Cannot inspect $prefix") }
-    match install(prefix, npm, spec, argv) {
-        .Ok(data) => hemium.ok(data),
-        .Err(message) => {
-            // Remove only the private directory we just created. Never follow a replacement link.
-            if (try std.sys.Fs.lstat(prefix)) is .Ok(current) {
-                if current.kind == .Dir && current.dev == created.dev && current.inode == created.inode &&
-                   current.inode_hi == created.inode_hi && (try std.sys.Fs.remove_tree(prefix)).is_ok() {
-                    return hemium.err("unknown error", message)
-                }
-            }
-            hemium.err("unknown error", "$message. Check unfinished prefix at $prefix")
-        }
-    }
+    manifest(prefix, prefix, spec)
 }

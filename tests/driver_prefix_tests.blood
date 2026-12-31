@@ -68,3 +68,90 @@ test "driver_prefix list and doctor validate live package metadata, versions and
         assert run(["driver", "list", "--prefix=/device"]).status == 400
     }
 }
+
+test "driver_prefix mutations require a matching driver and explicit nondecreasing versions" {
+    assert parse(["driver", "update", "--prefix=/host"]).is_err()
+    assert parse(["driver", "uninstall", "--prefix=/host"]).is_err()
+    assert parse(["driver", "update", "example", "--prefix=/host", "--source=npm"]).is_err()
+    let record = r#"{"pkgName":"@org/demo","version":"1.2.3"}"#
+    let .Ok(action) = parse(["driver", "update", "example", "--prefix=/host", "--dry-run", "--offline"])
+        else { assert false; return }
+    assert action.preview && action.offline
+    let .Ok(default_spec) = target(action, "example", record) else { assert false; return }
+    assert default_spec.argument == "@org/demo@^1.2.3"
+    action.subject = "@org/demo@2.0.0"
+    let .Ok(exact) = target(action, "example", record) else { assert false; return }
+    assert exact.argument == "@org/demo@2.0.0"
+    for denied in ["example@1.2.2", "other@1.2.3", "example@latest", "example@*", "--global"] {
+        action.subject = denied.clone()
+        assert target(action, "example", record).is_err()
+    }
+    action.command = "uninstall"
+    action.subject = "example@1.2.3"
+    assert target(action, "example", record).is_err()
+    action.subject = "example"
+    assert target(action, "example", record).is_ok()
+}
+
+test "driver_prefix receipts bind to the original directory and every installed file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir_mode("/host", 0o700)?
+        std.sys.Fs.make_dir_all("/host/node_modules/demo")?
+        std.sys.Fs.write("/host/package.json", b"{}")?
+        std.sys.Fs.write("/host/node_modules/demo/file", b"abc")?
+        let owner = std.sys.Fs.lstat("/host")?
+        assert owned("/host", "/host", owner).is_err()
+        assert seal("/host", "/host", owner).is_ok()
+        assert owned("/host", "/host", owner).is_ok()
+        assert owned("/host", "/different", owner).is_err()
+        std.sys.Fs.write("/host/node_modules/demo/file", b"xyz")?
+        assert owned("/host", "/host", owner).is_err()
+        std.sys.Fs.write("/host/user", b"mine")?
+        assert inventory("/host", owner, true).is_err()
+        assert std.sys.Fs.read_text("/host/user")? == "mine"
+    }
+}
+
+test "driver_prefix refuses linked directories and preserves files outside the inventory" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir_mode("/host", 0o700)?
+        std.sys.Fs.make_dir_all("/external")?
+        std.sys.Fs.write("/external/save", b"untouched")?
+        std.sys.Fs.symlink("/external", "/host/node_modules")?
+        let owner = std.sys.Fs.lstat("/host")?
+        assert seal("/host", "/host", owner).is_err()
+        assert unfinished("/host", owner, "failure").status != 200
+        assert std.sys.Fs.read_text("/external/save")? == "untouched"
+        assert std.sys.Fs.read_link("/host/node_modules")? == "/external"
+        std.sys.Fs.remove("/host/node_modules")?
+        std.sys.Fs.write("/host/package.json", b"{}")?
+        let .Ok(snapshot) = inventory("/host", owner, false) else { assert false; return }
+        std.sys.Fs.write("/host/save", b"mine")?
+        assert !discard("/host", snapshot)
+        assert std.sys.Fs.read_text("/host/save")? == "mine"
+    }
+}
+
+test "driver_prefix exchanges a verified tree and rolls back if the retiring driver changed" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir_mode("/host", 0o700)?
+        std.sys.Fs.write("/host/package.json", b"{\"version\":1}")?
+        let old = std.sys.Fs.lstat("/host")?
+        assert seal("/host", "/host", old).is_ok()
+        std.sys.Fs.create_dir_mode("/staged", 0o700)?
+        std.sys.Fs.write("/staged/package.json", b"{\"version\":2}")?
+        let fresh = std.sys.Fs.lstat("/staged")?
+        assert seal("/staged", "/host", fresh).is_ok()
+        std.sys.Fs.write("/host/added", b"mine")?
+        let rolled_back = commit("/host", "/staged", old, fresh, true, hemium.ok("{}"))
+        assert rolled_back.status != 200 && present("/host", old)
+        assert std.sys.Fs.read_text("/host/added")? == "mine"
+        assert !(std.sys.Fs.exists("/staged") ?? true)
+        std.sys.Fs.remove("/host/added")?
+        std.sys.Fs.create_dir_mode("/staged", 0o700)?
+        let blank = std.sys.Fs.lstat("/staged")?
+        assert commit("/host", "/staged", old, blank, false, hemium.ok("{}")).status == 200
+        assert !(std.sys.Fs.exists("/host") ?? true)
+        assert !(std.sys.Fs.exists("/staged") ?? true)
+    }
+}

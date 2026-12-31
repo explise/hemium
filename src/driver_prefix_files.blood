@@ -1,0 +1,183 @@
+// A receipt binds one immutable npm tree to a canonical destination and
+// directory identity, including while it is temporarily at a staging path.
+namespace hemium.driver_prefix
+
+priv const RECEIPT: str = ".hemium-driver.json"
+
+priv struct Member {
+    relative: str
+    info: std.sys.Stat
+}
+
+priv struct Inventory {
+    digest: str
+    members: Vec<Member>
+}
+
+priv fn same_entry(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.kind == b.kind && a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi
+}
+
+priv fn present(path: str, owner: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    let .Ok(now) = try std.sys.Fs.lstat(path) else { return false }
+    same_entry(owner, now) && now.mode == owner.mode
+}
+
+priv fn private_dir(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let .Ok(info) = try std.sys.Fs.lstat(path) else { return .None }
+    if info.kind != .Dir || (info.mode & 0o077) != 0 { return .None }
+    .Some(move info)
+}
+
+priv fn create_private(path: str, data: str) -> bool needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)
+        else { return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    (try std.sys.Fs.write_all(fd, data)).is_ok()
+}
+
+priv fn receipt_header(destination: str, owner: std.sys.Stat) -> str {
+    "{\"format\":\"hemium-driver-v1\",\"prefix\":${hemium.quote(destination)},\"directory\":\"${owner.dev}:${owner.inode}:${owner.inode_hi}:${owner.mode}\",\"sha256\":\""
+}
+
+priv fn receipt_value(destination: str, owner: std.sys.Stat, digest: str) -> str {
+    "${receipt_header(destination, owner)}$digest\"}\n"
+}
+
+// npm creates relative command links inside node_modules/.bin. Never
+// descend through a link. Its target must be a regular file in that tree.
+priv fn allowed_link(root: str, relative: str) -> Option<str> needs { std.sys.Fs } {
+    let directory = std.path.parent(relative) ?? ""
+    if directory != "node_modules/.bin" && !directory.ends_with("/node_modules/.bin") { return .None }
+    let path = std.path.join(root, relative)
+    let .Ok(link) = try std.sys.Fs.read_link(path) else { return .None }
+    if std.path.is_abs(link) { return .None }
+    let modules = std.path.join(root, std.path.parent(directory) ?? "")
+    let target = std.path.normalize(std.path.join(std.path.join(root, directory), link))
+    if !hemium.support.is_sub_path(modules, target) { return .None }
+    let .Ok(actual) = try std.sys.Fs.resolve(path) else { return .None }
+    if actual != target { return .None }
+    let .Ok(info) = try std.sys.Fs.lstat(target) else { return .None }
+    if info.kind != .File { return .None }
+    .Some(move link)
+}
+
+// Include contents as well as names, inode identities and metadata. Collect
+// only direct children of real directories, on the same filesystem. Descend
+// breadth-first so reversing the inventory removes children before parents.
+priv fn inventory(root: str, owner: std.sys.Stat, sealed: bool) -> Result<Inventory,str> needs { std.sys.Fs } {
+    let members = Vec.new<Member>()
+    members.push(Member { relative: "", info: owner.clone() })
+    let digest = std.crypto.Sha256.new()
+    let total = 0u64
+    let next = 0u64
+    while next < members.len() {
+        let parent = members[next].relative.clone()
+        let directory = if parent.is_empty() { root.clone() } else { std.path.join(root, parent) }
+        let container = members[next].info.clone()
+        next += 1
+        if container.kind != .Dir { continue }
+        if !present(directory, container) { return .Err("Driver directory changed at $directory") }
+        let .Ok(items) = try std.sys.Fs.list(directory) else { return .Err("Cannot inspect $directory") }
+        if items.len() + members.len() > 100000 { return .Err("Too many entries under $root") }
+        let names = Vec.new<str>()
+        for item in items { names.push(item.name.clone()) }
+        names.sort()
+        for name in names {
+            if name.is_empty() || name == "." || name == ".." || name.contains("/") {
+                return .Err("Unexpected directory entry under $directory")
+            }
+            if parent.is_empty() {
+                if sealed && name == RECEIPT { continue }
+                if name != "node_modules" && name != "package.json" && name != "package-lock.json" {
+                    return .Err("Unexpected entry $name under $root")
+                }
+            }
+            let relative = if parent.is_empty() { name.clone() } else { std.path.join(parent, name) }
+            let path = std.path.join(root, relative)
+            let .Ok(info) = try std.sys.Fs.lstat(path) else { return .Err("Cannot inspect $path") }
+            if info.dev != owner.dev || (info.kind != .Dir && info.nlink > 1) {
+                return .Err("Unexpected mount or hard link at $path")
+            }
+            if parent.is_empty() && ((name == "node_modules" && info.kind != .Dir) ||
+                    (name != "node_modules" && info.kind != .File)) {
+                return .Err("Unexpected file type at $path")
+            }
+            digest.update("${relative.len()}:$relative:${info.dev}:${info.inode}:${info.inode_hi}:${info.mode}:")
+            digest.update("${info.len}:${info.modified.ns}:${info.changed.ns}:")
+            match info.kind {
+                .File => {
+                    if info.len > 134217728 || total + info.len > 2147483648 { return .Err("Oversized driver tree at $path") }
+                    total += info.len
+                    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(path, info.len)
+                        else { return .Err("Cannot verify file $path") }
+                    if bytes.len() != info.len { return .Err("File changed at $path") }
+                    digest.update("file:")
+                    digest.update(bytes.view_of())
+                },
+                .Dir => digest.update("directory:"),
+                .Symlink => {
+                    let .Some(link) = allowed_link(root, relative) else { return .Err("Unexpected symbolic link at $path") }
+                    digest.update("link:${link.len()}:$link")
+                },
+                .Other => return .Err("Unexpected file type at $path"),
+            }
+            members.push(Member { relative: move relative, info: move info })
+        }
+    }
+    .Ok(Inventory { digest: std.enc.hex_str(digest.finish()), members: move members })
+}
+
+priv fn seal(root: str, destination: str, owner: std.sys.Stat) -> Result<(),str> needs { std.sys.Fs } {
+    let snapshot = match inventory(root, owner, false) {
+        .Ok(value) => value,
+        .Err(reason) => return .Err(reason),
+    }
+    let receipt = receipt_value(destination, owner, snapshot.digest)
+    if !present(root, owner) || !create_private(std.path.join(root, RECEIPT), receipt) {
+        return .Err("Cannot record ownership of $root")
+    }
+    .Ok(())
+}
+
+priv fn owned(root: str, destination: str, owner: std.sys.Stat) -> Result<Inventory,str> needs { std.sys.Fs } {
+    let path = std.path.join(root, RECEIPT)
+    let missing = "Expected an unchanged Hemium-owned driver prefix at $destination"
+    if !present(root, owner) { return .Err(missing) }
+    let .Ok(info) = try std.sys.Fs.lstat(path) else { return .Err(missing) }
+    if info.kind != .File || info.nlink > 1 || info.dev != owner.dev { return .Err(missing) }
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(path, 32768) else { return .Err(missing) }
+    let receipt = bytes.to_str() ?? ""
+    if !receipt.starts_with(receipt_header(destination, owner)) { return .Err(missing) }
+    let snapshot = match inventory(root, owner, true) {
+        .Ok(value) => value,
+        .Err(reason) => return .Err(reason),
+    }
+    if receipt != receipt_value(destination, owner, snapshot.digest) || !present(path, info) { return .Err(missing) }
+    snapshot.members.push(Member { relative: RECEIPT.clone(), info: move info })
+    .Ok(move snapshot)
+}
+
+// Never recursively delete an operator path. Only unlink verified objects.
+// A newly added child blocks rmdir even after an otherwise successful swap.
+priv fn discard(root: str, snapshot: Inventory) -> bool needs { std.sys.Fs } {
+    let i = snapshot.members.len()
+    while i > 0 {
+        i -= 1
+        let member = snapshot.members[i]
+        let path = if member.relative.is_empty() { root.clone() } else { std.path.join(root, member.relative) }
+        let .Ok(now) = try std.sys.Fs.lstat(path) else { return false }
+        if !same_entry(member.info, now) { return false }
+        if now.kind != .Dir && now.changed.ns != member.info.changed.ns { return false }
+        if (try std.sys.Fs.remove(path)).is_err() { return false }
+    }
+    true
+}
+
+// Only for an unsealed private directory just created by this invocation.
+priv fn unfinished(root: str, owner: std.sys.Stat, reason: str) -> hemium.Reply needs { std.sys.Fs } {
+    if inventory(root, owner, false) is .Ok(snapshot) {
+        if discard(root, snapshot) { return hemium.err("unknown error", reason) }
+    }
+    hemium.err("unknown error", "$reason. Check unfinished prefix at $root")
+}

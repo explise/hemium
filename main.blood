@@ -6,6 +6,8 @@ Hemium • local WebDriver automation
   hemium [server] [options]
   hemium driver list | plugin list | driver doctor [--manifest FILE]
   hemium driver install NAME[@VERSION] --prefix NEW_DIR [--source npm] [--offline] [--dry-run]
+  hemium driver update NAME[@VERSION] --prefix DIR [--offline] [--dry-run]
+  hemium driver uninstall NAME --prefix DIR [--dry-run]
   hemium driver list | driver doctor [NAME] --prefix DIR
   hemium setup [mobile|browser|desktop|reset] --dry-run [--manifest FILE]
 
