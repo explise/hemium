@@ -1,0 +1,44 @@
+// Startup and diagnostic helpers for the native server.
+namespace hemium
+
+pub const UPSTREAM_VERSION: str = "4.2.0"
+pub const UPSTREAM_REVISION: str = "2d6de5e09b2faf968e8ff7f733388845f205b5c7"
+
+pub fn build_info() -> str {
+    "{\"version\":${quote(VERSION)},\"appium\":{\"version\":${quote(UPSTREAM_VERSION)},\"gitSha\":${quote(UPSTREAM_REVISION)}}}"
+}
+
+pub fn configured_plugins(names: Vec<str>) -> Vec<str> {
+    if names.contains("all") { return ["fake", "storage", "images", "relaxed-caps", "universal-xml"] }
+    names.clone()
+}
+
+pub fn option_number(raw: str, key: str, fallback: u64) -> u64 {
+    std.num.parse_u64(field(raw, key)) ?? fallback
+}
+
+/// Reject a disallowed application URL before allocating or replacing a
+/// session. External drivers are responsible for their own DNS and redirects.
+pub fn app_policy(caps: str, rules: str) -> Reply {
+    if rules.is_empty() { return ok("null") }
+    let apps = Vec.new<str>()
+    let primary = text(caps, "app")
+    if !primary.is_empty() { apps.push(move primary) }
+    let other = field(caps, "otherApps")
+    if !other.is_empty() {
+        let parsed = hemium.helpers.parse_caps_array(other)
+        if parsed.status != 200 { return parsed }
+        for raw in array(parsed.body) {
+            if kind(raw) != "string" { return err("invalid argument", "Expected application names or URLs") }
+            apps.push(string(raw))
+        }
+    }
+    for app in apps {
+        let url = app.trim()
+        if !url.contains("://") { continue }
+        if !hemium.policy.app_url_allowed(rules, url) {
+            return err("invalid argument", "The application URL is not allowed by the server configuration")
+        }
+    }
+    ok("null")
+}

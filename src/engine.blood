@@ -7,6 +7,8 @@ priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
     let chosen = hemium.caps.negotiate_for(body, server.options.defaults, server.options.relaxed,
         true, server.options.backend != 0, server.options.drivers)
     if chosen.status != 200 { return chosen }
+    let policy = app_policy(chosen.body, server.options.app_rules)
+    if policy.status != 200 { return policy }
     let driver = lower(text(chosen.body, "automationName"))
     let fields = obj(chosen.body)
     let settings = if driver == "fake" { hemium.caps.pull_settings(mut fields) } else { "{}" }
@@ -24,6 +26,8 @@ priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
     let session = Session { id: id.clone(), created: wall, last: now }
     session.state.insert("caps", caps.clone())
     session.state.insert("sessionId", id.clone())
+    session.state.insert("fakePluginArgs", server.options.fake_plugin_args.clone())
+    session.state.insert("cliArgs", server.options.fake_driver_args.clone())
     session.state.insert("now", "$wall")
     let initialized = hemium.timeouts.init(mut session.state, caps)
     if initialized.status != 200 { return initialized }
@@ -71,7 +75,6 @@ priv fn fake_command(mut state: Map<str,str>, hit: hemium.routes.Hit, body: str,
         state.insert("deprecatedCommands", list(calls))
         return ok("null")
     }
-    if cmd == "getFakeDriverArgs" { return ok("{}") }
     if cmd == "getSettings" || cmd == "getTimeouts" || cmd == "timeouts" || cmd == "updateSettings" {
         let input = if cmd == "updateSettings" { field(body, "settings") } else { body.clone() }
         return hemium.timeouts.handle(mut state, cmd, hit.params, input)
@@ -186,7 +189,7 @@ priv fn resolve(server: Server, method: str, path: str) -> hemium.routes.Hit {
 pub fn Server.dispatch(mut server: Server, method: str, path: str, body: str, now: u64, wall: u64, query: str = "")
     -> Reply needs { std.sys.Random, std.sys.Clock, http.Client } {
     if method == "GET" && path == "/status" {
-        return ok("{\"ready\":true,\"message\":\"Hemium is ready\",\"build\":{\"version\":${quote(VERSION)}}}")
+        return ok("{\"ready\":true,\"message\":\"Hemium is ready\",\"build\":${build_info()}}")
     }
     if server.options.plugins.contains("storage") &&
         (path.starts_with("/appium/storage/") || path.starts_with("/storage/")) {

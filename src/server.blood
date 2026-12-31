@@ -115,8 +115,8 @@ pub layer WebDriver(move options: Options): http.Exchange, http.Ticker
 
 pub fn serve(move options: Options) needs { std.sys.Host } fails { std.sys.IoError, http.RouteConflict } {
     let port = options.port
-    let config = http.Config { max_body: 16777216, read_progress_ms: 15000 }
-    let settings = http.ServeOptions { config: config, tick_ms: .Some(20), max_conns: 256 }
+    let config = http.Config { max_body: 16777216, idle_ms: options.idle_ms, read_progress_ms: options.request_ms }
+    let settings = http.ServeOptions { config: config, tick_ms: .Some(20), max_conns: 256, drain_ms: options.shutdown_ms }
     let client = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide { http.WorkerLane.None, http.PipeLane.None, http.SseHub.None,
               http.LiteralLookup, tls.Disabled, http.ClientFetch(client), WebDriver(move options) } {

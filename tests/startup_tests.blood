@@ -1,0 +1,49 @@
+// Adapted from appium/bootstrap/{main-helpers,appium-initializer}, helpers/build
+// and base-driver/basedriver/{app-url-rules,configure-app}.
+namespace hemium
+
+test "startup build info is stable without a git checkout and matches status" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let info = build_info()
+        assert text(info, "version") == VERSION
+        assert text(field(info, "appium"), "gitSha") == UPSTREAM_REVISION
+        assert UPSTREAM_REVISION.len() == 40
+        let server = Server.new(Options {})
+        let status = server.dispatch("GET", "/status", "{}", 0, 0)
+        assert field(status.body, "build") == info
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "startup initializes independent Fake extension argument maps" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let a = Server.new(Options { plugins: ["fake"], fake_driver_args: "{\"sillyWebServerPort\":1234}", fake_plugin_args: "{\"host\":\"alpha\"}" })
+        let b = Server.new(Options { plugins: ["fake"], fake_plugin_args: "{\"host\":\"beta\"}" })
+        let caps = "{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"Fake\",\"appium:automationName\":\"Fake\"}}}"
+        let session = a.dispatch("POST", "/session", caps, 0, 1)
+        let id = text(session.body, "sessionId")
+        let driver = a.dispatch("GET", "/session/$id/fakedriverargs", "{}", 1, 2)
+        let plugin = a.dispatch("GET", "/session/$id/fakepluginargs", "{}", 1, 2)
+        assert field(driver.body, "sillyWebServerPort") == "1234"
+        assert text(plugin.body, "host") == "alpha"
+        let static_info = hemium.plugins.fake_serve_static(mut b.fake_plugin, "/cliArgs")
+        assert text(static_info.body, "host") == "beta"
+        assert configured_plugins(["all"]).contains("images")
+    }
+}
+
+test "startup rejects disallowed app URLs before overriding sessions or making a request" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let rules = "{\"allow\":[\"apps.example.org\"],\"httpsOnly\":true}"
+        let server = Server.new(Options { backend: 9100, override_sessions: true, app_rules: rules.clone() })
+        server.sessions.insert("active", Session { id: "active", created: 0, last: 0 })
+        let body = "{\"capabilities\":{\"alwaysMatch\":{\"platformName\":\"Android\",\"appium:automationName\":\"UiAutomator2\",\"appium:app\":\"https://other.example.org/file.apk?key=private\"}}}"
+        let result = server.dispatch("POST", "/session", body, 1, 2)
+        assert result.status == 400 && !result.body.contains("private")
+        assert server.sessions.contains("active") && http.ClientStubCtrl.request_count() == 0
+        assert app_policy("{\"app\":\"https://apps.example.org/app.zip\"}", rules).status == 200
+        assert app_policy("{\"app\":\"org.demo.app\"}", rules).status == 200
+        assert app_policy("{\"otherApps\":[\"a.apk\",\"http://apps.example.org/app.zip\"]}", rules).status == 400
+        assert app_policy("{\"otherApps\":\"['bad']\"}", rules).status == 400
+    }
+}

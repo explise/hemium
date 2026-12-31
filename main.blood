@@ -21,6 +21,14 @@ Hemium • local WebDriver automation
   --session-override             Close active sessions before starting a new one
   --log-level LEVEL              Set the minimum log level, or silent
   --log-timestamp                Include the UTC timestamp in milliseconds
+  --app-url-rules JSON           Check application URLs before session creation
+  -ka, --keep-alive-timeout N    HTTP idle timeout in seconds
+  --request-timeout N            Request read progress timeout in seconds
+  --shutdown-timeout N           Listener drain timeout in milliseconds
+  --bidi-heartbeat-interval N    Seconds between BiDi pings, 0 disables
+  --bidi-max-buffered-bytes N    Per-connection send queue threshold
+  --bidi-max-buffered-ms N       Grace period for slow readers in milliseconds
+  --show-build-info              Print server and upstream versions
   --show-config                  Print merged options and exit
   -v, --version                  Print version and exit
   -h, --help                     Show this message
@@ -68,7 +76,11 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
     let parsed = hemium.config.parse(args, config)
     if parsed.status != 200 { return diagnostic(text(parsed.body, "message")) }
     let raw = parsed.body.clone()
+    if field(raw, "showBuildInfo") == "true" { return print_result(build_info()) }
     if field(raw, "showConfig") == "true" { return print_result(raw) }
+    if !text(raw, "sslCertificatePath").is_empty() || !text(raw, "sslKeyPath").is_empty() {
+        return diagnostic("TLS termination is unavailable in this build")
+    }
     let address = text(raw, "address")
     if address != "localhost" && address != "127.0.0.1" { return diagnostic("Only loopback binding is supported") }
     let port = std.num.parse_u64(field(raw, "port")) ?? 4723
@@ -76,7 +88,7 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
     if port == backend { return diagnostic("The backend and listener need distinct ports") }
     let base = text(raw, "basePath")
     if base.ends_with("/") { base = base[0..base.len()-1].clone() }
-    let plugins = string_list(raw, "usePlugins")
+    let plugins = configured_plugins(string_list(raw, "usePlugins"))
     for name in plugins {
         if hemium.inspector.plugin_class(name).is_empty() {
             return diagnostic("Unknown plugin $name")
@@ -93,10 +105,20 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
     for name in string_list(raw, "useDrivers") { drivers.push(lower(name)) }
     let level = text(raw, "logLevel")
     if level.is_empty() { level = "info" }
+    if level.contains(":") { level = level.split(":")[0].clone() }
     let options = Options {
         port: port.to_u16(), backend: backend.to_u16(), base: base.clone(), discover: discover,
         cors: field(raw, "allowCors") == "true", relaxed: plugins.contains("relaxed-caps"),
         plugins: move plugins, drivers: move drivers, override_sessions: field(raw, "sessionOverride") == "true",
+        fake_driver_args: hemium.objects.get_path(raw, "driver.fake", "{}"),
+        fake_plugin_args: hemium.objects.get_path(raw, "plugin.fake", "{}"),
+        app_rules: field(raw, "appUrlRules"),
+        idle_ms: option_number(raw, "keepAliveTimeout", 600) * 1000,
+        request_ms: option_number(raw, "requestTimeout", 3600) * 1000,
+        shutdown_ms: option_number(raw, "shutdownTimeout", 5000),
+        heartbeat_ms: option_number(raw, "bidiHeartbeatInterval", 15) * 1000,
+        buffered_ms: option_number(raw, "bidiMaxBufferedMs", 30000),
+        buffered_bytes: option_number(raw, "bidiMaxBufferedBytes", 33554432),
         log_level: level.clone(), log_timestamp: field(raw, "logTimestamp") == "true", log_filters: field(raw, "logFilters"),
     }
     let defaults = field(raw, "defaultCapabilities")

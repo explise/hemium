@@ -15,6 +15,15 @@ pub struct Options {
     pub log_timestamp: bool = false
     pub log_filters: str = ""
     pub relaxed: bool = false
+    pub fake_driver_args: str = "{}"
+    pub fake_plugin_args: str = "{}"
+    pub app_rules: str = ""
+    pub idle_ms: u64 = 600000
+    pub request_ms: u64 = 3600000
+    pub shutdown_ms: u64 = 5000
+    pub heartbeat_ms: u64 = 15000
+    pub buffered_ms: u64 = 30000
+    pub buffered_bytes: u64 = 33554432
     pub defaults: str = "{}"
     pub plugins: Vec<str> = []
     pub source: str = hemium.fixture.XML
@@ -50,7 +59,7 @@ pub fn Server.new(move options: Options) -> Server {
     args.insert("logFilters", options.log_filters.clone())
     args.insert("maxRecordSize", "0")
     let logger = hemium.logging.init(args)
-    let plugin = hemium.plugins.new_fake_plugin("fake", Map.new())
+    let plugin = hemium.plugins.new_fake_plugin("fake", obj(options.fake_plugin_args))
     if options.plugins.contains("fake") { let _ = hemium.plugins.fake_update_server(mut plugin) }
     Server { options: move options, routes: hemium.routes.compile(), logger: move logger, fake_plugin: move plugin }
 }
