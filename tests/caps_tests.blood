@@ -85,3 +85,18 @@ test "caps use Appium base constraints and reject conflicting reset options" {
         assert negotiate(body, "{}", false).status == 400
     }
 }
+
+test "pull settings combines the batch and single forms and removes consumed caps" {
+    let caps = hemium.obj("{\"appium:settings[a]\":false,\"settings[b]\":3,\"settings\":{\"a\":true,\"c\":\"yes\"},\"platformName\":\"Fake\"}")
+    let settings = pull_settings(mut caps)
+    assert hemium.field(settings, "a") == "false"
+    assert hemium.field(settings, "b") == "3"
+    assert hemium.text(settings, "c") == "yes"
+    assert hemium.pack(caps) == "{\"platformName\":\"Fake\"}"
+}
+
+test "pull settings ignores non-object settings and malformed keys" {
+    let caps = hemium.obj("{\"settings\":null,\"settings[]\":3,\"appium:settings[two words]\":1}")
+    assert pull_settings(mut caps) == "{}"
+    assert caps.len() == 3
+}

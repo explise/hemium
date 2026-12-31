@@ -7,8 +7,12 @@ priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
     let chosen = hemium.caps.negotiate_for(body, server.options.defaults, server.options.relaxed,
         true, server.options.backend != 0, server.options.drivers)
     if chosen.status != 200 { return chosen }
-    let caps = chosen.body.clone()
-    let driver = lower(text(caps, "automationName"))
+    let driver = lower(text(chosen.body, "automationName"))
+    let fields = obj(chosen.body)
+    let settings = if driver == "fake" { hemium.caps.pull_settings(mut fields) } else { "{}" }
+    let initial = hemium.timeouts.update_settings_reply("{}", settings, hemium.timeouts.max_settings_size_bytes())
+    if initial.status != 200 { return initial }
+    let caps = pack(fields)
     if server.options.override_sessions {
         let ids = server.sessions.keys()
         server.release_sessions(ids)
@@ -24,6 +28,7 @@ priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
     let initialized = hemium.timeouts.init(mut session.state, caps)
     if initialized.status != 200 { return initialized }
     if driver == "fake" {
+        session.state.insert("settings", initial.body.clone())
         if server.options.plugins.contains("fake") { session.state.insert("fakePlugin", "true") }
         let ws = field(caps, "webSocketUrl")
         if ws != "" && kind(ws) != "boolean" {
@@ -61,9 +66,9 @@ priv fn fake_command(mut state: Map<str,str>, hit: hemium.routes.Hit, body: str,
         return hemium.images.handle(mut state, cmd, hit.params, body)
     }
     if cmd == "callDeprecatedCommand" {
-        let calls = array(read(state, "deprecated"))
+        let calls = array(read(state, "deprecatedCommands"))
         calls.push(quote(cmd))
-        state.insert("deprecated", list(calls))
+        state.insert("deprecatedCommands", list(calls))
         return ok("null")
     }
     if cmd == "getFakeDriverArgs" { return ok("{}") }

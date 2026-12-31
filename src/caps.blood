@@ -749,3 +749,27 @@ pub fn negotiate_for(body: str, defaults: str, relaxed: bool, require_driver: bo
     }
     hemium.ok(hemium.pack(values))
 }
+
+/// Port of Appium's pullSettings. Explicit bracket keys always win, even
+/// when the settings object appears later in the input.
+pub fn pull_settings(mut caps: Map<str,str>) -> str {
+    let settings = Map.new<str,str>()
+    let singles = Map.new<str,str>()
+    for original in caps.keys() {
+        let name = remove_appium_prefix(original)
+        if name == "settings" {
+            let raw = hemium.read(caps, original)
+            if hemium.kind(raw) != "object" { continue }
+            let batch = hemium.obj(raw)
+            for key in batch.keys_view() { settings.insert(key.clone(), hemium.read(batch, key)) }
+            let _ = caps.remove(original)
+        } else if name.starts_with("settings[") && name.ends_with("]") && name.len() > 10 {
+            let inner = name[9..name.len() - 1].clone()
+            if inner.contains(" ") || inner.contains("\t") || inner.contains("\r") || inner.contains("\n") { continue }
+            singles.insert(move inner, hemium.read(caps, original))
+            let _ = caps.remove(original)
+        }
+    }
+    for key in singles.keys_view() { settings.insert(key.clone(), hemium.read(singles, key)) }
+    hemium.pack(settings)
+}

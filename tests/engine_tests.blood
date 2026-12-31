@@ -66,3 +66,21 @@ test "engine session override releases prior downstream sessions before creating
         assert http.ClientStubCtrl.request_count() == 1
     }
 }
+
+test "engine exposes initial device settings on the Fake session and keeps them out of capabilities" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options {})
+        let caps = "{\"platformName\":\"Fake\",\"appium:automationName\":\"Fake\",\"appium:settings[limit]\":9,\"appium:settings\":{\"limit\":1,\"extra\":false}}"
+        let res = server.dispatch("POST", "/session", "{\"capabilities\":{\"alwaysMatch\":$caps}}", 0, 0)
+        assert res.status == 200
+        let id = text(res.body, "sessionId")
+        let returned = field(res.body, "capabilities")
+        assert !returned.contains("settings")
+        let route = "/session/$id/appium/settings"
+        let result = server.dispatch("GET", route, "{}", 1, 1)
+        assert field(result.body, "limit") == "9" && field(result.body, "extra") == "false"
+        let update = server.dispatch("POST", route, "{\"settings\":{\"limit\":4}}", 2, 2)
+        assert update.status == 200
+        assert field(server.dispatch("GET", route, "{}", 3, 3).body, "limit") == "4"
+    }
+}
