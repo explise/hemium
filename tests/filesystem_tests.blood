@@ -1,0 +1,385 @@
+// From packages/support/test/unit/{fs,fs-move,fs-mv,internal/move-operation,internal/walker}.spec.ts.
+namespace hemium.filesystem
+
+test "supportfs creation access bounded binary reads and recursive removal" {
+    provide { std.sys.MemFs } {
+        mkdir("/data")?
+        mkdir("/data")?
+        mkdirp("/data/nested/deep")?
+        assert has_access("/data")
+        assert !exists("/data/none")
+        assert !is_executable("/data/none")
+        let file = "/data/nested/deep/data"
+        std.sys.Fs.write(file, b"YOLO")?
+        assert exists(file)
+        assert to_in_memory_base64(file)? == "WU9MTw=="
+        assert (try read_file(file, 3)).is_err()
+        assert read_file(file, 4)?.to_str()? == "YOLO"
+        rimraf("/data")?
+        rimraf("/data")?
+        assert !exists(file)
+        assert !exists("/data")
+        assert (try rimraf("/")).is_err()
+    }
+}
+
+test "supportfs checksums use bytes and reject invalid algorithms and missing files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/a", b"abc")?
+        assert md5("/a")? == "900150983cd24fb0d6963f7d28e17f72"
+        assert hash("/a")? == "a9993e364706816aba3e25717850c26c9cd0d89d"
+        assert hash("/a", "SHA256")? == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert (try hash("/a", "unknown")).is_err()
+        assert (try hash("/missing")).is_err()
+    }
+}
+
+priv fn seed_walk() needs { std.sys.Fs } fails { std.sys.IoError } {
+    mkdirp("/root/d2")?
+    mkdirp("/root/d1")?
+    std.sys.Fs.write("/root/d2/b.txt", b"b")?
+    std.sys.Fs.write("/root/d1/a.txt", b"a")?
+}
+
+priv fn walk_paths(opts: WalkOptions) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths: Vec<str> = []
+    let walker = walk("/root", opts)
+    loop {
+        let .Some(item) = walker.next()? else { break }
+        paths.push(item.path)
+    }
+    paths
+}
+
+test "supportfs walker sorted shift pop and depth limit" {
+    provide { std.sys.MemFs } {
+        seed_walk()?
+        assert walk_paths(WalkOptions {})? == ["/root", "/root/d1", "/root/d2", "/root/d1/a.txt", "/root/d2/b.txt"]
+        assert walk_paths(WalkOptions { pop: true })? == ["/root", "/root/d2", "/root/d2/b.txt", "/root/d1", "/root/d1/a.txt"]
+        assert walk_paths(WalkOptions { depth_limit: 0 })? == ["/root", "/root/d1", "/root/d2"]
+        assert (try walk_paths(WalkOptions { max_entries: 2 })).is_err()
+    }
+}
+
+test "supportfs walker prunes excluded trees and stops on first accepting callback" {
+    provide { std.sys.MemFs } {
+        seed_walk()?
+        let walker = walk("/root")
+        let paths: Vec<str> = []
+        loop {
+            let .Some(entry) = walker.next_filtered({ path => !path.ends_with("/d1") })? else { break }
+            paths.push(entry.path)
+        }
+        assert paths == ["/root", "/root/d2", "/root/d2/b.txt"]
+        let count: u64 = 0
+        let found = walk_dir("/root", true, { path, dir =>
+            count += 1
+            !dir && path.ends_with("a.txt")
+        })?
+        assert count == 4
+        assert (found ?? "") == "/root/d1/a.txt"
+        assert walk_dir("/root", false, { _, dir => !dir })?.is_none()
+        assert (try walk_dir("/none", true, { _, _ => false })).is_err()
+        assert (try walk_dir("/root/d1/a.txt", true, { _, _ => false })).is_err()
+    }
+}
+
+test "supportfs copy preserves content filters source paths and prunes descendants" {
+    provide { std.sys.MemFs } {
+        seed_walk()?
+        std.sys.Fs.write("/root/skip.txt", b"skip")?
+        copy_filtered("/root", "/out/new", CopyOptions {}, { path =>
+            !path.ends_with("/d2") && !path.ends_with("skip.txt")
+        })?
+        assert !exists("/out/new/skip.txt")
+        assert !exists("/out/new/d2")
+        assert std.sys.Fs.read_text("/out/new/d1/a.txt")? == "a"
+        assert exists("/root/d1/a.txt")
+        assert (try copy_file("/root/no", "/x")).is_err()
+        assert (try copy_file("/root", "/root/new")).is_err()
+        assert (try copy_file("/root/d2/b.txt", "/out/new/d1/a.txt", CopyOptions { clobber: false })).is_err()
+        assert std.sys.Fs.read_text("/out/new/d1/a.txt")? == "a"
+        copy_file("/root/d2/b.txt", "/out/new/d1/a.txt")?
+        assert std.sys.Fs.read_text("/out/new/d1/a.txt")? == "b"
+    }
+}
+
+test "supportfs move file defaults to clobber but preserves both on conflict" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/from", b"new")?
+        std.sys.Fs.write("/to", b"old")?
+        assert (try mv("/from", "/to", MoveOptions { clobber: false })).is_err()
+        assert std.sys.Fs.read_text("/from")? == "new"
+        assert std.sys.Fs.read_text("/to")? == "old"
+        mv("/from", "/to")?
+        assert !exists("/from")
+        assert std.sys.Fs.read_text("/to")? == "new"
+        mv("/to", "/to")?
+        assert std.sys.Fs.read_text("/to")? == "new"
+        assert (try mv("/missing", "/to")).is_err()
+        assert (try mv("/to", "/missing/file")).is_err()
+        mv("/to", "/missing/file", MoveOptions { mkdirp: true })?
+        assert std.sys.Fs.read_text("/missing/file")? == "new"
+    }
+}
+
+test "supportfs move rejects invalid destinations before deleting empty directories" {
+    provide { std.sys.MemFs } {
+        mkdir("/empty")?
+        std.sys.Fs.write("/file", b"keep")?
+        assert (try mv("/empty", "/missing")).is_err()
+        assert (try mv("/empty", "/file")).is_err()
+        assert (try mv("/empty", "/empty/child", MoveOptions { mkdirp: true })).is_err()
+        assert exists("/empty")
+        assert !exists("/empty/child")
+        assert std.sys.Fs.read_text("/file")? == "keep"
+        mv("/empty", "/moved", MoveOptions { mkdirp: true })?
+        assert !exists("/empty") && exists("/moved")
+    }
+}
+
+test "supportfs move merges directory trees and preflights nested conflicts" {
+    provide { std.sys.MemFs } {
+        seed_walk()?
+        mkdir("/root/empty")?
+        mkdirp("/to/d2")?
+        std.sys.Fs.write("/to/preserve", b"extra")?
+        std.sys.Fs.write("/to/d2/b.txt", b"old")?
+        assert (try mv("/root", "/to", MoveOptions { clobber: false })).is_err()
+        assert exists("/root/d1/a.txt") && !exists("/to/d1")
+        assert std.sys.Fs.read_text("/to/d2/b.txt")? == "old"
+        mv("/root", "/to")?
+        assert !exists("/root")
+        assert exists("/to/empty")
+        assert std.sys.Fs.read_text("/to/preserve")? == "extra"
+        assert std.sys.Fs.read_text("/to/d1/a.txt")? == "a"
+        assert std.sys.Fs.read_text("/to/d2/b.txt")? == "b"
+    }
+}
+
+test "supportfs move preserves relative and dangling symlinks" {
+    provide { std.sys.MemFs } {
+        mkdir("/src")?
+        std.sys.Fs.write("/src/file", b"payload")?
+        std.sys.Fs.symlink("file", "/src/link")?
+        std.sys.Fs.symlink("missing", "/src/broken")?
+        mv("/src/broken", "/src/broken")?
+        assert std.sys.Fs.read_link("/src/broken")? == "missing"
+        mv("/src", "/dest", MoveOptions { mkdirp: true })?
+        assert std.sys.Fs.read_link("/dest/link")? == "file"
+        assert std.sys.Fs.read_link("/dest/broken")? == "missing"
+        assert std.sys.Fs.read_text("/dest/file")? == "payload"
+    }
+}
+
+test "supportfs sanitizes illegal characters reserved devices and Unicode byte length" {
+    assert sanitize_name(":file?.txt", "-") == "-file-.txt"
+    assert sanitize_name("a/b\\c\nd") == "abcd"
+    assert sanitize_name("a?b", "/") == "ab"
+    assert sanitize_name("...", "_") == "_"
+    assert sanitize_name("foo.txt. ") == "foo.txt"
+    for name in ["CON", "CON ", "lPt3.ext", "PrN", "aux", "NUL.zip", "COM9.log"] {
+        assert sanitize_name(name) == ""
+    }
+    let long = ""
+    for i in 0..110 { long.push("中") }
+    assert sanitize_name(long).len() == 255
+}
+
+test "supportfs glob handles shallow recursive absolute lazy and overlapping patterns" {
+    provide { std.sys.MemFs } {
+        seed_walk()?
+        std.sys.Fs.write("/root/test.spec.js", b"a")?
+        std.sys.Fs.write("/root/.hidden.spec.js", b"h")?
+        std.sys.Fs.write("/root/d1/é.txt", b"b")?
+        assert glob("/root", "*.spec.js")? == ["test.spec.js"]
+        assert glob("/root", "*.spec.js", true)? == ["/root/test.spec.js"]
+        assert glob("/root", "**/?.txt")?.len() == 3
+        assert glob("/root", "d?/a.*")? == ["d1/a.txt"]
+        assert glob("/root", ".hidden.*")? == [".hidden.spec.js"]
+        let matches = glob_iter("/root", ["d2", "d2/*", "**/b.txt"])?
+        let first = matches.next()?
+        let second = matches.next()?
+        assert first.is_some() && second.is_some()
+        if first is .Some(item) { assert item.path == "d2" && item.stats.kind is .Dir }
+        if second is .Some(item) { assert item.path == "d2/b.txt" && item.stats.kind is .File }
+        assert matches.next()?.is_none()
+    }
+}
+
+test "supportfs walker reports links on request and follows them by default" {
+    provide { std.sys.MemFs } {
+        mkdir("/root")?
+        std.sys.Fs.write("/target", b"ok")?
+        std.sys.Fs.symlink("/target", "/root/link")?
+        let regular = walk("/root")
+        let links = walk("/root", WalkOptions { preserve_symlinks: true })
+        assert regular.next()?.is_some() && links.next()?.is_some()
+        let followed = regular.next()?
+        let preserved = links.next()?
+        assert followed.is_some() && preserved.is_some()
+        if followed is .Some(file) { assert file.stats.kind is .File }
+        if preserved is .Some(link) { assert link.stats.kind is .Symlink }
+    }
+}
+
+test "supportfs distinct links to the same target remain distinct on conflict" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/target", b"payload")?
+        std.sys.Fs.symlink("target", "/one")?
+        std.sys.Fs.symlink("target", "/two")?
+        assert (try mv("/one", "/two", MoveOptions { clobber: false })).is_err()
+        assert std.sys.Fs.read_link("/one")? == "target"
+        mv("/one", "/two")?
+        assert (try std.sys.Fs.lstat("/one")).is_err()
+        assert std.sys.Fs.read_link("/two")? == "target"
+        assert std.sys.Fs.read_text("/target")? == "payload"
+    }
+}
+
+test "supportfs rename falls back only across devices and never deletes a failed source" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/from", b"payload")?
+        let file = Transfer { source: "/from", target: "/to", kind: .File }
+        let denied = std.sys.io(.Denied, "/from")
+        let cross = std.sys.io(.Other { code: std.os.EXDEV }, "/from")
+        assert (try finish_rename(file, true, .Err(denied))).is_err()
+        assert exists("/from") && !exists("/to")
+        mkdir("/to")?
+        assert (try finish_rename(file, true, .Err(cross.clone()))).is_err()
+        assert std.sys.Fs.read_text("/from")? == "payload"
+        rimraf("/to")?
+        finish_rename(file, true, .Err(cross.clone()))?
+        assert !exists("/from")
+        assert std.sys.Fs.read_text("/to")? == "payload"
+        std.sys.Fs.symlink("../missing", "/link")?
+        let link = Transfer { source: "/link", target: "/moved", kind: .Symlink }
+        finish_rename(link, true, .Err(cross))?
+        assert (try std.sys.Fs.lstat("/link")).is_err()
+        assert std.sys.Fs.read_link("/moved")? == "../missing"
+    }
+}
+
+test "supportfs walker skips link loops but reports missing paths and callback failures" {
+    provide { std.sys.MemFs } {
+        mkdir("/root")?
+        std.sys.Fs.symlink("loop", "/root/loop")?
+        std.sys.Fs.write("/root/z-healthy", b"yes")?
+        let result = walk_dir("/root", true, { _, dir => !dir })?
+        assert (result ?? "") == "/root/z-healthy"
+        let calls: u64 = 0
+        let failed = try walk_dir("/root", false, { path, _ =>
+            calls += 1
+            if !path.is_empty() { fail std.sys.io(.Denied, path) }
+            false
+        })
+        assert failed.is_err() && calls == 1
+        let walker = walk("/root")
+        assert walker.next()?.is_some()
+        rimraf("/root/loop")?
+        assert (try walker.next()).is_err()
+        assert walker.next()?.is_some()
+    }
+}
+
+test "supportfs directory alias and hardlink identity do not trigger deletion" {
+    provide { std.sys.MemFs } {
+        mkdir("/real")?
+        std.sys.Fs.write("/real/entry", b"keep")?
+        std.sys.Fs.symlink("/real", "/alias")?
+        mv("/real", "/alias")?
+        assert std.sys.Fs.read_link("/alias")? == "/real"
+        assert std.sys.Fs.read_text("/real/entry")? == "keep"
+        std.sys.Fs.link_os(std.path.OsPath.from_str("/real/entry"), std.path.OsPath.from_str("/other"))?
+        mv("/real/entry", "/other")?
+        assert std.sys.Fs.read_text("/real/entry")? == "keep"
+        assert std.sys.Fs.read_text("/other")? == "keep"
+    }
+}
+
+test "supportfs retry removal remains recursive forced and never follows links" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        seed_walk()?
+        std.sys.Fs.write("/outside", b"keep")?
+        std.sys.Fs.symlink("/outside", "/root/link")?
+        std.sys.Fs.symlink("/root", "/alias")?
+        rimraf("/alias/")?
+        assert (try std.sys.Fs.lstat("/alias")).is_err()
+        assert exists("/root/d1/a.txt")
+        let options = RemoveOptions { max_retries: 3, retry_delay_ms: 100 }
+        rimraf_with_retry("/root", options)?
+        rimraf_with_retry("/root", options)?
+        assert std.sys.Fs.read_text("/outside")? == "keep"
+        assert !exists("/root/d2/b.txt")
+        assert (try rimraf_with_retry("/", options)).is_err()
+        assert std.sys.Clock.Test.reading() == 0
+        assert transient_removal(.Other { code: std.os.EBUSY })
+        assert transient_removal(.NotEmpty)
+        assert !transient_removal(.Invalid)
+    }
+}
+
+test "supportfs copy can preserve or dereference a symlink and replaces a destination link" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/original", b"payload")?
+        std.sys.Fs.write("/untouched", b"keep")?
+        std.sys.Fs.symlink("original", "/link")?
+        std.sys.Fs.symlink("untouched", "/to")?
+        copy_file("/link", "/as-link")?
+        assert std.sys.Fs.read_link("/as-link")? == "original"
+        copy_file("/link", "/to", CopyOptions { dereference: true })?
+        assert std.sys.Fs.lstat("/to")?.kind is .File
+        assert std.sys.Fs.read_text("/to")? == "payload"
+        assert std.sys.Fs.read_text("/untouched")? == "keep"
+    }
+}
+
+test "supportfs move refuses an aliased child and handles spelling-only file changes" {
+    provide { std.sys.MemFs } {
+        mkdirp("/source/child")?
+        std.sys.Fs.write("/source/Foo.txt", b"abc")?
+        std.sys.Fs.symlink("/source/child", "/alias")?
+        assert (try mv("/source", "/alias/nested", MoveOptions { mkdirp: true })).is_err()
+        assert !exists("/source/child/nested")
+        mv("/source/Foo.txt", "/source/foo.txt")?
+        assert std.sys.Fs.read_text("/source/foo.txt")? == "abc"
+        assert !exists("/source/Foo.txt")
+    }
+}
+
+test "supportfs missing executable lookup only consults the injected path" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("PATH", "/bin")
+        mkdir("/bin")?
+        assert which("not-installed").is_none()
+        assert !is_executable("/bin")
+        std.sys.Fs.write("/bin/plain.txt", b"plain")?
+        if std.path.host_flavor() is .Posix { assert !is_executable("/bin/plain.txt") }
+    }
+}
+
+test "supportfs same path aliases do not delete the original or its dangling link" {
+    provide { std.sys.MemFs } {
+        mkdir("/tree")?
+        std.sys.Fs.write("/tree/note", b"keep")?
+        std.sys.Fs.symlink("missing", "/tree/broken")?
+        std.sys.Fs.symlink("/tree", "/alias")?
+        mv("/tree/note", "/tree/./note")?
+        mv("/tree/broken", "/alias/broken")?
+        assert std.sys.Fs.read_text("/tree/note")? == "keep"
+        assert std.sys.Fs.read_link("/tree/broken")? == "missing"
+    }
+}
+
+test "supportfs limits are checked before changing an existing tree" {
+    provide { std.sys.MemFs } {
+        seed_walk()?
+        mkdir("/out")?
+        assert (try mv("/root", "/out", MoveOptions { max_entries: 3 })).is_err()
+        assert std.sys.Fs.list("/out")?.is_empty()
+        assert walk_paths(WalkOptions {})?.len() == 5
+        mkdir("/root/d1/d1")?
+        assert (try mv("/root/d1", "/root")).is_err()
+        assert std.sys.Fs.read_text("/root/d1/a.txt")? == "a"
+    }
+}

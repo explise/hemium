@@ -1,0 +1,111 @@
+// From packages/support/test/unit/{internal/write-queue,util-lock-guard}.spec.ts.
+namespace hemium.file_queue
+
+test "supportfs queue enforces both budgets and serializes repeated paths" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let q = WriteQueue.new(2, 5)
+        q.submit("/a", b"ab")?
+        q.submit("/b", b"123")?
+        assert q.pending() == 2 && q.held_bytes() == 5
+        q.submit("/c", b"hello!")?
+        assert q.pending() == 1 && q.held_bytes() == 6
+        assert std.sys.Fs.read_text("/a")? == "ab"
+        q.submit("/a", b"v1")?
+        assert std.sys.Fs.read_text("/c")? == "hello!"
+        q.submit("/a", b"v2")?
+        assert std.sys.Fs.read_text("/a")? == "v1"
+        q.wait_for_key("/unused")?
+        assert q.has_key("/a")
+        q.wait_for_key("/a")?
+        assert std.sys.Fs.read_text("/a")? == "v2"
+        q.drain()?
+        assert q.pending() == 0 && q.held_bytes() == 0
+    }
+}
+
+test "supportfs queue settle lets other writes finish and drain remembers failure" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let q = WriteQueue.new(3, 1024)
+        std.sys.Fs.make_dir_all("/bad")?
+        q.submit("/bad", b"no")?
+        q.submit("/good", b"yes")?
+        q.settle()
+        assert std.sys.Fs.read_text("/good")? == "yes"
+        assert q.held_bytes() == 0 && q.pending() == 0
+        assert (try q.throw_if_failed()).is_err()
+        assert (try q.submit("/later", b"late")).is_err()
+        assert (try q.drain()).is_err()
+        assert !std.sys.Fs.exists("/later")?
+    }
+}
+
+test "supportfs lock serializes callers and returns the guarded value" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let path = "/test.lock"
+        assert !is_locked(path)
+        let result = with_lock(path, LockOptions {}, { =>
+            assert is_locked(path)
+            let attempt = try with_lock(path, LockOptions { timeout_ms: 250 }, { => "wrong" })
+            assert attempt.is_err()
+            assert is_locked(path)
+            "hello"
+        })?
+        assert result == "hello"
+        assert !is_locked(path)
+        assert std.sys.Clock.Test.reading() >= 250_000_000
+    }
+}
+
+test "supportfs lock recovers once on request and releases after a failed action" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.write("/test.lock", b"stale")?
+        let opts = LockOptions { timeout_ms: 10, try_recovery: true }
+        let result = try with_lock("/test.lock", opts, { =>
+            std.sys.Fs.write("/ran", b"yes")?
+            std.sys.Fs.read("/missing")?
+        })
+        assert result.is_err()
+        assert !is_locked("/test.lock")
+        assert std.sys.Fs.read_text("/ran")? == "yes"
+    }
+}
+
+test "supportfs lock bounds consecutive Windows permission retries" {
+    let retries: u64 = 0
+    assert !retryable(.NotPermitted, false, mut retries)
+    for i in 0..LOCK_EPERM_RETRIES { assert retryable(.NotPermitted, true, mut retries) }
+    assert !retryable(.NotPermitted, true, mut retries)
+    assert retryable(.Exists, true, mut retries)
+    assert retries == 0
+    assert retryable(.NotPermitted, true, mut retries)
+    assert !retryable(.Denied, true, mut retries)
+}
+
+test "supportfs write queue clamps zero job limits and rejects overlap at the byte limit" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let single = WriteQueue.new(0, 100)
+        single.submit("/first", b"a")?
+        single.submit("/second", b"b")?
+        assert single.pending() == 1
+        assert std.sys.Fs.read_text("/first")? == "a"
+        single.drain()?
+        let tiny = WriteQueue.new(8, 3)
+        tiny.submit("/left", b"12")?
+        tiny.submit("/right", b"34")?
+        assert tiny.pending() == 1 && tiny.held_bytes() == 2
+        assert std.sys.Fs.read_text("/left")? == "12"
+        tiny.drain()?
+        assert std.sys.Fs.read_text("/right")? == "34"
+    }
+}
+
+test "supportfs lock cleanup never removes a replacement owned by another caller" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let outcome = try with_lock("/a.lock", LockOptions {}, { =>
+            std.sys.Fs.rename("/a.lock", "/old.lock")?
+            std.sys.Fs.write("/a.lock", b"other")?
+        })
+        assert outcome.is_err()
+        assert std.sys.Fs.read_text("/a.lock")? == "other"
+    }
+}

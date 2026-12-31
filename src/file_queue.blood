@@ -1,0 +1,147 @@
+// From packages/support/lib/internal/{write-queue,lock-file}.ts and util.ts.
+namespace hemium.file_queue
+
+priv struct Write {
+    path: str
+    bytes: Vec<u8>
+}
+
+/// Independent writes run together. A conflicting key or a full batch
+/// forces a barrier before the next job can be accepted.
+pub struct WriteQueue {
+    priv max_jobs: u64
+    priv max_bytes: u64
+    priv jobs: Vec<Write>
+    priv bytes: u64 = 0
+    priv failure: Option<std.sys.IoError> = .None
+}
+
+pub fn WriteQueue.new(max_jobs: u64, max_bytes: u64) -> WriteQueue {
+    WriteQueue { max_jobs: std.num.max(max_jobs, 1), max_bytes, jobs: [] }
+}
+
+pub fn WriteQueue.pending(q: WriteQueue) -> u64 { q.jobs.len() }
+
+pub fn WriteQueue.held_bytes(q: WriteQueue) -> u64 { q.bytes }
+
+pub fn WriteQueue.has_key(q: WriteQueue, key: str) -> bool {
+    for job in q.jobs {
+        if job.path == key { return true }
+    }
+    false
+}
+
+pub fn WriteQueue.throw_if_failed(q: WriteQueue) fails { std.sys.IoError } {
+    if q.failure is .Some(err) { fail err.clone() }
+}
+
+pub fn WriteQueue.settle(mut q: WriteQueue) needs { std.sys.Fs, std.tasks.Tasks } {
+    if q.jobs.is_empty() { return }
+    let results = std.tasks.par_map<Write, Result<(), std.sys.IoError>>(q.jobs, { job =>
+        try std.sys.Fs.write(job.path, job.bytes)
+    })
+    for result in results {
+        if result is .Err(err) {
+            if q.failure.is_none() { q.failure = .Some(err.clone()) }
+        }
+    }
+    q.jobs.clear()
+    q.bytes = 0
+}
+
+pub fn WriteQueue.drain(mut q: WriteQueue) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    q.settle()
+    q.throw_if_failed()?
+}
+
+pub fn WriteQueue.wait_for_key(mut q: WriteQueue, key: str) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    if q.has_key(key) { q.drain()? }
+}
+
+pub fn WriteQueue.submit(mut q: WriteQueue, path: str, move bytes: Vec<u8>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    q.throw_if_failed()?
+    if !q.jobs.is_empty() && (q.jobs.len() >= q.max_jobs || q.bytes > q.max_bytes ||
+        bytes.len() > q.max_bytes - q.bytes || q.has_key(path)) {
+        q.drain()?
+    }
+    q.bytes += bytes.len()
+    q.jobs.push(Write { path: path.clone(), bytes: move bytes })
+}
+
+pub const LOCK_EPERM_RETRIES: u64 = 10
+pub const LOCK_RETRY_NS: u64 = 100_000_000
+
+pub struct LockOptions {
+    pub timeout_ms: u64 = 120_000
+    pub try_recovery: bool = false
+}
+
+pub fn is_locked(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+// EEXIST means that a lock was actually held, so reset consecutive EPERM.
+priv fn retryable(kind: std.sys.IoKind, windows: bool, mut retries: u64) -> bool {
+    if kind is .Exists {
+        retries = 0
+        return true
+    }
+    if windows && kind is .NotPermitted && retries < LOCK_EPERM_RETRIES {
+        retries += 1
+        return true
+    }
+    false
+}
+
+priv fn create_lock(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    errdefer { let _ = try std.sys.Fs.remove(path) }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.stat_fd(fd)?
+}
+
+priv fn acquire(path: str, opts: LockOptions) -> std.sys.Stat needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let timeout = std.num.min(opts.timeout_ms, std.u64.MAX / 1_000_000) * 1_000_000
+    let started = std.sys.Clock.now()
+    let recover = opts.try_recovery
+    let observed: Option<std.sys.Stat> = .None
+    let retries: u64 = 0
+    loop {
+        let result = try create_lock(path)
+        if result is .Ok(owner) { return owner }
+        if result is .Err(err) {
+            if !retryable(err.kind, std.path.host_flavor() is .Windows, mut retries) { fail err }
+            if recover && err.kind is .Exists && observed.is_none() {
+                observed = .Some(std.sys.Fs.lstat(path)?)
+            }
+            let elapsed = std.sys.Clock.now() - started
+            if elapsed < timeout {
+                std.sys.Clock.sleep(std.time.nanos(std.num.min(LOCK_RETRY_NS, timeout - elapsed)))
+                if std.sys.Clock.now() - started < timeout { continue }
+            }
+            if !(err.kind is .Exists) { fail err }
+            if !recover { fail std.sys.io(.TimedOut, path) }
+            recover = false
+            // A different owner may have taken the lock while this caller slept.
+            let .Some(stale) = observed else { fail std.sys.io(.TimedOut, path) }
+            if !(stale.kind is .File) { fail std.sys.io(.Invalid, path) }
+            release(path, stale)?
+            started = std.sys.Clock.now()
+        }
+    }
+}
+
+priv fn release(path: str, owner: std.sys.Stat) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let current = std.sys.Fs.lstat(path)?
+    if current.inode != owner.inode || current.inode_hi != owner.inode_hi || current.dev != owner.dev {
+        fail std.sys.io(.Invalid, path)
+    }
+    std.sys.Fs.remove(path)?
+}
+
+pub fn with_lock<R>(path: str, opts: LockOptions, action: () -> R from { action } fails E) -> R
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, E } {
+    let owner = acquire(path, opts)?
+    defer release(path, owner)?
+    action()?
+}
