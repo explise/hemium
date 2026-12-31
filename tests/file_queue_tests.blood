@@ -2,7 +2,7 @@
 namespace hemium.file_queue
 
 test "supportfs queue enforces both budgets and serializes repeated paths" {
-    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
         let q = WriteQueue.new(2, 5)
         q.submit("/a", b"ab")?
         q.submit("/b", b"123")?
@@ -24,7 +24,7 @@ test "supportfs queue enforces both budgets and serializes repeated paths" {
 }
 
 test "supportfs queue settle lets other writes finish and drain remembers failure" {
-    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
         let q = WriteQueue.new(3, 1024)
         std.sys.Fs.make_dir_all("/bad")?
         q.submit("/bad", b"no")?
@@ -82,7 +82,7 @@ test "supportfs lock bounds consecutive Windows permission retries" {
 }
 
 test "supportfs write queue clamps zero job limits and rejects overlap at the byte limit" {
-    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
         let single = WriteQueue.new(0, 100)
         single.submit("/first", b"a")?
         single.submit("/second", b"b")?
