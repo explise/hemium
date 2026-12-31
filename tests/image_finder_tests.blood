@@ -372,3 +372,83 @@ test "imageport driver action conversion preserves unmodified sequences and neve
   assert click.status == 200 && click.body.contains("pointerDown") && click.body.contains("pointerUp")
   assert !state.contains("actionLog")
 }
+
+test "imageport batch cache budgets decoded template and visualization bytes and preserves LRU" {
+  let state = Map.new<str,str>()
+  // Each payload is 6 bytes, plus 2 bytes for the visual, regardless of JSON size.
+  state.insert("imageCacheDataBytes", "16")
+  let items = Vec.new<ImageElement>()
+  for name in ["a", "b", "c"] {
+    let element = decode_snapshot("{\"id\":\"appium-image-element-$name\",\"template\":\"YWJjZGVm\",\"match\":\"Z28=\"}")
+    items.push(move element)
+  }
+  let rejected = register_elements(mut state, items, " throw ")
+  assert rejected.status == 400 && rejected.body.contains("Found 3 elements")
+  assert !state.contains("imgel:appium-image-element-a")
+  let accepted = register_elements(mut state, items)
+  assert hemium.array(accepted.body).len() == 2 && hemium.read(state, "imageCacheWarning").contains("first 2")
+  let recent = cached_element(mut state, items[0].id, false, true) ?? items[2].clone()
+  assert recent.id == items[0].id
+  assert hemium.string(element_reply(recent, "getAttribute", "visual").body) == "Z28="
+  register_element(mut state, items[2])
+  assert state.contains("imgel:appium-image-element-a") && state.contains("imgel:appium-image-element-c")
+  assert !state.contains("imgel:appium-image-element-b")
+  state.insert("imageCacheDataBytes", "7")
+  let oversized = register_elements(mut state, items)
+  assert oversized.status == 500 && oversized.body.contains("exceeds the cache size limit")
+  assert state.contains("imgel:appium-image-element-a")
+}
+
+test "imageport comparison callbacks honor crop offsets visual bytes and staleness isolation" {
+  let state = Map.new<str,str>()
+  let lookup = empty_lookup()
+  lookup.original = "YWJj"
+  lookup.area = Rect { x: 10, y: 120, width: 50, height: 40 }
+  lookup.matches.push(Match { rect: Rect { x: 3, y: 7, width: 2, height: 4 }, score: 0.8 })
+  lookup.visuals.push("Y3JvcC1tYXRjaA==")
+  let checked = register_matches(mut state, lookup, false, true)
+  assert checked.status == 200 && state.is_empty()
+  let element = decode_snapshot(checked.body)
+  assert element.rect.x == 13 && element.rect.y == 127
+  assert hemium.string(element_reply(element, "getAttribute", "visual").body) == lookup.visuals[0]
+  let accepted = register_matches(mut state, lookup, false)
+  let id = hemium.text(accepted.body, "ELEMENT")
+  assert id != element.id && state.contains("imgel:$id")
+  assert !state.contains("imgel:${element.id}")
+}
+
+test "imageport click uses the available driver transport with fractional device coordinates" {
+  let center = "{\"x\":125,\"y\":122.5}"
+  let fallback = tap_actions(center, "w3cActions", false, true)
+  let touch = hemium.array(hemium.field(fallback.body, "touch"))
+  assert touch.len() == 1
+  assert hemium.text(touch[0], "action") == "tap"
+  assert hemium.field(hemium.field(touch[0], "options"), "y") == "122.5"
+  assert tap_actions(center, "w3cActions", false, false).status == 500
+  assert tap_actions(center, "touchActions", true, false).status == 500
+  assert tap_strategy("{\"imageElementTapStrategy\":\"other\"}").status == 500
+  assert !needs_refresh("{\"checkForImageElementStaleness\":false}")
+  assert needs_refresh("{\"checkForImageElementStaleness\":false,\"autoUpdateImageElementPosition\":true}")
+}
+
+test "imageport identifies only direct image arguments and validates comparison mode before payload" {
+  assert image_element_argument("[1,\"fooappium-image-element-1\",{\"ELEMENT\":\"appium-image-element-2\"}]").is_none()
+  assert (image_element_argument("[\"name\",\"appium-image-element-3\",\"appium-image-element-4\"]") ?? "") == "appium-image-element-3"
+  let error = handle_compare("{\"mode\":\"unsupported\",\"firstImage\":\"\",\"secondImage\":\"\"}")
+  assert error.status == 400 && error.body.contains("comparison mode is unknown")
+}
+
+test "imageport a fresh native rectangle supersedes the density saved during an earlier lookup" {
+  let state = image_state(solid(12, 12, 230), "{\"fixImageFindScreenshotDims\":false}")
+  state.insert("width", "4")
+  state.insert("height", "4")
+  let area = SearchArea {
+    bounds: "{\"x\":1,\"y\":2,\"width\":2,\"height\":1}",
+    device_points: true, inherited: true, sx: 2.0, sy: 2.0,
+  }
+  let shot = prepare_screen(state, "{}", area)
+  assert shot.sx == 3.0 && shot.sy == 3.0
+  assert shot.area.x == 3 && shot.area.y == 6
+  assert shot.crop.width == 6 && shot.crop.height == 3
+  assert tap_strategy("{\"imageElementTapStrategy\":\"\"}").status == 500
+}

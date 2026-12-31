@@ -1,0 +1,243 @@
+// Typed adapters for packages/images-plugin/test/unit/{image-element,plugin,finder}.spec.ts.
+namespace hemium.unit_api
+
+priv fn images_result(mut state: Map<str,str>, reply: hemium.Reply) -> hemium.Reply {
+  if reply.status != 200 { return reply.clone() }
+  let warn = state.shift_remove("imageCacheWarning") ?? ""
+  hemium.ok("{\"state\":${hemium.pack(state)},\"value\":${reply.body},\"warning\":${hemium.quote(warn)}}")
+}
+
+priv fn images_register(raw: str, values: str, policy: str) -> hemium.Reply {
+  let state = hemium.obj(raw)
+  let elements = Vec.new<hemium.images.ImageElement>()
+  for item in hemium.array(values) { elements.push(hemium.images.decode_snapshot(item)) }
+  let reply = hemium.images.register_elements(mut state, elements, policy)
+  images_result(mut state, reply)
+}
+
+priv fn images_get(raw: str, id: str) -> hemium.Reply {
+  let state = hemium.obj(raw)
+  let .Some(el) = hemium.images.cached_element(mut state, id, false, true) else {
+    return images_result(mut state, hemium.ok("null"))
+  }
+  images_result(mut state, hemium.ok(hemium.images.encode_element(el)))
+}
+
+priv fn images_click(raw: str, settings: str, updated: str, methods: str) -> hemium.Reply {
+  let strategy = hemium.images.tap_strategy(settings)
+  if strategy.status != 200 { return strategy }
+  let el = hemium.images.decode_snapshot(raw)
+  if hemium.images.needs_refresh(settings) {
+    if updated == "null" { return hemium.images.stale_image() }
+    let current = hemium.images.decode_snapshot(updated)
+    let _ = hemium.images.update_position(mut el, current.rect, current.container_rect,
+        current.pixel_scale_x, current.pixel_scale_y, current.rect_in_pixels, settings)
+  }
+  let center = hemium.images.element_reply(el, "click", "")
+  let actions = hemium.images.tap_actions(center.body, hemium.string(strategy.body),
+      hemium.field(methods, "performActions") == "true", hemium.field(methods, "performTouch") == "true")
+  if actions.status != 200 { return actions }
+  hemium.ok("{\"element\":${hemium.images.encode_element(el)},\"tap\":${actions.body}}")
+}
+
+priv fn images_route(cmd: str, args: str, raw: str) -> hemium.Reply {
+  let params = Map.new<str,str>()
+  let argv = hemium.array(args)
+  let first = argv.get(0) ?? "null"
+  let body = "{\"using\":$first}"
+  let id = hemium.images.image_element_argument(args) ?? ""
+  if id.is_empty() && cmd.ends_with("FromElement") { id = hemium.string(argv.get(2) ?? "null") }
+  if !id.is_empty() { params.insert("elementId", id.clone()) }
+  let hit = hemium.routes.Hit { command: cmd.clone(), params: move params }
+  if !hemium.image_request(hit, body) { return hemium.ok("null") }
+  let native = hemium.image_driver_container(hemium.obj(raw), id)
+  hemium.ok("{\"elementId\":${hemium.quote(id)},\"native\":${hemium.quote(native)}}")
+}
+
+priv fn images_handle(raw: str, cmd: str, params: str, body: str) -> hemium.Reply {
+  let state = hemium.obj(raw)
+  let values = Map.new<str,str>()
+  let id = hemium.text(params, "elementId")
+  values.insert("elementId", id.clone())
+  values.insert("name", hemium.text(params, "name"))
+  state.insert("settings", hemium.field(params, "settings"))
+  if hemium.kind(hemium.field(params, "screenshot")) == "string" {
+    state.insert("screenshot", hemium.text(params, "screenshot"))
+    let bounds = hemium.field(params, "window")
+    state.insert("width", hemium.field(bounds, "width"))
+    state.insert("height", hemium.field(bounds, "height"))
+  }
+  let native = hemium.image_driver_container(state, id)
+  if !native.is_empty() && (cmd.ends_with("FromElement") || cmd == "click") {
+    let rect = hemium.field(params, "rect")
+    if hemium.kind(rect) != "object" { return hemium.err("unknown method", "Driver does not support getElementRect") }
+    state.insert("imageNativeRect:$native", move rect)
+  }
+  let result = if cmd == "performActions" || cmd == "click" {
+    hemium.images.actions_for_driver(mut state, cmd, values, body, true)
+  } else { hemium.images.handle(mut state, cmd, values, body) }
+  for key in ["settings", "width", "height", "screenshot", "imageNativeRect:$native"] { state.shift_remove(key) }
+  images_result(mut state, result)
+}
+
+priv fn images_rect(raw: str) -> hemium.images.Rect {
+  hemium.images.Rect {
+    x: hemium.images.parse_u64(hemium.field(raw, "x")), y: hemium.images.parse_u64(hemium.field(raw, "y")),
+    width: hemium.images.parse_u64(hemium.field(raw, "width")), height: hemium.images.parse_u64(hemium.field(raw, "height")),
+  }
+}
+
+// The fixture helper only needs solid white RGB PNG creation and metadata.
+// Read dimensions from the real decoded bytes, also for crops and resizes.
+priv fn images_png(spec: str) -> hemium.Reply {
+  let dims = images_rect(spec)
+  let img = hemium.images.blank_image(dims.width, dims.height)
+  if img.width == 0 || hemium.text(spec, "background") != "#fff" || hemium.field(spec, "channels") != "3" {
+    return hemium.err("invalid argument", "Expected a white RGB fixture")
+  }
+  hemium.images.fill_image(mut img, 255, 255, 255)
+  return hemium.ok(hemium.quote(hemium.images.image_to_base64(img)))
+}
+
+priv fn images_metadata(raw: str) -> hemium.Reply {
+  let bytes = hemium.images.base64_decode(raw)
+  let img = hemium.images.image_from_bytes(bytes)
+  if img.width == 0 { return hemium.err("invalid argument", "Invalid image bytes") }
+  let format = if bytes[0] == 255 { "jpeg" } else { "png" }
+  hemium.ok("{\"width\":${img.width},\"height\":${img.height},\"format\":\"$format\"}")
+}
+
+priv fn images_resize(raw: str, options: str, fit: bool) -> hemium.Reply {
+  let template = hemium.images.image_from_base64(raw)
+  let size = images_rect(options)
+  let result = if fit {
+    hemium.images.ensure_template_size(template, size.width, size.height)
+  } else {
+    hemium.images.scale_for_lookup(template, options,
+      hemium.field(options, "ignoreDefaultImageTemplateScale") == "true",
+      hemium.images.body_option_f64(options, "xScale", 1.0),
+      hemium.images.body_option_f64(options, "yScale", 1.0))
+  }
+  if template.width == result.width && template.height == result.height { return hemium.ok(hemium.quote(raw)) }
+  hemium.ok(hemium.quote(hemium.images.image_to_base64(result)))
+}
+
+priv fn images_screen(shot: str, size: str, settings: str, options: str) -> hemium.Reply {
+  if shot == "null" { return hemium.err("unknown method", "This driver does not support the required 'getScreenshot' command") }
+  let state = hemium.obj(size)
+  let raw = hemium.string(shot)
+  state.insert("screenshot", raw.clone())
+  state.insert("settings", settings.clone())
+  let area = hemium.images.SearchArea { device_points: hemium.field(options, "native") == "true" }
+  let container = hemium.field(options, "containerRect")
+  if hemium.kind(container) == "object" { area.bounds = move container }
+  let scale = hemium.field(options, "pixelScale")
+  if hemium.kind(scale) == "object" {
+    area.inherited = true
+    area.sx = hemium.images.body_option_f64(scale, "xScale", 1.0)
+    area.sy = hemium.images.body_option_f64(scale, "yScale", 1.0)
+    area.pixels = hemium.images.body_option_bool(options, "containerRectInPixels",
+      !hemium.images.body_option_bool(settings, "fixImageFindScreenshotDims", true))
+  }
+  let frame = hemium.images.prepare_screen(state, "{}", area)
+  if frame.error.status != 200 { return frame.error }
+  let fields = Map.new<str,str>()
+  if !area.bounds.is_empty() {
+    if frame.area.width == 0 { return hemium.ok("{\"crop\":null}") }
+    fields.insert("crop", hemium.images.rect_json(frame.area))
+  }
+  if frame.resized {
+    fields.insert("scale", "{\"xScale\":${frame.x_scale},\"yScale\":${frame.y_scale}}")
+  }
+  if area.device_points || area.inherited {
+    fields.insert("pixelScale", "{\"xScale\":${frame.sx},\"yScale\":${frame.sy}}")
+  }
+  let encoded = if frame.resized || frame.area.width > 0 { hemium.images.image_to_base64(frame.crop) } else { move raw }
+  fields.insert("screenshot", hemium.quote(encoded))
+  return hemium.ok(hemium.pack(fields))
+}
+
+priv fn images_plan(settings: str, bounds: str, options: str) -> hemium.Reply {
+  if bounds == "null" { return hemium.err("unknown method", "This driver does not support the required 'getWindowRect' command") }
+  let checking = hemium.field(options, "ignoreDefaultImageTemplateScale") == "true"
+  let plan = hemium.images.template_plan(settings, checking)
+  let threshold = hemium.images.body_option_f64(settings, "imageMatchThreshold", 0.4)
+  let visualize = hemium.images.body_option_bool(settings, "getMatchedImageResult", false)
+  let multiple = hemium.images.body_option_bool(options, "multiple", false)
+  let comparison = "{\"threshold\":$threshold,\"visualize\":$visualize,\"multiple\":$multiple}"
+  let scale = "{\"defaultImageTemplateScale\":${plan.factor},\"fixImageTemplateScale\":${plan.fix}}"
+  hemium.ok("{\"fit\":${plan.fit},\"scale\":$scale,\"mode\":\"${hemium.images.match_template_mode()}\",\"options\":$comparison}")
+}
+
+priv fn images_matches(raw: str, request: str, template: str, candidates: str) -> hemium.Reply {
+  let state = hemium.obj(raw)
+  let settings = hemium.field(request, "settings")
+  state.insert("settings", settings.clone())
+  let lookup = hemium.images.empty_lookup()
+  lookup.original = template.clone()
+  lookup.area = images_rect(hemium.field(request, "crop"))
+  let scale = hemium.field(request, "pixelScale")
+  lookup.sx = hemium.images.body_option_f64(scale, "xScale", 0.0)
+  lookup.sy = hemium.images.body_option_f64(scale, "yScale", 0.0)
+  lookup.pixels = !hemium.images.body_option_bool(settings, "fixImageFindScreenshotDims", true)
+  for match_info in hemium.array(candidates) {
+    let rect = images_rect(hemium.field(match_info, "rect"))
+    let score = hemium.images.parse_f64(hemium.field(match_info, "score"))
+    lookup.matches.push(hemium.images.Match { rect, score })
+    lookup.visuals.push(hemium.text(match_info, "visualization"))
+  }
+  let checking = hemium.field(request, "shouldCheckStaleness") == "true"
+  let multiple = hemium.field(request, "multiple") == "true"
+  let result = hemium.images.register_matches(mut state, lookup, multiple, checking)
+  state.shift_remove("settings")
+  images_result(mut state, result)
+}
+
+pub fn test_images(name: str, args: Vec<str>) -> hemium.Reply needs { std.sys.Random } {
+  let a = args.get(0) ?? "null"
+  let b = args.get(1) ?? "null"
+  let c = args.get(2) ?? "null"
+  let d = args.get(3) ?? "null"
+  match name {
+    "createPng" => images_png(a),
+    "metadata" => images_metadata(hemium.string(a)),
+    "ensureTemplateSize" => images_resize(hemium.string(a), b, true),
+    "fixImageTemplateScale" => images_resize(hemium.string(a), b, false),
+    "screen" => images_screen(a, b, c, d),
+    "plan" => images_plan(a, b, c),
+    "matches" => images_matches(a, b, hemium.string(c), d),
+    "validateLocator" => hemium.events.validate_locator_strategy(hemium.string(a), std.json.decode<Vec<str>>(b) ?? []),
+    "constants" => {
+      let prefix = hemium.images.IMAGE_ELEMENT_PREFIX
+      let strategy = hemium.images.image_strategy()
+      let features = hemium.images.match_features_mode()
+      let template = hemium.images.match_template_mode()
+      let similarity = hemium.images.get_similarity_mode()
+      hemium.ok("{\"IMAGE_ELEMENT_PREFIX\":\"$prefix\",\"IMAGE_STRATEGY\":\"$strategy\",\"MATCH_FEATURES_MODE\":\"$features\",\"MATCH_TEMPLATE_MODE\":\"$template\",\"GET_SIMILARITY_MODE\":\"$similarity\"}")
+    },
+    "wrapElement" => hemium.ok(hemium.support.wrap_element(hemium.string(a))),
+    "unwrapElement" => hemium.ok(hemium.quote(hemium.support.unwrap_element(a))),
+    "getImgElFromArgs" => hemium.ok(std.json.encode(hemium.images.image_element_argument(a))),
+    "newElement" => {
+      let .Ok(uuid) = try std.Uuid.v4() else { return hemium.err("unknown error", "Element ID unavailable") }
+      let el = hemium.images.decode_snapshot(a)
+      el.id = "${hemium.images.IMAGE_ELEMENT_PREFIX}${uuid.text()}"
+      hemium.ok(hemium.images.encode_element(el))
+    },
+    "equals" => hemium.ok(std.json.encode(hemium.images.element_equals(hemium.images.decode_snapshot(a), hemium.images.decode_snapshot(b)))),
+    "asElement" => hemium.ok(hemium.images.element_as_web_element(hemium.images.decode_snapshot(a))),
+    "element" => hemium.images.element_reply(hemium.images.decode_snapshot(a), hemium.string(b), hemium.string(c)),
+    "requiresRefresh" => {
+      let strategy = hemium.images.tap_strategy(a)
+      if strategy.status != 200 { return strategy }
+      hemium.ok(std.json.encode(hemium.images.needs_refresh(a)))
+    },
+    "click" => images_click(a, b, c, d),
+    "registerElements" => images_register(a, b, hemium.string(c)),
+    "getImageElement" => images_get(a, hemium.string(b)),
+    "compareImages" => hemium.images.handle_compare(a),
+    "route" => images_route(hemium.string(a), b, c),
+    "handle" => images_handle(a, hemium.string(b), c, d),
+    _ => hemium.err("unknown command", name),
+  }
+}

@@ -48,6 +48,17 @@ pub struct ImageElement {
   pub rect_in_pixels: bool
   pub native_id: str = ""
   pub original: str = ""
+  pub visual: str = ""
+}
+
+pub const IMAGE_ELEMENT_PREFIX: str = "appium-image-element-"
+
+pub fn image_element_argument(args: str) -> Option<str> {
+  for arg in hemium.array(args) {
+    let id = hemium.string(arg)
+    if id.starts_with(IMAGE_ELEMENT_PREFIX) { return .Some(move id) }
+  }
+  return .None
 }
 
 pub fn image_strategy() -> str {
@@ -546,7 +557,7 @@ pub fn element_id_for(template: Image, rect: Rect, score: f64) -> str {
     h = (h * 31) % 1000000007
     i += 1
   }
-  "appium-image-element-$h-${rect.x}-${rect.y}-${rect.width}-${rect.height}"
+  "${IMAGE_ELEMENT_PREFIX}$h-${rect.x}-${rect.y}-${rect.width}-${rect.height}"
 }
 
 pub fn assemble_image_element(id: str, template: Image, rect: Rect, score: f64, match_image: Image, container_rect: Rect, pixel_scale_x: f64, pixel_scale_y: f64, rect_in_pixels: bool) -> ImageElement {
@@ -622,6 +633,7 @@ pub fn element_reply(el: ImageElement, cmd: str, attr: str) -> hemium.Reply {
   }
   if cmd == "getAttribute" {
     if attr == "visual" {
+      if !el.visual.is_empty() { return hemium.ok(hemium.quote(el.visual)) }
       if el.match_image.width > 0 {
         let b = image_to_base64(el.match_image)
         return hemium.ok(hemium.quote(b))
@@ -644,7 +656,7 @@ pub fn element_reply(el: ImageElement, cmd: str, attr: str) -> hemium.Reply {
 
 pub fn encode_element(el: ImageElement) -> str {
   let tpl = if el.original.is_empty() { image_to_base64(el.template) } else { el.original.clone() }
-  let mi = if el.match_image.width > 0 { image_to_base64(el.match_image) } else { "" }
+  let mi = if !el.visual.is_empty() { el.visual.clone() } else if el.match_image.width > 0 { image_to_base64(el.match_image) } else { "" }
   let rip = if el.rect_in_pixels { "true" } else { "false" }
   let rid = hemium.quote(el.id)
   let rtpl = hemium.quote(tpl)
@@ -684,12 +696,17 @@ priv fn decode_metadata(raw: str) -> ImageElement {
   return el
 }
 
-pub fn decode_element(raw: str) -> ImageElement {
+pub fn decode_snapshot(raw: str) -> ImageElement {
   let el = decode_metadata(raw)
   el.original = hemium.text(raw, "template")
+  el.visual = hemium.text(raw, "match")
+  return el
+}
+
+pub fn decode_element(raw: str) -> ImageElement {
+  let el = decode_snapshot(raw)
   el.template = image_from_base64(el.original)
-  let match_b64 = hemium.text(raw, "match")
-  if !match_b64.is_empty() { el.match_image = image_from_base64(match_b64) }
+  if !el.visual.is_empty() { el.match_image = image_from_base64(el.visual) }
   return el
 }
 
@@ -745,6 +762,10 @@ pub fn body_option_bool(body: str, key: str, default: bool) -> bool {
 
 pub fn handle_compare(body: str) -> hemium.Reply {
   let mode = hemium.text(body, "mode")
+  let m = hemium.lower(mode)
+  if m != "matchtemplate" && m != "getsimilarity" && m != "matchfeatures" {
+    return hemium.err("invalid argument", "'$mode' images comparison mode is unknown")
+  }
   let first_b64 = hemium.text(body, "firstImage")
   let second_b64 = hemium.text(body, "secondImage")
   let first = image_from_base64(first_b64)
@@ -752,7 +773,6 @@ pub fn handle_compare(body: str) -> hemium.Reply {
   if first.width == 0 || first.height == 0 || second.width == 0 || second.height == 0 {
     return hemium.err("invalid argument", "Images must be valid PNG or JPEG files up to 4 megapixels")
   }
-  let m = hemium.lower(mode)
   if m == "matchtemplate" || m == "getsimilarity" {
     let .Some(method) = parse_metric(body) else {
       return hemium.err("invalid argument", "The matching method is unknown")
@@ -760,10 +780,7 @@ pub fn handle_compare(body: str) -> hemium.Reply {
     if m == "getsimilarity" { return compare_similarity(first, second, method, body_option_bool(body, "visualize", false)) }
     return compare_occurrences(first, second, method, body)
   }
-  if m == "matchfeatures" {
-    return compare_features(first, second, body)
-  }
-  hemium.err("invalid argument", "'$mode' images comparison mode is unknown")
+  compare_features(first, second, body)
 }
 
 pub fn param_or_body(params: Map<str, str>, body: str, key: str) -> str {
@@ -829,7 +846,7 @@ pub fn handle(mut state: Map<str, str>, cmd: str, params: Map<str, str>, body: s
   if cmd == "findElementsFromElement" {
     return handle_find_from(mut state, params, body, true)
   }
-  if hemium.read(params, "elementId").starts_with("appium-image-element-") || cmd == "elementDisplayed" || cmd == "getSize" || cmd == "getLocation" || cmd == "getLocationInView" || cmd == "getElementRect" || cmd == "getElementScreenshot" || cmd == "getAttribute" {
+  if hemium.read(params, "elementId").starts_with(IMAGE_ELEMENT_PREFIX) || cmd == "elementDisplayed" || cmd == "getSize" || cmd == "getLocation" || cmd == "getLocationInView" || cmd == "getElementRect" || cmd == "getElementScreenshot" || cmd == "getAttribute" {
     return handle_element_command(mut state, cmd, params, body)
   }
   hemium.err("unknown command", cmd)

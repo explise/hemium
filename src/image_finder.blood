@@ -3,15 +3,16 @@ namespace hemium.images
 
 // Entries are held in session order. Refresh on access, so a stale or
 // unknown reference can never be mistaken for a newly located instance.
-priv fn cached_element(mut state: Map<str,str>, id: str, load_images: bool = false) -> Option<ImageElement> {
+pub fn cached_element(mut state: Map<str,str>, id: str, load_images: bool = false, include_bytes: bool = false) -> Option<ImageElement> {
   let key = "imgel:$id"
   let .Some(raw) = state.shift_remove(key) else { return .None }
-  let el = if load_images { decode_element(raw) } else { decode_metadata(raw) }
+  let el = if load_images { decode_element(raw) } else if include_bytes { decode_snapshot(raw) } else { decode_metadata(raw) }
   state.insert(move key, move raw)
   return .Some(move el)
 }
 
 pub fn clear_image_elements(mut state: Map<str,str>) {
+  state.shift_remove("imageCacheWarning")
   for key in state.keys() {
     if key.starts_with("imgel:") { state.remove(key) }
   }
@@ -24,14 +25,14 @@ priv fn image_origin(action: str) -> str {
   if hemium.kind(origin) != "object" { return "" }
   let id = hemium.text(origin, "element-6066-11e4-a52e-4f735466cecf")
   if id.is_empty() { id = hemium.text(origin, "ELEMENT") }
-  if id.starts_with("appium-image-element-") { return id }
+  if id.starts_with(IMAGE_ELEMENT_PREFIX) { return id }
   return ""
 }
 
 priv fn resolve_actions(mut state: Map<str,str>, body: str) -> hemium.Reply {
   let sequences = if hemium.kind(body) == "array" { body.clone() } else { hemium.field(body, "actions") }
   if hemium.kind(sequences) != "array" { return hemium.err("invalid argument", "actions must be an array") }
-  if !sequences.contains("appium-image-element-") { return hemium.ok("{\"actions\":$sequences}") }
+  if !sequences.contains(IMAGE_ELEMENT_PREFIX) { return hemium.ok("{\"actions\":$sequences}") }
   let result = Vec.new<str>()
   for sequence in hemium.array(sequences) {
     let changed = false
@@ -63,33 +64,47 @@ pub fn native_container(state: Map<str,str>, image_id: str) -> str {
   hemium.text(hemium.read(state, "imgel:$image_id"), "native")
 }
 
-pub fn actions_for_driver(mut state: Map<str,str>, cmd: str, params: Map<str,str>, body: str) -> hemium.Reply {
-  if cmd == "performActions" { return resolve_actions(mut state, body) }
-  if cmd != "click" { return hemium.err("unknown command", cmd) }
-  let strategy = hemium.text(hemium.read(state, "settings"), "imageElementTapStrategy")
-  if !strategy.is_empty() && strategy != "w3cActions" && strategy != "touchActions" {
+pub fn tap_strategy(settings: str) -> hemium.Reply {
+  let strategy = hemium.text(settings, "imageElementTapStrategy")
+  if hemium.field(settings, "imageElementTapStrategy").is_empty() { strategy = "w3cActions" }
+  if strategy != "w3cActions" && strategy != "touchActions" {
     return hemium.err("unknown error", "Incorrect imageElementTapStrategy setting '$strategy'. Must be one of [\"touchActions\",\"w3cActions\"]")
   }
+  return hemium.ok(hemium.quote(strategy))
+}
+
+pub fn tap_actions(center: str, strategy: str, supports_w3c: bool, supports_touch: bool) -> hemium.Reply {
+  let x = hemium.field(center, "x")
+  let y = hemium.field(center, "y")
+  if strategy == "w3cActions" && supports_w3c {
+    let movement = "{\"type\":\"pointerMove\",\"x\":$x,\"y\":$y,\"duration\":0}"
+    let steps = "[$movement,{\"type\":\"pointerDown\",\"button\":0},{\"type\":\"pause\",\"duration\":125},{\"type\":\"pointerUp\",\"button\":0}]"
+    return hemium.ok("{\"actions\":[{\"type\":\"pointer\",\"id\":\"mouse\",\"parameters\":{\"pointerType\":\"touch\"},\"actions\":$steps}]}")
+  }
+  if supports_touch {
+    return hemium.ok("{\"touch\":[{\"action\":\"tap\",\"options\":{\"x\":$x,\"y\":$y}}]}")
+  }
+  return hemium.err("unknown error", "Driver did not implement the 'performTouch' command. Image elements require performTouch or performActions")
+}
+
+pub fn actions_for_driver(mut state: Map<str,str>, cmd: str, params: Map<str,str>, body: str, allow_touch: bool = false) -> hemium.Reply {
+  if cmd == "performActions" { return resolve_actions(mut state, body) }
+  if cmd != "click" { return hemium.err("unknown command", cmd) }
+  let strategy = tap_strategy(hemium.read(state, "settings"))
+  if strategy.status != 200 { return strategy }
   let center = handle_element_command(mut state, cmd, params, body)
   if center.status != 200 { return center }
-  let x = hemium.field(center.body, "x")
-  let y = hemium.field(center.body, "y")
-  let movement = "{\"type\":\"pointerMove\",\"x\":$x,\"y\":$y,\"duration\":0}"
-  let steps = "[$movement,{\"type\":\"pointerDown\",\"button\":0},{\"type\":\"pause\",\"duration\":125},{\"type\":\"pointerUp\",\"button\":0}]"
-  return hemium.ok("{\"actions\":[{\"type\":\"pointer\",\"id\":\"mouse\",\"parameters\":{\"pointerType\":\"touch\"},\"actions\":$steps}]}")
+  // The proxy forwards W3C only. A local driver can additionally accept a
+  // legacy touch sequence if explicitly requested.
+  let selected = if allow_touch { hemium.string(strategy.body) } else { "w3cActions" }
+  return tap_actions(center.body, selected, true, allow_touch)
 }
 
 pub fn perform_actions(mut state: Map<str,str>, cmd: str, params: Map<str,str>, body: str) -> hemium.Reply {
-  let resolved = actions_for_driver(mut state, cmd, params, body)
+  let resolved = actions_for_driver(mut state, cmd, params, body, true)
   if resolved.status != 200 { return resolved }
-  if cmd == "click" && hemium.text(hemium.read(state, "settings"), "imageElementTapStrategy") == "touchActions" {
-    let sequences = hemium.array(hemium.field(resolved.body, "actions"))
-    let steps = hemium.array(hemium.field(sequences[0], "actions"))
-    let x = hemium.field(steps[0], "x")
-    let y = hemium.field(steps[0], "y")
-    let tap = "[{\"action\":\"tap\",\"options\":{\"x\":$x,\"y\":$y}}]"
-    return hemium.fake.handle(mut state, "performActions", params, tap)
-  }
+  let touch = hemium.field(resolved.body, "touch")
+  if !touch.is_empty() { return hemium.fake.handle(mut state, "performActions", params, touch) }
   return hemium.fake.handle(mut state, "performActions", params, resolved.body)
 }
 
@@ -188,7 +203,8 @@ priv fn native_bounds(state: Map<str,str>, id: str) -> hemium.Reply {
   return hemium.elements.element_info(state, params, "{}", "rect")
 }
 
-priv struct SearchArea {
+pub struct SearchArea {
+  pub device_points: bool = false
   pub bounds: str = ""
   pub native_id: str = ""
   pub inherited: bool = false
@@ -209,7 +225,11 @@ priv fn inherited_area(el: ImageElement, checking: bool) -> SearchArea {
   }
 }
 
-priv struct Lookup {
+pub struct Lookup {
+  pub visuals: Vec<str> = []
+  pub x_scale: f64 = 1.0
+  pub y_scale: f64 = 1.0
+  pub resized: bool = false
   pub matches: Vec<Match> = []
   pub area: Rect
   pub template: Image
@@ -222,7 +242,7 @@ priv struct Lookup {
   pub error: hemium.Reply = hemium.Reply {}
 }
 
-priv fn empty_lookup() -> Lookup {
+pub fn empty_lookup() -> Lookup {
   Lookup { area: empty_rect(), template: blank_image(0, 0), crop: blank_image(0, 0) }
 }
 
@@ -260,7 +280,9 @@ priv fn matched_regions(mut result: Lookup, threshold: f64, limit: u64, multiple
   }
 }
 
-priv fn search(state: Map<str,str>, body: str, template: Image, area: SearchArea, multiple: bool, checking: bool) -> Lookup {
+// The same crop and normalization are needed by built-in matching and by
+// drivers that supply a separate image comparison callback.
+pub fn prepare_screen(state: Map<str,str>, body: str, area: SearchArea) -> Lookup {
   let result = empty_lookup()
   let settings = hemium.read(state, "settings")
   let shot = hemium.text(body, "screenshot")
@@ -278,7 +300,10 @@ priv fn search(state: Map<str,str>, body: str, template: Image, area: SearchArea
   let sh = hemium.support.parse_leading_u64(hemium.read(state, "height")) ?? full.height
   let layout = screen_layout(full, sw, sh, normalize)
   if !reasonable_size(layout.width, layout.height) { return invalid_lookup("Normalized screenshot exceeds the image limit") }
-  if full.width != layout.width || full.height != layout.height { full = scale_image(full, layout.width, layout.height) }
+  result.x_scale = layout.x_scale
+  result.y_scale = layout.y_scale
+  result.resized = full.width != layout.width || full.height != layout.height
+  if result.resized { full = scale_image(full, layout.width, layout.height) }
 
   let override = !option_raw(body, "pixelScale").is_empty() || !option_raw(body, "pixelScaleX").is_empty() || !option_raw(body, "pixelScaleY").is_empty()
   result.pixels = body_option_bool(body, "rectInPixels", !normalize || override)
@@ -286,7 +311,7 @@ priv fn search(state: Map<str,str>, body: str, template: Image, area: SearchArea
   if override {
     result.sx = body_option_f64(body, "pixelScaleX", density)
     result.sy = body_option_f64(body, "pixelScaleY", density)
-  } else if !area.native_id.is_empty() || !area.inherited {
+  } else if !area.native_id.is_empty() || area.device_points || !area.inherited {
     result.sx = layout.density_x
     result.sy = layout.density_y
   } else {
@@ -303,6 +328,8 @@ priv fn search(state: Map<str,str>, body: str, template: Image, area: SearchArea
     if native.status != 200 { result.error = move native; return result }
     bounds = move native.body
     result.native_id = area.native_id.clone()
+  }
+  if !area.native_id.is_empty() || area.device_points {
     if result.pixels { kx = result.sx; ky = result.sy }
   } else if area.inherited && area.pixels != result.pixels {
     kx = if result.pixels { area.sx } else { 1.0 / area.sx }
@@ -315,13 +342,41 @@ priv fn search(state: Map<str,str>, body: str, template: Image, area: SearchArea
     if result.area.width == 0 { return result }
     result.crop = crop_image(full, result.area)
   }
-  let prepared = if body_option_bool(settings, "fixImageTemplateSize", false) {
+  return result
+}
+
+pub struct TemplatePlan {
+  pub fit: bool
+  pub fix: bool
+  pub factor: f64
+}
+
+pub fn template_plan(settings: str, checking: bool) -> TemplatePlan {
+  TemplatePlan {
+    fit: body_option_bool(settings, "fixImageTemplateSize", false),
+    fix: !checking && body_option_bool(settings, "fixImageTemplateScale", false),
+    factor: if checking { 1.0 } else { body_option_f64(settings, "defaultImageTemplateScale", 1.0) },
+  }
+}
+
+// A caller can suppress the user default while applying an explicit scale.
+// A staleness check instead suppresses both through template_plan.
+pub fn scale_for_lookup(template: Image, settings: str, ignore_default: bool, sx: f64, sy: f64) -> Image {
+  let plan = template_plan(settings, false)
+  let factor = if ignore_default { 1.0 } else { plan.factor }
+  return fix_template_scale(template, factor, plan.fix, sx, sy)
+}
+
+priv fn search(state: Map<str,str>, body: str, template: Image, area: SearchArea, multiple: bool, checking: bool) -> Lookup {
+  let result = prepare_screen(state, body, area)
+  if result.error.status != 200 || result.crop.width == 0 { return result }
+  let settings = hemium.read(state, "settings")
+  let plan = template_plan(settings, checking)
+  let prepared = if plan.fit {
     ensure_template_size(template, result.crop.width, result.crop.height)
   } else { clone_image(template) }
-  if !checking {
-    let factor = body_option_f64(settings, "defaultImageTemplateScale", 1.0)
-    let fix = body_option_bool(settings, "fixImageTemplateScale", false)
-    if factor != 1.0 || fix { prepared = fix_template_scale(prepared, factor, fix, layout.x_scale, layout.y_scale) }
+  if plan.factor != 1.0 || plan.fix {
+    prepared = fix_template_scale(prepared, plan.factor, plan.fix, result.x_scale, result.y_scale)
   }
   if prepared.width == 0 { return invalid_lookup("Scaled template exceeds the image limit or has an empty dimension") }
   if prepared.width == template.width && prepared.height == template.height {
@@ -336,8 +391,8 @@ priv fn search(state: Map<str,str>, body: str, template: Image, area: SearchArea
   return result
 }
 
-// Keep the existing serialized-byte budget, including base64 and metadata.
-// Batch admission is decided first, so a throw never evicts an existing ID.
+// Bound both the serialized session footprint and the template/visual data
+// requested by a finder. The latter is measured in bytes before base64 encoding.
 priv const IMAGE_CACHE_BYTES: u64 = 33554432
 priv const IMAGE_CACHE_ITEMS: u64 = 100
 
@@ -351,98 +406,160 @@ priv fn cache_bytes(state: Map<str,str>) -> u64 {
   std.num.min(requested, IMAGE_CACHE_BYTES)
 }
 
-priv fn make_room(mut state: Map<str,str>, count: u64, size: u64) {
-  let keys = Vec.new<str>()
-  let total = size
-  for key in state.keys_view() {
-    if !key.starts_with("imgel:") { continue }
-    if state.get_view(key) is .Some(entry) { total += entry.len() }
-    keys.push(key.clone())
-  }
-  let entries = count + keys.len()
-  let max_count = cache_items(state)
-  let max_bytes = cache_bytes(state)
-  for key in keys {
-    if entries <= max_count && total <= max_bytes { break }
-    if state.shift_remove(key) is .Some(previous) {
-      entries -= 1
-      total -= previous.len()
-    }
+priv fn binary_size(s: str) -> u64 {
+  let padding: u64 = if s.ends_with("==") { 2 } else if s.ends_with("=") { 1 } else { 0 }
+  let length = s.len() - padding
+  length / 4 * 3 + (length % 4) * 3 / 4
+}
+
+priv fn data_size(entry: str) -> u64 {
+  binary_size(hemium.text(entry, "template")) + binary_size(hemium.text(entry, "match"))
+}
+
+priv struct ImageBatch {
+  pub entries: Vec<str> = []
+  pub ids: Vec<str> = []
+  pub handles: Vec<str> = []
+  pub bytes: u64 = 0
+  pub data: u64 = 0
+  pub max_count: u64
+  pub max_bytes: u64
+  pub max_data: u64
+  pub error: hemium.Reply = hemium.Reply {}
+}
+
+priv fn ImageBatch.new(state: Map<str,str>) -> ImageBatch {
+  ImageBatch {
+    max_count: cache_items(state), max_bytes: cache_bytes(state),
+    max_data: std.num.parse_u64(hemium.read(state, "imageCacheDataBytes")) ?? std.u64.MAX,
   }
 }
 
-pub fn register_element(mut state: Map<str,str>, el: ImageElement) {
-  let key = "imgel:${el.id}"
+priv fn ImageBatch.accept(mut batch: ImageBatch, el: ImageElement) -> bool {
+  if batch.entries.len() >= batch.max_count { return false }
   let encoded = encode_element(el)
-  if encoded.len() > cache_bytes(state) { return }
-  state.shift_remove(key)
-  make_room(mut state, 1, encoded.len())
-  state.insert(move key, move encoded)
+  let bytes = encoded.len()
+  let size = if batch.max_data == std.u64.MAX { 0 } else { data_size(encoded) }
+  if batch.bytes + bytes > batch.max_bytes || batch.data + size > batch.max_data {
+    if batch.entries.is_empty() {
+      let total = if size > batch.max_data { size } else { bytes }
+      let max = if size > batch.max_data { batch.max_data } else { batch.max_bytes }
+      batch.error = hemium.err("unknown error", "The image element takes $total bytes, which exceeds the cache size limit of $max bytes. Use a smaller template image")
+    }
+    return false
+  }
+  batch.bytes += bytes
+  batch.data += size
+  batch.entries.push(move encoded)
+  batch.ids.push(el.id.clone())
+  batch.handles.push(element_as_web_element(el))
+  return true
+}
+
+priv fn ImageBatch.commit(batch: ImageBatch, mut state: Map<str,str>, count: u64, strict: bool, multiple: bool) -> hemium.Reply {
+  if batch.error.status != 200 { return batch.error.clone() }
+  let kept = batch.entries.len()
+  let cap = batch.max_count
+  let max_bytes = std.num.min(batch.max_bytes, batch.max_data)
+  if kept < count && strict {
+    return hemium.err("invalid argument", "Found $count elements, which exceeds the element cache limits ($cap elements, $max_bytes bytes). Use a narrower locator or set the 'elementsCacheOverflowPolicy' setting to 'truncate'")
+  }
+  // Only after the whole result is admissible can we touch the LRU order.
+  for id in batch.ids { state.shift_remove("imgel:$id") }
+  let keys = Vec.new<str>()
+  let total = batch.bytes
+  let data = batch.data
+  for key in state.keys_view() {
+    if !key.starts_with("imgel:") { continue }
+    if state.get_view(key) is .Some(entry) {
+      total += entry.len()
+      if batch.max_data != std.u64.MAX { data += data_size(entry) }
+    }
+    keys.push(key.clone())
+  }
+  let entries = kept + keys.len()
+  for key in keys {
+    if entries <= cap && total <= batch.max_bytes && data <= batch.max_data { break }
+    if state.shift_remove(key) is .Some(previous) {
+      entries -= 1
+      total -= previous.len()
+      if batch.max_data != std.u64.MAX { data -= data_size(previous) }
+    }
+  }
+  for i in 0..kept { state.insert("imgel:${batch.ids[i]}", batch.entries[i].clone()) }
+  state.shift_remove("imageCacheWarning")
+  if kept < count {
+    state.insert("imageCacheWarning", "Found $count elements, but only the first $kept are returned because of the element cache limits ($cap elements, $max_bytes bytes). Use a narrower locator")
+  }
+  if multiple || kept == 0 { return hemium.ok(hemium.list(batch.handles)) }
+  return hemium.ok(batch.handles[0])
+}
+
+pub fn register_elements(mut state: Map<str,str>, elements: Vec<ImageElement>, policy: str = "truncate") -> hemium.Reply {
+  let batch = ImageBatch.new(state)
+  for el in elements {
+    if !batch.accept(el) { break }
+  }
+  return batch.commit(mut state, elements.len(), hemium.lower(policy.trim()) == "throw", true)
+}
+
+pub fn register_element(mut state: Map<str,str>, el: ImageElement) {
+  let batch = ImageBatch.new(state)
+  if batch.accept(el) { let _ = batch.commit(mut state, 1, false, false) }
 }
 
 priv fn absolute_rect(local: Rect, area: Rect) -> Rect {
   Rect { x: local.x + area.x, y: local.y + area.y, width: local.width, height: local.height }
 }
 
-priv fn register_matches(mut state: Map<str,str>, lookup: Lookup, multiple: bool) -> hemium.Reply {
+priv fn image_miss(multiple: bool) -> hemium.Reply {
+  let miss = if multiple { hemium.ok("[]") } else { hemium.err("no such element", "") }
+  miss.image_miss = true
+  return miss
+}
+
+// External comparators can return marks as encoded bytes. A staleness
+// lookup returns the matching snapshot without admitting a fresh handle.
+pub fn register_matches(mut state: Map<str,str>, lookup: Lookup, multiple: bool, checking: bool = false) -> hemium.Reply {
   if lookup.error.status != 200 { return lookup.error.clone() }
   let count = lookup.matches.len()
-  if count == 0 {
-    let miss = if multiple { hemium.ok("[]") } else { hemium.err("no such element", "") }
-    miss.image_miss = true
-    return miss
-  }
+  if count == 0 { return image_miss(multiple) }
   let settings = hemium.read(state, "settings")
-  let visualize = body_option_bool(settings, "getMatchedImageResult", false)
+  let visualize = lookup.visuals.is_empty() && body_option_bool(settings, "getMatchedImageResult", false)
   let strict = hemium.lower(hemium.text(settings, "elementsCacheOverflowPolicy").trim()) == "throw"
-  let cap = cache_items(state)
-  let max_bytes = cache_bytes(state)
-  if strict && count > cap {
-    return hemium.err("invalid argument", "Found $count elements, which exceeds the element cache limits ($cap elements, $max_bytes bytes). Use a narrower locator or set the 'elementsCacheOverflowPolicy' setting to 'truncate'")
-  }
-  let entries = Vec.new<str>()
-  let ids = Vec.new<str>()
-  let handles = Vec.new<str>()
+  let batch = ImageBatch.new(state)
   let serial = parse_u64(hemium.read(state, "imageSerial"))
   let session = hemium.read(state, "sessionId")
-  let prefix = if session.is_empty() { "appium-image-element-" } else { "appium-image-element-$session-" }
-  let bytes: u64 = 0
+  let prefix = if session.is_empty() { IMAGE_ELEMENT_PREFIX } else { "${IMAGE_ELEMENT_PREFIX}$session-" }
   let original = if lookup.original.is_empty() { image_to_base64(lookup.template) } else { lookup.original.clone() }
   if original.len() > 16777216 { return hemium.err("unknown error", "Scaled template cannot be cached. Use a smaller template image") }
+  if serial > std.u64.MAX - batch.max_count { return hemium.err("unknown error", "No more image identifiers available") }
   for m in lookup.matches {
-    if entries.len() >= cap { break }
-    if visualize && (entries.len() + 1) * lookup.crop.width * lookup.crop.height > MAX_PIXELS {
+    if m.rect.x > std.u64.MAX - lookup.area.x || m.rect.y > std.u64.MAX - lookup.area.y {
+      return hemium.err("invalid argument", "Invalid image match coordinates")
+    }
+    if batch.entries.len() == batch.max_count { break }
+    if visualize && (batch.entries.len() + 1) * lookup.crop.width * lookup.crop.height > MAX_PIXELS {
       return hemium.err("invalid argument", "Requested visualizations exceed the image limit")
     }
     let visual = if visualize { render_visualization(lookup.crop, m.rect) } else { blank_image(0, 0) }
     let rect = absolute_rect(m.rect, lookup.area)
-    let id = "$prefix${serial + entries.len() + 1}"
     let el = ImageElement {
-      id: id.clone(), template: blank_image(0, 0), original: original.clone(), rect: rect,
+      id: "$prefix${serial + batch.entries.len() + 1}", template: blank_image(0, 0), original: original.clone(), rect: rect,
       score: m.score, match_image: move visual, container_rect: lookup.area,
       pixel_scale_x: lookup.sx, pixel_scale_y: lookup.sy, rect_in_pixels: lookup.pixels,
       native_id: lookup.native_id.clone(),
+      visual: lookup.visuals.get(batch.entries.len()) ?? "",
     }
-    let encoded = encode_element(el)
-    if encoded.len() + bytes > max_bytes {
-      if entries.is_empty() {
-        return hemium.err("unknown error", "The image element takes ${encoded.len()} bytes, which exceeds the cache size limit of $max_bytes bytes. Use a smaller template image")
-      }
-      break
+    if checking {
+      el.id = "${prefix}check-$serial"
+      return hemium.ok(encode_element(el))
     }
-    bytes += encoded.len()
-    entries.push(move encoded)
-    ids.push(move id)
-    handles.push(element_as_web_element(el))
+    if !batch.accept(el) { break }
   }
-  if entries.len() < count && strict {
-    return hemium.err("invalid argument", "Found $count elements, which exceeds the element cache limits ($cap elements, $max_bytes bytes). Use a narrower locator or set the 'elementsCacheOverflowPolicy' setting to 'truncate'")
-  }
-  make_room(mut state, entries.len(), bytes)
-  for i in 0..entries.len() { state.insert("imgel:${ids[i]}", entries[i].clone()) }
-  state.insert("imageSerial", "${serial + entries.len()}")
-  if multiple { return hemium.ok(hemium.list(handles)) }
-  return hemium.ok(handles[0])
+  let result = batch.commit(mut state, count, strict, multiple)
+  if result.status == 200 { state.insert("imageSerial", "${serial + batch.entries.len()}") }
+  return result
 }
 
 pub fn find_elements_in_region(mut state: Map<str,str>, full: Image, crop_area: Image, template: Image, offset_x: u64, offset_y: u64, container: Rect, threshold: f64, max_matches: u64, multiple: bool, pixel_scale_x: f64, pixel_scale_y: f64, rect_in_pixels: bool) -> hemium.Reply {
@@ -484,28 +601,42 @@ pub fn handle_find(mut state: Map<str,str>, body: str, multiple: bool) -> hemium
 pub fn handle_find_from(mut state: Map<str,str>, params: Map<str,str>, body: str, multiple: bool) -> hemium.Reply {
   let id = param_or_body(params, body, "elementId")
   if id.is_empty() { return hemium.err("invalid argument", "elementId is required") }
-  if id.starts_with("appium-image-element-") {
+  if id.starts_with(IMAGE_ELEMENT_PREFIX) {
     let .Some(el) = cached_element(mut state, id) else { return hemium.err("no such element", "") }
     return locate_image(mut state, body, inherited_area(el, false), multiple)
   }
   return locate_image(mut state, body, SearchArea { native_id: move id }, multiple)
 }
 
-priv fn check_click(mut state: Map<str,str>, mut el: ImageElement, body: str) -> hemium.Reply {
-  let settings = hemium.read(state, "settings")
+pub fn needs_refresh(settings: str, body: str = "{}") -> bool {
   let update = body_option_bool(body, "autoUpdateImageElementPosition", body_option_bool(settings, "autoUpdateImageElementPosition", false))
   let check = body_option_bool(body, "checkForImageElementStaleness", body_option_bool(settings, "checkForImageElementStaleness", true))
-  if !check && !update { return hemium.ok("null") }
-  let lookup = search(state, body, el.template, inherited_area(el, true), false, true)
-  if lookup.error.status != 200 || lookup.matches.is_empty() {
-    return hemium.err("stale element reference", "Image element is no longer on screen")
+  update || check
+}
+
+pub fn stale_image() -> hemium.Reply {
+  hemium.err("stale element reference", "The image element is no longer attached to the screen")
+}
+
+pub fn update_position(mut el: ImageElement, rect: Rect, container: Rect, sx: f64, sy: f64, pixels: bool, settings: str, body: str = "{}") -> bool {
+  if !body_option_bool(body, "autoUpdateImageElementPosition", body_option_bool(settings, "autoUpdateImageElementPosition", false)) {
+    return false
   }
-  if update {
-    el.rect = absolute_rect(lookup.matches[0].rect, lookup.area)
-    el.container_rect = lookup.area
-    el.pixel_scale_x = lookup.sx
-    el.pixel_scale_y = lookup.sy
-    el.rect_in_pixels = lookup.pixels
+  el.rect = rect
+  el.container_rect = container
+  el.pixel_scale_x = sx
+  el.pixel_scale_y = sy
+  el.rect_in_pixels = pixels
+  return true
+}
+
+priv fn check_click(mut state: Map<str,str>, mut el: ImageElement, body: str) -> hemium.Reply {
+  let settings = hemium.read(state, "settings")
+  if !needs_refresh(settings, body) { return hemium.ok("null") }
+  let lookup = search(state, body, el.template, inherited_area(el, true), false, true)
+  if lookup.error.status != 200 || lookup.matches.is_empty() { return stale_image() }
+  let rect = absolute_rect(lookup.matches[0].rect, lookup.area)
+  if update_position(mut el, rect, lookup.area, lookup.sx, lookup.sy, lookup.pixels, settings, body) {
     register_element(mut state, el)
   }
   return hemium.ok("null")

@@ -33,6 +33,7 @@ priv fn run(raw: str) -> hemium.Reply needs { std.sys.Random, std.sys.Clock } {
     if group == "routes" { return test_routes(name, args) }
     if group == "fake" { return test_fake(name, args) }
     if group == "storage" { return test_storage(name, args) }
+    if group == "images" { return test_images(name, args) }
     if group == "plugins" { return test_plugins(name, args) }
     if group == "events" { return test_events(name, args) }
     if group == "parser" { return test_parser(name, args) }

@@ -9,9 +9,17 @@ priv fn image_lookup(cmd: str) -> bool {
 
 pub fn image_request(hit: hemium.routes.Hit, body: str) -> bool {
     let cmd = hit.command.clone()
-    if cmd == "compareImages" || read(hit.params, "elementId").starts_with("appium-image-element-") { return true }
-    if cmd == "performActions" { return body.contains("appium-image-element-") }
+    if cmd == "compareImages" || read(hit.params, "elementId").starts_with(hemium.images.IMAGE_ELEMENT_PREFIX) { return true }
+    if cmd == "performActions" { return body.contains(hemium.images.IMAGE_ELEMENT_PREFIX) }
     image_lookup(cmd) && text(body, "using") == "-image"
+}
+
+// Resolve a virtual container locally before making driver callbacks.
+pub fn image_driver_container(state: Map<str,str>, parent: str) -> str {
+    if parent.starts_with(hemium.images.IMAGE_ELEMENT_PREFIX) {
+        return hemium.images.native_container(state, parent)
+    }
+    return parent.clone()
 }
 
 // Window metrics and Appium settings are optional for a W3C-only backend.
@@ -23,8 +31,7 @@ priv fn Session.image_screen(mut s: Session, port: u16, native: str, clicking: b
         s.state.insert("settings", settings.body.clone())
     }
     let prefs = read(s.state, "settings")
-    if clicking && field(prefs, "checkForImageElementStaleness") == "false" &&
-        field(prefs, "autoUpdateImageElementPosition") != "true" { return ok("null") }
+    if clicking && !hemium.images.needs_refresh(prefs) { return ok("null") }
     let shot = s.forward(port, "GET", "$base/screenshot", "{}")
     if shot.status != 200 { return shot }
     if kind(shot.body) != "string" { return err("unknown error", "Driver supplied an invalid screenshot") }
@@ -33,7 +40,7 @@ priv fn Session.image_screen(mut s: Session, port: u16, native: str, clicking: b
         let value = field(bounds.body, dimension)
         if bounds.status == 200 && kind(value) == "number" {
             s.state.insert(dimension.clone(), move value)
-        } else { s.state.remove(dimension) }
+        } else { s.state.shift_remove(dimension) }
     }
     if !native.is_empty() {
         if native == "." || native == ".." { return err("no such element", "") }
@@ -55,9 +62,9 @@ pub fn Session.image_command(mut s: Session, options: Options, hit: hemium.route
     if checked.status != 200 { return checked }
     let port = s.endpoint(options)
     let parent = read(hit.params, "elementId")
-    let virtual = parent.starts_with("appium-image-element-")
+    let virtual = parent.starts_with(hemium.images.IMAGE_ELEMENT_PREFIX)
     if virtual && !s.state.contains("imgel:$parent") { return err("no such element", "") }
-    let native = if virtual { hemium.images.native_container(s.state, parent) } else { parent.clone() }
+    let native = image_driver_container(s.state, parent)
     if image_lookup(cmd) || cmd == "click" {
         let ready = s.image_screen(port, native, cmd == "click")
         if ready.status != 200 { return ready }
@@ -68,9 +75,9 @@ pub fn Session.image_command(mut s: Session, options: Options, hit: hemium.route
     } else {
         hemium.images.handle(mut s.state, cmd, hit.params, checked.body)
     }
-    // Retain only the finder cache. A new lookup must observe a fresh frame.
-    s.state.remove("screenshot")
-    if !native.is_empty() { s.state.remove("imageNativeRect:$native") }
+    // Drop temporary fields without moving a newer cache entry ahead of an older one.
+    s.state.shift_remove("screenshot")
+    if !native.is_empty() { s.state.shift_remove("imageNativeRect:$native") }
     if !action || reply.status != 200 { return reply }
     s.forward(port, "POST", "/session/${s.id}/actions", reply.body)
 }
