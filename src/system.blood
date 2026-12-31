@@ -1,0 +1,88 @@
+// Adapted from packages/support/lib/{system,node,internal/sizeof,tempdir}.ts.
+namespace hemium.system
+
+pub fn is_windows(os_type: str) -> bool { os_type == "Windows_NT" }
+pub fn is_mac(os_type: str) -> bool { os_type == "Darwin" }
+
+// Appium groups non-Windows, non-Darwin hosts under Linux.
+pub fn is_linux(os_type: str) -> bool { !is_windows(os_type) && !is_mac(os_type) }
+
+pub fn is_os_win64(process_arch: str, has_wow64: bool) -> bool {
+    process_arch == "x64" || has_wow64
+}
+
+/// Supply process.arch and the presence of PROCESSOR_ARCHITEW6432 on Windows,
+/// or the machine name reported by uname -m on Unix.
+pub fn arch(os_type: str, machine: str, has_wow64: bool = false) -> str {
+    if is_windows(os_type) {
+        return if is_os_win64(machine, has_wow64) { "64" } else { "32" }
+    }
+    if machine.trim() == "i686" { "32" } else { "64" }
+}
+
+priv fn string_bytes(value: str) -> u64 {
+    std.utf16.utf8_to_utf16(value).len() * 2
+}
+
+priv fn measure(mut value: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    match value.kind()? {
+        .Null => 0,
+        .Bool => 4,
+        .Number => 8,
+        .Str => string_bytes(value.as_str()?),
+        .Array => {
+            let size: u64 = 0
+            loop {
+                let .Some(item) = value.next_elem()? else { break }
+                size += measure(mut item)?
+            }
+            size
+        },
+        .Object => {
+            let size: u64 = 0
+            loop {
+                let .Some(item) = value.next_field()? else { break }
+                size += string_bytes(item.key_str()?) + measure(mut item.value)?
+            }
+            size
+        },
+    }
+}
+
+/// Estimate a JSON tree in Appium's ECMA units, including property names.
+/// Equal subtrees are separate values in JSON, so each occurrence counts.
+pub fn get_object_size(raw: str) -> u64 {
+    let value = std.json.Cursor.new(raw)
+    if (try value.skip_value()).is_err() || !value.at_end() { return 0 }
+    let root = std.json.Cursor.new(raw)
+    measure(mut root) ?? 0
+}
+
+/// Each call allocates a private directory. Hold one handle for a shared
+/// process directory and close it to remove its contents on shutdown.
+pub fn open_temp_dir(appium_tmp_dir: str, os_tmp_dir: str) -> std.r#test.TempDir
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = if appium_tmp_dir.is_empty() { os_tmp_dir.clone() } else { appium_tmp_dir.clone() }
+    if root.is_empty() { fail std.sys.io(.Invalid, root) }
+    let base = std.sys.Fs.resolve(root)?
+    std.sys.Fs.make_dir_all(base)?
+    std.r#test.TempDir.new_in(base, "appium")?
+}
+
+pub fn temp_path(dir: std.r#test.TempDir, prefix: str = "", suffix: str = "") -> str
+    fails { std.sys.IoError } {
+    let leaf = "$prefix$suffix"
+    if leaf.is_empty() { return dir.path() }
+    if leaf == "." || leaf.contains("/") || leaf.contains("\\") || leaf.contains(":") {
+        fail std.sys.io(.Invalid, leaf)
+    }
+    dir.join(leaf)?
+}
+
+/// The caller owns and must close the returned descriptor before closing dir.
+pub fn open_temp_file(dir: std.r#test.TempDir, prefix: str = "f-", suffix: str = "") -> std.os.Fd
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = temp_path(dir, prefix, suffix)?
+    if path == dir.path() { fail std.sys.io(.Invalid, path) }
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600)?
+}

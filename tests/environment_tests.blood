@@ -1,0 +1,167 @@
+// Adapted from packages/appium/test/unit/utils/{env,env-resolution}.spec.ts,
+// bootstrap/node-helpers.spec.ts and packages/support/test/unit/node.spec.ts.
+namespace hemium.environment
+
+priv fn package_at(dir: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(std.path.join(dir, "package.json"), content)?
+}
+
+test "bootstrap home defaults, relative overrides and absolute path requirements" {
+    provide { std.sys.MemFs } {
+        assert resolve_appium_home("relative", "/user", "/explicit").error()?.contains("absolute")
+        assert resolve_appium_home("/project", "/user").value()? == "/user/.appium"
+        assert resolve_appium_home("/project", "/user", "").value()? == "/user/.appium"
+        assert resolve_appium_home("/project", "", "/somewhere").value()? == "/somewhere"
+        assert resolve_appium_home("/project/src", "/user", "../.cache/./appium/").value()? == "/project/.cache/appium"
+        assert resolve_appium_home("/", "unknown").is_err()
+        assert !has_appium_dependency("/project")
+        assert !std.sys.Fs.exists("/user")?
+    }
+}
+
+test "bootstrap manifest paths and canonical lock identities remain independent of the installation" {
+    provide { std.sys.MemFs } {
+        let home = resolve_appium_home("/project", "/user").value()?
+        assert resolve_manifest_path(home) == "/user/.appium/node_modules/.cache/appium/extensions.yaml"
+        assert resolve_manifest_path("/other/home/") == "/other/home/node_modules/.cache/appium/extensions.yaml"
+        let expected = "/user/.cache/appium/locks/ea0135bca5e3bd815f5b7b8f8c83d86f.lock"
+        assert resolve_manifest_lockfile_path("/project", "/user") == expected
+        std.sys.Fs.make_dir_all("/project")?
+        std.sys.Fs.symlink("/project", "/alias")?
+        assert resolve_manifest_lockfile_path("/alias", "/user") == expected
+        assert resolve_manifest_lockfile_path("/project/./", "/user") == expected
+        assert resolve_manifest_lockfile_path("/other", "/user") != expected
+        assert !std.sys.Fs.exists("/user")?
+    }
+}
+
+test "bootstrap dependency lookup uses manifests regardless of node_modules installation" {
+    provide { std.sys.MemFs } {
+        let v1 = r#"{"name":"my-project","dependencies":{"appium":"1.0.0"}}"#
+        let v2 = r#"{"name":"my-project","dependencies":{"appium":"2.0.0"}}"#
+        for installed in [false, true] {
+            if installed { package_at("/project/node_modules/appium", r#"{"name":"appium","version":"2.0.0"}"#)? }
+            package_at("/project", v1)?
+            assert resolve_appium_home("/project", "/user").value()? == "/user/.appium"
+            package_at("/project", v2)?
+            assert resolve_appium_home("/project", "/user").value()? == "/project"
+            assert resolve_appium_home("/project", "/user", "/explicit").value()? == "/explicit"
+            assert has_appium_dependency("/project/subdir")
+        }
+    }
+}
+
+test "bootstrap ancestors skip damaged manifests and choose the nearest compatible dependency" {
+    provide { std.sys.MemFs } {
+        package_at("/project", r#"{"dependencies":{"appium":"^3.0.0"}}"#)?
+        package_at("/project/packages", r#"{"peerDependencies":{"appium":"^4.0.0-beta.2"}}"#)?
+        package_at("/project/packages/app", "{")?
+        let cwd = "/project/packages/app/src"
+        assert (find_appium_dependency_package(cwd) ?? "") == "/project/packages"
+        assert (find_appium_dependency_package(cwd, ">=2.0.0 <4.0.0-0") ?? "") == "/project"
+        assert find_appium_dependency_package("/project/packages", ">=5.0.0").is_none()
+        package_at("/project/packages/app", r#"{"devDependencies":{"appium":"2.0.0-beta.25"}}"#)?
+        assert resolve_appium_home(cwd, "/user").value()? == "/project/packages/app"
+    }
+}
+
+test "bootstrap dependency groups respect precedence and exclude optional-only and legacy versions" {
+    provide { std.sys.MemFs } {
+        for pkg in [r#"{"dependencies":{"appium":"0.x"}}"#, r#"{"devDependencies":{"appium":"1.2.3"}}"#,
+                    r#"{"optionalDependencies":{"appium":"4.2.0"}}"#, r#"{"dependencies":{"appium":"file:../appium4"}}"#,
+                    r#"{"dependencies":{"appium":"0.9.0"},"devDependencies":{"appium":"4.0.0"}}"#,
+                    r#"{"dependencies":{"appium":"^1.22.0-beta.1"}}"#, "{}", "[1]", "bad json"] {
+            package_at("/project", pkg)?
+            assert !has_appium_dependency("/project")
+        }
+        for dep in ["^4.0.0-beta.2", "~3.0.0-rc.1", "4.0.0", "2.0.0-beta.25", "2.0.0", "3.x"] {
+            package_at("/project", "{\"dependencies\":{\"appium\":${hemium.quote(dep)}}}")?
+            assert has_appium_dependency("/project")
+        }
+    }
+}
+
+test "bootstrap range minimum handles alternatives and rejects non-semver sources" {
+    assert minimum_dependency_version("^4.0.0-beta.2") == "4.0.0-beta.2"
+    assert minimum_dependency_version("~3.0.0-rc.1+build.14") == "3.0.0-rc.1"
+    assert minimum_dependency_version("4.x || ^1.22.0") == "1.22.0"
+    assert minimum_dependency_version(">=2.0.0 >=3.1.0 <4.0.0") == "3.1.0"
+    assert minimum_dependency_version(">2.3.4") == "2.3.5"
+    assert minimum_dependency_version("2.0.0 - 4.2.0") == "2.0.0"
+    assert minimum_dependency_version(">1") == "2.0.0"
+    assert minimum_dependency_version("*") == "0.0.0"
+    assert minimum_dependency_version("~> 3.4") == "3.4.0"
+    assert minimum_dependency_version("3.X") == "3.0.0"
+    assert minimum_dependency_version("3.2.x") == "3.2.0"
+    assert minimum_dependency_version("3.1.0-exp.1") == "3.1.0-exp.1"
+    assert minimum_dependency_version(">2.0.0-beta.1") == "2.0.0-beta.1.0"
+    assert minimum_dependency_version(">= 3.1.2  <= 3.1") == "3.1.2"
+    assert minimum_dependency_version(">=3.0.0 2.x || ~4.2") == "4.2.0"
+    for spec in ["latest", "workspace:*", "git+https://example.org/4.0.0", "npm:appium@4", "file:./4", "4.0.0-beta..2",
+                 "4.0.0-01", "3.0.x-beta", "01.2.3", "3.4.5.6", ">=4.0.0 <2.0.0"] {
+        assert minimum_dependency_version(spec).is_empty()
+    }
+}
+
+test "bootstrap module root discovery checks the package name and ignores broken nested metadata" {
+    provide { std.sys.MemFs } {
+        package_at("/repo", r#"{"name":"outer"}"#)?
+        package_at("/repo/support", r#"{"name":"@appium/support"}"#)?
+        package_at("/repo/support/lib", "corrupt")?
+        let file = "/repo/support/lib/sub/node.js"
+        assert (get_module_root("@appium/support", file) ?? "") == "/repo/support"
+        assert (get_module_root("outer", file) ?? "") == "/repo"
+        assert get_module_root("yolo", file).is_none()
+    }
+}
+
+test "bootstrap external Node runtime engine support follows the pinned Appium package" {
+    for v in ["v0.1", "v0.9.12", "v0.10.36", "v0.12.14", "v4.4.7", "v5.7.0", "v6.3.1", "v7.1.1",
+              "v8.0.0", "v9.2.3", "v10.1.0", "v11.0.0", "v12.0.0", "v14.0.0", "v14.17.0", "v14.17.5",
+              "v16.0.0", "v20.18.0", "v20.19.0", "v22.10.0", "v22.12.0", "v22.22.1", "v23.0.0",
+              "v24.0.0", "v24.14.0", "v25.0.0"] {
+        assert check_node_ok(v).error()?.contains(NODE_RANGE)
+    }
+    for v in ["v22.22.2", "v22.100.0", "v24.15.0", "v24.100.0", "v26.0.0", "v26.100.0", "v27.0.0"] {
+        assert check_node_ok(v).is_ok()
+    }
+    assert check_node_ok("invalid").is_err()
+}
+
+test "bootstrap CJS NODE_PATH refresh appends once and rolls back on failure" {
+    let env = Map.new<str,str>()
+    adjust_node_path(mut env, "/repo/node_modules/appium", false, .Posix)
+    assert env.is_empty()
+    env.insert("NODE_PATH", "/extra")
+    adjust_node_path(mut env, "/repo/node_modules/appium", false, .Posix)
+    assert hemium.read(env, "NODE_PATH") == "/extra" && !env.contains("APPIUM_OMIT_PEER_DEPS")
+    adjust_node_path(mut env, "/repo/node_modules/appium", true, .Posix)
+    assert hemium.read(env, "NODE_PATH") == "/extra:/repo/node_modules"
+    assert hemium.read(env, "APPIUM_OMIT_PEER_DEPS") == "1"
+    let _ = env.remove("APPIUM_OMIT_PEER_DEPS")
+    adjust_node_path(mut env, "/repo/node_modules/appium", false, .Posix)
+    assert hemium.read(env, "NODE_PATH") == "/extra:/repo/node_modules"
+    assert hemium.read(env, "APPIUM_OMIT_PEER_DEPS") == "1"
+    let windows = Map.new<str,str>()
+    adjust_node_path(mut windows, "C:\\repo\\appium", true, .Windows)
+    adjust_node_path(mut windows, "D:\\lib\\appium", true, .Windows)
+    assert hemium.read(windows, "NODE_PATH") == "C:\\repo;D:\\lib"
+}
+
+test "bootstrap requireDir checks recursive creation, directory type and write access" {
+    provide { std.sys.MemFs } {
+        assert require_dir("", "alice", false).error()?.contains("must exist")
+        std.sys.write_text("/file", "data")?
+        assert require_dir("/file", "alice", true).error()?.contains("must be a valid directory")
+        assert require_dir("/file/child", "alice", false).error()?.contains("must exist")
+        assert require_dir("/tmp/nested/dir", "alice", false).is_ok()
+        assert std.sys.Fs.exists("/tmp/nested/dir")?
+        let msg = require_dir("/tmp/nested/dir", "alice", false, true, "Appium home").error()?
+        assert msg.contains("must be writable") && msg.contains("alice") && msg.contains("Appium home")
+        assert require_dir("/tmp/nested/dir", "alice", false, false).is_ok()
+        assert require_dir("/tmp/nested/dir", "alice", true).is_ok()
+        std.sys.Fs.symlink("/tmp/nested/dir", "/alias")?
+        assert require_dir("/alias", "alice", true).is_ok()
+    }
+}

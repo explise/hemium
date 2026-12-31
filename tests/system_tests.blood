@@ -1,0 +1,87 @@
+// Adapted from packages/support/test/unit/{system,node,tempdir}.spec.ts.
+namespace hemium.system
+
+test "bootstrap host classification and architecture use injected system information" {
+    assert is_windows("Windows_NT") && !is_linux("Windows_NT")
+    assert is_mac("Darwin") && !is_linux("Darwin")
+    assert is_linux("Linux") && !is_windows("Linux") && !is_mac("Linux")
+    assert arch("Darwin", "x86_64") == "64"
+    assert arch("Linux", " i686\n") == "32"
+    assert arch("Windows_NT", "x64") == "64"
+    assert arch("Windows_NT", "ia32") == "32"
+    assert arch("Windows_NT", "ia32", true) == "64"
+}
+
+test "bootstrap object size includes UTF-16 keys and values and skips array indices" {
+    assert get_object_size("1") == 8
+    assert get_object_size("true") == 4
+    assert get_object_size(hemium.quote("yolo")) == 8
+    assert get_object_size(hemium.quote("🎁é")) == 6
+    assert get_object_size("null") == 0 && get_object_size("{}") == 0
+    assert get_object_size(r#"{"a":1,"b":2,"c":{"d":4}}"#) == 32
+    assert get_object_size(r#"{"items":[1,2]}"#) == 26
+    assert get_object_size(r#"[{"x":1},{"x":1}]"#) == 20
+    assert get_object_size("[1,null,2]") == 16
+    assert get_object_size("[1") == 0 && get_object_size("true false") == 0
+}
+
+test "bootstrap private temporary directories use APPIUM_TMP_DIR and permit scoped reuse" {
+    provide { std.sys.MemFs } {
+        let first = open_temp_dir("", "/tmp")?
+        defer first.close()?
+        let root = first.path()
+        assert root.starts_with("/tmp/") && std.sys.Fs.exists(root)?
+        let next = open_temp_dir("", "/tmp")?
+        defer next.close()?
+        assert root != next.path()
+        let nested = open_temp_dir(root, "/unused")?
+        defer nested.close()?
+        assert nested.path().starts_with("$root/")
+        assert temp_path(nested, "myfile", ".tmp")? == nested.join("myfile.tmp")?
+        assert temp_path(nested)? == nested.path()
+        assert first.path() == root
+        assert !std.sys.Fs.exists("/unused")?
+    }
+}
+
+priv fn exercise_temp_file(override: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let dir = open_temp_dir(override, "/tmp")?
+    defer dir.close()?
+    let path = temp_path(dir, "my-test-file", ".zip")?
+    assert path.ends_with("/my-test-file.zip")
+    let fd = open_temp_file(dir, "my-test-file", ".zip")?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, "payload")?
+    let again = try open_temp_file(dir, "my-test-file", ".zip")
+    match again {
+        .Ok(unexpected) => {
+            std.sys.Fs.close(move unexpected)?
+            assert false
+        },
+        .Err(e) => { assert e.kind is .Exists },
+    }
+    assert std.sys.Fs.read_text(path)? == "payload"
+    path
+}
+
+test "bootstrap temporary files are exclusive, writable and cleaned on directory close" {
+    provide { std.sys.MemFs } {
+        for override in ["", "/custom"] {
+            let path = exercise_temp_file(override)?
+            if override.is_empty() { assert path.starts_with("/tmp/") }
+            else { assert path.starts_with("/custom/") }
+            assert !std.sys.Fs.exists(path)?
+        }
+    }
+}
+
+test "bootstrap temporary affixes must stay within their private directory" {
+    provide { std.sys.MemFs } {
+        let dir = open_temp_dir("/private/missing", "/tmp")?
+        defer dir.close()?
+        for name in [".", "..", "../outside", "/absolute", "nested/child", "a\\b", "C:relative"] {
+            assert (try temp_path(dir, name)).is_err()
+        }
+        assert temp_path(dir, "myfile")?.ends_with("/myfile")
+    }
+}
