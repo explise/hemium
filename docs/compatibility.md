@@ -1,40 +1,62 @@
-# What runs today
+# Compatibility with Appium 4.2.0
 
-The target is the server in [Appium 4.2.0](https://github.com/appium/appium/tree/2d6de5e09b2faf968e8ff7f733388845f205b5c7). Hemium builds a local Blood executable. The [upstream unit-test inventory](upstream-tests.md) tracks gaps separately from the protocol tables.
+Hemium targets [this Appium revision](https://github.com/appium/appium/tree/2d6de5e09b2faf968e8ff7f733388845f205b5c7). The generated registry describes 131 core HTTP routes, five additional Fake driver routes and 67 core BiDi commands. A registry entry describes a protocol operation. Execution depends on the selected driver and enabled plugins.
 
-## Session paths
+## What a session can do
 
-| Area | Current behavior |
+| Area | Runtime behavior |
 | --- | --- |
-| HTTP | The core registry has 131 method and path pairs. Five additional pairs come from the Fake driver. The server validates the request, resolves the driver, and wraps results in a W3C `value` envelope. |
-| Capabilities | `alwaysMatch`, `firstMatch`, vendor prefixes, `appium:options`, configured defaults, base constraints, reset conflicts, and driver selection. Fake sessions also accept `appium:settings` and individual `appium:settings[name]` values. |
-| Sessions | Up to 128 active sessions. The default new-command timeout is 60 seconds. Zero disables idle expiry. `--session-override` releases existing sessions before starting the next one. |
-| Fake driver | XML-backed element lookup, values, clicks, selection and visibility, contexts, alerts, orientation, screenshots, actions, settings, events, and named execute methods. CSS and XPath support a subset of expressions. There is no browser rendering engine. |
-| External driver | `--driver-port N` forwards non-Fake sessions to an already-running WebDriver at the root of IPv4 loopback port N. Hemium maps session IDs, forwards custom commands and requests deletion on timeout. A slow downstream request can delay other sessions. |
-| BiDi | `webSocketUrl: true` advertises `/bidi/{sessionId}` for Fake sessions. Connect to `/bidi` for `session.new`. Status, end, subscriptions, fake commands, clock events, and a subset of browsing and user-context operations are implemented. The registry also describes commands that need another driver. |
-| Discovery | `GET /appium/sessions` requires explicit enablement, e.g. `--allow-insecure '*:session_discovery'`. Inspect commands and execute methods with `GET /session/{id}/appium/commands` and `GET /session/{id}/appium/extensions`. |
-| Retry handling | A supplied `X-Idempotency-Key` can replay a POST or PATCH response for the same method and path. The process keeps up to 64 entries, with a 30-minute lifetime and a 1 MiB limit per saved response. |
+| Negotiation | W3C `alwaysMatch` and `firstMatch`, vendor prefixes, `appium:options`, default capabilities, reset constraints, initial `appium:settings` and `appium:settings[name]` values. |
+| Lifecycle | Up to 128 active sessions. A new session gets a UUID and its own driver state. The default idle timeout is 60 seconds. `appium:newCommandTimeout` is in seconds and zero disables it. `--session-override` releases prior sessions. Deletion, expiry, and orderly server shutdown request downstream cleanup. |
+| Fake application | XML elements, values, clicks, selection, visibility, alerts, orientation, screenshots, actions, logs, contexts, frames, settings and named execute methods. The Fake driver simulates state. It has no rendering engine. CSS and XPath cover a subset of expressions. Arbitrary scripts and asynchronous execution are unavailable. |
+| External WebDriver | `--driver-ports` selects a named endpoint case-insensitively. `--driver-port` is a fallback for non-Fake sessions. `--use-drivers` restricts the allowed names. Each endpoint must serve HTTP on IPv4 loopback at `/`. Hemium maps session IDs and forwards query strings, custom commands, driver responses and errors. |
+| Inspection | Use `GET /session/{id}/appium/commands` and `GET /session/{id}/appium/extensions`. Session discovery at `GET /appium/sessions` requires `--allow-insecure '*:session_discovery'` or the corresponding broader configuration. |
+| Retries | Supply `X-Idempotency-Key` to replay a POST or PATCH to the same method, path and query. The in-memory cache holds 64 responses for up to 30 minutes, with a 1 MiB limit per response. Reuse the key only for the same operation. A pending image lookup can share its eventual result with a retry. |
 
-## Plugins
+For a single app, pass `--fixture app.xml` or a ZIP containing XML. A named catalog passed with `--fixtures` accepts up to 64 entries, 16 MiB per input, 8 MiB of XML per fixture and 32 MiB of XML in total. When the catalog is present, `appium:app` must name an entry. A client path never instructs the built-in Fake driver to read a new file. `--screenshot` accepts PNG files up to 12 MiB subject to the decoded image limit.
 
-Use `--use-plugins` with a comma-separated list. `driver list`, `plugin list`, and `doctor` operate on built-in extensions.
+For an Android or iOS session, run a compatible WebDriver with its native tooling, then [map it to a port](../README.md#connect-to-a-platform-driver). The external driver controls app installation, device access and platform behavior. `--app-url-rules` checks literal hosts, names and schemes in `app` and `otherApps` before dispatch. Resolution, redirects and downloads belong to the driver. Physical devices, emulators and simulators have not been verified.
 
-| Name | Implemented behavior |
+## WebDriver BiDi
+
+Request `webSocketUrl: true` to receive `/bidi/{sessionId}` on the server's base path. A client can also connect to `/bidi` and use `session.new`. Fake supports status, session end, subscriptions, clock events, selected browsing and user-context commands and custom Fake methods. Event delivery respects connection and channel ownership.
+
+For relay mode the downstream driver must return `ws://127.0.0.1:N/path` or `ws://localhost:N/path` on its configured port. Hemium advertises its own endpoint and opens a separate downstream connection for each client. Other driver URLs pass through in HTTP session responses. BiDi `session.new` needs a compatible endpoint. The relay supports up to 128 outstanding commands per connection. With the Fake plugin enabled, a single subscription can include both local plugin events and downstream driver events.
+
+The default heartbeat interval is 15 seconds. `--bidi-heartbeat-interval 0` disables pings. Two missed replies close a socket. `--bidi-max-buffered-bytes` and `--bidi-max-buffered-ms` set backpressure thresholds. Each incoming message is limited to 1 MiB. The server allows up to 64 upgraded sockets.
+
+## Built-in plugins
+
+Enable plugins with `--use-plugins images,storage` or another comma-separated list. `all` enables the five built-ins.
+
+| Plugin | Where it runs |
 | --- | --- |
-| `fake` | Adds session data routes and test hooks for element, source, window, BiDi and execute commands. Leave it disabled to see the original XML source. |
-| `relaxed-caps` | Promotes unprefixed extension capabilities before W3C negotiation. |
-| `images` | Accepts PNG input, provides template and similarity scores, a basic feature matcher, and `-image` element lookup against the Fake screenshot. Limits include 4,194,304 decoded pixels, 100 million sample comparisons per template search, and 100 requested matches. Results may differ from OpenCV. |
-| `universal-xml` | Maps native Android and iOS source tags and attributes. Rewrites a subset of XPath for external drivers in `NATIVE_APP`. `universalXml: setEnabled` and `universalXml: isEnabled` are per-session. Complex index-path queries may differ from Appium. |
-| `storage` | `POST /appium/storage/add` with `name` and `sha1` returns stream and events socket paths. Upload binary chunks to the stream. Listen for a completion event, then use `list`, `read`, `delete` or `reset`. Uploads expire after five idle minutes. Items stay in memory, with an 8 MiB per-upload limit. Paths are logical names. `read` returns base64. |
+| `fake` | Provides test routes, server headers, per-session data, named execute methods, event subscriptions and Fake driver/plugin messaging. It overrides the page source. Leave it disabled for the application's XML. |
+| `relaxed-caps` | Prefixes unqualified extension capabilities before W3C negotiation. |
+| `images` | Compares PNG or JPEG images and finds `-image` elements on Fake or downstream screenshots, including nested searches. Uses native element bounds for a parent, checks staleness, and maps image clicks and action origins to W3C actions. Template search, similarity and basic feature matching use Blood code. Scores and visualizations can differ from OpenCV. |
+| `universal-xml` | Translates native Android and iOS page source and rewrites supported XPath queries using native index paths. Web views retain their original source. `universalXml: setEnabled` and `universalXml: isEnabled` operate per session. |
+| `storage` | `POST /appium/storage/add` with `name` and `sha1` returns stream and event socket paths. Send binary chunks to the stream, wait for completion, then use `list`, `read`, `delete` or `reset`. `read` returns base64 data. Storage is in memory. |
 
-## Operational limits
+Images are limited to 4,194,304 decoded pixels, 100 million samples per template search and 100 matches. For searches above that budget, Hemium compares sums of pixel blocks, then scores up to 4,096 candidate positions at full resolution. This can miss matches on repetitive backgrounds or after large changes in brightness. Visualizations are PNGs.
 
-- The default listener is `127.0.0.1:4723`. Keep it on a trusted host. There is no HTTP authentication or TLS termination. Cross-origin browser requests are restricted unless `--allow-cors` is passed.
-- Use `--base-path /wd/hub` for clients expecting the legacy prefix. Configuration files are JSON with an optional `server` object. Use `--show-config` to inspect the merged values. The CLI validates the server and Fake extension settings against 42 pinned schema properties. The defaults listen on loopback. Some parsed values only describe upstream settings, including npm import controls, TLS, file and webhook logging. The executable rejects TLS settings at startup.
-- `--app-url-rules` accepts a JSON object. Hemium checks literal hosts, names and schemes of `app` and `otherApps` before contacting the driver. The driver remains responsible for DNS, download and redirect policies.
-- BiDi sockets receive a ping every 15 seconds by default. Set `--bidi-heartbeat-interval 0` to disable pings. Hemium closes after two unanswered pings. The send queue also respects `--bidi-max-buffered-bytes` and `--bidi-max-buffered-ms` within its own fixed memory limits.
-- A server accepts HTTP bodies up to 16 MiB and up to 64 upgraded sockets. Each inbound WebSocket message is limited to 1 MiB. Restarting the process clears sessions, replay entries and uploads.
-- Android and iOS device automation still requires the external driver and its native toolchain. No physical-device or simulator compatibility claim is made.
-- For external BiDi, the driver must return a `ws://127.0.0.1:N/path` or `ws://localhost:N/path` URL on the configured driver port. Hemium advertises a local socket and relays each client's commands and events over a separate connection, with up to 128 outstanding commands. The driver owns the subscriptions. Mixed local and remote event subscriptions on a shared socket remain incomplete. URLs on other hosts or ports pass through in HTTP session responses. BiDi `session.new` requires a compatible local endpoint.
-- Extension manifest updates, application URL rules, command queues, IPC, and some logging utilities have standalone Blood APIs. Runtime integration is partial. The executable does not load npm extensions, evaluate JavaScript, execute shell scripts supplied by clients, or download applications.
-- The [test inventory](upstream-tests.md) includes packaging, documentation and developer-tool suites outside this executable. The original TypeScript suite and end-to-end mobile suites have not been run against Hemium.
+Image locators use grayscale absolute error and select non-overlapping hits by score. The `compareImages` endpoint supports the six OpenCV template method names. It defaults to normalized grayscale correlation, falls back to absolute error on a solid template and filters multiple results by distance in raster order. Feature comparison uses FAST corners, oriented binary patches and Hamming distance. The accepted detector and matcher names share this implementation. Small icons use local contrast patches. The image tests exercise representative fixtures, without guaranteeing pixel-identical results.
+
+Each session's image cache holds up to 100 entries or 32 MiB. A missed image search uses the session's implicit timeout. The HTTP reactor can advance other connections between retries. The image lookup queue allows 32 clients and 32 MiB of pending locator bodies. Ordinary Fake driver lookups return immediately.
+
+Storage accepts up to 8 MiB per upload, 16 MiB of pending socket data and 32 MiB of serialized stored data. There are 20 pending upload slots. Idle pending uploads expire after five minutes. A completed upload's notification remains available for five seconds.
+
+## Configuration and transport
+
+- The default address is `127.0.0.1:4723`. Keep Hemium on a trusted host. There is no client authentication. Browser-origin requests are restricted by default. `--allow-cors` and `--allow-insecure '*:cors'` enable CORS. Explicit `--deny-insecure` rules take priority.
+- `--config FILE` accepts JSON or YAML. Header and body processing supports plain, gzip and deflate requests, with a 16 MiB body limit. JSON and list options can also read UTF-8 files up to 2 MiB. `--show-config` prints merged settings. A recognized setting does not imply that every upstream integration is active.
+- `--log FILE --log-level warn:debug` sets separate console and file thresholds. `--log-format json` selects structured output. Request logging includes method, operation, status and elapsed time. File output stops at 16 MiB. Webhook delivery is unavailable.
+- For **local TLS testing only**, supply `--ssl-cert-path chain.pem --ssl-key-path key.pem`. Blood's [TLS library](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/tls) is pre-alpha and unaudited. The listener accepts TLS 1.3, an unencrypted PEM key and a matching certificate chain. It advertises WSS and passes decrypted connections to the HTTP reactor through a private Unix socket. It allows 128 total TLS connections, including up to 16 handshakes. The downstream driver still uses loopback HTTP and WS.
+- Command execution and image computation share a reactor. A slow downstream command or expensive image can delay other sessions. In-memory sessions, replay entries, uploads and event history disappear on restart.
+
+## Extension and tooling boundaries
+
+`driver list`, `plugin list` and `driver doctor` can inspect built-ins or a supplied JSON or YAML manifest. `setup mobile --dry-run --platform=linux` previews a preset. With an explicit manifest, a command such as `driver install uia2@2.0.0 --automationName=UIA2 --manifest extensions.json --dry-run` returns proposed manifest data without writing it. Setup, registry and npm operations are plans. The executable does not install or load Node packages.
+
+The Blood library includes helpers for manifests, schemas, logging, command queues, transfers, filesystem operations, archives, settings storage and package resolution. Some functions take a supplied environment or file snapshot. Archward analyzes supplied project data. Docutils models documentation checks and commands. Neither tool is installed as a separate CLI. JavaScript VM bindings and the execute-driver script runtime are unavailable.
+
+The [test inventory](upstream-tests.md) groups related Blood tests by upstream file. These links describe overlap, without claiming complete case coverage. [Client checks](../CONTRIBUTING.md#client-integration) exercise selected original TypeScript end-to-end cases. The complete upstream TypeScript unit suite has not been run against a Blood implementation.

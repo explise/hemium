@@ -1,8 +1,10 @@
 # Hemium
 
-Hemium is an experimental [Blood](https://github.com/anomalyco/blood) port of the [Appium 4.2.0 server](https://github.com/appium/appium/tree/2d6de5e09b2faf968e8ff7f733388845f205b5c7). It builds into a native WebDriver server with an in-process Fake driver. You can use it to exercise HTTP clients, experiment with WebDriver BiDi, or put a Hemium session in front of an existing local WebDriver.
+Hemium is an experimental [Blood](https://github.com/anomalyco/blood) port of the [Appium 4.2.0 server](https://github.com/appium/appium/tree/2d6de5e09b2faf968e8ff7f733388845f205b5c7). Run a native WebDriver server and a simulated application in one process. Use a regular WebDriver client to test sessions, element interactions, alerts, frames, settings and BiDi events. The executable runs without Node.js.
 
-**Compatibility is partial.** The route tables match Appium's snapshots for 131 HTTP routes and 67 BiDi commands. Those tables describe the protocol. What a session can actually do depends on its driver. See the [implementation notes](docs/compatibility.md) and [upstream test inventory](docs/upstream-tests.md).
+**For Android or iOS**, connect Hemium to an existing local driver. The device driver and platform tools run separately. Device compatibility is unverified. Hemium implements part of Appium's behavior and does not load arbitrary npm extensions.
+
+The [compatibility guide](docs/compatibility.md) describes the supported commands, plugins, limits and remaining gaps. The [test inventory](docs/upstream-tests.md) links individual Appium suites to related Blood tests.
 
 ## Run a session
 
@@ -12,7 +14,7 @@ Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28),
 git clone https://github.com/explise/hemium.git
 cd hemium
 blood pkg fetch --frozen
-blood build --release --offline -o hemium
+BLOOD_CPU=generic blood build --release --offline --frozen -o hemium
 ./hemium
 ```
 
@@ -43,30 +45,48 @@ finally:
     call("DELETE", path)
 ```
 
-## Configure the server
+## Configure a test
 
-```sh
-./hemium --help
-./hemium driver list
-./hemium plugin list
-./hemium --base-path /wd/hub --use-plugins images,storage
+The default [XML application](src/fixture.blood) and one-pixel screenshot are built in. To supply your own files, use `--fixture app.xml --screenshot screen.png`. For a collection, use `--fixtures '{"signup":"signup.xml","cart":"cart.zip"}'`. Select a named fixture with the `appium:app` capability. The server loads those files at startup.
+
+Save the following as `server.yaml` to mount the server at `/wd/hub` and enable two of the built-in plugins.
+
+```yaml
+server:
+  base-path: /wd/hub
+  use-plugins:
+    - images
+    - storage
+  log-format: json
 ```
 
-You can supply a startup XML fixture with `--fixture FILE` and a PNG with `--screenshot FILE`. The bundled [example application](src/fixture.blood) works without either flag.
-
-To use a separate driver already listening at `http://127.0.0.1:4724`, start Hemium with `./hemium --driver-port 4724`. Non-Fake sessions go to that endpoint. A driver that returns a loopback WebSocket URL on the same port also supports BiDi through Hemium. The operator manages the downstream driver, device, and automation runtime. Hemium does not install UiAutomator2, XCUITest, or npm extensions.
-
-## Verify a checkout
-
 ```sh
-blood test --offline
-python3 tools/smoke.py ./hemium
+./hemium --config server.yaml --show-config
+./hemium --config server.yaml
 ```
 
-The smoke client starts temporary loopback listeners, checks HTTP, BiDi, storage uploads, and forwarding to a simulated WebDriver, and shuts the listeners down. It requires Python 3.9+ and no third-party modules. It needs no phone, emulator, or existing server.
+JSON configuration also works. Flags override file values. Use `./hemium --help` for the command list, `./hemium --show-build-info` for the target revision, and `./hemium plugin list` for built-in plugins.
 
-## Contribute
+## Connect to a platform driver
 
-Start with [CONTRIBUTING.md](CONTRIBUTING.md). Changes to the protocol tables can be checked against both upstream snapshots. The [test inventory](docs/upstream-tests.md) lists remaining work by source file.
+Start each external WebDriver on its own loopback port with the default `/` base path. To route sessions by `appium:automationName`, run the following command.
 
-Apache-2.0, with upstream attribution in [NOTICE](NOTICE). Hemium is independent of the Appium project.
+```sh
+./hemium --driver-ports '{"UiAutomator2":4724,"XCUITest":4725}'
+```
+
+You can also use `--driver-port 4724` as a default for non-Fake sessions. Hemium maps session IDs, forwards custom commands, and relays compatible BiDi connections. The operator manages the downstream software, including device access and driver installation. `./hemium setup mobile --dry-run` prints a setup plan without installing packages.
+
+## Check a build
+
+```sh
+bash tools/check.sh --release
+```
+
+The check script runs uncached Blood tests, builds a temporary server and uses Python 3.9+ to test it over loopback. With the `openssl` command available it also checks HTTPS and BiDi over WSS. Blood's TLS library is experimental and unaudited. Keep TLS tests local.
+
+[CONTRIBUTING.md](CONTRIBUTING.md) covers the optional Appium Python client, WebdriverIO, original upstream assertions and comparison with the published Fake driver. No phone or emulator is needed for those checks.
+
+## License
+
+[Apache-2.0](LICENSE). See [NOTICE](NOTICE) for Appium attribution. Hemium is independent of the Appium project.

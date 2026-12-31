@@ -1,25 +1,56 @@
 # Contributing to Hemium
 
-Pick an observable behavior from the [porting inventory](docs/upstream-tests.md). Link the upstream source or issue in your change, add an assertion that exercises the behavior, and keep generated protocol tables separate from handwritten code.
+Start from an observable behavior in the [upstream inventory](docs/upstream-tests.md). Link the upstream source or issue, add a test of public behavior and keep generated tables separate from handwritten code. Read the [compatibility guide](docs/compatibility.md) for the boundaries of each driver.
 
 ## Local checks
 
-The compiler and dependencies are pinned in `package.blood` and `package.lock`. Set `BLOOD_JOBS=2` on machines where you want to limit compiler concurrency.
+The manifest pins Blood 0.0.28 and the lockfile pins all dependencies. On Linux x86-64, the [compiler archive](https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz) has SHA-256 `6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b`. Keep the compiler, standard library store and bundled tools together. Install Clang 16 or newer, Git and Python 3.9+.
 
 ```sh
 blood pkg fetch --frozen
 blood check --offline --frozen
-blood test --offline --frozen -k "subscriptions"
+blood test --offline --frozen -k subscriptions
 bash tools/check.sh
 ```
 
-The last command checks the project, runs the native tests, builds a temporary development binary and runs a loopback smoke client. To check the release build instead, use `bash tools/check.sh --release`. The script removes its temporary binary on exit.
+Use `bash tools/check.sh --release` for the uncached release suite and a portable CPU target. The script defaults to two compiler jobs and two threads. It builds a temporary executable, runs the loopback checks, and removes the executable. If `openssl` is on the path, the HTTPS check creates a temporary identity, verifies a client connection and checks listener cleanup. Its test key stays in a temporary directory.
 
-For Linux x86-64 the [official release archive](https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz) has SHA-256 `6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b`. Keep the compiler, its standard library store and its bundled tools together.
+## Client integration
+
+Use a clean, trusted [Appium checkout at the pinned commit](https://github.com/appium/appium/tree/2d6de5e09b2faf968e8ff7f733388845f205b5c7), Python 3.10+ and Node 24.22.1. These extra packages are test dependencies. Run this block in Bash from the Hemium repository. The subshell keeps the Python environment and package prefixes temporary.
+
+```sh
+(
+  set -eu
+  scratch=$(mktemp -d)
+  trap 'rm -rf -- "$scratch"' EXIT
+  git init -q "$scratch/appium"
+  git -C "$scratch/appium" fetch --depth 1 https://github.com/appium/appium.git 2d6de5e09b2faf968e8ff7f733388845f205b5c7
+  git -C "$scratch/appium" checkout --detach FETCH_HEAD
+  python3 -m venv "$scratch/python"
+  source "$scratch/python/bin/activate"
+  python -m pip install Appium-Python-Client==6.8.8 selenium==4.55.0
+  npm install --prefix "$scratch/wdio" --ignore-scripts --no-save --no-audit --no-fund webdriverio@10.3.0 sharp@0.35.6
+  npm install --prefix "$scratch/reference" --ignore-scripts --no-save --no-audit --no-fund \
+    appium@4.2.0 @appium/fake-driver@7.1.1 @appium/base-driver@11.1.0 @appium/http-server@1.1.0
+  bash tools/check.sh --release --clients "$scratch/appium" "$scratch/wdio" "$scratch/reference"
+)
+```
+
+Omit the final prefix and its npm install to skip the published driver comparison. The four client runners cover different parts of the server.
+
+| Runner | What it exercises |
+| --- | --- |
+| [Appium Python client](tools/appium_client.py) | Session creation, timeouts, settings, interactions, alerts, frames and isolation across overlapping and replacement sessions. The timeout check reads the wire value directly because Appium includes `command` alongside standard W3C fields. |
+| [Fake driver suites](tools/upstream-fake.mjs) | Five SHA-256-checked TypeScript suites from Appium with their original fixtures, assertions and skip markers. A session helper connects WebdriverIO to Hemium. The same cases can be rerun through the published Fake driver. |
+| [Server and plugin suites](tools/upstream-server.mjs) | HTTP-facing sections from Appium's driver and plugin suites, pinned by file digest and line ranges. The adapter starts the compiled server and uses a local HTTP client. It omits a Node prototype stub and uses a wire-level driver clock check in place of one class metadata assertion. |
+| [Image and storage suites](tools/upstream-plugins.mjs) | Original image element and storage assertions, plus the OpenCV suite over `compare_images`. The adapter maps HTTP errors to the expected exception classes and wraps arrays in the helper's `multiple` field. Sharp is used only by the upstream test harness. |
+
+The Fake suites follow the order in [Appium's driver test file](https://github.com/appium/appium/blob/2d6de5e09b2faf968e8ff7f733388845f205b5c7/packages/fake-driver/test/e2e/driver.e2e.spec.ts#L355-L361). The published standalone driver reuses an instance, and an open dialog after the alerts suite can affect later interactions if the files are reordered. The Python integration checks alert isolation on Hemium's native driver independently. The three marked skips belong to the upstream alerts suite.
 
 ## Upstream snapshots
 
-Use a trusted, clean Appium checkout at `2d6de5e09b2faf968e8ff7f733388845f205b5c7`. Node 24+ is needed only for the maintainer scripts. The route generator imports TypeScript constant declarations from that checkout and compares their JSON representations with Appium's own frozen snapshots.
+Run these commands from Hemium, substituting the path to a clean checkout of the same revision.
 
 ```sh
 node tools/routes.mjs /path/to/appium --check
@@ -28,12 +59,12 @@ node tools/inventory.mjs /path/to/appium --check
 node --experimental-vm-modules tools/support-graph.mjs /path/to/appium --check
 ```
 
-Omit `--check` to regenerate the files after reviewing the upstream changes. When updating the revision, update the source links and attribution in the same change.
+The route generator imports trusted protocol constants and compares their JSON representations to Appium's frozen snapshots. Omit `--check` to regenerate a file after reviewing the source changes. When changing the revision, review source links, adapter slices, fixture digests and attribution together.
 
 ## Review expectations
 
-- Keep driver state isolated by session. Attach event subscriptions to their owning connection.
-- Prefer tests of returned JSON, errors, observable state, and resource cleanup. A route appearing in the inspector does not establish execution support.
+- Keep driver state isolated by session and event subscriptions attached to their owning connection.
+- Assert returned JSON, errors, observable state and resource cleanup. A route appearing in the inspector alone gives no evidence that a command works.
 - Use the standard library or a pinned dependency for protocols and codecs.
-- Keep build products, downloaded dependencies, device logs, and test captures out of Git.
-- Document new CLI flags, compatibility gaps and important limits. Describe the checks you ran and the target platform.
+- Keep build products, dependencies, device logs and test captures out of Git.
+- Update the compatibility guide and identify the checked platform and remaining gaps.
