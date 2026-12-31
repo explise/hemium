@@ -572,3 +572,47 @@ test "xmlport repeated unknown names are retained and reported once" {
   assert result.unknown_attrs[1] == "text"
   assert result.xml.contains("<Unknown odd=\"a\" indexPath=\"/499\" text=\"b\"></Unknown>")
 }
+
+test "xmlport a streaming mapper keeps per-document unknowns in traversal order" {
+  let mapper = NodeMapper.new("Android")
+  let nodes = ["Parent", "android.widget.ImageButton", "Child"]
+  let path = ""
+  let attrs = Map.new<str,str>()
+  attrs.insert("custom", "root")
+  assert mapper.open_element(nodes[0], mut attrs, mut path, 0, true, "") == "Parent"
+  assert path == "/0"
+  let first = path.clone()
+  let button = Map.new<str,str>()
+  button.insert("resource-id", "app:id/send")
+  button.insert("content-desc", "Send")
+  button.insert("index", "9")
+  assert mapper.open_element(nodes[1], mut button, mut first, 0, true, "app") == "Button"
+  assert first == "/0/0" && !button.contains("index")
+  assert hemium.read(button, "id") == "send" && hemium.read(button, "axId") == "Send"
+  mapper.finish_element(nodes[1])
+  let next = path.clone()
+  let child = Map.new<str,str>()
+  child.insert("custom", "leaf")
+  assert mapper.open_element(nodes[2], mut child, mut next, 1, true, "") == "Child"
+  mapper.finish_element(nodes[2])
+  mapper.finish_element(nodes[0])
+  assert mapper.unknown_attrs.len() == 1 && mapper.unknown_attrs.contains("custom")
+  assert mapper.unknown_nodes.items_view()[0] == "Child" && mapper.unknown_nodes.items_view()[1] == "Parent"
+}
+
+test "xmlport remote source uses native XML while non XPath requests bypass context lookup" {
+  provide { http.Client.Stub(http.ClientStubConfig {}) } {
+    http.ClientStubCtrl.on_get("/session/remote/appium/context", 200, "{\"value\":\"NATIVE_APP\"}")
+    http.ClientStubCtrl.on_get("/session/remote/source", 200, "{\"value\":\"<hierarchy index='0'><android.widget.Button resource-id='app:id/share'/></hierarchy>\"}")
+    http.ClientStubCtrl.on_post("/session/remote/element", 200, "{\"value\":{\"ELEMENT\":\"target\"}}")
+    let options = hemium.Options { backend: 8100, plugins: ["universal-xml"] }
+    let session = hemium.Session { id: "local", created: 0, last: 0, remote: "remote" }
+    session.state.insert("caps", "{\"platformName\":\"Android\",\"appium:appPackage\":\"app\"}")
+    let result = session.remote_command(options, "GET", "/session/local/source", "getPageSource", "{}")
+    assert hemium.string(result.body).contains("<Button id=\"share\"></Button>")
+    assert http.ClientStubCtrl.request_count() == 2
+    let element = session.remote_command(options, "POST", "/session/local/element", "findElement", "{\"using\":\"id\",\"value\":\"share\"}")
+    assert hemium.text(element.body, "ELEMENT") == "target"
+    assert http.ClientStubCtrl.request_count() == 3
+  }
+}

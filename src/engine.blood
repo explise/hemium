@@ -144,7 +144,7 @@ priv fn session_command(mut s: Session, server: Server, hit: hemium.routes.Hit, 
     }
     if server.options.plugins.contains("universal-xml") && cmd == "execute" {
         let script = text(body, "script")
-        if script == "universalXml: setEnabled" || script == "universalXml: isEnabled" {
+        if hemium.xml.handles_script(script) {
             return hemium.xml.toggle(mut s.state, script, field(body, "args"))
         }
     }

@@ -364,13 +364,21 @@ pub fn node_attribute(node: hemium.elements.XmlNode, name: str) -> Option<str> {
   return .None
 }
 
-pub fn transform_query(selector: str, xml: str, multiple: bool) -> hemium.Reply {
-  let nodes = hemium.elements.parse_xml(xml)
-  let reason = ""
+// Return node indexes in document order, including unindexed native wrappers.
+pub fn query_elements(selector: str, nodes: Vec<hemium.elements.XmlNode>, mut message: str) -> Option<Vec<u64>> {
   let links = tree_links(nodes)
   let budget: u64 = 10000000
-  let .Some(matches) = run_query(nodes, links, selector, 0, mut reason, mut budget) else {
-    return hemium.err("invalid selector", "Invalid XPath selector: $selector$reason")
+  let reason = ""
+  let result = run_query(nodes, links, selector, 0, mut reason, mut budget)
+  if result.is_none() { message = "Invalid XPath selector: $selector$reason" }
+  return result
+}
+
+pub fn transform_query(selector: str, xml: str, multiple: bool) -> hemium.Reply {
+  let nodes = hemium.elements.parse_xml(xml)
+  let message = ""
+  let .Some(matches) = query_elements(selector, nodes, mut message) else {
+    return hemium.err("invalid selector", message)
   }
   let paths = Vec.new<str>()
   for idx in matches {

@@ -1,0 +1,161 @@
+// Adapters for packages/universal-xml-plugin/test/unit/{source,xpath,attr-map,node-map,plugin}.spec.ts.
+namespace hemium.unit_api
+
+priv fn xml_unknowns(nodes: Vec<str>, attrs: Vec<str>) -> str {
+    "{\"nodes\":${std.json.encode(nodes)},\"attrs\":${std.json.encode(attrs)}}"
+}
+
+priv fn xml_source(source: str, platform: str, options: str) -> hemium.Reply {
+    let pkg = hemium.text(hemium.field(options, "metadata"), "appPackage")
+    let paths = hemium.field(options, "addIndexPath") == "true"
+    let result = hemium.xml.transform_source(source, platform, paths, pkg)
+    let unknowns = xml_unknowns(result.unknown_nodes, result.unknown_attrs)
+    hemium.ok("{\"xml\":${hemium.quote(result.xml)},\"unknowns\":$unknowns}")
+}
+
+// fast-xml-parser uses @_ for attribute names and :@ for the attribute object.
+priv fn xml_unpack_attrs(raw: str) -> Map<str,str> {
+    let fields = hemium.obj(raw)
+    let attrs = Map.new<str,str>()
+    for key in fields.keys_view() {
+        if key.starts_with("@_") {
+            attrs.insert(key[2..key.len()].clone(), hemium.string(hemium.read(fields, key)))
+        }
+    }
+    attrs
+}
+
+priv fn xml_pack_attrs(attrs: Map<str,str>) -> str {
+    let values = Map.new<str,str>()
+    for name in attrs.keys_view() {
+        values.insert("@_$name", hemium.quote(hemium.read(attrs, name)))
+    }
+    hemium.pack(values)
+}
+
+priv fn xml_transform_attrs(raw: str, keys: str, platform: str) -> hemium.Reply {
+    let mapper = hemium.xml.NodeMapper.new(platform)
+    let attrs = xml_unpack_attrs(raw)
+    let original = Vec.new<str>()
+    for key in std.json.decode<Vec<str>>(keys) ?? [] {
+        if key.starts_with("@_") { original.push(key[2..key.len()].clone()) }
+    }
+    mapper.transform_attrs(mut attrs, original)
+    let unknown = std.json.encode(mapper.unknown_attrs.items_view().to_vec())
+    hemium.ok("{\"attrs\":${xml_pack_attrs(attrs)},\"unknowns\":$unknown}")
+}
+
+// Walk the ordered object representation with the renderer's streaming mapper.
+// Keep one mapper for the entire tree, including all descendants and siblings.
+priv fn xml_children(mut mapper: hemium.xml.NodeMapper, raw: str, parent: str, paths: bool, pkg: str, mut out: str) {
+    out.push("[")
+    let position: u64 = 0
+    let first = true
+    for child in hemium.array(raw) {
+        if !first { out.push(",") }
+        first = false
+        let fields = hemium.obj(child)
+        let name = ""
+        for key in fields.keys_view() {
+            if key != ":@" { name = key.clone(); break }
+        }
+        if name.is_empty() || name == "#text" || name.starts_with("?") {
+            out.push(child)
+            continue
+        }
+        let attrs = xml_unpack_attrs(hemium.read(fields, ":@"))
+        let path = parent.clone()
+        let tag = mapper.open_element(name, mut attrs, mut path, position, paths, pkg)
+        position += 1
+        out.push("{${hemium.quote(tag)}:")
+        let children = hemium.read(fields, name)
+        if children == "[]" { out.push("[]") }
+        else { xml_children(mut mapper, children, path, paths, pkg, mut out) }
+        if fields.contains(":@") { out.push(",\":@\":${xml_pack_attrs(attrs)}") }
+        out.push("}")
+        mapper.finish_element(name)
+    }
+    out.push("]")
+}
+
+priv fn xml_transform_children(raw: str, platform: str, options: str) -> hemium.Reply {
+    let mapper = hemium.xml.NodeMapper.new(platform)
+    let pkg = hemium.text(hemium.field(options, "metadata"), "appPackage")
+    let paths = hemium.field(options, "addIndexPath") == "true"
+    let out = "{\"children\":"
+    xml_children(mut mapper, raw, hemium.text(options, "parentPath"), paths, pkg, mut out)
+    let unknowns = xml_unknowns(mapper.unknown_nodes.items_view().to_vec(), mapper.unknown_attrs.items_view().to_vec())
+    out.push(",\"unknowns\":$unknowns}")
+    hemium.Reply { body: move out }
+}
+
+priv fn xml_run_query(selector: str, xml: str) -> hemium.Reply {
+    let nodes = hemium.elements.parse_xml(xml)
+    let message = ""
+    let .Some(matches) = hemium.xml.query_elements(selector, nodes, mut message) else {
+        return hemium.err("invalid selector", message)
+    }
+    let result = Vec.new<str>()
+    for idx in matches {
+        let attrs = Map.new<str,str>()
+        for attr in nodes[idx].attrs { attrs.insert(attr.name.clone(), hemium.quote(attr.value)) }
+        result.push("{\"nodeName\":${hemium.quote(nodes[idx].tag)},\"attrs\":${hemium.pack(attrs)}}")
+    }
+    hemium.ok(hemium.list(result))
+}
+
+priv fn xml_get_attribute(raw: str, name: str, required: bool) -> hemium.Reply {
+    let attrs = hemium.obj(hemium.field(raw, "attrs"))
+    let node = hemium.elements.XmlNode {
+        tag: hemium.text(raw, "nodeName"), attrs: [], text: "", depth: 0, parent: std.u64.MAX,
+    }
+    for key in attrs.keys_view() {
+        node.attrs.push(hemium.elements.Attr { name: key.clone(), value: hemium.string(hemium.read(attrs, key)) })
+    }
+    let .Some(value) = hemium.xml.node_attribute(node, name) else {
+        if !required { return hemium.ok("null") }
+        return hemium.err("invalid argument", "Missing node attribute '$name'")
+    }
+    hemium.ok(hemium.quote(value))
+}
+
+priv fn xml_plugin_execute(raw: str, script: str, args: str) -> hemium.Reply {
+    if !hemium.xml.handles_script(script) { return hemium.ok("null") }
+    let state = hemium.obj(raw)
+    let result = hemium.xml.toggle(mut state, script, args)
+    if result.status != 200 { return result }
+    hemium.ok("{\"state\":${hemium.pack(state)},\"value\":${result.body}}")
+}
+
+priv fn xml_should_translate(raw: str, request: str, context: str) -> hemium.Reply {
+    let current: Option<str> = if context == "null" { .None } else { .Some(hemium.string(context)) }
+    let enabled = hemium.xml.should_translate(hemium.obj(raw), hemium.text(request, "platform"),
+        hemium.text(request, "command"), hemium.field(request, "body"), current)
+    hemium.ok(std.json.encode(enabled))
+}
+
+pub fn test_xml(name: str, args: Vec<str>) -> hemium.Reply {
+    let a = args.get(0) ?? "null"
+    let b = args.get(1) ?? "null"
+    let c = args.get(2) ?? "{}"
+    match name {
+        "execute" => xml_plugin_execute(a, hemium.string(b), c),
+        "shouldTranslate" => xml_should_translate(a, b, c),
+        "translateFind" => hemium.xml.translate_find(hemium.field(a, "body"), hemium.string(b),
+            hemium.text(a, "platform"), hemium.text(a, "command") == "findElements", hemium.string(c)),
+        "transformSourceXml" => xml_source(hemium.string(a), hemium.string(b), c),
+        "transformChildNodes" => xml_transform_children(a, hemium.string(b), c),
+        "transformAttrs" => xml_transform_attrs(a, b, hemium.string(c)),
+        "runQuery" => xml_run_query(hemium.string(a), hemium.string(b)),
+        "transformQuery" => hemium.xml.transform_query(hemium.string(a), hemium.string(b), c == "true"),
+        "getNodeAttrVal" | "getAttribute" => xml_get_attribute(a, hemium.string(b), name == "getNodeAttrVal"),
+        "getUniversalNodeName" => hemium.ok(std.json.encode(hemium.xml.universal_node_name(hemium.string(a), hemium.string(b)))),
+        "getUniversalAttrName" => hemium.ok(std.json.encode(hemium.xml.universal_attr_name(hemium.string(a), hemium.string(b)))),
+        "removedAttributes" => {
+            let attrs = Vec.new<str>()
+            for attr in hemium.xml.REMOVED_ATTRIBUTES { attrs.push(attr.clone()) }
+            hemium.ok(std.json.encode(attrs))
+        },
+        _ => hemium.err("unknown command", name),
+    }
+}

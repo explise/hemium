@@ -136,22 +136,15 @@ priv fn infer_package(source: str) -> str {
   ""
 }
 
+pub const REMOVED_ATTRIBUTES: [str; 15] = [
+  "index", "type", "package", "class", "checkable", "checked", "clickable", "focusable",
+  "focused", "long-clickable", "password", "scrollable", "selected", "bounds", "rotation",
+]
+
 priv fn is_removed_attr(name: str) -> bool {
-  if name == "index" { return true }
-  if name == "type" { return true }
-  if name == "package" { return true }
-  if name == "class" { return true }
-  if name == "checkable" { return true }
-  if name == "checked" { return true }
-  if name == "clickable" { return true }
-  if name == "focusable" { return true }
-  if name == "focused" { return true }
-  if name == "long-clickable" { return true }
-  if name == "password" { return true }
-  if name == "scrollable" { return true }
-  if name == "selected" { return true }
-  if name == "bounds" { return true }
-  if name == "rotation" { return true }
+  for removed in REMOVED_ATTRIBUTES {
+    if name == removed { return true }
+  }
   false
 }
 
@@ -380,15 +373,36 @@ priv fn apply_android(mut attrs: Map<str,str>, pkg: str, infer: bool) {
   }
 }
 
-priv fn transform_attrs(mut attrs: Map<str,str>, original: Vec<str>, mapping: Map<str,str>, mut unknowns: std.Set<str>) {
+// A mapper belongs to one document. Both incoming XML and callers that have
+// already parsed an ordered tree use the same transformations and name sets.
+pub struct NodeMapper {
+  pub platform: str
+  pub names: Map<str,str>
+  pub attributes: Map<str,str>
+  pub unknown_nodes: std.Set<str>
+  pub unknown_attrs: std.Set<str>
+}
+
+pub fn NodeMapper.new(platform: str) -> NodeMapper {
+  let key = hemium.lower(platform)
+  NodeMapper {
+    names: build_node_map(key),
+    attributes: build_attr_map(key),
+    platform: move key,
+    unknown_nodes: std.Set.new<str>(),
+    unknown_attrs: std.Set.new<str>(),
+  }
+}
+
+pub fn NodeMapper.transform_attrs(mut mapper: NodeMapper, mut attrs: Map<str,str>, original: Vec<str>) {
   // Renamed fields appear after unchanged and derived fields in insertion order.
   for key in original {
     if is_removed_attr(key) {
       attrs.shift_remove(key)
       continue
     }
-    let .Some(mapped) = mapping.lookup(key) else {
-      unknowns.insert(key.clone())
+    let .Some(mapped) = mapper.attributes.lookup(key) else {
+      mapper.unknown_attrs.insert(key.clone())
       continue
     }
     if mapped != key {
@@ -396,6 +410,24 @@ priv fn transform_attrs(mut attrs: Map<str,str>, original: Vec<str>, mapping: Ma
       attrs.insert(move mapped, move value)
     }
   }
+}
+
+pub fn NodeMapper.open_element(mut mapper: NodeMapper, name: str, mut attrs: Map<str,str>, mut path: str,
+                               position: u64, add_index_path: bool, app_package: str, infer: bool = false) -> str {
+  let original = attrs.keys()
+  // The native iOS driver omits the attribute-free AppiumAUT wrapper.
+  // Accessibility indices can skip hidden children, so count visible elements.
+  if add_index_path && !attrs.is_empty() {
+    path.push("/$position")
+    attrs.insert("indexPath", path.clone())
+  }
+  if mapper.platform == "android" { apply_android(mut attrs, app_package, infer) }
+  mapper.transform_attrs(mut attrs, original)
+  return mapper.names.lookup(name) ?? name.clone()
+}
+
+pub fn NodeMapper.finish_element(mut mapper: NodeMapper, name: str) {
+  if !mapper.names.contains(name) { let _ = mapper.unknown_nodes.insert(name.clone()) }
 }
 
 priv fn read_attributes(src: str, mut pos: u64, mut attrs: Map<str,str>) -> bool {
@@ -456,20 +488,17 @@ priv fn start_child(mut xml: str, mut stack: Vec<SourceFrame>) {
   start_line(mut xml, depth)
 }
 
-priv fn close_element(mut xml: str, mut stack: Vec<SourceFrame>, names: Map<str,str>, mut unknowns: std.Set<str>) {
+priv fn close_element(mut xml: str, mut stack: Vec<SourceFrame>, mut mapper: NodeMapper) {
   if stack.is_empty() { return }
   let frame = stack.pop() ?? SourceFrame {}
-  if !names.contains(frame.original) { unknowns.insert(frame.original.clone()) }
+  mapper.finish_element(frame.original)
   if frame.complex { start_line(mut xml, stack.len()) }
   else { xml.push(frame.text) }
   xml.push("</${frame.tag}>")
 }
 
 priv fn render(source: str, platform: str, add_index_path: bool, app_package: str, infer: bool) -> TransformedSource {
-  let names = build_node_map(platform)
-  let mapping = build_attr_map(platform)
-  let unknown_nodes = std.Set.new<str>()
-  let unknown_attrs = std.Set.new<str>()
+  let mapper = NodeMapper.new(platform)
   let stack = Vec.new<SourceFrame>()
   let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
   let n = source.len()
@@ -510,7 +539,7 @@ priv fn render(source: str, platform: str, add_index_path: bool, app_package: st
     }
     if at(source, pos, "</") || at(source, pos, "<!") {
       if source.byte(pos + 1) == 47 {
-        close_element(mut xml, mut stack, names, mut unknown_nodes)
+        close_element(mut xml, mut stack, mut mapper)
       }
       pos = find_byte(source, 62, pos + 2)
       if pos < n { pos += 1 }
@@ -519,11 +548,10 @@ priv fn render(source: str, platform: str, add_index_path: bool, app_package: st
     pos += 1
     let start = pos
     while pos < n && !is_tag_name_end(source.byte(pos)) { pos += 1 }
-    let original = source[start..pos]
+    let original = source[start..pos].clone()
     let attrs = Map.new<str,str>()
     let closed = read_attributes(source, mut pos, mut attrs)
     if original.is_empty() { continue }
-    let original_keys = attrs.keys()
     let path = ""
     let position = roots
     if stack.is_empty() { roots += 1 }
@@ -533,27 +561,19 @@ priv fn render(source: str, platform: str, add_index_path: bool, app_package: st
       stack[parent].child_count += 1
       if add_index_path { path = stack[parent].path.clone() }
     }
-    // The native iOS driver omits the attribute-free AppiumAUT wrapper.
-    // Accessibility indices can skip hidden children, so count visible elements.
-    if add_index_path && !attrs.is_empty() {
-      path.push("/$position")
-      attrs.insert("indexPath", path.clone())
-    }
-    if platform == "android" { apply_android(mut attrs, app_package, infer) }
-    transform_attrs(mut attrs, original_keys, mapping, mut unknown_attrs)
-    let tag = names.lookup(original) ?? original.clone()
+    let tag = mapper.open_element(original, mut attrs, mut path, position, add_index_path, app_package, infer)
     start_child(mut xml, mut stack)
     xml.push("<$tag")
     push_attrs(mut xml, attrs)
     xml.push(">")
-    stack.push(SourceFrame { tag: move tag, original: original.clone(), path: move path })
-    if closed { close_element(mut xml, mut stack, names, mut unknown_nodes) }
+    stack.push(SourceFrame { tag: move tag, original: move original, path: move path })
+    if closed { close_element(mut xml, mut stack, mut mapper) }
   }
-  while !stack.is_empty() { close_element(mut xml, mut stack, names, mut unknown_nodes) }
+  while !stack.is_empty() { close_element(mut xml, mut stack, mut mapper) }
   return TransformedSource {
     xml: move xml,
-    unknown_nodes: unknown_nodes.items_view().to_vec(),
-    unknown_attrs: unknown_attrs.items_view().to_vec(),
+    unknown_nodes: mapper.unknown_nodes.items_view().to_vec(),
+    unknown_attrs: mapper.unknown_attrs.items_view().to_vec(),
   }
 }
 
@@ -684,6 +704,24 @@ pub fn xpath(selector: str, platform: str) -> str {
   }
   if last < n { out.push(selector[last..n]) }
   out
+}
+
+pub fn handles_script(script: str) -> bool {
+  script == "universalXml: setEnabled" || script == "universalXml: isEnabled"
+}
+
+// Check eligibility before querying the driver. A disabled plugin or an
+// unrelated command must not trigger even a context lookup.
+pub fn should_translate(state: Map<str,str>, platform: str, cmd: str, body: str,
+                        context: Option<str> = .None) -> bool {
+  if hemium.read(state, "xmlEnabled") == "false" { return false }
+  if context is .Some(value) {
+    if value != "NATIVE_APP" { return false }
+  }
+  let name = hemium.lower(platform)
+  if name != "android" && name != "ios" { return false }
+  if cmd == "getPageSource" { return true }
+  (cmd == "findElement" || cmd == "findElements") && hemium.lower(hemium.text(body, "using")) == "xpath"
 }
 
 /// Appium creates a fresh plugin instance per session and enables translation by default.

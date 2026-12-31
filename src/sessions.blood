@@ -182,12 +182,10 @@ pub fn Session.remote_command(mut s: Session, options: Options, method: str, pat
     -> Reply needs { http.Client } {
     let port = s.endpoint(options)
     let platform = lower(text(read(s.state, "caps"), "platformName"))
-    let translate = options.plugins.contains("universal-xml") && read(s.state, "xmlEnabled") != "false" &&
-        (platform == "android" || platform == "ios")
-    let xpath = (cmd == "findElement" || cmd == "findElements") && lower(text(body, "using")) == "xpath"
-    if translate && (xpath || cmd == "getPageSource") {
+    if options.plugins.contains("universal-xml") && hemium.xml.should_translate(s.state, platform, cmd, body) {
         let ctx = s.forward(port, "GET", "/session/${s.id}/appium/context", "{}")
-        if ctx.status == 200 && string(ctx.body) == "NATIVE_APP" {
+        if ctx.status == 200 && hemium.xml.should_translate(s.state, platform, cmd, body, .Some(string(ctx.body))) {
+            let xpath = cmd != "getPageSource"
             let caps = read(s.state, "caps")
             let app = text(caps, "appium:appPackage")
             if app.is_empty() { app = text(caps, "appPackage") }

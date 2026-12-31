@@ -19,6 +19,7 @@ priv fn run(raw: str) -> hemium.Reply needs { std.sys.Random } {
     let group = hemium.text(raw, "group")
     if group == "util" { return test_util(name, args) }
     if group == "objects" { return test_objects(name, args) }
+    if group == "xml" { return test_xml(name, args) }
     if group == "timeouts" { return test_timeouts(name, args) }
     if group == "proxy" { return test_proxy(name, args) }
     if group == "manifest" { return test_manifest(name, args) }
