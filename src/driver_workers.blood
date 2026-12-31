@@ -19,17 +19,26 @@ pub service DriverWorkers default DriverWorkers.Off {
     fn capacity() -> u64
     fn submit(move request: DriverRequest) -> bool
     fn take() -> Option<DriverResult>
+    fn set_wake(value: http.OffloadWake)
+    fn drain_wake()
 }
 
 pub layer hemium.DriverWorkers.Off: DriverWorkers {
     fn capacity() -> u64 { 0 }
     fn submit(move request: DriverRequest) -> bool { false }
     fn take() -> Option<DriverResult> { .None }
+    fn set_wake(value: http.OffloadWake) {}
+    fn drain_wake() {}
 }
 
 pub layer hemium.DriverWorkers.Live(requests: std.sync.Channel<DriverRequest>,
-        results: std.sync.Channel<DriverResult>, limit: u64): DriverWorkers {
+        results: std.sync.Channel<DriverResult>, limit: u64, wake: std.sync.Shared<std.sync.Mutex<http.OffloadWake>>): DriverWorkers {
     fn capacity() -> u64 { limit }
+    fn set_wake(value: http.OffloadWake) {
+        let old = wake.with_mutex() { mut slot => std.mem.replace(mut slot, value.share()) }
+        old.release()
+    }
+    fn drain_wake() { wake.with_mutex() { mut slot => slot.drain() } }
     fn submit(move request: DriverRequest) -> bool { requests.try_send(move request).is_ok() }
     fn take() -> Option<DriverResult> {
         if results.try_recv() is .Ok(result) { return .Some(move result) }
@@ -37,12 +46,16 @@ pub layer hemium.DriverWorkers.Live(requests: std.sync.Channel<DriverRequest>,
     }
 }
 
-priv fn driver_loop(requests: std.sync.Channel<DriverRequest>, results: std.sync.Channel<DriverResult>)
-    needs { http.Client } {
+priv fn driver_loop(requests: std.sync.Channel<DriverRequest>, results: std.sync.Channel<DriverResult>,
+        wake: std.sync.Shared<std.sync.Mutex<http.OffloadWake>>)
+    needs { std.sys.Process, std.sys.Clock, http.Client } {
     loop {
         let .Ok(req) = try requests.recv() else { break }
         let reply = hemium.backend.request(req.port, req.method, req.path, req.body)
         if results.send(DriverResult { id: req.id.clone(), reply: move reply }).is_err() { break }
+        // Publish before signaling. Otherwise the reactor could observe an
+        // empty queue and leave a completed request waiting for its next tick.
+        wake.with_mutex() { mut slot => slot.signal() }
     }
 }
 
@@ -72,18 +85,20 @@ pub fn run_with_workers(move options: Options, move settings: http.ServerConfig,
     }
     let requests = std.sync.Channel.new<DriverRequest>(limit)
     let results = std.sync.Channel.new<DriverResult>(limit)
+    let wake = std.sync.Shared.new_mutex(http.OffloadWake.none())
+    defer std.sync.Shared.release_mutex_with(move wake, http.OffloadWake.release)
     defer requests.release()
     defer results.release()
     scope {
-        let first = fork { driver_loop(requests, results) }
-        let second = fork { driver_loop(requests, results) }
+        let first = fork { driver_loop(requests, results, wake) }
+        let second = fork { driver_loop(requests, results, wake) }
         defer {
             requests.close()
             results.close()
             first.join_ok()
             second.join_ok()
         }
-        provide { DriverWorkers.Live(requests, results, limit) } {
+        provide { DriverWorkers.Live(requests, results, limit, wake) } {
             run_listener(move options, move settings, signals)?
         }
     }

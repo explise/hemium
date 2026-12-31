@@ -23,8 +23,10 @@ test "driver_lane serializes per session, drains other requests and holds the id
     let results = std.sync.Channel.new<DriverResult>(2)
     defer requests.release()
     defer results.release()
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.MemFs,
-              http.Client.Stub(http.ClientStubConfig {}), DriverWorkers.Live(requests, results, 2) } {
+    let wake = std.sync.Shared.new_mutex(http.OffloadWake.none())
+    defer std.sync.Shared.release_mutex_with(move wake, http.OffloadWake.release)
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.MemFs,
+              http.Client.Stub(http.ClientStubConfig {}), DriverWorkers.Live(requests, results, 2, wake) } {
         let server = driver_fixture()
         let lane = RequestLane {}
         lane.drivers.limit = DriverWorkers.capacity()
@@ -60,8 +62,10 @@ test "driver_lane drops unsent disconnected requests and coalesces a retry of a 
     let results = std.sync.Channel.new<DriverResult>(1)
     defer requests.release()
     defer results.release()
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.MemFs,
-              http.Client.Stub(http.ClientStubConfig {}), DriverWorkers.Live(requests, results, 1) } {
+    let wake = std.sync.Shared.new_mutex(http.OffloadWake.none())
+    defer std.sync.Shared.release_mutex_with(move wake, http.OffloadWake.release)
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.MemFs,
+              http.Client.Stub(http.ClientStubConfig {}), DriverWorkers.Live(requests, results, 1, wake) } {
         let server = driver_fixture()
         let lane = RequestLane {}
         lane.drivers.limit = DriverWorkers.capacity()
@@ -89,8 +93,10 @@ test "driver_lane waits for an image retry on the same device without blocking a
     let results = std.sync.Channel.new<DriverResult>(2)
     defer requests.release()
     defer results.release()
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.MemFs,
-              http.Client.Stub(http.ClientStubConfig {}), DriverWorkers.Live(requests, results, 2) } {
+    let wake = std.sync.Shared.new_mutex(http.OffloadWake.none())
+    defer std.sync.Shared.release_mutex_with(move wake, http.OffloadWake.release)
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.MemFs,
+              http.Client.Stub(http.ClientStubConfig {}), DriverWorkers.Live(requests, results, 2, wake) } {
         let server = driver_fixture()
         let lane = RequestLane {}
         lane.drivers.limit = DriverWorkers.capacity()
@@ -125,8 +131,10 @@ test "driver_lane removes the session before an outstanding delete can fail" {
     let results = std.sync.Channel.new<DriverResult>(1)
     defer requests.release()
     defer results.release()
-    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.MemFs,
-              http.Client.Stub(http.ClientStubConfig {}), DriverWorkers.Live(requests, results, 1) } {
+    let wake = std.sync.Shared.new_mutex(http.OffloadWake.none())
+    defer std.sync.Shared.release_mutex_with(move wake, http.OffloadWake.release)
+    provide { std.sys.Process.Test, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.MemFs,
+              http.Client.Stub(http.ClientStubConfig {}), DriverWorkers.Live(requests, results, 1, wake) } {
         let server = driver_fixture()
         server.options.discover = true
         let lane = RequestLane {}

@@ -209,11 +209,12 @@ pub layer WebDriver(move options: Options): http.Exchange, http.Ticker, http.Wor
     fn in_flight() -> u64 { images.with { mut lane => lane.count() } }
 
     fn claim_reactor(id: u64, move wake: http.OffloadWake) -> bool {
-        wake.release()
+        defer wake.release()
         images.with { mut lane =>
             if lane.owner.is_none() {
                 lane.owner = .Some(id)
                 lane.drivers.limit = DriverWorkers.capacity()
+                DriverWorkers.set_wake(wake)
             }
             lane.owner == .Some(id)
         }
@@ -223,6 +224,9 @@ pub layer WebDriver(move options: Options): http.Exchange, http.Ticker, http.Wor
         images.with { mut lane =>
             if lane.owner == .Some(id) {
                 server.with { mut state => lane.cancel(mut state, .None, std.sys.Clock.now() / 1000000) }
+                let none = http.OffloadWake.none()
+                DriverWorkers.set_wake(none)
+                none.release()
                 lane.owner = .None
             }
         }
@@ -248,7 +252,9 @@ pub layer WebDriver(move options: Options): http.Exchange, http.Ticker, http.Wor
 
     fn drain_into(id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
         images.with { mut lane =>
-            if lane.owner != .Some(id) || lane.count() == 0 { return 0 }
+            if lane.owner != .Some(id) { return 0 }
+            DriverWorkers.drain_wake()
+            if lane.count() == 0 { return 0 }
             server.with { mut state =>
                 lane.advance_drivers(mut state)
                 lane.drain(mut state, std.sys.Clock.now() / 1000000, mut out)
