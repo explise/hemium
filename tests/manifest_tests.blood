@@ -1,0 +1,166 @@
+// Appium test/unit/extension/{manifest-validator,manifest-migrations,manifest}.spec.ts.
+namespace hemium.manifest
+
+test "extport envelope preserves required fields, paths and messages in validator order" {
+    let missing = envelope_errors("{}")
+    assert missing.len() == 2 && missing[0].keyword == "required"
+    assert missing[0].missing_property == "drivers" && missing[1].missing_property == "plugins"
+    let wrong = envelope_errors(r#"{"drivers":[],"plugins":"x","schemaRev":1.5}"#)
+    assert wrong.len() == 3
+    assert wrong[0].instance_path == "/drivers" && wrong[1].instance_path == "/plugins"
+    assert wrong[2].instance_path == "/schemaRev" && wrong[2].keyword == "type"
+    for raw in ["null", "[]", r#""drivers: {}""#] {
+        let root = envelope_errors(raw)
+        assert root.len() == 1 && root[0].instance_path.is_empty() && root[0].keyword == "type"
+    }
+    assert envelope_errors(r#"{"drivers":{},"plugins":{},"schemaRev":4.0,"extra":true}"#).is_empty()
+    let summary = describe_validation_errors([
+        missing[0].clone(),
+        ValidationError { keyword: "type", instance_path: "/plugins" },
+        ValidationError { keyword: "type" },
+    ])
+    assert summary == "must have required property 'drivers'; type error at \"/plugins\"; type error at \"/\""
+}
+
+test "extport field validation reports offending values including null separately from missing fields" {
+    let common = common_problems(r#"{"pkgName":null,"mainClass":["Main"]}"#)
+    assert common.len() == 3 && common[0].val.is_empty()
+    assert common[1].val == "null" && common[2].val == r#"["Main"]"#
+    let wrong = driver_problems(r#"{"automationName":false,"platformNames":[1,"iOS",null]}"#)
+    assert wrong.len() == 3 && wrong[0].err == "Incorrectly formatted platformName."
+    assert wrong[0].val == "1" && wrong[1].val == "null"
+    assert wrong[2].err == "Missing or incorrect automationName" && wrong[2].val == "false"
+    let empty = driver_problems(r#"{"automationName":7,"platformNames":[]}"#)
+    assert empty[0].err == "Empty platformNames list." && empty[0].val == "[]" && empty[1].val == "7"
+    for damaged in ["", "null", "42", r#"["iOS"]"#] {
+        assert common_problems(damaged).len() == 3
+        let issues = driver_problems(damaged)
+        assert issues.len() == 2 && issues[0].val == "" && issues[1].val == ""
+    }
+}
+
+test "extport migration upgrades legacy envelopes without coercing invalid revisions or dropping entries" {
+    let raw = r#"{"drivers":{"empty":null,"list":[false],"text":"x"},"plugins":{"demo":{"installPath":"/demo","installType":"local"}},"extra":true}"#
+    let migrated = hemium.extensions.migrate_manifest(raw)
+    assert hemium.field(migrated, "schemaRev") == "4" && hemium.field(migrated, "extra") == "true"
+    assert hemium.field(migrated, "drivers") == hemium.field(raw, "drivers")
+    assert hemium.extensions.migrate_refresh(raw)
+    assert !hemium.extensions.migrate_refresh(migrated)
+    assert hemium.extensions.migrate_manifest(migrated) == migrated
+    let future = r#"{"schemaRev":7,"drivers":{},"plugins":{}}"#
+    assert hemium.extensions.migrate_manifest(future) == future
+    assert hemium.extensions.migrate_refresh(r#"{"schemaRev":4,"drivers":{},"plugins":{"p":{}}}"#)
+    for rev in ["1.5", "false", "null", r#""3""#] {
+        let invalid = "{\"schemaRev\":$rev,\"drivers\":{},\"plugins\":{}}"
+        assert hemium.extensions.migrate_manifest(invalid) == invalid
+        assert hemium.extensions.run(invalid, ["driver", "list"]).status >= 400
+    }
+}
+
+test "extport package discovery classifies metadata and takes authoritative fields from the package" {
+    let raw = r#"{"name":"pkg","version":"1.2.3","appium":{"driverName":"demo","pkgName":"wrong","installPath":"wrong","mainClass":"Demo","platformNames":["A"]},"peerDependencies":{"appium":"^4"}}"#
+    let .Ok(entry) = from_package(raw, "/project/package.json", "dev") else { assert false; return }
+    assert entry.kind == "driver" && entry.name == "demo"
+    assert hemium.field(entry.record, "driverName") == ""
+    assert hemium.text(entry.record, "pkgName") == "pkg" && hemium.text(entry.record, "appiumVersion") == "^4"
+    assert hemium.text(entry.record, "installType") == "dev" && hemium.text(entry.record, "installPath") == "/project"
+    assert hemium.text(entry.record, "installSpec") == "pkg@1.2.3"
+    let plugin = r#"{"name":"ext","version":"1.0.0","appium":{"pluginName":"p","mainClass":"Demo"}}"#
+    let .Ok(item) = from_package(plugin, "/ext/package.json") else { assert false; return }
+    assert item.kind == "plugin" && item.name == "p" && hemium.field(item.record, "appiumVersion").is_empty()
+    assert hemium.text(item.record, "installType") == "npm"
+    for invalid in ["{}", r#"{"name":"test","version":"1","appium":{}}"#, r#"{"name":"test","version":1,"appium":{"driverName":"test"}}"#] {
+        assert from_package(invalid, "/package.json").is_err()
+    }
+}
+
+priv fn driver_package(name: str, automation: str, version: str = "1.0.0") -> str {
+    "{\"name\":\"demo-driver\",\"version\":${hemium.quote(version)},\"appium\":{\"driverName\":${hemium.quote(name)},\"automationName\":${hemium.quote(automation)},\"platformNames\":[\"SomeOS\"],\"mainClass\":\"Driver\"}}"
+}
+
+test "extport sync includes the project and immediate modules and skips hidden, nested and malformed packages" {
+    let packages = Map.new<str,str>()
+    packages.insert("/home/package.json", driver_package("local", "Local"))
+    packages.insert("/home/node_modules/@team/plugin/package.json", r#"{"name":"@team/plugin","version":"2.1.0","appium":{"pluginName":"p","mainClass":"Main"}}"#)
+    packages.insert("/home/node_modules/driver/package.json", driver_package("installed", "Installed"))
+    packages.insert("/home/node_modules/broken/package.json", "{")
+    packages.insert("/home/node_modules/ordinary/package.json", r#"{"name":"plain","version":"1.0.0"}"#)
+    for dir in [".bin", "@team/.hidden", "driver/node_modules/nested", "scope/plain", "../invalid"] {
+        packages.insert("/home/node_modules/$dir/package.json", driver_package("bad", "Bad"))
+    }
+    let .Ok(created) = prepare_cache(.None, "/home", packages, true) else { assert false; return }
+    assert created.should_write && created.warning.is_empty()
+    let drivers = hemium.extensions.manifest_section(created.data, "driver")
+    assert drivers.len() == 2 && !drivers.contains("bad")
+    assert hemium.text(hemium.read(drivers, "local"), "installType") == "dev"
+    assert hemium.text(hemium.read(drivers, "installed"), "installType") == "npm"
+    let plugin = hemium.extensions.extension_record(created.data, "plugin", "p")
+    assert hemium.text(plugin, "pkgName") == "@team/plugin"
+    assert hemium.text(plugin, "installPath") == "/home/node_modules/@team/plugin"
+    let again = sync_installed(created.data, "/home", packages, true)
+    assert !again.changed && again.data == created.data
+    packages.insert("/home/node_modules/driver/package.json", driver_package("installed", "Installed", "2.0.0"))
+    let changed = sync_installed(created.data, "/home", packages, true)
+    assert changed.changed
+    assert hemium.text(hemium.extensions.extension_record(changed.data, "driver", "installed"), "version") == "2.0.0"
+}
+
+test "extport cache recovery distinguishes missing, malformed and wrong-shaped input from an unchanged cache" {
+    let packages = Map.new<str,str>()
+    let .Ok(reset) = prepare_cache(.Some("[]"), "/home", packages) else { assert false; return }
+    assert reset.should_write && !reset.warning.is_empty()
+    assert hemium.field(reset.data, "schemaRev") == "4" && hemium.field(reset.data, "drivers") == "{}"
+    assert prepare_cache(.Some("{bad"), "/home", packages).is_err()
+    let .Ok(current) = prepare_cache(.Some(reset.data.clone()), "/home", packages) else { assert false; return }
+    assert !current.should_write && current.warning.is_empty()
+    packages.insert("/home/node_modules/driver/package.json", driver_package("demo", "Demo"))
+    let .Ok(ignored) = prepare_cache(.Some(current.data.clone()), "/home", packages, true, false) else { assert false; return }
+    assert !ignored.should_write && ignored.data == current.data
+    let .Ok(sync) = prepare_cache(.Some(current.data.clone()), "/home", packages, true, true) else { assert false; return }
+    assert sync.should_write && hemium.extensions.is_installed(sync.data, "driver", "demo")
+    let .Ok(legacy) = prepare_cache(.Some(r#"{"drivers":{},"plugins":{}}"#), "/home", packages) else { assert false; return }
+    assert legacy.should_write && hemium.field(legacy.data, "schemaRev") == "4"
+    assert hemium.extensions.is_installed(legacy.data, "driver", "demo")
+}
+
+// Appium test/e2e/ext-search-root.e2e.spec.ts, using only captured package metadata.
+test "extport project search prefers local dependencies, warns once for missing required names and preserves home data" {
+    let packages = Map.new<str,str>()
+    packages.insert("/work/site/package.json", """
+    {
+      "dependencies":{"driver":"*","missing":"*","optional":"*"},
+      "devDependencies":{"missing":"*","@team/plugin":"*","missing-dev":"*"},
+      "optionalDependencies":{"optional":"*","absent":"*"}
+    }
+    """)
+    packages.insert("/work/node_modules/driver/package.json", driver_package("project", "Demo"))
+    packages.insert("/work/site/node_modules/driver/package.json", driver_package("project", "DEMO", "2.0.0"))
+    packages.insert("/work/node_modules/@team/plugin/package.json", r#"{"name":"@team/plugin","version":"2.1.0","appium":{"pluginName":"p","mainClass":"Main"}}"#)
+    packages.insert("/work/node_modules/unlisted/package.json", driver_package("ignored", "Ignored"))
+    let home = r#"{"schemaRev":4,"drivers":{"original":{"automationName":"demo","installPath":"/home/original"},"other":{"automationName":"other"}},"plugins":{}}"#
+    let .Ok(view) = search_root(home, "/work/site", packages) else { assert false; return }
+    assert std.text.join(view.missing, ",") == "missing,missing-dev"
+    let drivers = hemium.extensions.manifest_section(view.visible, "driver")
+    assert drivers.len() == 2 && drivers.contains("project") && drivers.contains("other")
+    assert hemium.text(hemium.read(drivers, "project"), "version") == "2.0.0"
+    assert hemium.extensions.is_installed(view.visible, "plugin", "p")
+    let replacement = view.project_drivers.get("project") ?? []
+    assert replacement.len() == 1 && replacement[0].name == "original"
+    assert hemium.extensions.is_installed(home, "driver", "original")
+    assert !hemium.extensions.is_installed(home, "plugin", "p")
+    assert search_root(home, "/missing", packages).is_err()
+}
+
+test "extport later project names take precedence without concealing duplicate project automation names" {
+    let packages = Map.new<str,str>()
+    packages.insert("/repo/package.json", r#"{"dependencies":{"a":"*","b":"*","c":"*"}}"#)
+    packages.insert("/repo/node_modules/a/package.json", driver_package("one", "Foo"))
+    packages.insert("/repo/node_modules/b/package.json", driver_package("one", "Foo", "3.0.0"))
+    packages.insert("/repo/node_modules/c/package.json", driver_package("second", "foo"))
+    let home = r#"{"drivers":{"one":{"automationName":"Old","installPath":"/home/old"}},"plugins":{}}"#
+    let .Ok(view) = search_root(home, "/repo", packages) else { assert false; return }
+    let prior = view.project_drivers.get("one") ?? []
+    assert prior.len() == 2 && hemium.text(prior[0].record, "version") == "1.0.0"
+    assert hemium.text(prior[1].record, "installPath") == "/home/old"
+    assert hemium.extensions.duplicate_automation_problems(view.visible).len() == 1
+}

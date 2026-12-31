@@ -1,0 +1,303 @@
+// Appium lib/extension/manifest/{schema,validator,manifest,search-root}.ts.
+// All paths and package metadata below are caller-supplied snapshots.
+namespace hemium.manifest
+
+pub struct ValidationError {
+    pub keyword: str
+    pub instance_path: str = ""
+    pub missing_property: str = ""
+    pub message: str = ""
+}
+
+pub fn envelope_errors(raw: str) -> Vec<ValidationError> {
+    let errors = Vec.new<ValidationError>()
+    if hemium.kind(raw) != "object" {
+        errors.push(ValidationError { keyword: "type", message: "Manifest must be an object" })
+        return errors
+    }
+    for field in ["drivers", "plugins"] {
+        if hemium.field(raw, field).is_empty() {
+            errors.push(ValidationError {
+                keyword: "required", missing_property: field.clone(), message: "must have required property '$field'",
+            })
+        }
+    }
+    for field in ["drivers", "plugins"] {
+        let value = hemium.field(raw, field)
+        if !value.is_empty() && hemium.kind(value) != "object" {
+            errors.push(ValidationError {
+                keyword: "type", instance_path: "/$field", message: "`$field` must be an object",
+            })
+        }
+    }
+    let rev = hemium.field(raw, "schemaRev")
+    if !rev.is_empty() {
+        let number = std.num.parse_f64(rev) ?? 0.5
+        if hemium.kind(rev) != "number" || !std.f64.is_finite(number) || std.f64.trunc(number) != number {
+            errors.push(ValidationError {
+                keyword: "type", instance_path: "/schemaRev", message: "`schemaRev` must be an integer",
+            })
+        }
+    }
+    errors
+}
+
+pub fn describe_validation_errors(errors: Vec<ValidationError>) -> str {
+    let messages = Vec.new<str>()
+    for error in errors {
+        if !error.message.is_empty() { messages.push(error.message.clone()); continue }
+        let path = if error.instance_path.is_empty() { "/" } else { error.instance_path.clone() }
+        messages.push("${error.keyword} error at \"$path\"")
+    }
+    std.text.join(messages, "; ")
+}
+
+/// val is raw JSON. A missing field is "", distinct from an explicit "null".
+pub struct Problem {
+    pub err: str
+    pub val: str
+}
+
+pub fn common_problems(entry: str) -> Vec<Problem> {
+    let problems = Vec.new<Problem>()
+    let object = hemium.kind(entry) == "object"
+    for field in ["version", "pkgName", "mainClass"] {
+        let value = if object { hemium.field(entry, field) } else { "" }
+        if hemium.kind(value) == "string" { continue }
+        let message = match field {
+            "version" => "Invalid or missing `version` field in my `package.json` and/or `extensions.yaml` (must be a string)",
+            "pkgName" => "Invalid or missing `name` field in my `package.json` and/or `extensions.yaml` (must be a string)",
+            _ => "Invalid or missing `appium.mainClass` field in my `package.json` and/or `mainClass` field in `extensions.yaml` (must be a string)",
+        }
+        problems.push(Problem { err: move message, val: move value })
+    }
+    problems
+}
+
+pub fn driver_problems(entry: str) -> Vec<Problem> {
+    let problems = Vec.new<Problem>()
+    let object = hemium.kind(entry) == "object"
+    let platforms = if object { hemium.field(entry, "platformNames") } else { "" }
+    let automation = if object { hemium.field(entry, "automationName") } else { "" }
+    if hemium.kind(platforms) != "array" {
+        problems.push(Problem { err: "Missing or incorrect supported platformNames list.", val: platforms.clone() })
+    } else {
+        let names = hemium.array(platforms)
+        if names.is_empty() {
+            problems.push(Problem { err: "Empty platformNames list.", val: platforms.clone() })
+        }
+        for name in names {
+            if hemium.kind(name) != "string" {
+                problems.push(Problem { err: "Incorrectly formatted platformName.", val: name.clone() })
+            }
+        }
+    }
+    if hemium.kind(automation) != "string" {
+        problems.push(Problem { err: "Missing or incorrect automationName", val: move automation })
+    }
+    problems
+}
+
+pub struct Entry {
+    pub kind: str
+    pub name: str
+    pub record: str
+}
+
+/// Discovery checks only the package identity. Per-extension validation reports broken metadata later.
+pub fn from_package(pkg: str, package_path: str, install_type: str = "npm") -> Result<Entry,str> {
+    let path = std.path.parent(package_path) ?? ""
+    let appium = hemium.field(pkg, "appium")
+    let name = hemium.field(pkg, "name")
+    let version = hemium.field(pkg, "version")
+    let kind = if hemium.kind(hemium.field(appium, "driverName")) == "string" { "driver" } else { "plugin" }
+    let key = "${kind}Name"
+    if hemium.kind(pkg) != "object" || hemium.kind(appium) != "object" ||
+        hemium.kind(name) != "string" || hemium.kind(version) != "string" ||
+        hemium.kind(hemium.field(appium, key)) != "string" {
+        return .Err("The extension in $path is neither a valid driver nor a valid plugin.")
+    }
+    let record = hemium.obj(appium)
+    let _ = record.shift_remove(key)
+    record.insert("pkgName", name.clone())
+    record.insert("version", version.clone())
+    let peer = hemium.field(hemium.field(pkg, "peerDependencies"), "appium")
+    if !peer.is_empty() { record.insert("appiumVersion", move peer) }
+    else { let _ = record.shift_remove("appiumVersion") }
+    record.insert("installType", hemium.quote(install_type))
+    record.insert("installSpec", hemium.quote("${hemium.string(name)}@${hemium.string(version)}"))
+    record.insert("installPath", hemium.quote(path))
+    .Ok(Entry { kind: move kind, name: hemium.text(appium, key), record: hemium.pack(record) })
+}
+
+pub struct SyncResult {
+    pub data: str
+    pub changed: bool
+}
+
+priv fn merge_entry(mut section: Map<str,str>, entry: Entry) -> bool {
+    let old = hemium.read(section, entry.name)
+    if hemium.kind(old) == "object" {
+        let previous = hemium.obj(old)
+        let next = hemium.obj(entry.record)
+        let same = previous.len() == next.len()
+        for key in next.keys_view() {
+            if !hemium.support.is_equal(hemium.read(previous, key), hemium.read(next, key)) {
+                same = false
+                break
+            }
+        }
+        if same { return false }
+    }
+    section.insert(entry.name.clone(), entry.record.clone())
+    true
+}
+
+priv fn combine(manifest: str, drivers: Map<str,str>, plugins: Map<str,str>) -> str {
+    let data = hemium.obj(manifest)
+    data.insert("drivers", hemium.pack(drivers))
+    data.insert("plugins", hemium.pack(plugins))
+    hemium.pack(data)
+}
+
+/// Keys are normalized package.json paths. Only the project and direct, non-hidden
+/// node_modules packages participate, including packages under a scope.
+pub fn sync_installed(manifest: str, home: str, packages: Map<str,str>, has_appium_dependency: bool = false) -> SyncResult {
+    let drivers = hemium.extensions.manifest_section(manifest, "driver")
+    let plugins = hemium.extensions.manifest_section(manifest, "plugin")
+    let changed = false
+    let root = std.path.join(home, "package.json")
+    let paths = Vec.new<str>()
+    if packages.contains(root) { paths.push(root.clone()) }
+    let prefix = std.path.join(home, "node_modules")
+    let suffix = "/package.json"
+    for path in packages.keys_view() {
+        if !path.starts_with("$prefix/") || !path.ends_with(suffix) || path.len() <= prefix.len()+1+suffix.len() { continue }
+        let name = path[prefix.len()+1..path.len()-suffix.len()].clone()
+        if hemium.registry.valid_package_name(name) { paths.push(path.clone()) }
+    }
+    for path in paths {
+        let source = if path == root && has_appium_dependency { "dev" } else { "npm" }
+        let .Ok(entry) = from_package(hemium.read(packages, path), path, source) else { continue }
+        if entry.kind == "driver" {
+            changed = merge_entry(mut drivers, entry) || changed
+        } else {
+            changed = merge_entry(mut plugins, entry) || changed
+        }
+    }
+    let result = if changed { combine(manifest, drivers, plugins) } else { manifest.clone() }
+    SyncResult { data: move result, changed: changed }
+}
+
+pub struct CachePlan {
+    pub data: str
+    pub should_write: bool
+    pub warning: str
+}
+
+/// Model Manifest.read after YAML parsing. Cache recovery is distinct from CLI validation:
+/// invalid user-provided documents must never be silently replaced by an empty manifest.
+pub fn prepare_cache(raw: Option<str>, home: str, packages: Map<str,str>, has_appium_dependency: bool = false, package_changed: bool = false) -> Result<CachePlan,str> {
+    let data = r#"{"drivers":{},"plugins":{},"schemaRev":4}"#
+    let should_write = true
+    let warning = ""
+    if raw is .Some(document) {
+        if hemium.kind(document).is_empty() { return .Err("Could not parse extension installation cache") }
+        let errors = envelope_errors(document)
+        if errors.is_empty() {
+            let revision = std.num.parse_f64(hemium.field(document, "schemaRev")) ?? 0.0
+            should_write = revision < hemium.extensions.current_schema_rev().to_f64()
+            data = if should_write { hemium.extensions.migrate_manifest(document) } else { document.clone() }
+        } else {
+            warning = "Resetting invalid extension installation cache. ${describe_validation_errors(errors)}"
+        }
+    }
+    if should_write || (has_appium_dependency && package_changed) {
+        let sync = sync_installed(data, home, packages, has_appium_dependency)
+        should_write = should_write || sync.changed
+        data = sync.data.clone()
+    }
+    .Ok(CachePlan { data: move data, should_write: should_write, warning: move warning })
+}
+
+pub struct SearchResult {
+    pub visible: str
+    pub missing: Vec<str>
+    pub project_drivers: Map<str,Vec<Entry>>
+    pub project_plugins: Map<str,Vec<Entry>>
+}
+
+priv fn dependency_file(root: str, pkg: str, packages: Map<str,str>) -> str {
+    if !hemium.registry.valid_package_name(pkg) { return "" }
+    let directory = std.path.normalize(root)
+    loop {
+        let file = std.path.join(directory, "node_modules/$pkg/package.json")
+        if packages.contains(file) { return file }
+        let next = std.path.parent(directory) ?? ""
+        if next.is_empty() || next == directory { return "" }
+        directory = move next
+    }
+}
+
+priv fn overlay_entry(mut section: Map<str,str>, mut replacements: Map<str,Vec<Entry>>, entry: Entry) {
+    let replaced = Vec.new<Entry>()
+    let old_names = hemium.extensions.map_keys(section)
+    let next_path = hemium.text(entry.record, "installPath")
+    let automation = hemium.field(entry.record, "automationName")
+    for name in old_names {
+        let old = hemium.read(section, name)
+        if name != entry.name {
+            if entry.kind != "driver" || replacements.contains(name) || hemium.kind(automation) != "string" { continue }
+            if hemium.kind(hemium.field(old, "automationName")) != "string" { continue }
+            if !std.text.eq_ignore_ascii_case(hemium.string(automation), hemium.text(old, "automationName")) { continue }
+        }
+        let path = hemium.text(old, "installPath")
+        if hemium.kind(old) == "object" && (path.is_empty() || std.path.normalize(path) != std.path.normalize(next_path)) {
+            replaced.push(Entry { kind: entry.kind.clone(), name: name.clone(), record: old.clone() })
+        }
+        if replacements.remove(name) is .Some(prior) {
+            for item in prior { replaced.push(item.clone()) }
+        }
+        if name != entry.name { let _ = section.shift_remove(name) }
+    }
+    replacements.insert(entry.name.clone(), move replaced)
+    section.insert(entry.name.clone(), entry.record.clone())
+}
+
+/// Return a project-specific view without changing the home manifest. Each project key
+/// maps to all displaced records, in precedence order, or an empty list when none were displaced.
+pub fn search_root(manifest: str, root: str, packages: Map<str,str>) -> Result<SearchResult,str> {
+    let project = hemium.read(packages, std.path.join(root, "package.json"))
+    if root.trim().is_empty() || hemium.kind(project) != "object" {
+        return .Err("Could not read the package.json of the extension search root '$root'")
+    }
+    let missing = Vec.new<str>()
+    let drivers = hemium.extensions.manifest_section(manifest, "driver")
+    let plugins = hemium.extensions.manifest_section(manifest, "plugin")
+    let project_drivers = Map.new<str,Vec<Entry>>()
+    let project_plugins = Map.new<str,Vec<Entry>>()
+    let optional = hemium.obj(hemium.field(project, "optionalDependencies"))
+    let seen = Set.new<str>()
+    for field in ["dependencies", "devDependencies", "optionalDependencies"] {
+        let dependencies = hemium.obj(hemium.field(project, field))
+        for name in dependencies.keys_view() {
+            if seen.contains(name) { continue }
+            seen.insert(name.clone())
+            let file = dependency_file(root, name, packages)
+            if file.is_empty() {
+                if !optional.contains(name) { missing.push(name.clone()) }
+                continue
+            }
+            let .Ok(entry) = from_package(hemium.read(packages, file), file) else { continue }
+            if entry.kind == "driver" {
+                overlay_entry(mut drivers, mut project_drivers, entry)
+            } else {
+                overlay_entry(mut plugins, mut project_plugins, entry)
+            }
+        }
+    }
+    .Ok(SearchResult {
+        visible: combine(manifest, drivers, plugins), missing: move missing,
+        project_drivers: move project_drivers, project_plugins: move project_plugins,
+    })
+}

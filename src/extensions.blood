@@ -1,4 +1,5 @@
-// Manifest operations adapted from appium/lib/extension. No package installation or code execution.
+// Adapted from Appium lib/extension/{driver-config,extension-config,manifest/migrations}.ts
+// and lib/cli/extension-command.ts. No package installation or code execution.
 namespace hemium.extensions
 
 pub fn current_schema_rev() -> u64 {
@@ -21,12 +22,6 @@ priv fn section_key(ext_type: str) -> str {
 
 pub fn describe_errors(errors: Vec<str>) -> str {
     return std.text.join(errors, "; ")
-}
-
-priv fn has_string_field(raw: str, key: str) -> bool {
-    let v = hemium.field(raw, key)
-    if v == "" { return false }
-    return hemium.kind(v) == "string"
 }
 
 pub fn map_keys(m: Map<str,str>) -> Vec<str> {
@@ -255,122 +250,56 @@ pub fn appium_compatible(required: str, actual: str) -> bool {
 
 pub fn validate_manifest_envelope(manifest: str) -> Vec<str> {
     let out = Vec.new<str>()
-    if hemium.kind(manifest) != "object" {
-        out.push("Manifest must be an object")
-        return out
-    }
-    let rev = hemium.field(manifest, "schemaRev")
-    if rev == "" {
-        out.push("Missing `schemaRev`")
-    } else {
-        if hemium.kind(rev) != "number" { out.push("`schemaRev` must be a number") }
-    }
-    let drv = hemium.field(manifest, "drivers")
-    if drv == "" {
-        out.push("Missing `drivers` section")
-    } else {
-        if hemium.kind(drv) != "object" { out.push("`drivers` must be an object") }
-    }
-    let plg = hemium.field(manifest, "plugins")
-    if plg == "" {
-        out.push("Missing `plugins` section")
-    } else {
-        if hemium.kind(plg) != "object" { out.push("`plugins` must be an object") }
-    }
-    return out
-}
-
-priv fn version_error() -> str {
-    return "Invalid or missing `version` field in my `package.json` and/or `extensions.yaml` (must be a string)"
-}
-
-priv fn pkg_error() -> str {
-    return "Invalid or missing `name` field in my `package.json` and/or `extensions.yaml` (must be a string)"
-}
-
-priv fn main_error() -> str {
-    return "Invalid or missing `appium.mainClass` field in my `package.json` and/or `mainClass` field in `extensions.yaml` (must be a string)"
+    for error in hemium.manifest.envelope_errors(manifest) { out.push(error.message.clone()) }
+    out
 }
 
 pub fn common_problems(entry: str) -> Vec<str> {
     let out = Vec.new<str>()
-    if hemium.kind(entry) != "object" {
-        out.push(version_error())
-        out.push(pkg_error())
-        out.push(main_error())
-        return out
-    }
-    if !has_string_field(entry, "version") { out.push(version_error()) }
-    if !has_string_field(entry, "pkgName") { out.push(pkg_error()) }
-    if !has_string_field(entry, "mainClass") { out.push(main_error()) }
-    return out
+    for issue in hemium.manifest.common_problems(entry) { out.push(issue.err.clone()) }
+    out
 }
 
 pub fn driver_problems(entry: str) -> Vec<str> {
     let out = Vec.new<str>()
-    if hemium.kind(entry) != "object" {
-        out.push("Missing or incorrect supported platformNames list.")
-        out.push("Missing or incorrect automationName")
-        return out
-    }
-    let p_raw = hemium.field(entry, "platformNames")
-    if p_raw == "" {
-        out.push("Missing or incorrect supported platformNames list.")
-    } else {
-        if hemium.kind(p_raw) != "array" {
-            out.push("Missing or incorrect supported platformNames list.")
-        } else {
-            let arr = hemium.array(p_raw)
-            if arr.len() == 0 {
-                out.push("Empty platformNames list.")
-            } else {
-                for i in 0..arr.len() {
-                    if hemium.kind(arr[i]) != "string" {
-                        out.push("Incorrectly formatted platformName.")
-                    } else {
-                        if hemium.string(arr[i]).trim().len() == 0 {
-                            out.push("Incorrectly formatted platformName.")
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let auto_raw = hemium.field(entry, "automationName")
-    if auto_raw == "" {
-        out.push("Missing or incorrect automationName")
-    } else {
-        if hemium.kind(auto_raw) != "string" {
-            out.push("Missing or incorrect automationName")
-        } else {
-            if hemium.string(auto_raw).trim().len() == 0 {
-                out.push("Missing or incorrect automationName")
-            }
-        }
-    }
-    return out
+    for issue in hemium.manifest.driver_problems(entry) { out.push(issue.err.clone()) }
+    out
 }
 
+/// Check declarations only. Neither JavaScript schemas nor extension classes are loaded.
 pub fn schema_problems(entry: str) -> Vec<str> {
-    let out = Vec.new<str>()
-    if hemium.kind(entry) != "object" { return out }
-    let s_raw = hemium.field(entry, "schema")
-    if s_raw == "" { return out }
-    if hemium.kind(s_raw) != "string" {
-        out.push("`schema` must be a string path")
-        return out
+    let schema = hemium.field(entry, "schema")
+    if schema.is_empty() || schema == "null" { return [] }
+    if hemium.kind(schema) == "object" {
+        if hemium.field(schema, r"$async") == "true" { return ["Async extension schemas are unsupported"] }
+        return []
     }
-    let path = hemium.string(s_raw).trim()
-    if path.len() == 0 {
-        out.push("`schema` path cannot be empty")
-        return out
+    if hemium.kind(schema) != "string" {
+        return ["Incorrectly formatted schema field; must be a path to a schema file or a schema object."]
     }
-    let lp = hemium.lower(path)
-    if lp.ends_with(".json") { return out }
-    if lp.ends_with(".yaml") { return out }
-    if lp.ends_with(".yml") { return out }
-    out.push("Unsupported schema file extension; expected .json, .yaml, or .yml")
-    return out
+    if hemium.schema.is_schema_file(hemium.string(schema)) { return [] }
+    ["Schema file has unsupported extension. Allowed: .json, .js, .cjs"]
+}
+
+/// File values are JSON data, including any already-resolved JavaScript module exports.
+/// Schema paths are resolved only in the caller's snapshot, never against the host.
+pub fn register_extension_schema(mut schema: hemium.schema.Schema, kind: str, name: str, record: str, files: Map<str,str>) -> Result<str,str> {
+    let declaration = hemium.field(record, "schema")
+    if declaration.is_empty() || declaration == "null" { return .Err("No schema property found in extension metadata") }
+    let issues = schema_problems(record)
+    if !issues.is_empty() { return .Err(describe_errors(issues)) }
+    let document = declaration.clone()
+    if hemium.kind(declaration) == "string" {
+        let root = hemium.text(record, "installPath")
+        let path = hemium.string(declaration)
+        let package = hemium.read(files, std.path.join(root, "package.json"))
+        let target = hemium.packages.schema_target(package, path)
+        if target.is_empty() { return .Err("Package does not export schema '$path'") }
+        let file = std.path.normalize(std.path.join(root, target))
+        document = hemium.read(files, file)
+        if document.is_empty() { return .Err("Unable to register schema at path $path. No schema data for $file") }
+    }
+    schema.register_extension(kind, name, document)
 }
 
 pub fn extension_problems(entry: str, ext_type: str) -> Vec<str> {
@@ -408,74 +337,35 @@ priv fn replace_section(manifest: str, ext_type: str, section: Map<str,str>) -> 
     return hemium.pack(top)
 }
 
-priv fn all_extension_entries(manifest: str) -> Vec<str> {
-    let out = Vec.new<str>()
-    let drivers = hemium.obj(hemium.field(manifest, "drivers"))
-    let dk = map_keys(drivers)
-    for i in 0..dk.len() {
-        out.push(hemium.read(drivers, dk[i]))
-    }
-    let plugins = hemium.obj(hemium.field(manifest, "plugins"))
-    let pk = map_keys(plugins)
-    for i in 0..pk.len() {
-        out.push(hemium.read(plugins, pk[i]))
-    }
-    return out
-}
-
-priv fn migration_refresh(manifest: str, rev: u64) -> bool {
-    let entries = all_extension_entries(manifest)
-    for i in 0..entries.len() {
-        let e = entries[i].clone()
-        if hemium.kind(e) == "object" {
-            if hemium.field(e, "installPath") == "" { return true }
+priv fn migration_refresh(manifest: str) -> bool {
+    for section in ["drivers", "plugins"] {
+        let entries = hemium.obj(hemium.field(manifest, section))
+        for name in entries.keys_view() {
+            let record = hemium.read(entries, name)
+            if hemium.kind(record) == "object" && hemium.field(record, "installPath").is_empty() { return true }
         }
     }
-    if rev < 4 {
-        for i in 0..entries.len() {
-            let e = entries[i].clone()
-            if hemium.kind(e) == "object" {
-                if hemium.text(e, "installType") == "npm" { return true }
-            }
-        }
-    }
-    return false
+    false
 }
 
+/// Migration must never turn a malformed revision into a valid one or downgrade a future revision.
 pub fn migrate_manifest_meta(manifest: str) -> str {
-    if hemium.kind(manifest) != "object" {
-        let m = Map.new<str,str>()
-        m.insert("manifest", hemium.quote(manifest))
-        m.insert("refresh", "false")
-        m.insert("changed", "false")
-        m.insert("schemaRev", "0")
-        return hemium.pack(m)
-    }
-    let top = hemium.obj(manifest)
-    let rev_raw = hemium.field(manifest, "schemaRev")
-    let rev: u64 = 0
-    if rev_raw != "" {
-        let rp = parse_version(rev_raw)
-        rev = rp[0]
-    }
-    let refresh = migration_refresh(manifest, rev)
-    let changed = refresh
-    let new_rev = rev
-    if rev < 4 {
-        new_rev = 4
-        changed = true
-    }
+    let result = Map.new<str,str>()
+    let valid = validate_manifest_envelope(manifest).is_empty()
+    let revision = hemium.field(manifest, "schemaRev")
+    let old = valid && (std.num.parse_f64(revision) ?? 0.0) < current_schema_rev().to_f64()
+    let refresh = old || (valid && migration_refresh(manifest))
     let updated = manifest.clone()
-    if changed {
-        top.insert("schemaRev", "${new_rev}")
+    if old {
+        let top = hemium.obj(manifest)
+        top.insert("schemaRev", "${current_schema_rev()}")
         updated = hemium.pack(top)
     }
-    let m = Map.new<str,str>()
-    m.insert("manifest", hemium.quote(updated))
-    m.insert("refresh", if refresh { "true" } else { "false" })
-    m.insert("changed", if changed { "true" } else { "false" })
-    m.insert("schemaRev", "${new_rev}")
-    return hemium.pack(m)
+    result.insert("manifest", hemium.quote(updated))
+    result.insert("refresh", if refresh { "true" } else { "false" })
+    result.insert("changed", if refresh { "true" } else { "false" })
+    result.insert("schemaRev", if valid { hemium.field(updated, "schemaRev") } else { "0" })
+    hemium.pack(result)
 }
 
 pub fn migrate_manifest(manifest: str) -> str {
@@ -488,51 +378,92 @@ pub fn migrate_refresh(manifest: str) -> bool {
     return hemium.field(meta, "refresh") == "true"
 }
 
+priv fn duplicate_driver(record: str, mut seen: Set<str>) -> bool {
+    let automation = hemium.field(record, "automationName")
+    if hemium.kind(automation) != "string" { return false }
+    let key = hemium.lower(hemium.string(automation))
+    if seen.contains(key) { return true }
+    seen.insert(move key)
+    false
+}
+
+priv const DUPLICATE_DRIVER: str = "Multiple drivers claim support for the same automationName"
+
 pub fn duplicate_automation_problems(manifest: str) -> Vec<str> {
-    let out = Vec.new<str>()
-    let drivers = manifest_section(manifest, "driver")
-    let names = map_keys(drivers)
-    let seen = Map.new<str,str>()
-    for i in 0..names.len() {
-        let name = names[i].clone()
-        let rec = hemium.read(drivers, name)
-        if hemium.kind(rec) == "object" {
-            let auto_raw = hemium.field(rec, "automationName")
-            if hemium.kind(auto_raw) == "string" {
-                let auto = hemium.string(auto_raw).trim()
-                if auto.len() > 0 {
-                    let key = hemium.lower(auto)
-                    if seen.contains(key) {
-                        out.push("Multiple drivers claim support for the same automationName")
-                    } else {
-                        seen.insert(key.clone(), names[i].clone())
-                    }
-                }
+    let section = manifest_section(manifest, "driver")
+    let duplicates = Vec.new<str>()
+    let seen = Set.new<str>()
+    for name in section.keys_view() {
+        if duplicate_driver(hemium.read(section, name), mut seen) { duplicates.push(DUPLICATE_DRIVER.clone()) }
+    }
+    duplicates
+}
+
+pub struct Validation {
+    pub accepted: Map<str,str>
+    pub problems: Map<str,Vec<str>>
+    pub warnings: Map<str,Vec<str>>
+}
+
+pub fn extension_warnings(record: str) -> Vec<str> {
+    if hemium.kind(record) != "object" || hemium.text(record, "installType") == "builtin" { return [] }
+    let warnings = Vec.new<str>()
+    if hemium.text(record, "installPath").is_empty() { warnings.push("Missing installPath") }
+    let sources: Vec<str> = ["npm", "dev", "local", "git", "github"]
+    if !sources.contains(hemium.text(record, "installType")) { warnings.push("Invalid or missing installType") }
+    if hemium.kind(hemium.field(record, "installSpec")) != "string" { warnings.push("Invalid or missing installSpec") }
+    let range = hemium.text(record, "appiumVersion")
+    if hemium.kind(hemium.field(record, "appiumVersion")) != "string" {
+        warnings.push("Invalid or missing appiumVersion")
+    } else if !version_matches(range, hemium.UPSTREAM_VERSION) {
+        warnings.push("appiumVersion '$range' is not compatible with ${hemium.UPSTREAM_VERSION}")
+    }
+    warnings
+}
+
+/// Build a fresh validation result on every pass, preserving the original manifest for diagnostics.
+pub fn validate_config(manifest: str, ext_type: str) -> Validation {
+    let section = manifest_section(manifest, ext_type)
+    let result = Validation { accepted: Map.new(), problems: Map.new(), warnings: Map.new() }
+    let seen = Set.new<str>()
+    let schema = hemium.schema.Schema {}
+    for name in section.keys_view() {
+        let rec = hemium.read(section, name)
+        let problems = extension_problems(rec, ext_type)
+        if ext_type == "driver" && duplicate_driver(rec, mut seen) { problems.push(DUPLICATE_DRIVER.clone()) }
+        if problems.is_empty() && hemium.kind(hemium.field(rec, "schema")) == "object" {
+            if register_extension_schema(mut schema, ext_type, name, rec, Map.new()) is .Err(reason) {
+                problems.push("Unable to register embedded schema. $reason")
             }
         }
+        let warnings = extension_warnings(rec)
+        if !warnings.is_empty() { result.warnings.insert(name.clone(), move warnings) }
+        if !problems.is_empty() { result.problems.insert(name.clone(), move problems) }
+        else { result.accepted.insert(name.clone(), move rec) }
     }
-    return out
+    result
+}
+
+priv fn named_messages(entries: Map<str,Vec<str>>) -> Vec<str> {
+    let messages = Vec.new<str>()
+    for key in entries.keys_view() {
+        let values = entries.get(key) ?? []
+        for value in values { messages.push("$key: $value") }
+    }
+    messages
 }
 
 pub fn config_problems(manifest: str, ext_type: str) -> Vec<str> {
-    let out = Vec.new<str>()
-    let section = manifest_section(manifest, ext_type)
-    let names = map_keys(section)
-    for i in 0..names.len() {
-        let name = names[i].clone()
-        let rec = hemium.read(section, name)
-        let probs = extension_problems(rec, ext_type)
-        for j in 0..probs.len() {
-            out.push("${name}: ${probs[j]}")
-        }
+    named_messages(validate_config(manifest, ext_type).problems)
+}
+
+/// A literal manifest key always wins over a package name, including scoped packages.
+pub fn resolve_extension_name(section: Map<str,str>, spec: str) -> str {
+    if spec.is_empty() || section.contains(spec) { return spec.clone() }
+    for name in section.keys_view() {
+        if hemium.text(hemium.read(section, name), "pkgName") == spec { return name.clone() }
     }
-    if ext_type == "driver" {
-        let dup = duplicate_automation_problems(manifest)
-        for i in 0..dup.len() {
-            out.push(dup[i].clone())
-        }
-    }
-    return out
+    spec.clone()
 }
 
 priv fn doctor_json(problems: Vec<str>, warnings: Vec<str>) -> str {
@@ -547,83 +478,26 @@ priv fn doctor_json(problems: Vec<str>, warnings: Vec<str>) -> str {
 }
 
 pub fn doctor_extensions(manifest: str, ext_type: str) -> str {
-    let problems = Vec.new<str>()
-    let warnings = Vec.new<str>()
-    let env = validate_manifest_envelope(manifest)
-    for i in 0..env.len() {
-        problems.push(env[i].clone())
-    }
-    let rev_raw = hemium.field(manifest, "schemaRev")
-    let rev = if rev_raw == "" { 0 } else { parse_version(rev_raw)[0] }
-    if rev < 4 {
+    let kind = normalize_ext_type(ext_type)
+    if kind.is_empty() { return doctor_json(["Unknown extension type"], []) }
+    let problems = validate_manifest_envelope(manifest)
+    let checked = validate_config(manifest, kind)
+    for message in named_messages(checked.problems) { problems.push(message.clone()) }
+    let warnings = named_messages(checked.warnings)
+    if (std.num.parse_f64(hemium.field(manifest, "schemaRev")) ?? 0.0) < current_schema_rev().to_f64() {
         warnings.push("Manifest schema revision is outdated; run migration")
     }
-    let cp = config_problems(manifest, ext_type)
-    for i in 0..cp.len() {
-        problems.push(cp[i].clone())
-    }
-    let section = manifest_section(manifest, ext_type)
-    let names = map_keys(section)
-    for i in 0..names.len() {
-        let name = names[i].clone()
-        let rec = hemium.read(section, name)
-        if hemium.kind(rec) == "object" && hemium.text(rec, "installType") != "builtin" {
-            if hemium.field(rec, "installPath") == "" {
-                warnings.push("${name}: missing installPath")
-            }
-            if hemium.field(rec, "installType") == "" {
-                warnings.push("${name}: missing installType")
-            }
-            let av = hemium.text(rec, "appiumVersion")
-            if av.len() == 0 {
-                warnings.push("${name}: missing appiumVersion")
-            } else {
-                if !version_matches(av, "4.2.0") {
-                    warnings.push("${name}: appiumVersion ${av} is not compatible with 4.2.0")
-                }
-            }
-        }
-    }
-    return doctor_json(problems, warnings)
+    doctor_json(problems, warnings)
 }
 
 pub fn doctor_extension(manifest: str, ext_type: str, name: str) -> str {
-    let problems = Vec.new<str>()
-    let warnings = Vec.new<str>()
     let kind = normalize_ext_type(ext_type)
-    if kind == "" {
-        problems.push("Unknown extension type")
-        return doctor_json(problems, warnings)
-    }
+    if kind.is_empty() { return doctor_json(["Unknown extension type"], []) }
     let section = manifest_section(manifest, kind)
-    if !section.contains(name) {
-        problems.push("Extension '${name}' is not installed")
-        return doctor_json(problems, warnings)
-    }
-    let rec = hemium.read(section, name)
-    let probs = extension_problems(rec, kind)
-    for i in 0..probs.len() {
-        problems.push(probs[i].clone())
-    }
-    if kind == "driver" {
-        let dup = duplicate_automation_problems(manifest)
-        for i in 0..dup.len() {
-            problems.push(dup[i].clone())
-        }
-    }
-    if hemium.kind(rec) == "object" && hemium.text(rec, "installType") != "builtin" {
-        if hemium.field(rec, "installPath") == "" { warnings.push("Missing installPath") }
-        if hemium.field(rec, "installType") == "" { warnings.push("Missing installType") }
-        let av = hemium.text(rec, "appiumVersion")
-        if av.len() == 0 {
-            warnings.push("Missing appiumVersion")
-        } else {
-            if !version_matches(av, "4.2.0") {
-                warnings.push("appiumVersion '${av}' is not compatible with 4.2.0")
-            }
-        }
-    }
-    return doctor_json(problems, warnings)
+    let key = resolve_extension_name(section, name)
+    if !section.contains(key) { return doctor_json(["The $kind \"$name\" is not installed"], []) }
+    let checked = validate_config(manifest, kind)
+    doctor_json(checked.problems.get(key) ?? [], checked.warnings.get(key) ?? [])
 }
 
 pub fn describe_extension(ext_type: str, name: str, record: str) -> str {
@@ -634,8 +508,6 @@ pub fn describe_extension(ext_type: str, name: str, record: str) -> str {
     }
     return "${name}@${version}"
 }
-
-priv fn but_first_unused() {}
 
 priv fn last_at(s: str) -> u64 {
     let idx: u64 = 0
@@ -715,8 +587,7 @@ priv fn positional_arg(args: Vec<str>, index: u64) -> str {
 // manifest data and never asserts that a package exists in a registry.
 priv fn requested_version(spec_ver: str, opts: Map<str,str>) -> str {
     let version = option_default(opts, "version", spec_ver)
-    if version_component_count(version) != 3 || !is_semver(version) { return "" }
-    version
+    hemium.registry.exact_version(version)
 }
 
 priv fn parse_platforms(flags: Map<str,str>) -> Vec<str> {
@@ -778,17 +649,19 @@ pub fn install_extension(manifest: str, ext_type: str, spec: str, opts: Map<str,
     }
     let spec_ver = hemium.read(parsed, "version")
     let version = requested_version(spec_ver, opts)
-    if version.is_empty() || !is_semver(version) {
-        return error_json("invalid argument", "Invalid version '${version}'")
+    if version.is_empty() {
+        return error_json("invalid argument", "An explicit package version is required for an offline preview")
     }
-    let pkg_name = option_default(opts, "pkgname", name)
+    let known = hemium.packages.known_package(kind, name)
+    let fallback = if known.is_empty() { name.clone() } else { known.clone() }
+    let pkg_name = option_default(opts, "pkgname", fallback)
     let main_class = option_default(opts, "mainclass", "${name}.main")
     let automation = option_default(opts, "automationname", name)
     let platforms = parse_platforms(opts)
     let install_type = option_default(opts, "installtype", "npm")
     let install_path = option_default(opts, "installpath", "/extensions/${kind}/${name}")
     let install_spec = option_default(opts, "installspec", spec)
-    let appium_version = option_default(opts, "appiumversion", "4.2.0")
+    let appium_version = option_default(opts, "appiumversion", hemium.UPSTREAM_VERSION)
     let record = make_record(name, version, pkg_name, main_class, automation, platforms, install_type, install_path, install_spec, appium_version, kind)
     let probs = extension_problems(record, kind)
     if probs.len() > 0 {
@@ -805,19 +678,27 @@ pub fn update_extension(manifest: str, ext_type: str, spec: str, opts: Map<str,s
     let base = migrate_manifest(manifest)
     let env = validate_manifest_envelope(base)
     if env.len() > 0 { return error_json("invalid manifest", describe_errors(env)) }
-    let parsed = parse_spec(spec)
-    let name = hemium.read(parsed, "name")
-    if name == "" { return error_json("invalid argument", "Missing extension name") }
     let section = manifest_section(base, kind)
+    let parsed = parse_spec(spec)
+    let requested_name = hemium.read(parsed, "name")
+    if requested_name == "" { return error_json("invalid argument", "Missing extension name") }
+    let name = resolve_extension_name(section, requested_name)
+    let spec_ver = hemium.read(parsed, "version")
+    // Hemium permits a version suffix on an explicit manifest key for dry-run previews only.
+    if !spec_ver.is_empty() && name != requested_name {
+        return error_json("not found", "The $kind \"$spec\" was not installed, so can't be updated")
+    }
     if !section.contains(name) {
-        return error_json("not found", "Extension '${name}' is not installed")
+        return error_json("not found", "The $kind \"$spec\" was not installed, so can't be updated")
     }
     let old_raw = hemium.read(section, name)
+    if hemium.text(old_raw, "installType") != "npm" {
+        return error_json("unsupported operation", "Only npm-installed extensions can be updated")
+    }
     let old_version = hemium.text(old_raw, "version")
-    let spec_ver = hemium.read(parsed, "version")
     let target = requested_version(spec_ver, opts)
-    if !is_semver(target) {
-        return error_json("invalid argument", "Invalid version '${target}'")
+    if target.is_empty() {
+        return error_json("invalid argument", "An explicit package version is required for an offline preview")
     }
     let force = hemium.read(opts, "force")
     if compare_versions(target, old_version) <= 0 {
@@ -851,20 +732,62 @@ pub fn update_extension(manifest: str, ext_type: str, spec: str, opts: Map<str,s
     return extension_success(name, record, updated)
 }
 
+pub struct UpdatePreview {
+    pub manifest: str
+    pub updates: Map<str,str>
+    pub errors: Map<str,str>
+}
+
+/// Already-resolved target versions are indexed by manifest key. The reserved "installed"
+/// selector wins over a literal key or package with that name, as in ExtensionCommand._update.
+pub fn preview_updates(manifest: str, ext_type: str, selector: str, versions: Map<str,str>) -> Result<UpdatePreview,str> {
+    let kind = normalize_ext_type(ext_type)
+    if kind.is_empty() { return .Err("Unknown extension type") }
+    let errors = validate_manifest_envelope(manifest)
+    if !errors.is_empty() { return .Err(describe_errors(errors)) }
+    let section = manifest_section(manifest, kind)
+    let targets = Vec.new<str>()
+    if selector == "installed" { targets = map_keys(section) }
+    else {
+        let key = resolve_extension_name(section, selector)
+        if !section.contains(key) { return .Err("The $kind \"$selector\" was not installed, so can't be updated") }
+        targets.push(move key)
+    }
+    let result = UpdatePreview { manifest: migrate_manifest(manifest), updates: Map.new(), errors: Map.new() }
+    for name in targets {
+        let target = hemium.read(versions, name)
+        let current = hemium.text(hemium.read(section, name), "version")
+        if !target.is_empty() && target == current && hemium.text(hemium.read(section, name), "installType") == "npm" { continue }
+        let opts = Map.new<str,str>()
+        opts.insert("version", target.clone())
+        let change = update_extension(result.manifest, kind, name, opts)
+        if hemium.field(change, "ok") != "true" {
+            result.errors.insert(name.clone(), hemium.text(change, "error"))
+            continue
+        }
+        result.manifest = hemium.text(change, "manifest")
+        let version = hemium.text(hemium.field(change, "record"), "version")
+        result.updates.insert(name.clone(), "{\"from\":${hemium.quote(current)},\"to\":${hemium.quote(version)}}")
+    }
+    .Ok(result)
+}
+
 pub fn uninstall_extension(manifest: str, ext_type: str, name: str) -> str {
     let kind = normalize_ext_type(ext_type)
     if kind == "" { return error_json("invalid argument", "Unknown extension type") }
     let base = migrate_manifest(manifest)
     let env = validate_manifest_envelope(base)
     if env.len() > 0 { return error_json("invalid manifest", describe_errors(env)) }
-    let parsed = parse_spec(name)
-    let ext_name = hemium.read(parsed, "name")
-    if ext_name == "" { return error_json("invalid argument", "Missing extension name") }
     let section = manifest_section(base, kind)
+    let ext_name = resolve_extension_name(section, name)
+    if ext_name == "" { return error_json("invalid argument", "Missing extension name") }
     if !section.contains(ext_name) {
-        return error_json("not found", "Extension '${ext_name}' is not installed")
+        return error_json("not found", "Can't uninstall $kind '$name'; it is not installed")
     }
-    let removed = section.remove(ext_name)
+    if hemium.text(hemium.read(section, ext_name), "installType") == "dev" {
+        return error_json("unsupported operation", "Cannot uninstall $kind \"$ext_name\" because it is in development")
+    }
+    let removed = section.shift_remove(ext_name)
     if removed is .Some(old) {
         let updated = replace_section(base, kind, section)
         return uninstall_success(ext_name, old, updated)
@@ -915,37 +838,17 @@ pub fn is_installed(manifest: str, ext_type: str, name: str) -> bool {
 }
 
 pub fn find_driver_record(manifest: str, automation_name: str, platform_name: str) -> str {
-    let section = manifest_section(manifest, "driver")
-    let names = map_keys(section)
-    let target_auto = hemium.lower(automation_name)
-    let target_platform = hemium.lower(platform_name)
-    for i in 0..names.len() {
-        let name = names[i].clone()
-        let rec = hemium.read(section, name)
-        if hemium.kind(rec) == "object" {
-            let auto = hemium.text(rec, "automationName")
-            if hemium.lower(auto) == target_auto {
-                let platforms = decoded_array(rec, "platformNames")
-                for j in 0..platforms.len() {
-                    if hemium.lower(platforms[j]) == target_platform {
-                        return rec
-                    }
-                }
-                return ""
-            }
-        }
-    }
-    return ""
+    hemium.field(match_driver(manifest, automation_name, platform_name), "driver")
 }
 
 pub fn match_driver(manifest: str, automation_name: str, platform_name: str) -> str {
-    if automation_name == "" {
-        return error_json("invalid argument", "You must include an automationName capability")
-    }
     if platform_name == "" {
         return error_json("invalid argument", "You must include a platformName capability")
     }
-    let section = manifest_section(manifest, "driver")
+    if automation_name == "" {
+        return error_json("invalid argument", "You must include an automationName capability")
+    }
+    let section = validate_config(manifest, "driver").accepted
     let names = map_keys(section)
     let target_auto = hemium.lower(automation_name)
     let target_platform = hemium.lower(platform_name)
@@ -977,6 +880,23 @@ pub fn match_driver(manifest: str, automation_name: str, platform_name: str) -> 
 
 pub fn lookup_driver(manifest: str, automation_name: str, platform_name: str) -> str {
     return match_driver(manifest, automation_name, platform_name)
+}
+
+/// The caller can supply a module resolution failure or a missing export. No module is imported.
+pub fn find_matching_driver(manifest: str, automation_name: str, platform_name: str, load_error: str = "", class_exported: bool = true) -> hemium.Reply {
+    let result = match_driver(manifest, automation_name, platform_name)
+    if hemium.text(result, "code") == "invalid argument" { return result_reply(result) }
+    let cause = hemium.text(result, "error")
+    if hemium.field(result, "ok") == "true" {
+        if !load_error.is_empty() { cause = load_error.clone() }
+        else if !class_exported {
+            let name = hemium.text(result, "driverName")
+            let main = hemium.text(hemium.field(result, "driver"), "mainClass")
+            cause = "Driver '$name' did not export a class with name '$main'. Contact the author of the driver!"
+        } else { return hemium.ok(result) }
+    }
+    let message = "Could not find a driver for automationName '$automation_name' and platformName '$platform_name'. Have you installed a driver that supports those capabilities? Run 'hemium driver list' to see. (Lower-level error: $cause)"
+    hemium.err("session not created", message)
 }
 
 pub fn find_plugin_record(manifest: str, name: str) -> str {
@@ -1044,6 +964,9 @@ pub fn run(manifest: str, args: Vec<str>) -> hemium.Reply {
     }
     if cmd == "update" {
         if args.len() < 3 { return hemium.err("invalid argument", "Missing extension name") }
+        if args[2] == "installed" {
+            return hemium.err("invalid argument", "An offline preview requires an explicit target version for each installed extension")
+        }
         let opts = parse_flags(args, 3)
         return result_reply(update_extension(base, kind, args[2], opts))
     }
@@ -1068,18 +991,20 @@ pub fn run(manifest: str, args: Vec<str>) -> hemium.Reply {
             let opts = parse_flags(args, 2)
             let automation = option_default(opts, "automationname", positional_arg(args, 2))
             let platform = option_default(opts, "platformname", positional_arg(args, 3))
-            return result_reply(match_driver(base, automation, platform))
+            return find_matching_driver(base, automation, platform)
         }
         let pname = if args.len() > 2 { args[2].clone() } else { "" }
         return result_reply(match_plugin(base, pname))
     }
     if cmd == "info" {
         if args.len() < 3 { return hemium.err("invalid argument", "Missing extension name") }
-        let rec = extension_record(base, kind, args[2])
+        let section = manifest_section(base, kind)
+        let name = resolve_extension_name(section, args[2])
+        let rec = hemium.read(section, name)
         if rec == "" { return hemium.err("not found", "Extension '${args[2]}' is not installed") }
         let m = Map.new<str,str>()
         m.insert("ok", "true")
-        m.insert("name", hemium.quote(args[2]))
+        m.insert("name", hemium.quote(name))
         m.insert("record", rec.clone())
         return hemium.ok(hemium.pack(m))
     }

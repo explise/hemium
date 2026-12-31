@@ -1,3 +1,4 @@
+// Appium test/unit/extension/{manifest-validator,manifest-migrations,driver-config,extension-command}.spec.ts.
 namespace hemium.extensions
 
 test "envelope validation accepts a well-formed manifest" {
@@ -5,11 +6,12 @@ test "envelope validation accepts a well-formed manifest" {
     assert validate_manifest_envelope(manifest).len() == 0
 }
 
-test "envelope validation rejects non-object and missing sections" {
+test "extport envelope validation rejects non-object and missing sections" {
     let bad = validate_manifest_envelope("[]")
     assert bad.len() > 0
     let missing = validate_manifest_envelope("{}")
-    assert missing.len() == 3
+    assert missing.len() == 2
+    assert validate_manifest_envelope(r#"{"drivers":{},"plugins":{}}"#).is_empty()
 }
 
 test "common problems detects unsafe or missing fields" {
@@ -21,12 +23,12 @@ test "common problems detects unsafe or missing fields" {
     assert common_problems(missing).len() == 2
 }
 
-test "driver problems validates platformNames and automationName" {
+test "extport driver problems validates platformNames and automationName" {
     let good = "{\"platformNames\":[\"Android\",\"iOS\"],\"automationName\":\"UIA2\"}"
     assert driver_problems(good).len() == 0
     let empty = "{\"platformNames\":[],\"automationName\":\"UIA2\"}"
     assert driver_problems(empty).len() == 1
-    let bad = "{\"platformNames\":[\"Android\",3],\"automationName\":\"\"}"
+    let bad = "{\"platformNames\":[\"Android\",3],\"automationName\":false}"
     assert driver_problems(bad).len() == 2
 }
 
@@ -206,4 +208,165 @@ test "offline manifest operations never invent a registry version" {
         let reply = install_extension(manifest, "plugin", spec, Map.new())
         assert hemium.field(reply, "ok") == "false"
     }
+}
+
+test "extport validates the declared Appium schema formats without reading or executing them" {
+    for path in ["schema.json", "support/schema.cjs", "./lib/schema.js"] {
+        assert schema_problems("{\"schema\":${hemium.quote(path)}}").is_empty()
+    }
+    for path in ["", "schema.yaml", "schema.mjs", "script.py"] {
+        assert schema_problems("{\"schema\":${hemium.quote(path)}}").len() == 1
+    }
+    assert schema_problems(r#"{"schema":{"type":"object","properties":{}}}"#).is_empty()
+    assert schema_problems(r#"{"schema":{"$async":true}}"#).len() == 1
+    assert schema_problems(r#"{"schema":["bad"]}"#).len() == 1
+}
+
+priv fn driver_manifest() -> str {
+    """
+    {
+      "drivers":{
+        "short":{"version":"1.0.0","automationName":"Test","platformNames":["TestOS"],"mainClass":"TestDriver","pkgName":"appium-test-driver","installType":"npm"},
+        "scoped":{"version":"1.0.0","automationName":"Other","platformNames":["TestOS"],"mainClass":"OtherDriver","pkgName":"@example/appium-test-driver","installType":"npm"}
+      },
+      "plugins":{"helper":{"pkgName":"@team/plugin","version":"1.0.0","mainClass":"Plugin","installType":"npm"}}
+    }
+    """
+}
+
+test "extport resolves package names for doctor, info, updates and uninstall while literal names take precedence" {
+    let manifest = driver_manifest()
+    for input in ["short", "appium-test-driver", "@example/appium-test-driver"] {
+        let expected = if input.starts_with("@") { "scoped" } else { "short" }
+        let info = run(manifest, ["driver", "info", input.clone()])
+        assert info.status == 200 && hemium.text(info.body, "name") == expected
+        assert hemium.field(doctor_extension(manifest, "driver", input), "ok") == "true"
+        let update = run(manifest, ["driver", "update", input.clone(), "--version=1.1.0"])
+        assert update.status == 200 && hemium.text(update.body, "name") == expected
+        let removed = uninstall_extension(manifest, "driver", input)
+        assert hemium.text(removed, "name") == expected
+        assert !is_installed(hemium.text(removed, "manifest"), "driver", expected)
+    }
+    let plugin = uninstall_extension(manifest, "plugin", "@team/plugin")
+    assert hemium.text(plugin, "name") == "helper"
+    let section = manifest_section(manifest, "driver")
+    section.insert("appium-test-driver", r#"{"pkgName":"unrelated"}"#)
+    assert resolve_extension_name(section, "appium-test-driver") == "appium-test-driver"
+    for invalid in ["unknown", "appium-test-drive", "appium-test-driver@1.0.0", "@example/appium-test-driver@2.0.0"] {
+        assert hemium.field(doctor_extension(manifest, "driver", invalid), "ok") == "false"
+        assert hemium.field(uninstall_extension(manifest, "driver", invalid), "ok") == "false"
+        assert hemium.field(update_extension(manifest, "driver", invalid, Map.new()), "ok") == "false"
+    }
+}
+
+test "extport source restrictions apply equally to short keys and scoped package names" {
+    let manifest = driver_manifest().replace(r#""npm""#, r#""dev""#)
+    for name in ["scoped", "@example/appium-test-driver"] {
+        let remove = uninstall_extension(manifest, "driver", name)
+        assert hemium.field(remove, "ok") == "false" && hemium.text(remove, "error").contains("in development")
+        assert hemium.field(remove, "manifest").is_empty()
+    }
+    for source in ["dev", "git", "github", "local"] {
+        let current = driver_manifest().replace(r#""npm""#, hemium.quote(source))
+        let update = run(current, ["plugin", "update", "@team/plugin", "--version=1.1.0", "--force"])
+        assert update.status >= 400 && update.body.contains("Only npm-installed")
+    }
+}
+
+test "extport dry runs preserve explicit key version updates and known package identities" {
+    provide { std.sys.MemFs } {
+        let raw = r#"{"drivers":{},"plugins":{}}"#
+        std.sys.write_text("/extensions.json", raw)?
+        let installed = hemium.extension_cli(["plugin", "install", "images@2.0.0-beta.1", "--manifest=/extensions.json", "--dry-run"])
+        assert installed.status == 200
+        let next = hemium.field(installed.body, "manifest")
+        assert hemium.field(next, "schemaRev") == "4"
+        assert hemium.text(extension_record(next, "plugin", "images"), "pkgName") == "@appium/images-plugin"
+        std.sys.write_text("/next.json", next)?
+        let updated = hemium.extension_cli(["plugin", "update", "images@2.0.0", "--manifest=/next.json", "--dry-run"])
+        assert updated.status == 200
+        let record = extension_record(hemium.field(updated.body, "manifest"), "plugin", "images")
+        assert hemium.text(record, "version") == "2.0.0"
+        assert std.sys.Fs.read_text("/extensions.json")? == raw && std.sys.Fs.read_text("/next.json")? == next
+        let invalid = r#"{"schemaRev":1.5,"drivers":{},"plugins":{}}"#
+        std.sys.write_text("/wrong.json", invalid)?
+        assert hemium.extension_cli(["driver", "list", "--manifest=/wrong.json"]).status == 400
+    }
+}
+
+test "extport driver validation excludes invalid entries and associates duplicate problems with the later entry only" {
+    let raw = driver_manifest()
+    let drivers = manifest_section(raw, "driver")
+    drivers.insert("broken", "null")
+    drivers.insert("other-broken", "[]")
+    drivers.insert("duplicate", hemium.read(drivers, "short").replace("Test", "test"))
+    let full = replace_section(raw, "driver", drivers)
+    let checked = validate_config(full, "driver")
+    assert checked.accepted.len() == 2 && checked.accepted.contains("short") && checked.accepted.contains("scoped")
+    assert checked.problems.len() == 3 && !checked.warnings.contains("broken")
+    assert (checked.problems.get("broken") ?? []).len() == 5
+    assert (checked.problems.get("other-broken") ?? []).len() == 5
+    assert duplicate_automation_problems(full).len() == 1
+    assert hemium.field(doctor_extension(full, "driver", "scoped"), "ok") == "true"
+    assert hemium.field(doctor_extension(full, "driver", "duplicate"), "ok") == "false"
+    let all = doctor_extensions(full, "driver")
+    assert all.contains("duplicate: Multiple drivers claim support")
+    assert hemium.array(hemium.field(all, "problems")).len() == 11
+    assert validate_config(raw, "driver").problems.len() == 0
+}
+
+test "extport driver matching keeps input errors separate from W3C session creation failures" {
+    let manifest = driver_manifest()
+    let found = find_matching_driver(manifest, "teST", "TESTos")
+    assert found.status == 200 && hemium.text(found.body, "driverName") == "short"
+    assert hemium.text(found.body, "version") == "1.0.0"
+    assert find_matching_driver(manifest, "", "TestOS").status == 400
+    assert find_matching_driver(manifest, "Test", "").status == 400
+    let missing = find_matching_driver(manifest, "Absent", "TestOS")
+    assert missing.status == 500 && hemium.text(missing.body, "error") == "session not created"
+    assert missing.body.contains("Could not find a driver")
+    let unsupported = run(manifest, ["driver", "find", "Test", "UnsupportedOS"])
+    assert unsupported.status == 500 && unsupported.body.contains("Supported platformNames")
+    assert unsupported.body.contains("TestOS")
+    let failure = find_matching_driver(manifest, "Test", "TestOS", "Cannot load driver module")
+    assert failure.status == 500 && failure.body.contains("Cannot load driver module")
+    let no_class = find_matching_driver(manifest, "Test", "TestOS", "", false)
+    assert no_class.status == 500 && no_class.body.contains("did not export a class") && no_class.body.contains("TestDriver")
+}
+
+test "extport registers embedded and exported schema data without importing executable modules" {
+    let schema = hemium.schema.Schema {}
+    let files = Map.new<str,str>()
+    let record = r#"{"schema":"schema.js","installPath":"/pkg"}"#
+    let missing = register_extension_schema(mut schema, "driver", "demo", record, files)
+    assert (missing.err() ?? "").contains("Unable to register schema at path schema.js")
+    files.insert("/pkg/package.json", r#"{"exports":{"./schema.js":{"require":"./build/schema.js"}}}"#)
+    files.insert("/pkg/build/schema.js", r#"{"type":"object","properties":{"port":{"type":"integer"}}}"#)
+    assert register_extension_schema(mut schema, "driver", "demo", record, files).is_ok()
+    assert register_extension_schema(mut schema, "driver", "demo", record, files).is_ok()
+    files.insert("/pkg/build/schema.js", "module.exports = {}")
+    assert register_extension_schema(mut schema, "driver", "another", record, files).is_err()
+    let inline = r#"{"schema":{"type":"object","properties":{"enabled":{"type":"boolean"}}}}"#
+    assert register_extension_schema(mut schema, "plugin", "demo", inline, files).is_ok()
+    assert register_extension_schema(mut schema, "plugin", "empty", "{}", files).is_err()
+    let invalid = r#"{"drivers":{},"plugins":{"broken":{"pkgName":"pkg","version":"1","mainClass":"X","schema":{"properties":5}}}}"#
+    let checked = validate_config(invalid, "plugin")
+    assert !checked.accepted.contains("broken") && checked.problems.contains("broken")
+}
+
+test "extport update all reserves installed and retains independent source failures in the preview" {
+    let raw = r#"{"drivers":{},"plugins":{"a":{"version":"1.0.0","installType":"npm","pkgName":"installed","mainClass":"A"},"installed":{"version":"1.0.0","installType":"npm","pkgName":"other","mainClass":"I"},"b":{"version":"1.0.0","installType":"dev","pkgName":"b","mainClass":"B"}}}"#
+    let versions = Map.new<str,str>()
+    versions.insert("a", "1.1.0")
+    versions.insert("installed", "1.2.0")
+    versions.insert("b", "1.3.0")
+    let .Ok(plan) = preview_updates(raw, "plugin", "installed", versions) else { assert false; return }
+    assert plan.updates.len() == 2 && plan.errors.len() == 1 && plan.errors.contains("b")
+    assert hemium.read(plan.updates, "a") == r#"{"from":"1.0.0","to":"1.1.0"}"#
+    assert hemium.text(extension_record(plan.manifest, "plugin", "installed"), "version") == "1.2.0"
+    assert hemium.text(extension_record(plan.manifest, "plugin", "b"), "version") == "1.0.0"
+    let .Ok(single) = preview_updates(raw, "plugin", "other", versions) else { assert false; return }
+    assert single.updates.len() == 1 && single.updates.contains("installed")
+    assert preview_updates(raw, "plugin", "missing", versions).is_err()
+    assert run(raw, ["plugin", "update", "installed", "--version=2.0.0"]).status == 400
 }
