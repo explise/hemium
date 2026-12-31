@@ -37,6 +37,12 @@ pub fn Encoder.push(mut stream: Encoder, bytes: [u8]) {
     }
 }
 
+/// Drain whole triplets immediately, keeping unfinished input for the next
+/// write. Calling finish afterwards returns just the remaining output.
+pub fn Encoder.drain(mut stream: Encoder) -> str {
+    std.mem.replace(mut stream.text, "")
+}
+
 pub fn Encoder.finish(move stream: Encoder) -> str {
     if stream.used > 0 { std.enc.push_base64(mut stream.text, stream.tail, stream.used, .Standard) }
     stream.text

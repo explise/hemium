@@ -123,3 +123,63 @@ test "transfer upload closes both accepted and rejected HTTP responses" {
         assert http.ClientStubCtrl.request_count() == 2 && http.ClientStubCtrl.open_body_count() == 0
     }
 }
+
+test "transfer typed credentials require a plain object and prefer the long field names" {
+    let raw = r#"{"user":"legacy","pass":"old","username":"modern","password":"new"}"#
+    assert to_axios_auth(raw, false).is_none()
+    let .Some(pair) = to_axios_auth(raw) else { assert false; return }
+    assert pair.username == "modern" && pair.password == "new"
+    for invalid in [r#"{"user":1,"pass":"value"}"#, r#"{"user":"name","pass":false}"#,
+                    r#"{"username":"name","password":null,"pass":"legacy"}"#] {
+        assert to_axios_auth(invalid).is_none()
+    }
+}
+
+test "transfer close callback watches the event before destruction and skips a closed stream" {
+    let steps = Vec.new<CloseStep>()
+    close_stream(false) { step => steps.push(step.clone()) }
+    close_stream(true) { _ => assert false }
+    assert steps.len() == 2 && steps[0] is .WatchClose && steps[1] is .Destroy
+}
+
+test "transfer typed form fields preserve interleaving and reject untyped binary data by name" {
+    let opts = Upload { form_fields: r#"[["tag","1"],["tag",null],["tag",2],["FILE",null]]"# }
+    opts.binary_fields.insert(1, .Blob { mime: "text/plain", data: std.bytes.of_str("text") })
+    opts.binary_fields.insert(3, .Buffer([1]))
+    let req = prepare(TARGET, "payload.json", b"{}", opts, "test").value()?
+    let parts = content(req).split("--test")
+    assert parts.len() == 6 && parts[1].ends_with("\r\n1\r\n")
+    assert parts[2].contains("Content-Type: text/plain") && parts[2].ends_with("\r\ntext\r\n")
+    assert parts[3].ends_with("\r\n2\r\n") && parts[4].contains("payload.json")
+    opts.binary_fields.insert(1, .Buffer([2]))
+    assert prepare(TARGET, "payload.json", b"{}", opts, "test").error()?.contains("formFields.tag")
+    opts.field = ""
+    assert prepare(TARGET, "payload.json", b"{}", opts, "test").is_ok()
+}
+
+test "transfer logs safe metadata and classifies rejected requests and header timeouts" {
+    provide { std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let opts = Upload { method: "PATCH", timeout_ms: 12345, auth: r#"{"user":"demo","pass":"secret"}"#,
+            headers: r#"{"X-Secret":"private"}"# }
+        let log = Vec.new<str>()
+        http.ClientStubCtrl.on_patch("/file", 202, "accepted")
+        let outcome = upload_observed(TARGET, "sample.json", b"payload", opts) { level, message =>
+            log.push("$level $message")
+        }
+        assert outcome.value()? == 202 && log.len() == 2
+        assert log[0].contains("PATCH") && log[0].contains("12345")
+        assert log[1].contains("202 Accepted")
+        for value in ["payload", "private", "secret", "127.0.0.1"] { assert !log[0].contains(value) }
+        http.ClientStubCtrl.on_patch("/failed", 500, "rejected")
+        http.ClientStubCtrl.on_error(.Patch, .Exact { path: "/timeout" }, .Timeout { phase: .Header })
+        for name in ["failed", "timeout"] {
+            let result = upload_observed("http://127.0.0.1:4724/$name", "file", b"", opts) { level, _ =>
+                assert level == "debug"
+            }
+            let .Err(error) = result else { assert false; return }
+            if name == "timeout" { assert error is .Timeout }
+            else { assert error is .Response { status: 500 } }
+        }
+        assert http.ClientStubCtrl.request_count() == 3 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}

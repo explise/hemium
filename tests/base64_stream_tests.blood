@@ -22,6 +22,19 @@ test "base64_stream handles empty input, complete triplets and both final paddin
     assert chunks(b"hello", 5) == "aGVsbG8="
 }
 
+test "base64_stream drains whole triplets once and retains only incomplete bytes" {
+    let stream = Encoder {}
+    stream.push(b"a")
+    assert stream.drain().is_empty()
+    stream.push(b"bcde")
+    assert stream.drain() == "YWJj"
+    assert stream.drain().is_empty() && stream.used == 2
+    stream.push(b"fg")
+    assert stream.drain() == "ZGVm"
+    assert stream.size == 7 && stream.used == 1
+    assert Encoder.finish(move stream) == "Zw=="
+}
+
 test "base64_stream handles one-byte and irregular splits across binary and text data" {
     let data = Vec.new<u8>()
     for i in 0..256 { data.push(i.to_u8()) }

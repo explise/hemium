@@ -14,12 +14,47 @@ pub struct Upload {
     pub field: str = "file"
     pub form_fields: str = ""
     pub blobs: Vec<Attachment> = Vec.new<Attachment>()
+    // Binary values arrive separately from JSON, keyed by the original
+    // zero-based pair index so duplicate names and field order survive.
+    pub binary_fields: Map<u64,BinaryField> = Map.new()
+}
+
+pub enum BinaryField {
+    Buffer(Vec<u8>),
+    Blob { mime: str, data: Vec<u8> },
 }
 
 pub struct Attachment {
     pub field: str
     pub mime: str = "application/octet-stream"
     pub data: Vec<u8>
+}
+
+@derive(std.Json)
+pub struct Credentials {
+    pub username: str
+    pub password: str
+}
+
+pub fn to_axios_auth(raw: str, plain: bool = true) -> Option<Credentials> {
+    if !plain || hemium.kind(raw) != "object" { return .None }
+    let values = hemium.obj(raw)
+    let first = if values.contains("username") { "username" } else { "user" }
+    let second = if values.contains("password") { "password" } else { "pass" }
+    let username = hemium.string(hemium.read(values, first))
+    let password = hemium.string(hemium.read(values, second))
+    if username.is_empty() || password.is_empty() { return .None }
+    .Some(Credentials { username: move username, password: move password })
+}
+
+pub enum CloseStep { WatchClose, Destroy }
+
+/// For an open stream, register the completion handler before destruction
+/// so even a synchronous close notification reaches the caller.
+pub fn close_stream(closed: bool, dispatch: CloseStep -> ()) {
+    if closed { return }
+    dispatch(.WatchClose)
+    dispatch(.Destroy)
 }
 
 priv fn basic(user: str, password: str) -> str {
@@ -29,10 +64,8 @@ priv fn basic(user: str, password: str) -> str {
 }
 
 pub fn authorization(raw: str) -> str {
-    let values = hemium.obj(raw)
-    let first = if values.contains("username") { "username" } else { "user" }
-    let second = if values.contains("password") { "password" } else { "pass" }
-    basic(hemium.string(hemium.read(values, first)), hemium.string(hemium.read(values, second)))
+    let .Some(pair) = to_axios_auth(raw) else { return "" }
+    basic(pair.username, pair.password)
 }
 
 priv fn endpoint(parts: Map<str,str>) -> bool {
@@ -100,10 +133,22 @@ priv fn add_part(mut buf: std.bytes.Bytes, boundary: str, name: str, data: [u8],
     true
 }
 
-priv fn add_field(mut buf: std.bytes.Bytes, boundary: str, field: str, name: str, value: str) -> bool {
-    if hemium.lower(field) == hemium.lower(name) { return true }
-    let raw = if hemium.kind(value) == "string" { hemium.string(value) } else { value.clone() }
-    add_part(mut buf, boundary, name, std.bytes.of_str(raw), "", "")
+priv fn add_field(mut buf: std.bytes.Bytes, boundary: str, opts: Upload, index: u64, name: str, value: str)
+    -> Result<(),str> {
+    if hemium.lower(opts.field) == hemium.lower(name) { return .Ok(()) }
+    if opts.binary_fields.get_view(index) is .Some(binary) {
+        match binary {
+            .Buffer(_) => return .Err("formFields.$name: Buffer values are not supported. Pass a string or Blob instead."),
+            .Blob { mime, data } => {
+                let content_type = if mime.is_empty() { "application/octet-stream" } else { mime.clone() }
+                if !add_part(mut buf, boundary, name, data, "blob", content_type) { return .Err("Invalid attachment") }
+                return .Ok(())
+            },
+        }
+    }
+    let raw = hemium.support.display_value(value, false)
+    if !add_part(mut buf, boundary, name, std.bytes.of_str(raw), "", "") { return .Err("Invalid form field") }
+    .Ok(())
 }
 
 priv fn multipart(boundary: str, path: str, data: [u8], opts: Upload) -> Result<Vec<u8>,str> {
@@ -118,16 +163,23 @@ priv fn multipart(boundary: str, path: str, data: [u8], opts: Upload) -> Result<
     let buf = std.bytes.Bytes.new()
     let fields = opts.form_fields.clone()
     if fields.len() > LIMIT { return .Err("Form data too large") }
+    let index: u64 = 0
     if hemium.kind(fields) == "array" {
         for pair in hemium.array(fields) {
             let items = hemium.array(pair)
             if items.len() != 2 || hemium.kind(items[0]) != "string" { return .Err("Expected name/value pairs") }
-            if !add_field(mut buf, boundary, opts.field, hemium.string(items[0]), items[1]) { return .Err("Invalid form field") }
+            if add_field(mut buf, boundary, opts, index, hemium.string(items[0]), items[1]) is .Err(error) {
+                return .Err(move error)
+            }
+            index += 1
         }
     } else if hemium.kind(fields) == "object" {
         let obj = hemium.obj(fields)
         for key in obj.keys_view() {
-            if !add_field(mut buf, boundary, opts.field, key, hemium.read(obj, key)) { return .Err("Invalid form field") }
+            if add_field(mut buf, boundary, opts, index, key, hemium.read(obj, key)) is .Err(error) {
+                return .Err(move error)
+            }
+            index += 1
         }
     }
     for blob in opts.blobs {
@@ -170,20 +222,58 @@ pub fn prepare(url: str, filename: str, data: [u8], opts: Upload, boundary: str)
         buf.push_bytes(data)
         return .Ok(req.with_bytes_body(std.bytes.Bytes.into_vec(move buf)))
     }
-    let body = multipart(boundary, filename, data, opts)
-    let .Ok(bytes) = body else { return .Err("Invalid multipart data or body exceeds the limit") }
+    let bytes = match multipart(boundary, filename, data, opts) {
+        .Ok(body) => move body,
+        .Err(error) => return .Err(move error),
+    }
     let content_type = "multipart/form-data; boundary=$boundary"
     if (try req.headers.set("Content-Type", content_type)).is_err() { return .Err("Invalid boundary") }
     .Ok(req.with_bytes_body(move bytes))
 }
 
+pub enum UploadError {
+    Invalid { message: str },
+    Boundary,
+    Timeout,
+    Transport,
+    Response { status: u16 },
+}
+
+/// Notify the logger of transport options and successful replies without
+/// disclosing the URL, headers, credentials or uploaded data.
+pub fn upload_observed(url: str, filename: str, data: [u8], opts: Upload, log: (str,str) -> ())
+    -> Result<u16,UploadError> needs { http.Client, std.sys.Random } {
+    let .Ok(bytes) = try std.sys.Random.bytes(16) else { return .Err(.Boundary) }
+    let boundary = "hemium-${hemium.support.hex_encode(bytes)}"
+    let req = match prepare(url, filename, data, opts, boundary) {
+        .Ok(request) => move request,
+        .Err(message) => return .Err(.Invalid { message: move message }),
+    }
+    let method = hemium.quote(http.method_name(req.method))
+    log("debug", "Performing upload with options {\"method\":$method,\"timeout\":${req.timeout.total_ms}}")
+    let response = match try http.Client.execute(req) {
+        .Ok(value) => move value,
+        .Err(error) => {
+            if error is .Request { method: _, url: _, kind } {
+                if kind is .Timeout { .. } { return .Err(.Timeout) }
+            }
+            return .Err(.Transport)
+        },
+    }
+    if !response.is_ok() { return .Err(.Response { status: response.status }) }
+    log("info", "Server response: ${response.status} ${http.reason(response.status)}")
+    .Ok(response.status)
+}
+
 pub fn upload(url: str, filename: str, data: [u8], opts: Upload) -> Result<u16,str>
     needs { http.Client, std.sys.Random } {
-    let .Ok(bytes) = try std.sys.Random.bytes(16) else { return .Err("Failed to generate multipart boundary") }
-    let boundary = "hemium-${hemium.support.hex_encode(bytes)}"
-    let result = prepare(url, filename, data, opts, boundary)
-    let .Ok(req) = result else { return .Err("Could not prepare upload") }
-    let .Ok(res) = try http.Client.execute(req) else { return .Err("Upload failed") }
-    if !res.is_ok() { return .Err("Upload returned HTTP ${res.status}") }
-    .Ok(res.status)
+    match upload_observed(url, filename, data, opts, { _, _ => () }) {
+        .Ok(status) => .Ok(status),
+        .Err(error) => match error {
+            .Boundary => .Err("Failed to generate multipart boundary"),
+            .Invalid { .. } => .Err("Could not prepare upload"),
+            .Response { status } => .Err("Upload returned HTTP $status"),
+            .Timeout | .Transport => .Err("Upload failed"),
+        },
+    }
 }
