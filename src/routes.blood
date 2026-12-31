@@ -1,0 +1,94 @@
+// Port of packages/base-driver/lib/protocol/routes/index.ts.
+namespace hemium.routes
+
+pub struct Route {
+    pub method: str
+    pub pattern: str
+    pub segments: Vec<str>
+    pub command: str
+    pub payload: str
+    pub deprecated: bool
+    pub driver: str
+}
+
+pub struct Hit {
+    pub command: str = ""
+    pub params: Map<str,str> = Map.new()
+    pub payload: str = "{}"
+    pub driver: str = ""
+    pub wrong_method: bool = false
+}
+
+/// Compile trusted embedded metadata once when the server starts.
+pub fn compile() -> Vec<Route> {
+    let result = Vec.new<Route>()
+    for line in TABLE.lines() {
+        if line.trim().is_empty() { continue }
+        let parts = line.split(" ")
+        assert parts.len() == 6
+        result.push(Route {
+            method: parts[0].clone(), pattern: parts[1].clone(), segments: parts[1].split("/"),
+            command: parts[2].clone(), payload: parts[3].clone(), deprecated: parts[4] == "true",
+            driver: parts[5].clone(),
+        })
+    }
+    result
+}
+
+pub fn normalize(endpoint: str, base: str) -> str {
+    let path = endpoint.split("?")[0].clone()
+    let prefix = if base == "/" { "" } else { base.clone() }
+    if !prefix.is_empty() && path != prefix && !path.starts_with("$prefix/") { return "" }
+    let value = path[prefix.len()..path.len()].clone()
+    if !value.starts_with("/") { value = "/$value" }
+    if value.len() > 1 && value.ends_with("/") { value = value[0..value.len() - 1].clone() }
+    value
+}
+
+priv fn matches(route: Route, parts: Vec<str>) -> bool {
+    if route.segments.len() != parts.len() { return false }
+    for i in 0..parts.len() {
+        if route.segments[i].starts_with(":") {
+            if parts[i].is_empty() { return false }
+        } else if route.segments[i] != parts[i] { return false }
+    }
+    true
+}
+
+pub fn lookup(routes: Vec<Route>, method: str, path: str) -> Hit {
+    let parts = path.split("/")
+    let verb = std.text.ascii_upper_str(method)
+    let mismatch = false
+    for route in routes {
+        if !matches(route, parts) { continue }
+        if !verb.is_empty() && verb != route.method { mismatch = true; continue }
+        let params = Map.new<str,str>()
+        for i in 0..parts.len() {
+            let part = route.segments[i].clone()
+            if part.starts_with(":") {
+                let value = ""
+                if (try std.url.decode_component(parts[i], mut value)).is_err() {
+                    value = parts[i].clone()
+                }
+                params.insert(part[1..part.len()].clone(), move value)
+            }
+        }
+        return Hit {
+            command: route.command.clone(), payload: route.payload.clone(),
+            params: move params, driver: route.driver.clone(),
+        }
+    }
+    Hit { wrong_method: mismatch }
+}
+
+/// Upstream helper also accepts paths relative to an existing session.
+/// HTTP dispatch uses strict lookup, so a missing session ID cannot be inferred.
+pub fn name(routes: Vec<Route>, endpoint: str, method: str, base: str) -> str {
+    let path = normalize(endpoint, base)
+    if path.is_empty() { return "" }
+    if !path.starts_with("/session/") {
+        let short = lookup(routes, method, "/session/any-session-id$path")
+        if !short.command.is_empty() { return short.command.clone() }
+    }
+    lookup(routes, method, path).command.clone()
+}

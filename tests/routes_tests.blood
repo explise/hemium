@@ -1,0 +1,53 @@
+// Adapted from base-driver/test/unit/protocol/routes{,-w3c}.spec.ts.
+namespace hemium.routes
+
+test "command lookup accepts query, no leading slash, custom prefix, relative session paths" {
+    let routes = compile()
+    assert name(routes, "/timeouts", "POST", "") == "timeouts"
+    for path in ["/status", "status", "/status?foo=1&bar=2"] {
+        assert name(routes, path, "get", "") == "getStatus"
+    }
+    assert name(routes, "/wd/hub/status?foo=1", "GET", "/wd/hub") == "getStatus"
+    assert name(routes, "/xstatus", "GET", "") == ""
+    assert name(routes, "/status", "POST", "") == ""
+    assert name(routes, "status", "POST", "") == ""
+    assert name(routes, "/wd/hub2/status", "GET", "/wd/hub") == ""
+    assert lookup(routes, "POST", "/timeouts").command == ""
+    assert lookup(routes, "POST", "/status").wrong_method
+}
+
+test "matching a route is independent of parameter decoding" {
+    let routes = compile()
+    for attr in ["a%", "%FF", "a%25b", "a%2Fb"] {
+        let path = "/session/s/element/e/attribute/$attr"
+        assert name(routes, path, "GET", "") == "getAttribute"
+    }
+    let hit = lookup(routes, "GET", "/session/s/element/e/attribute/a%2Fb")
+    assert hemium.read(hit.params, "name") == "a/b"
+}
+
+test "all upstream routes resolve through default and custom base paths without collisions" {
+    let routes = compile()
+    assert routes.len() == COUNT
+    let seen = Set.new<str>()
+    for route in routes {
+        assert route.pattern.starts_with("/")
+        assert route.method == "GET" || route.method == "POST" || route.method == "DELETE"
+        assert !route.command.is_empty()
+        assert seen.insert("${route.method} ${route.pattern}")
+        let parts = Vec.new<str>()
+        for part in route.segments {
+            parts.push(if part.starts_with(":") { "id" } else { part.clone() })
+        }
+        let path = std.text.join(parts, "/")
+        assert lookup(routes, route.method, path).command == route.command
+        assert name(routes, "/wd/hub$path", route.method, "/wd/hub") == route.command
+        let optional = hemium.array(hemium.field(route.payload, "optional"))
+        for key in hemium.array(hemium.field(route.payload, "required")) {
+            assert !optional.contains(key)
+        }
+    }
+    assert name(routes, "/session", "POST", "") == "createSession"
+    assert name(routes, "/session/a", "DELETE", "") == "deleteSession"
+    assert name(routes, "/status", "GET", "") == "getStatus"
+}
