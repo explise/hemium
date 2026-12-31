@@ -248,6 +248,19 @@ test "timeoutport implicit poll propagates exceptions and honors success on the 
     assert wait.poll(mut state, 0, { => true }) is .Satisfied
 }
 
+test "timeoutport implicit condition replies expose the precise remaining delay and elapsed failure" {
+    let state = Map.new<str,str>()
+    state.insert("implicit", "75")
+    let wait = ImplicitWait.new(state, 0)
+    let pending = wait.poll(mut state, 10, { => false }).condition_reply(10)
+    assert hemium.field(pending.body, "retryInMs") == "65"
+    let timeout = wait.poll(mut state, 75, { => false }).condition_reply(75)
+    assert hemium.text(timeout.body, "error") == "timeout"
+    assert hemium.text(timeout.body, "message").contains("Timing out after 75 ms")
+    let immediate = ImplicitWait.new(state, 0)
+    assert immediate.poll(mut state, 0, { => true }).condition_reply(0).body == "true"
+}
+
 test "timeoutport command activity releases and rearms on setup or command failure" {
     provide { std.sys.Clock.Test } {
         for fail_clear in [true, false] {
@@ -421,4 +434,35 @@ test "timeoutport millisecond conversion preserves exact bounds and rejects over
     let state = Map.new<str,str>()
     assert init(mut state, r#"{"newCommandTimeout":2592000}"#).status == 200
     assert (command_timeout_warning(state) ?? "").contains("about 24.86 days")
+}
+
+test "timeoutport setter dispatch rejects non-finite input before any driver callback" {
+    let values = Map.new<str,str>()
+    values.insert("script", "null")
+    values.insert("pageLoad", "100")
+    let names = Vec.new<str>()
+    for invalid in ["NaN", "Infinity", "-Infinity"] {
+        values.insert("implicit", invalid.clone())
+        let result = dispatch_timeout_updates(values, { update => names.push(update.name.clone()) })
+        assert result.status == 400
+        assert hemium.text(result.body, "message") == "Invalid implicit timeout value $invalid: expected null or a non-negative safe integer"
+        assert names.is_empty()
+    }
+}
+
+test "timeoutport setter dispatch preserves driver order and command precision" {
+    let state = Map.new<str,str>()
+    let calls = Vec.new<str>()
+    let values = hemium.obj(r#"{"command":1e21,"implicit":3,"script":null,"pageLoad":2e1}"#)
+    let result = dispatch_timeout_updates(values, { update =>
+        calls.push(update.name.clone())
+        update.apply(mut state)
+    })
+    assert result.status == 200
+    assert calls == ["script", "pageLoad", "implicit", "command"]
+    assert timeouts_json(state) == r#"{"script":null,"pageLoad":20,"implicit":3,"command":1e21}"#
+    assert effective_command_timeout_ms(state) == max_timer_delay_ms()
+    let legacy = hemium.obj(r#"{"type":"page load","ms":"42ms"}"#)
+    assert dispatch_timeout_updates(legacy, { update => update.apply(mut state) }).status == 200
+    assert hemium.read(state, "pageLoad") == "42"
 }

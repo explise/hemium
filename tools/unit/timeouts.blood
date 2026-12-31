@@ -1,0 +1,72 @@
+// Interpreter-free test bridge for packages/base-driver/test/unit/basedriver/
+// timeout.spec.ts and device-settings.spec.ts.
+namespace hemium.unit_api
+
+priv fn timeouts_dispatch(raw: str) -> hemium.Reply {
+    let values = Map.new<str,str>()
+    let encoded = hemium.obj(raw)
+    for name in encoded.keys_view() {
+        values.insert(name.clone(), hemium.string(hemium.read(encoded, name)))
+    }
+    let calls = Vec.new<str>()
+    let result = hemium.timeouts.dispatch_timeout_updates(values, { update =>
+        calls.push("[${hemium.quote(update.name)},${update.milliseconds}]")
+    })
+    if result.status != 200 { return result }
+    hemium.ok(hemium.list(calls))
+}
+
+priv fn timeouts_apply(snapshot: str, children: str, body: str) -> hemium.Reply {
+    let state = hemium.obj(snapshot)
+    let managed = Vec.new<Map<str,str>>()
+    for child in hemium.array(children) { managed.push(hemium.obj(child)) }
+    let result = hemium.timeouts.handle_managed_timeouts(mut state, mut managed, body)
+    if result.status != 200 { return result }
+    let states = Vec.new<str>()
+    states.push(hemium.pack(state))
+    for child in managed { states.push(hemium.pack(child)) }
+    hemium.ok(hemium.list(states))
+}
+
+priv fn timeouts_update_settings(snapshot: str, updates: str) -> hemium.Reply {
+    let device = hemium.settings.DeviceSettings.new(snapshot)
+    let calls = Vec.new<str>()
+    let result = device.update_with(updates, { key, next, previous =>
+        let tail = if previous is .Some(old) { ",$old" } else { "" }
+        calls.push("[${hemium.quote(key)},$next$tail]")
+    })
+    if result.status != 200 { return result }
+    hemium.ok("{\"settings\":${device.get_settings()},\"calls\":${hemium.list(calls)}}")
+}
+
+pub fn test_timeouts(name: str, args: Vec<str>) -> hemium.Reply {
+    let a = args.get(0) ?? ""
+    let b = args.get(1) ?? ""
+    match name {
+        "newDriver" => {
+            let state = Map.new<str,str>()
+            let result = hemium.timeouts.init(mut state, "{}")
+            if result.status != 200 { return result }
+            hemium.ok(hemium.pack(state))
+        },
+        "parseTimeoutArgument" => {
+            let .Some(ms) = hemium.timeouts.parse_timeout_argument(a) else {
+                return hemium.err("invalid argument", hemium.timeouts.invalid_legacy_message(a))
+            }
+            hemium.ok("$ms")
+        },
+        "getTimeouts" => hemium.ok(hemium.timeouts.timeouts_json(hemium.obj(a))),
+        "timeoutSetters" => timeouts_dispatch(a),
+        "applyTimeout" => timeouts_apply(a, b, args.get(2) ?? "{}"),
+        "pollImplicitWait" => {
+            let state = hemium.obj(a)
+            let elapsed = std.num.parse_u64(b) ?? 0
+            let condition = (args.get(2) ?? "false") == "true"
+            let wait = hemium.timeouts.ImplicitWait.new(state, 0)
+            wait.poll(mut state, elapsed, { => condition }).condition_reply(elapsed)
+        },
+        "newSettings" => hemium.ok(hemium.settings.DeviceSettings.new(a).get_settings()),
+        "updateSettings" => timeouts_update_settings(a, b),
+        _ => hemium.err("unknown command", name),
+    }
+}

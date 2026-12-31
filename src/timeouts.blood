@@ -483,6 +483,16 @@ pub enum WaitStatus {
     TimedOut,
 }
 
+/// Drivers with a separate event loop can schedule the next condition check
+/// from this reply without starting a second timer inside the driver.
+pub fn WaitStatus.condition_reply(status: WaitStatus, elapsed_ms: u64) -> hemium.Reply {
+    match status {
+        .Satisfied => hemium.ok("true"),
+        .RetryIn { ms } => hemium.ok("{\"retryInMs\":$ms}"),
+        .TimedOut => hemium.err("timeout", "Timing out after $elapsed_ms ms while waiting for a condition"),
+    }
+}
+
 /// Nonblocking implicit wait. Callers supply a monotonic time in milliseconds
 /// and schedule the next poll using the returned delay.
 pub struct ImplicitWait {
@@ -651,12 +661,7 @@ pub fn handle_implicit_wait(mut state: Map<str,str>, params: Map<str,str>, body:
     return hemium.err("invalid argument", "A timeout value must be provided for implicitWait")
 }
 
-priv fn prepare_timeouts(mut changes: Map<str,str>, body: str) -> hemium.Reply {
-    if body.trim().is_empty() { return hemium.ok("null") }
-    if hemium.kind(body) != "object" {
-        return hemium.err("invalid argument", "Timeout parameters must be a JSON object")
-    }
-    let values = hemium.obj(body)
+priv fn prepare_timeouts(mut changes: Map<str,str>, values: Map<str,str>) -> hemium.Reply {
     let legacy = hemium.string(hemium.read(values, "type"))
     let ms = hemium.read(values, "ms")
     if !legacy.is_empty() && !ms.is_empty() && ms != "null" {
@@ -686,15 +691,51 @@ priv fn prepare_timeouts(mut changes: Map<str,str>, body: str) -> hemium.Reply {
     hemium.ok("null")
 }
 
-/// Validate once, then propagate only the requested setters. Managed drivers
-/// keep independent defaults and session state when a timeout is omitted.
-pub fn handle_managed_timeouts(mut state: Map<str,str>, mut managed: Vec<Map<str,str>>, body: str) -> hemium.Reply {
+/// A validated driver setter argument. Explicit null is retained in milliseconds.
+pub struct TimeoutUpdate {
+    pub name: str
+    pub milliseconds: str
+    priv seconds: str = ""
+}
+
+pub fn TimeoutUpdate.apply(update: TimeoutUpdate, mut state: Map<str,str>) {
+    if update.name == "command" {
+        map_set(mut state, "newCommandTimeoutMs", update.milliseconds)
+        map_set(mut state, "newCommandTimeout", update.seconds)
+    } else {
+        map_set(mut state, update.name, update.milliseconds)
+    }
+}
+
+/// Validate every supplied raw argument before calling any driver setter.
+/// Keeping the arguments separate preserves omission, null and invalid numeric input.
+pub fn dispatch_timeout_updates(values: Map<str,str>, setter: TimeoutUpdate -> ()) -> hemium.Reply {
     let changes = Map.new<str,str>()
-    let result = prepare_timeouts(mut changes, body)
+    let result = prepare_timeouts(mut changes, values)
     if result.status != 200 { return result }
-    copy_map_into(mut state, changes)
-    for child in mut managed { copy_map_into(mut child, changes) }
+    for name in ["script", "pageLoad", "implicit"] {
+        if changes.lookup(name) is .Some(value) {
+            setter(TimeoutUpdate { name: name.clone(), milliseconds: value.clone() })
+        }
+    }
+    if changes.lookup("newCommandTimeoutMs") is .Some(value) {
+        setter(TimeoutUpdate {
+            name: "command", milliseconds: value.clone(), seconds: hemium.read(changes, "newCommandTimeout")
+        })
+    }
     result
+}
+
+/// Managed drivers keep independent defaults and session state for omitted fields.
+pub fn handle_managed_timeouts(mut state: Map<str,str>, mut managed: Vec<Map<str,str>>, body: str) -> hemium.Reply {
+    if body.trim().is_empty() { return hemium.ok("null") }
+    if hemium.kind(body) != "object" {
+        return hemium.err("invalid argument", "Timeout parameters must be a JSON object")
+    }
+    dispatch_timeout_updates(hemium.obj(body), { update =>
+        update.apply(mut state)
+        for child in mut managed { update.apply(mut child) }
+    })
 }
 
 pub fn handle_timeouts(mut state: Map<str,str>, body: str) -> hemium.Reply {
