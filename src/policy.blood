@@ -1,0 +1,1452 @@
+namespace hemium.policy
+
+// ---------------------------------------------------------------------------
+// Small text and number helpers
+// ---------------------------------------------------------------------------
+
+fn colon_index(s: str) -> u64 {
+  let i: u64 = 0
+  while i < s.len() {
+    if s.byte(i) == 58 { return i }
+    i += 1
+  }
+  return std.u64.MAX
+}
+
+fn byte_index(s: str, target: u8) -> u64 {
+  return byte_index_from(s, 0, target)
+}
+
+fn byte_index_from(s: str, start: u64, target: u8) -> u64 {
+  let i: u64 = start
+  while i < s.len() {
+    if s.byte(i) == target { return i }
+    i += 1
+  }
+  return std.u64.MAX
+}
+
+fn last_colon_index(s: str) -> u64 {
+  let found: u64 = std.u64.MAX
+  let i: u64 = 0
+  while i < s.len() {
+    if s.byte(i) == 58 { found = i }
+    i += 1
+  }
+  return found
+}
+
+fn all_digits_text(s: str) -> bool {
+  if s.is_empty() { return false }
+  let i: u64 = 0
+  while i < s.len() {
+    let b = s.byte(i)
+    if b < 48 || b > 57 { return false }
+    i += 1
+  }
+  return true
+}
+
+fn to_u64_opt(raw: str) -> Option<u64> {
+  let parsed: Option<u64> = try std.num.parse_u64(raw)
+  if parsed is .Some(n) { return .Some(n) }
+  return .None
+}
+
+fn to_u64_or(raw: str, fallback: u64) -> u64 {
+  let parsed = to_u64_opt(raw)
+  if parsed is .Some(n) { return n }
+  return fallback
+}
+
+fn is_feature_delim(b: u8) -> bool {
+  return b == 44 || b == 59 || b <= 32
+}
+
+fn is_proxy_delim(b: u8) -> bool {
+  return b == 44 || b <= 32
+}
+
+fn is_word_byte(b: u8) -> bool {
+  return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+// ---------------------------------------------------------------------------
+// Insecure feature parsing, validation and permission checks
+// ---------------------------------------------------------------------------
+
+pub fn feature_name_valid(full_name: str) -> bool {
+  let pos = colon_index(full_name)
+  if pos == std.u64.MAX || pos == 0 { return false }
+  if pos + 1 >= full_name.len() { return false }
+  return true
+}
+
+fn feature_prefix(full_name: str) -> str {
+  let pos = colon_index(full_name)
+  if pos == std.u64.MAX { return "" }
+  return full_name[0..pos]
+}
+
+fn feature_body(full_name: str) -> str {
+  let pos = colon_index(full_name)
+  if pos == std.u64.MAX || pos + 1 >= full_name.len() { return "" }
+  return full_name[pos + 1..full_name.len()]
+}
+
+pub fn parse_insecure_features(raw: str) -> Vec<str> {
+  let out = Vec.new<str>()
+  let n = raw.len()
+  let start: u64 = 0
+  let i: u64 = 0
+  while i <= n {
+    let is_delim = i == n
+    if i < n {
+      if is_feature_delim(raw.byte(i)) { is_delim = true }
+    }
+    if is_delim {
+      if i > start {
+        let part = raw[start..i].trim()
+        if !part.is_empty() { out.push(part.clone()) }
+      }
+      start = i + 1
+    }
+    i += 1
+  }
+  return out
+}
+
+pub fn validate_insecure_features(features: Vec<str>) -> bool {
+  let n = features.len()
+  for i in 0..n {
+    if features.get_cloned(i) is .Some(name) {
+      if !feature_name_valid(name) { return false }
+    } else {
+      return false
+    }
+  }
+  return true
+}
+
+fn prefix_applies(prefix: str, driver: str) -> bool {
+  let p = hemium.lower(prefix)
+  if p == "*" { return true }
+  return p == hemium.lower(driver)
+}
+
+pub fn filter_features_for_driver(features: Vec<str>, driver: str) -> Vec<str> {
+  let out = Vec.new<str>()
+  let n = features.len()
+  for i in 0..n {
+    if features.get_cloned(i) is .Some(entry) {
+      if feature_name_valid(entry) {
+        if prefix_applies(feature_prefix(entry), driver) {
+          out.push(entry.clone())
+        }
+      }
+    }
+  }
+  return out
+}
+
+pub fn feature_uses_install_name(features: Vec<str>, driver: str, known_automation_names: Vec<str>) -> bool {
+  let d = hemium.lower(driver)
+  if d.is_empty() || d == "*" { return false }
+  let known = false
+  let kn = known_automation_names.len()
+  for i in 0..kn {
+    if known_automation_names.get_cloned(i) is .Some(name) {
+      if hemium.lower(name) == d { known = true }
+    }
+  }
+  if known { return false }
+  let n = features.len()
+  for i in 0..n {
+    if features.get_cloned(i) is .Some(entry) {
+      if feature_name_valid(entry) {
+        if hemium.lower(feature_prefix(entry).clone()) == d { return true }
+      }
+    }
+  }
+  return false
+}
+
+fn feature_entry_matches(entry: str, feature: str, driver: str) -> bool {
+  if !feature_name_valid(entry) { return false }
+  let prefix = feature_prefix(entry)
+  if !prefix_applies(prefix, driver) { return false }
+  let body = hemium.lower(feature_body(entry).clone())
+  let wanted = hemium.lower(feature)
+  if body == wanted { return true }
+  if feature_name_valid(feature) {
+    let wanted_prefix = hemium.lower(feature_prefix(feature).clone())
+    let wanted_body = hemium.lower(feature_body(feature).clone())
+    let driver_low = hemium.lower(driver)
+    if wanted_body == body && (wanted_prefix == driver_low || wanted_prefix == "*") {
+      return true
+    }
+  }
+  return false
+}
+
+pub fn permitted(feature: str, driver: str, allow: Vec<str>, deny: Vec<str>, relaxed: bool) -> bool {
+  let dn = deny.len()
+  for i in 0..dn {
+    if deny.get_cloned(i) is .Some(entry) {
+      if feature_entry_matches(entry, feature, driver) { return false }
+    }
+  }
+  if relaxed { return true }
+  let an = allow.len()
+  for i in 0..an {
+    if allow.get_cloned(i) is .Some(entry) {
+      if feature_entry_matches(entry, feature, driver) { return true }
+    }
+  }
+  return false
+}
+
+// ---------------------------------------------------------------------------
+// Hostname, IP address and glob matching helpers
+// ---------------------------------------------------------------------------
+
+pub fn normalize_hostname(host: str) -> str {
+  let s = hemium.lower(host)
+  if s.len() >= 2 && s.starts_with("[") && s.ends_with("]") {
+    s = s[1..s.len() - 1].clone()
+  }
+  if s.ends_with(".") {
+    if s.len() == 1 {
+      s = ""
+    } else {
+      s = s[0..s.len() - 1].clone()
+    }
+  }
+  return s
+}
+
+fn parse_ipv4(s: str) -> Option<u64> {
+  let parts = s.split(".")
+  if parts.len() != 4 { return .None }
+  let value: u64 = 0
+  for i in 0..4 {
+    let po = parts.get_cloned(i)
+    let .Some(part) = po else { return .None }
+    if part.is_empty() { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(part)
+    if parsed is .Some(n) {
+      if n > 255 { return .None }
+      value = value * 256 + n
+    } else {
+      return .None
+    }
+  }
+  return .Some(value)
+}
+
+fn is_ipv4_text(s: str) -> bool {
+  let parsed = parse_ipv4(s)
+  return parsed.is_some()
+}
+
+fn parse_hex_group(s: str) -> Option<u64> {
+  if s.is_empty() || s.len() > 4 { return .None }
+  let value: u64 = 0
+  let i: u64 = 0
+  while i < s.len() {
+    let bv: u64 = s.byte(i).to_u64()
+    let digit: u64 = 0
+    if bv >= 48 && bv <= 57 {
+      digit = bv - 48
+    } else if bv >= 97 && bv <= 102 {
+      digit = bv - 87
+    } else if bv >= 65 && bv <= 70 {
+      digit = bv - 55
+    } else {
+      return .None
+    }
+    value = value * 16 + digit
+    i += 1
+  }
+  return .Some(value)
+}
+
+fn parse_ipv6_groups(s: str) -> Option<Vec<u64>> {
+  let out = Vec.new<u64>()
+  if s.is_empty() { return .Some(out) }
+  let parts = s.split(":")
+  let n = parts.len()
+  for i in 0..n {
+    let po = parts.get_cloned(i)
+    let .Some(part) = po else { return .None }
+    if part.is_empty() { return .None }
+    if part.contains(".") {
+      if i + 1 != n { return .None }
+      let vo = parse_ipv4(part)
+      let .Some(v) = vo else { return .None }
+      out.push(v / 65536)
+      out.push(v % 65536)
+    } else {
+      let ho = parse_hex_group(part)
+      let .Some(h) = ho else { return .None }
+      out.push(h)
+    }
+  }
+  return .Some(out)
+}
+
+fn parse_ipv6(s: str) -> Option<Vec<u64>> {
+  if s.is_empty() { return .None }
+  let text = s.clone()
+  let pct = byte_index(text, 37)
+  if pct != std.u64.MAX {
+    if pct == 0 { return .None }
+    text = text[0..pct].clone()
+  }
+  let pieces = text.split("::")
+  if pieces.len() > 2 { return .None }
+  let compressed = pieces.len() == 2
+  let left_text = pieces.get_cloned(0) ?? ""
+  let right_text = ""
+  if compressed {
+    let ro = pieces.get_cloned(1)
+    if ro is .Some(v) { right_text = v } else { return .None }
+  }
+  let lo = parse_ipv6_groups(left_text)
+  let .Some(left) = lo else { return .None }
+  let ro2 = parse_ipv6_groups(right_text)
+  let .Some(right) = ro2 else { return .None }
+  if compressed {
+    let total = left.len() + right.len()
+    if total > 8 { return .None }
+    let out = Vec.new<u64>()
+    for i in 0..left.len() {
+      let v = left.get_cloned(i)
+      if v is .Some(num) { out.push(num) } else { out.push(0) }
+    }
+    let fill = 8 - total
+    for i in 0..fill { out.push(0) }
+    for i in 0..right.len() {
+      let v = right.get_cloned(i)
+      if v is .Some(num) { out.push(num) } else { out.push(0) }
+    }
+    return .Some(out)
+  }
+  if left.len() != 8 { return .None }
+  return .Some(left)
+}
+
+fn is_ipv6_text(s: str) -> bool {
+  let parsed = parse_ipv6(s)
+  return parsed.is_some()
+}
+
+fn valid_hostname_pattern(norm: str) -> bool {
+  if norm.is_empty() { return false }
+  let i: u64 = 0
+  while i < norm.len() {
+    let b = norm.byte(i)
+    if b <= 32 || b == 127 || b == 58 { return false }
+    i += 1
+  }
+  return true
+}
+
+fn pattern_host(pattern: str) -> str {
+  let parts = pattern.split("/")
+  let first = parts.get_cloned(0)
+  if first is .Some(v) { return v }
+  return ""
+}
+
+fn pattern_has_prefix(pattern: str) -> bool {
+  let parts = pattern.split("/")
+  return parts.len() >= 2
+}
+
+fn pattern_prefix_value(pattern: str) -> Option<u64> {
+  let parts = pattern.split("/")
+  if parts.len() == 2 {
+    let second = parts.get_cloned(1)
+    if second is .Some(v) { return to_u64_opt(v) }
+  }
+  return .None
+}
+
+pub fn validate_host_rule(pattern: str) -> bool {
+  if pattern.is_empty() { return false }
+  let parts = pattern.split("/")
+  if parts.len() > 2 { return false }
+  let host_opt = parts.get_cloned(0)
+  let .Some(host_text) = host_opt else { return false }
+  if host_text.is_empty() { return false }
+  let has_prefix = parts.len() == 2
+  let prefix_text = ""
+  if has_prefix {
+    let second = parts.get_cloned(1)
+    let .Some(ptext) = second else { return false }
+    if ptext.is_empty() || !all_digits_text(ptext) { return false }
+    prefix_text = ptext
+  }
+  let norm = normalize_hostname(host_text)
+  if norm.is_empty() { return false }
+  if is_ipv4_text(norm) {
+    if has_prefix {
+      let po = to_u64_opt(prefix_text)
+      let .Some(prefix) = po else { return false }
+      if prefix > 32 { return false }
+    }
+    return true
+  }
+  if is_ipv6_text(norm) {
+    if has_prefix {
+      let po = to_u64_opt(prefix_text)
+      let .Some(prefix) = po else { return false }
+      if prefix > 128 { return false }
+    }
+    return true
+  }
+  if has_prefix { return false }
+  return valid_hostname_pattern(norm)
+}
+
+fn match_class(p: str, open: u64, ch: u8) -> Option<u64> {
+  let plen = p.len()
+  let j = open + 1
+  let neg = false
+  if j < plen {
+    let nb = p.byte(j)
+    if nb == 33 || nb == 94 {
+      neg = true
+      j += 1
+    }
+  }
+  let found = false
+  if j < plen && p.byte(j) == 93 {
+    if ch == 93 { found = true }
+    j += 1
+  }
+  while j < plen && p.byte(j) != 93 {
+    let first = p.byte(j)
+    if j + 2 < plen && p.byte(j + 1) == 45 && p.byte(j + 2) != 93 {
+      let last = p.byte(j + 2)
+      if ch >= first && ch <= last { found = true }
+      j += 3
+    } else {
+      if ch == first { found = true }
+      j += 1
+    }
+  }
+  if j >= plen || p.byte(j) != 93 { return .None }
+  if neg {
+    if found { return .None }
+  } else {
+    if !found { return .None }
+  }
+  return .Some(j + 1)
+}
+
+fn glob_at(p: str, t: str, start_p: u64, start_t: u64) -> bool {
+  let pi = start_p
+  let ti = start_t
+  let plen = p.len()
+  let tlen = t.len()
+  while pi < plen {
+    let pc = p.byte(pi)
+    if pc == 42 {
+      while pi < plen && p.byte(pi) == 42 { pi += 1 }
+      if pi >= plen { return true }
+      let k = ti
+      while k <= tlen {
+        if glob_at(p, t, pi, k) { return true }
+        k += 1
+      }
+      return false
+    }
+    if pc == 92 {
+      pi += 1
+      if pi >= plen || ti >= tlen { return false }
+      if p.byte(pi) != t.byte(ti) { return false }
+      pi += 1
+      ti += 1
+    } else if pc == 63 {
+      if ti >= tlen { return false }
+      pi += 1
+      ti += 1
+    } else if pc == 91 {
+      if ti >= tlen { return false }
+      let ch = t.byte(ti)
+      let cls = match_class(p, pi, ch)
+      let .Some(next_p) = cls else { return false }
+      pi = next_p
+      ti += 1
+    } else {
+      if ti >= tlen || pc != t.byte(ti) { return false }
+      pi += 1
+      ti += 1
+    }
+  }
+  return ti >= tlen
+}
+
+fn glob_match(pattern: str, text: str) -> bool {
+  let p = hemium.lower(pattern)
+  let t = hemium.lower(text)
+  return glob_at(p, t, 0, 0)
+}
+
+fn pow2_u64(exp: u64) -> u64 {
+  let result: u64 = 1
+  let i: u64 = 0
+  while i < exp {
+    result = result * 2
+    i += 1
+  }
+  return result
+}
+
+fn ipv4_matches_prefix(addr: u64, net: u64, prefix: u64) -> bool {
+  if prefix > 32 { return false }
+  let block = pow2_u64(32 - prefix)
+  let mask = 4294967295 - (block - 1)
+  return (addr & mask) == (net & mask)
+}
+
+fn ipv6_matches_prefix(addr: Vec<u64>, net: Vec<u64>, prefix: u64) -> bool {
+  if prefix > 128 { return false }
+  let full = prefix / 16
+  let rem = prefix % 16
+  for i in 0..full {
+    if i >= addr.len() || i >= net.len() { return false }
+    if addr[i] != net[i] { return false }
+  }
+  if rem > 0 {
+    if full >= addr.len() || full >= net.len() { return false }
+    let shift = 16 - rem
+    if (addr[full] >> shift) != (net[full] >> shift) { return false }
+  }
+  return true
+}
+
+fn host_pattern_matches_address(pattern: str, address: str) -> bool {
+  let addr_norm = normalize_hostname(address)
+  let net_norm = normalize_hostname(pattern_host(pattern))
+  let prefix_opt = pattern_prefix_value(pattern)
+  if is_ipv4_text(net_norm) {
+    let p: u64 = 32
+    if prefix_opt is .Some(v) { p = v }
+    let no = parse_ipv4(net_norm)
+    let .Some(netv) = no else { return false }
+    let ao = parse_ipv4(addr_norm)
+    let .Some(addrv) = ao else { return false }
+    return ipv4_matches_prefix(addrv, netv, p)
+  }
+  if is_ipv6_text(net_norm) {
+    let p: u64 = 128
+    if prefix_opt is .Some(v) { p = v }
+    let no = parse_ipv6(net_norm)
+    let .Some(netg) = no else { return false }
+    let ao = parse_ipv6(addr_norm)
+    let .Some(addrg) = ao else { return false }
+    return ipv6_matches_prefix(addrg, netg, p)
+  }
+  return false
+}
+
+fn list_has_address_rules(patterns: Vec<str>) -> bool {
+  let n = patterns.len()
+  for i in 0..n {
+    if patterns.get_cloned(i) is .Some(pattern) {
+      let norm = normalize_hostname(pattern_host(pattern))
+      if is_ipv4_text(norm) || is_ipv6_text(norm) { return true }
+    }
+  }
+  return false
+}
+
+fn list_matches_hostname(patterns: Vec<str>, hostname: str) -> bool {
+  let host = normalize_hostname(hostname)
+  let n = patterns.len()
+  for i in 0..n {
+    if patterns.get_cloned(i) is .Some(pattern) {
+      if !pattern_has_prefix(pattern) {
+        let norm = normalize_hostname(pattern_host(pattern))
+        if !is_ipv4_text(norm) && !is_ipv6_text(norm) {
+          if glob_match(norm, host) { return true }
+        }
+      }
+    }
+  }
+  return false
+}
+
+fn list_matches_address(patterns: Vec<str>, address: str) -> bool {
+  let n = patterns.len()
+  for i in 0..n {
+    if patterns.get_cloned(i) is .Some(pattern) {
+      if host_pattern_matches_address(pattern, address) { return true }
+    }
+  }
+  return false
+}
+
+// ---------------------------------------------------------------------------
+// URL parsing
+// ---------------------------------------------------------------------------
+
+fn valid_scheme(s: str) -> bool {
+  if s.is_empty() { return false }
+  let first = s.byte(0)
+  if !((first >= 65 && first <= 90) || (first >= 97 && first <= 122)) { return false }
+  let i: u64 = 1
+  while i < s.len() {
+    let b = s.byte(i)
+    let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46
+    if !ok { return false }
+    i += 1
+  }
+  return true
+}
+
+fn valid_url_host(host: str) -> bool {
+  if host.is_empty() { return false }
+  let i: u64 = 0
+  while i < host.len() {
+    let b = host.byte(i)
+    if b <= 32 || b == 127 || b == 47 || b == 92 || b == 63 || b == 35 || b == 64 || b == 91 || b == 93 {
+      return false
+    }
+    i += 1
+  }
+  return true
+}
+
+fn invalid_url_map() -> Map<str,str> {
+  let out = Map.new<str,str>()
+  out.insert("ok", "0")
+  return out
+}
+
+fn parse_url(raw: str) -> Map<str,str> {
+  let out = invalid_url_map()
+  let n = raw.len()
+  let ci = colon_index(raw)
+  if ci == std.u64.MAX || ci == 0 { return out }
+  if ci + 2 >= n { return out }
+  if raw.byte(ci + 1) != 47 || raw.byte(ci + 2) != 47 { return out }
+  let scheme_raw = raw[0..ci].trim()
+  if scheme_raw.is_empty() || !valid_scheme(scheme_raw) { return out }
+  let scheme = hemium.lower(scheme_raw)
+  let auth_start = ci + 3
+  let auth_end = n
+  let i = auth_start
+  while i < n {
+    let b = raw.byte(i)
+    if b == 47 || b == 63 || b == 35 {
+      auth_end = i
+      i = n
+    } else {
+      i += 1
+    }
+  }
+  if auth_end <= auth_start { return out }
+  let authority = raw[auth_start..auth_end]
+  let tail = raw[auth_end..n]
+  let at_pos: u64 = std.u64.MAX
+  let k: u64 = 0
+  while k < authority.len() {
+    if authority.byte(k) == 64 { at_pos = k }
+    k += 1
+  }
+  let username = ""
+  let password = ""
+  let hostport = ""
+  if at_pos == std.u64.MAX {
+    hostport = authority.clone()
+  } else {
+    let userinfo = authority[0..at_pos]
+    hostport = authority[at_pos + 1..authority.len()].clone()
+    if !userinfo.is_empty() {
+      let cpos = colon_index(userinfo)
+      if cpos == std.u64.MAX {
+        username = userinfo.clone()
+      } else {
+        username = userinfo[0..cpos].clone()
+        password = userinfo[cpos + 1..userinfo.len()].clone()
+      }
+    }
+  }
+  if hostport.is_empty() { return out }
+  let host_raw = ""
+  let port_text = ""
+  let bracketed = ""
+  let is_v6 = false
+  if hostport.starts_with("[") {
+    let close = byte_index_from(hostport, 1, 93)
+    if close == std.u64.MAX || close <= 1 { return out }
+    host_raw = hostport[1..close].clone()
+    bracketed = hostport[0..close + 1].clone()
+    let after = hostport[close + 1..hostport.len()]
+    if after.is_empty() {
+      is_v6 = true
+    } else if after.starts_with(":") {
+      let pt = after[1..after.len()]
+      if pt.is_empty() { return out }
+      port_text = pt.clone()
+      is_v6 = true
+    } else {
+      return out
+    }
+  } else {
+    let cpos = colon_index(hostport)
+    if cpos != std.u64.MAX {
+      let extra = false
+      let j = cpos + 1
+      while j < hostport.len() {
+        if hostport.byte(j) == 58 { extra = true }
+        j += 1
+      }
+      if extra { return out }
+      host_raw = hostport[0..cpos].clone()
+      port_text = hostport[cpos + 1..hostport.len()].clone()
+    } else {
+      host_raw = hostport.clone()
+    }
+  }
+  let host = normalize_hostname(host_raw)
+  if host.is_empty() || !valid_url_host(host) { return out }
+  let lookup_host = host.clone()
+  if is_v6 {
+    if !is_ipv6_text(host) { return out }
+    lookup_host = "[${host}]"
+  } else {
+    if host.contains(":") { return out }
+  }
+  let port: u64 = 0
+  if scheme == "http" { port = 80 } else if scheme == "https" { port = 443 }
+  if !port_text.is_empty() {
+    let po = to_u64_opt(port_text)
+    let .Some(pnum) = po else { return out }
+    if pnum > 65535 { return out }
+    port = pnum
+  }
+  let hostport_display = hostport.clone()
+  let safe = ""
+  if tail.is_empty() {
+    safe = "${scheme}://${hostport_display}"
+  } else {
+    safe = "${scheme}://${hostport_display}${tail}"
+  }
+  out.insert("ok", "1")
+  out.insert("scheme", scheme.clone())
+  out.insert("host", host.clone())
+  out.insert("lookup_host", lookup_host.clone())
+  out.insert("port", "${port}")
+  out.insert("bracketed", bracketed.clone())
+  out.insert("username", username.clone())
+  out.insert("password", password.clone())
+  out.insert("tail", tail.clone())
+  out.insert("safe", safe.clone())
+  return out
+}
+
+fn strip_userinfo_loose(raw: str) -> str {
+  let n = raw.len()
+  let ci = colon_index(raw)
+  if ci == std.u64.MAX || ci == 0 || ci + 2 >= n { return raw.clone() }
+  if raw.byte(ci + 1) != 47 || raw.byte(ci + 2) != 47 { return raw.clone() }
+  let start = ci + 3
+  let end = n
+  let i = start
+  while i < n {
+    let b = raw.byte(i)
+    if b == 47 || b == 63 || b == 35 {
+      if i < end { end = i }
+    }
+    i += 1
+  }
+  if end <= start { return raw.clone() }
+  let auth = raw[start..end]
+  let at_pos: u64 = std.u64.MAX
+  let j: u64 = 0
+  while j < auth.len() {
+    if auth.byte(j) == 64 { at_pos = j }
+    j += 1
+  }
+  if at_pos == std.u64.MAX { return raw.clone() }
+  let scheme = raw[0..ci]
+  let hostpart = auth[at_pos + 1..auth.len()]
+  let tail = raw[end..n]
+  if tail.is_empty() { return "${scheme}://${hostpart}" }
+  return "${scheme}://${hostpart}${tail}"
+}
+
+pub fn redacted_url(url: str) -> str {
+  let parts = parse_url(url)
+  if hemium.read(parts, "ok") == "1" {
+    return hemium.read(parts, "safe")
+  }
+  return strip_userinfo_loose(url)
+}
+
+// ---------------------------------------------------------------------------
+// App URL rule validation and enforcement
+// ---------------------------------------------------------------------------
+
+fn valid_string_array(raw_array: str) -> bool {
+  if hemium.kind(raw_array) != "array" { return false }
+  let values = hemium.array(raw_array)
+  let n = values.len()
+  for i in 0..n {
+    let item = values.get_cloned(i)
+    if item is .Some(v) {
+      if hemium.kind(v) != "string" { return false }
+    } else {
+      return false
+    }
+  }
+  return true
+}
+
+fn config_strings(raw_config: str, key: str) -> Vec<str> {
+  let out = Vec.new<str>()
+  let field = hemium.field(raw_config, key)
+  let values = hemium.array(field)
+  let n = values.len()
+  for i in 0..n {
+    let item = values.get_cloned(i)
+    if item is .Some(v) {
+      if hemium.kind(v) == "string" {
+        out.push(hemium.string(v))
+      }
+    }
+  }
+  return out
+}
+
+fn config_bool(raw_config: str, key: str, default_value: bool) -> bool {
+  let field = hemium.field(raw_config, key)
+  if field.is_empty() { return default_value }
+  if field == "true" { return true }
+  if field == "false" { return false }
+  return default_value
+}
+
+fn valid_bool_field(raw_value: str) -> bool {
+  if hemium.kind(raw_value) != "boolean" { return false }
+  return raw_value == "true" || raw_value == "false"
+}
+
+fn known_rule_count(m: Map<str,str>) -> u64 {
+  let count: u64 = 0
+  if m.contains("allow") { count += 1 }
+  if m.contains("deny") { count += 1 }
+  if m.contains("httpsOnly") { count += 1 }
+  if m.contains("allowCredentials") { count += 1 }
+  if m.contains("maxRedirects") { count += 1 }
+  return count
+}
+
+pub fn validate_app_url_rules(raw_config: str) -> bool {
+  if raw_config.trim().is_empty() { return true }
+  if hemium.kind(raw_config) != "object" { return false }
+  let m = hemium.obj(raw_config)
+  if known_rule_count(m) != m.len() { return false }
+  if m.contains("allow") {
+    let field = hemium.field(raw_config, "allow")
+    if !valid_string_array(field) { return false }
+    let patterns = config_strings(raw_config, "allow")
+    for i in 0..patterns.len() {
+      if patterns.get_cloned(i) is .Some(pattern) {
+        if !validate_host_rule(pattern) { return false }
+      } else {
+        return false
+      }
+    }
+  }
+  if m.contains("deny") {
+    let field = hemium.field(raw_config, "deny")
+    if !valid_string_array(field) { return false }
+    let patterns = config_strings(raw_config, "deny")
+    for i in 0..patterns.len() {
+      if patterns.get_cloned(i) is .Some(pattern) {
+        if !validate_host_rule(pattern) { return false }
+      } else {
+        return false
+      }
+    }
+  }
+  if m.contains("httpsOnly") {
+    let field = hemium.field(raw_config, "httpsOnly")
+    if !valid_bool_field(field) { return false }
+  }
+  if m.contains("allowCredentials") {
+    let field = hemium.field(raw_config, "allowCredentials")
+    if !valid_bool_field(field) { return false }
+  }
+  if m.contains("maxRedirects") {
+    let field = hemium.field(raw_config, "maxRedirects")
+    if field != "null" {
+      if hemium.kind(field) != "number" { return false }
+      let parsed = to_u64_opt(field)
+      if !parsed.is_some() { return false }
+    }
+  }
+  return true
+}
+
+pub fn max_redirects_from_rules(raw_config: str) -> Option<u64> {
+  if !validate_app_url_rules(raw_config) { return .None }
+  let field = hemium.field(raw_config, "maxRedirects")
+  if field.is_empty() || field == "null" { return .None }
+  return to_u64_opt(field)
+}
+
+pub fn app_url_max_redirects(raw_config: str, default_limit: u64) -> u64 {
+  let parsed = max_redirects_from_rules(raw_config)
+  if parsed is .Some(n) { return n }
+  return default_limit
+}
+
+pub fn app_url_has_address_rules(raw_config: str) -> bool {
+  if !validate_app_url_rules(raw_config) { return false }
+  let allow = config_strings(raw_config, "allow")
+  if list_has_address_rules(allow) { return true }
+  let deny = config_strings(raw_config, "deny")
+  return list_has_address_rules(deny)
+}
+
+pub fn app_url_allowed(raw_config: str, url: str) -> bool {
+  if !validate_app_url_rules(raw_config) { return false }
+  let parts = parse_url(url)
+  if hemium.read(parts, "ok") != "1" { return false }
+  let scheme = hemium.read(parts, "scheme")
+  if config_bool(raw_config, "httpsOnly", false) && scheme != "https" { return false }
+  let username = hemium.read(parts, "username")
+  let password = hemium.read(parts, "password")
+  if !config_bool(raw_config, "allowCredentials", true) {
+    if !username.is_empty() || !password.is_empty() { return false }
+  }
+  let host = hemium.read(parts, "host")
+  let deny_patterns = config_strings(raw_config, "deny")
+  let allow_patterns = config_strings(raw_config, "allow")
+  if list_matches_hostname(deny_patterns, host) { return false }
+  let address_host = is_ipv4_text(host) || is_ipv6_text(host)
+  if address_host && list_matches_address(deny_patterns, host) { return false }
+  if allow_patterns.len() == 0 { return true }
+  if list_matches_hostname(allow_patterns, host) { return true }
+  if address_host { return list_matches_address(allow_patterns, host) }
+  if !list_has_address_rules(allow_patterns) { return false }
+  return true
+}
+
+pub fn app_url_rejection(raw_config: str, url: str) -> str {
+  if app_url_allowed(raw_config, url) { return "" }
+  let safe = redacted_url(url)
+  return "The application URL '${safe}' is not allowed by the server configuration"
+}
+
+pub fn resolved_addresses_allowed(raw_config: str, hostname: str, addresses: Vec<str>) -> bool {
+  if !validate_app_url_rules(raw_config) { return false }
+  let deny = config_strings(raw_config, "deny")
+  let allow = config_strings(raw_config, "allow")
+  let n = addresses.len()
+  for i in 0..n {
+    if addresses.get_cloned(i) is .Some(addr) {
+      if list_matches_address(deny, addr) { return false }
+    }
+  }
+  if allow.len() == 0 || list_matches_hostname(allow, hostname) { return true }
+  for i in 0..n {
+    if addresses.get_cloned(i) is .Some(addr) {
+      if list_matches_address(allow, addr) { return true }
+    }
+  }
+  return false
+}
+
+pub fn filter_resolved_addresses(raw_config: str, hostname: str, addresses: Vec<str>) -> Vec<str> {
+  let out = Vec.new<str>()
+  if !validate_app_url_rules(raw_config) { return out }
+  let deny = config_strings(raw_config, "deny")
+  let allow = config_strings(raw_config, "allow")
+  let n = addresses.len()
+  for i in 0..n {
+    if addresses.get_cloned(i) is .Some(addr) {
+      if list_matches_address(deny, addr) { return out }
+    }
+  }
+  if allow.len() == 0 || list_matches_hostname(allow, hostname) {
+    for i in 0..n {
+      if addresses.get_cloned(i) is .Some(addr) {
+        out.push(addr.clone())
+      }
+    }
+    return out
+  }
+  for i in 0..n {
+    if addresses.get_cloned(i) is .Some(addr) {
+      if list_matches_address(allow, addr) {
+        out.push(addr.clone())
+      }
+    }
+  }
+  return out
+}
+
+// ---------------------------------------------------------------------------
+// Environment proxy resolution
+// ---------------------------------------------------------------------------
+
+fn env_get_ci(env: Map<str,str>, lower_key: str, upper_key: str) -> str {
+  let low = hemium.read(env, lower_key)
+  if !low.is_empty() { return low }
+  return hemium.read(env, upper_key)
+}
+
+fn split_proxy_tokens(s: str) -> Vec<str> {
+  let out = Vec.new<str>()
+  let n = s.len()
+  let start: u64 = 0
+  let i: u64 = 0
+  while i <= n {
+    let is_delim = i == n
+    if i < n {
+      if is_proxy_delim(s.byte(i)) { is_delim = true }
+    }
+    if is_delim {
+      if i > start {
+        let part = s[start..i].trim()
+        if !part.is_empty() { out.push(part.clone()) }
+      }
+      start = i + 1
+    }
+    i += 1
+  }
+  return out
+}
+
+pub fn should_proxy(hostname: str, port: u64, no_proxy: str) -> bool {
+  let host = hemium.lower(hostname)
+  let np = hemium.lower(no_proxy)
+  if np.is_empty() { return true }
+  if np == "*" { return false }
+  let tokens = split_proxy_tokens(np)
+  let n = tokens.len()
+  for i in 0..n {
+    let to = tokens.get_cloned(i)
+    if to is .Some(entry) {
+      if !entry.is_empty() {
+        let entry_host = entry.clone()
+        let entry_port: u64 = 0
+        let lc = last_colon_index(entry)
+        if lc != std.u64.MAX && lc > 0 && lc + 1 < entry.len() {
+          let suffix = entry[lc + 1..entry.len()]
+          if all_digits_text(suffix) {
+            let po = to_u64_opt(suffix)
+            if po is .Some(pv) {
+              entry_port = pv
+              entry_host = entry[0..lc].clone()
+            }
+          }
+        }
+        if entry_port == 0 || entry_port == port {
+          let wildcard = entry_host.starts_with(".") || entry_host.starts_with("*")
+          if !wildcard {
+            if host == entry_host { return false }
+          } else if entry_host.starts_with("*") {
+            let sfx = entry_host[1..entry_host.len()]
+            if host.ends_with(sfx) { return false }
+          } else {
+            if host.ends_with(entry_host) { return false }
+          }
+        }
+      }
+    }
+  }
+  return true
+}
+
+pub fn get_proxy_for_url(url: str, env: Map<str,str>) -> str {
+  let parts = parse_url(url)
+  if hemium.read(parts, "ok") != "1" { return "" }
+  let host = hemium.read(parts, "lookup_host")
+  let port = to_u64_or(hemium.read(parts, "port"), 0)
+  let no_proxy = env_get_ci(env, "no_proxy", "NO_PROXY")
+  if !should_proxy(host, port, no_proxy) { return "" }
+  let proto = hemium.read(parts, "scheme")
+  let proxy = ""
+  if proto == "http" {
+    proxy = env_get_ci(env, "http_proxy", "HTTP_PROXY")
+  } else if proto == "https" {
+    proxy = env_get_ci(env, "https_proxy", "HTTPS_PROXY")
+  } else if proto == "ftp" {
+    proxy = env_get_ci(env, "ftp_proxy", "FTP_PROXY")
+  }
+  if proxy.is_empty() {
+    proxy = env_get_ci(env, "all_proxy", "ALL_PROXY")
+  }
+  if proxy.is_empty() { return "" }
+  if proxy.contains("://") { return proxy }
+  return "${proto}://${proxy}"
+}
+
+fn request_is_proxied(url: str, explicit_proxy: str, env: Map<str,str>) -> bool {
+  let p = hemium.lower(explicit_proxy.trim())
+  if p == "false" || p == "0" || p == "off" || p == "no" { return false }
+  if !p.is_empty() { return true }
+  let env_proxy = get_proxy_for_url(url, env)
+  return !env_proxy.is_empty()
+}
+
+pub fn app_request_allowed_with_env(raw_config: str, url: str, explicit_proxy: str, env: Map<str,str>) -> bool {
+  if !app_url_allowed(raw_config, url) { return false }
+  if !app_url_has_address_rules(raw_config) { return true }
+  if request_is_proxied(url, explicit_proxy, env) { return false }
+  return true
+}
+
+pub fn app_request_allowed(raw_config: str, url: str, explicit_proxy: str) -> bool {
+  let env = Map.new<str,str>()
+  return app_request_allowed_with_env(raw_config, url, explicit_proxy, env)
+}
+
+pub fn app_redirect_allowed_with_env(raw_config: str, target_url: str, explicit_proxy: str, env: Map<str,str>) -> bool {
+  return app_request_allowed_with_env(raw_config, target_url, explicit_proxy, env)
+}
+
+pub fn app_redirect_allowed(raw_config: str, target_url: str, explicit_proxy: str) -> bool {
+  let env = Map.new<str,str>()
+  return app_redirect_allowed_with_env(raw_config, target_url, explicit_proxy, env)
+}
+
+// ---------------------------------------------------------------------------
+// Remote app cache policy and filenames
+// ---------------------------------------------------------------------------
+
+fn contains_word_ci(text: str, word: str) -> bool {
+  let t = hemium.lower(text)
+  let w = hemium.lower(word)
+  let n = t.len()
+  let m = w.len()
+  if m == 0 || m > n { return false }
+  let i: u64 = 0
+  while i + m <= n {
+    let eq = true
+    let j: u64 = 0
+    while j < m {
+      if t.byte(i + j) != w.byte(j) { eq = false }
+      j += 1
+    }
+    if eq {
+      let before_ok = true
+      if i > 0 {
+        if is_word_byte(t.byte(i - 1)) { before_ok = false }
+      }
+      let after_ok = true
+      let after_pos = i + m
+      if after_pos < n {
+        if is_word_byte(t.byte(after_pos)) { after_ok = false }
+      }
+      if before_ok && after_ok { return true }
+    }
+    i += 1
+  }
+  return false
+}
+
+pub fn cache_control_immutable(header: str) -> bool {
+  return contains_word_ci(header, "immutable")
+}
+
+pub fn cache_control_no_store(header: str) -> bool {
+  return contains_word_ci(header, "no-store")
+}
+
+pub fn cache_control_no_cache(header: str) -> bool {
+  return contains_word_ci(header, "no-cache")
+}
+
+fn dequote(raw: str) -> str {
+  let v = raw.trim()
+  if v.len() >= 2 && v.starts_with("\"") && v.ends_with("\"") {
+    return v[1..v.len() - 1].clone()
+  }
+  return v
+}
+
+pub fn cache_control_max_age(header: str) -> Option<u64> {
+  if header.is_empty() { return .None }
+  let directives = header.split(",")
+  let n = directives.len()
+  for i in 0..n {
+    let d_opt = directives.get_cloned(i)
+    if d_opt is .Some(d) {
+      let d_low = hemium.lower(d.trim())
+      if d_low.starts_with("max-age") {
+        let eq = byte_index(d_low, 61)
+        if eq != std.u64.MAX {
+          let key = d_low[0..eq].trim()
+          if key == "max-age" {
+            let val_raw = d_low[eq + 1..d_low.len()].trim()
+            let val = dequote(val_raw)
+            if all_digits_text(val) {
+              let po = to_u64_opt(val)
+              if po is .Some(num) { return .Some(num) }
+            }
+          }
+        }
+      }
+    }
+  }
+  return .None
+}
+
+pub fn cache_is_fresh(cached_at: u64, now: u64, max_age: u64, immutable: bool) -> bool {
+  if immutable { return true }
+  if max_age == 0 { return false }
+  if now <= cached_at { return true }
+  return now - cached_at < max_age
+}
+
+pub fn cache_should_reuse(entry_exists: bool, immutable: bool, age_seconds: u64, max_age_seconds: u64, validator_unchanged: bool) -> bool {
+  if !entry_exists { return false }
+  if immutable { return true }
+  if max_age_seconds > 0 && age_seconds < max_age_seconds { return true }
+  return validator_unchanged
+}
+
+pub fn cache_response_reusable(cache_control: str, entry_exists: bool, age_seconds: u64, validator_unchanged: bool) -> bool {
+  if !entry_exists { return false }
+  if cache_control_no_store(cache_control) { return false }
+  if cache_control_no_cache(cache_control) { return validator_unchanged }
+  let immutable = cache_control_immutable(cache_control)
+  let max_age: u64 = 0
+  let parsed = cache_control_max_age(cache_control)
+  if parsed is .Some(v) { max_age = v }
+  return cache_should_reuse(true, immutable, age_seconds, max_age, validator_unchanged)
+}
+
+pub fn cache_needs_revalidation(entry_exists: bool, immutable: bool, age_seconds: u64, max_age_seconds: u64) -> bool {
+  if !entry_exists { return false }
+  if immutable { return false }
+  if max_age_seconds > 0 && age_seconds < max_age_seconds { return false }
+  return true
+}
+
+pub fn cache_requires_download(entry_exists: bool, immutable: bool, fresh: bool, validator_unchanged: bool) -> bool {
+  if !entry_exists { return true }
+  if immutable || fresh { return false }
+  return !validator_unchanged
+}
+
+pub fn cache_validators_unchanged(cached_etag: str, remote_etag: str, cached_last_modified: str, remote_last_modified: str) -> bool {
+  if !cached_etag.is_empty() && !remote_etag.is_empty() {
+    return cached_etag == remote_etag
+  }
+  if !cached_last_modified.is_empty() && !remote_last_modified.is_empty() {
+    return cached_last_modified == remote_last_modified
+  }
+  return false
+}
+
+pub fn conditional_cache_headers(cached_etag: str, cached_last_modified: str) -> Map<str,str> {
+  let headers = Map.new<str,str>()
+  if !cached_etag.is_empty() {
+    headers.insert("If-None-Match", cached_etag.clone())
+  }
+  if !cached_last_modified.is_empty() {
+    headers.insert("If-Modified-Since", cached_last_modified.clone())
+  }
+  return headers
+}
+
+fn hex_value(b: u8) -> Option<u64> {
+  let bv: u64 = b.to_u64()
+  if bv >= 48 && bv <= 57 { return .Some(bv - 48) }
+  if bv >= 97 && bv <= 102 { return .Some(bv - 87) }
+  if bv >= 65 && bv <= 70 { return .Some(bv - 55) }
+  return .None
+}
+
+fn percent_decode(text: str) -> str {
+  let buf = std.bytes.Bytes.new()
+  let n = text.len()
+  let i: u64 = 0
+  while i < n {
+    let b = text.byte(i)
+    if b == 37 && i + 2 < n {
+      let h1 = hex_value(text.byte(i + 1))
+      let h2 = hex_value(text.byte(i + 2))
+      if h1 is .Some(a) {
+        if h2 is .Some(c) {
+          let val: u64 = a * 16 + c
+          let bv: u8 = val.to_u8()
+          buf.push_byte(bv)
+          i += 3
+        } else {
+          buf.push_byte(b)
+          i += 1
+        }
+      } else {
+        buf.push_byte(b)
+        i += 1
+      }
+    } else {
+      buf.push_byte(b)
+      i += 1
+    }
+  }
+  let decoded = try buf.to_str()
+  if decoded is .Ok(s) { return s }
+  return ""
+}
+
+fn decode_rfc5987(raw: str) -> str {
+  let v = dequote(raw)
+  let q1 = byte_index(v, 39)
+  if q1 != std.u64.MAX {
+    let q2 = byte_index_from(v, q1 + 1, 39)
+    if q2 != std.u64.MAX {
+      v = v[q2 + 1..v.len()].clone()
+    }
+  }
+  return percent_decode(v)
+}
+
+pub fn sanitize_filename(name: str) -> str {
+  let v = name.trim()
+  if v.is_empty() { return "" }
+  let last_sep: u64 = std.u64.MAX
+  let i: u64 = 0
+  while i < v.len() {
+    let b = v.byte(i)
+    if b == 47 || b == 92 { last_sep = i }
+    i += 1
+  }
+  let base = ""
+  if last_sep != std.u64.MAX {
+    if last_sep + 1 >= v.len() { return "" }
+    base = v[last_sep + 1..v.len()].clone()
+  } else {
+    base = v.clone()
+  }
+  if base.is_empty() || base == "." || base == ".." { return "" }
+  let buf = std.bytes.Bytes.new()
+  let j: u64 = 0
+  while j < base.len() {
+    let b = base.byte(j)
+    if b >= 32 && b != 127 {
+      if b == 60 || b == 62 || b == 58 || b == 34 || b == 124 || b == 63 || b == 42 {
+        buf.push_byte(95)
+      } else {
+        buf.push_byte(b)
+      }
+    }
+    j += 1
+  }
+  let decoded = try buf.to_str()
+  let clean = ""
+  if decoded is .Ok(s) { clean = s }
+  let res = clean.trim()
+  if res.is_empty() || res == "." || res == ".." { return "" }
+  return res
+}
+
+pub fn filename_from_content_disposition(header: str) -> Option<str> {
+  if header.is_empty() { return .None }
+  let trimmed = header.trim()
+  if !hemium.lower(trimmed).starts_with("attachment") { return .None }
+  let parts = trimmed.split(";")
+  let n = parts.len()
+  let fallback = ""
+  let extended = ""
+  for i in 1..n {
+    let po = parts.get_cloned(i)
+    if po is .Some(part) {
+      let p = part.trim()
+      let eq = byte_index(p, 61)
+      if eq != std.u64.MAX && eq > 0 {
+        let key = hemium.lower(p[0..eq].trim())
+        let val = p[eq + 1..p.len()].trim()
+        if key == "filename*" {
+          let decoded = decode_rfc5987(val)
+          let clean = sanitize_filename(decoded)
+          if !clean.is_empty() { extended = clean }
+        } else if key == "filename" {
+          let decoded = dequote(val)
+          let clean = sanitize_filename(decoded)
+          if !clean.is_empty() && fallback.is_empty() { fallback = clean }
+        }
+      }
+    }
+  }
+  if !extended.is_empty() { return .Some(extended) }
+  if !fallback.is_empty() { return .Some(fallback) }
+  return .None
+}
+
+pub fn filename_from_url(url: str) -> str {
+  let parts = parse_url(url)
+  if hemium.read(parts, "ok") != "1" { return "" }
+  let tail = hemium.read(parts, "tail")
+  if tail.is_empty() { return "" }
+  let end = tail.len()
+  let i: u64 = 0
+  while i < tail.len() {
+    let b = tail.byte(i)
+    if b == 63 || b == 35 {
+      if i < end { end = i }
+    }
+    i += 1
+  }
+  let path = tail[0..end]
+  if path.is_empty() { return "" }
+  let slash: u64 = std.u64.MAX
+  let j: u64 = 0
+  while j < path.len() {
+    if path.byte(j) == 47 { slash = j }
+    j += 1
+  }
+  let segment = ""
+  if slash == std.u64.MAX {
+    segment = path.clone()
+  } else {
+    if slash + 1 >= path.len() { return "" }
+    segment = path[slash + 1..path.len()].clone()
+  }
+  if segment.is_empty() { return "" }
+  let decoded = percent_decode(segment)
+  return sanitize_filename(decoded)
+}
+
+pub fn cache_entry_filename(url: str, content_disposition: str) -> str {
+  let from_header = filename_from_content_disposition(content_disposition)
+  if from_header is .Some(name) {
+    if !name.is_empty() { return name }
+  }
+  let from_url = filename_from_url(url)
+  if !from_url.is_empty() { return from_url }
+  return "app.cache"
+}
+
+fn stable_hash_decimal(text: str) -> str {
+  let h: u64 = 5381
+  let i: u64 = 0
+  while i < text.len() {
+    let b: u64 = text.byte(i).to_u64()
+    h = (h * 33 + b) % 1000000007
+    i += 1
+  }
+  return "${h}"
+}
+
+pub fn cache_key(url: str) -> str {
+  return stable_hash_decimal(url)
+}
+
+pub fn cache_download_name(url: str, content_disposition: str) -> str {
+  let key = cache_key(url)
+  let file = cache_entry_filename(url, content_disposition)
+  return "${key}-${file}"
+}

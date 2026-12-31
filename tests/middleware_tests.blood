@@ -1,0 +1,31 @@
+// Ported from http-server/test/unit/express/{middleware,reject-foreign-host,
+// websocket-upgrade}.spec.ts and base-driver/test/unit/protocol/idempotency.spec.ts.
+namespace hemium.middleware
+
+test "host and origin admission on HTTP and WebSocket requests" {
+    for host in ["localhost", "LOCALHOST:4723", "127.0.0.1", "[::1]:4723"] {
+        assert allowed(host, "", "127.0.0.1", false)
+        assert !allowed(host, "https://example.com", "127.0.0.1", false)
+        assert allowed(host, "https://example.com", "127.0.0.1", true)
+        assert upgrade_allowed(host, "", "127.0.0.1", false, "websocket")
+    }
+    for bad in ["external.example", "localhost.external.example", "localhost:abc"] {
+        assert !allowed(bad, "", "127.0.0.1", true)
+    }
+    assert allowed("driver.test:1234", "", "driver.test", false)
+}
+
+test "idempotent replay preserves status, refreshes expiry, and evicts oldest" {
+    let cache = Map.new<str,str>()
+    let err = hemium.err("invalid argument", "missing")
+    remember(mut cache, "a", 1, err)
+    let hit = lookup(mut cache, "a", 1800000) ?? hemium.ok("null")
+    assert hit.status == 400
+    assert hit.body == err.body
+    assert lookup(mut cache, "a", 1800002).is_some()
+    assert lookup(mut cache, "a", 3600003).is_none()
+    for i in 0..65 { remember(mut cache, "k$i", i, err) }
+    assert cache_len(cache) == 64
+    assert lookup(mut cache, "k0", 65).is_none()
+    assert lookup(mut cache, "k64", 65).is_some()
+}

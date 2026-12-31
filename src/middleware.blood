@@ -1,0 +1,721 @@
+namespace hemium.middleware
+
+fn max_cache_entries() -> u64 {
+  return 64
+}
+
+fn cache_ttl_ms() -> u64 {
+  return 1800000
+}
+
+fn cache_payload_limit() -> u64 {
+  return 1048576
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+  return b >= 48 && b <= 57
+}
+
+fn is_hex_digit(b: u8) -> bool {
+  return (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+fn all_digits(s: str) -> bool {
+  if s.is_empty() {
+    return false
+  }
+
+  for i in 0..s.len() {
+    if !is_ascii_digit(s.byte(i)) {
+      return false
+    }
+  }
+
+  return true
+}
+
+fn parse_u64_plain(s: str) -> u64 {
+  if s.is_empty() {
+    return 0
+  }
+
+  let value: u64 = 0
+  for i in 0..s.len() {
+    let b: u8 = s.byte(i)
+    if !is_ascii_digit(b) {
+      return 0
+    }
+    let digit: u64 = (b - 48).to_u64()
+    value = value * 10 + digit
+  }
+
+  return value
+}
+
+fn strip_trailing_dot(s: str) -> str {
+  if s.ends_with(".") {
+    if s.len() <= 1 {
+      return ""
+    }
+    let end = s.len() - 1
+    return s[0..end].clone()
+  }
+
+  return s.clone()
+}
+
+fn valid_octet(s: str) -> bool {
+  if s.is_empty() || s.len() > 3 {
+    return false
+  }
+
+  if !all_digits(s) {
+    return false
+  }
+
+  return parse_u64_plain(s) <= 255
+}
+
+fn is_ipv4(s: str) -> bool {
+  let parts = s.split(".")
+  if parts.len() != 4 {
+    return false
+  }
+
+  for i in 0..parts.len() {
+    let part = parts.get_cloned(i) ?? ""
+    if !valid_octet(part) {
+      return false
+    }
+  }
+
+  return true
+}
+
+fn valid_hextet(s: str) -> bool {
+  if s.is_empty() || s.len() > 4 {
+    return false
+  }
+
+  for i in 0..s.len() {
+    if !is_hex_digit(s.byte(i)) {
+      return false
+    }
+  }
+
+  return true
+}
+
+fn valid_colon_groups(s: str) -> bool {
+  if s.is_empty() {
+    return true
+  }
+
+  let parts = s.split(":")
+  for i in 0..parts.len() {
+    let part = parts.get_cloned(i) ?? ""
+    if !valid_hextet(part) {
+      return false
+    }
+  }
+
+  return true
+}
+
+fn is_ipv6(s: str) -> bool {
+  if s.is_empty() || s.contains("%") || s.contains(" ") {
+    return false
+  }
+
+  let parts = s.split("::")
+  if parts.len() == 1 {
+    let groups = s.split(":")
+    if groups.len() != 8 {
+      return false
+    }
+    for i in 0..groups.len() {
+      let group = groups.get_cloned(i) ?? ""
+      if !valid_hextet(group) {
+        return false
+      }
+    }
+    return true
+  }
+
+  if parts.len() != 2 {
+    return false
+  }
+
+  let left = parts.get_cloned(0) ?? ""
+  let right = parts.get_cloned(1) ?? ""
+  if !valid_colon_groups(left) || !valid_colon_groups(right) {
+    return false
+  }
+
+  let left_count: u64 = if left.is_empty() {
+    0
+  } else {
+    left.split(":").len()
+  }
+  let right_count: u64 = if right.is_empty() {
+    0
+  } else {
+    right.split(":").len()
+  }
+
+  return left_count + right_count < 8
+}
+
+fn is_ip_literal(name: str) -> bool {
+  return is_ipv4(name) || is_ipv6(name)
+}
+
+fn is_loopback_name(name: str) -> bool {
+  if name == "localhost" {
+    return true
+  }
+
+  if name.ends_with(".localhost") {
+    if name.len() <= 10 {
+      return false
+    }
+
+    let prefix = name[0..name.len() - 10].clone()
+    if prefix.is_empty() {
+      return false
+    }
+
+    for i in 0..prefix.len() {
+      let b: u8 = prefix.byte(i)
+      let ok: bool = is_ascii_digit(b) || (b >= 97 && b <= 122) || b == 46 || b == 95 || b == 45
+      if !ok {
+        return false
+      }
+    }
+
+    return true
+  }
+
+  return false
+}
+
+fn host_name_from_header(host: str) -> Option<str> {
+  if host.is_empty() {
+    return .None
+  }
+
+  if host.starts_with("[") {
+    let close: u64 = host.find("]") ?? (host.len() + 1)
+    if close >= host.len() || close <= 1 {
+      return .None
+    }
+
+    let inner = host[1..close].clone()
+    if inner.contains("%") || !is_ipv6(inner) {
+      return .None
+    }
+
+    let suffix: str = ""
+    if close + 1 < host.len() {
+      suffix = host[close + 1..host.len()].clone()
+    }
+
+    if !suffix.is_empty() {
+      if !suffix.starts_with(":") {
+        return .None
+      }
+      let port = suffix[1..suffix.len()].clone()
+      if !all_digits(port) {
+        return .None
+      }
+    }
+
+    return .Some(hemium.lower(inner))
+  }
+
+  let colon: u64 = host.find(":") ?? (host.len() + 1)
+  if colon <= host.len() {
+    let rest = host[colon + 1..host.len()].clone()
+    if rest.contains(":") {
+      return .None
+    }
+    if !all_digits(rest) {
+      return .None
+    }
+
+    let name = host[0..colon].clone()
+    if name.is_empty() {
+      return .None
+    }
+
+    let stripped = strip_trailing_dot(name)
+    return .Some(hemium.lower(stripped))
+  }
+
+  let stripped = strip_trailing_dot(host)
+  return .Some(hemium.lower(stripped))
+}
+
+fn normalize_allowed_address(address: str) -> str {
+  let trimmed = address.trim()
+  if trimmed.is_empty() {
+    return ""
+  }
+
+  let stripped = strip_trailing_dot(trimmed)
+  return hemium.lower(stripped)
+}
+
+pub fn host_allowed(host: str, address: str) -> bool {
+  let maybe_name = host_name_from_header(host)
+  if maybe_name is .Some(name) {
+    if is_ip_literal(name) {
+      return true
+    }
+
+    if is_loopback_name(name) {
+      return true
+    }
+
+    let allowed_name = normalize_allowed_address(address)
+    if allowed_name.is_empty() {
+      return false
+    }
+
+    let items = allowed_name.split(",")
+    for i in 0..items.len() {
+      let item = items.get_cloned(i) ?? ""
+      let normalized = normalize_allowed_address(item)
+      if !normalized.is_empty() && name == normalized {
+        return true
+      }
+    }
+  }
+
+  return false
+}
+
+pub fn origin_allowed(origin: str, cors: bool) -> bool {
+  if origin.is_empty() {
+    return true
+  }
+  return cors
+}
+
+pub fn allowed(host: str, origin: str, address: str, cors: bool) -> bool {
+  if !host_allowed(host, address) {
+    return false
+  }
+  return origin_allowed(origin, cors)
+}
+
+pub fn absent_host_allowed(origin: str, cors: bool) -> bool {
+  return origin_allowed(origin, cors)
+}
+
+pub fn forbidden(message: str) -> hemium.Reply {
+  let reply = hemium.err("unknown error", message)
+  reply.status = 403
+  return reply
+}
+
+pub fn host_rejection(host: str, address: str) -> Option<hemium.Reply> {
+  if host_allowed(host, address) {
+    return .None
+  }
+  return .Some(forbidden("Invalid Host header"))
+}
+
+pub fn safe_method(method: str) -> bool {
+  let m = hemium.lower(method)
+  return m == "get" || m == "head" || m == "options"
+}
+
+pub fn reject_browser_origin(method: str, origin: str) -> Option<hemium.Reply> {
+  if safe_method(method) {
+    return .None
+  }
+  if origin.is_empty() {
+    return .None
+  }
+  return .Some(forbidden("Browser-origin requests are not allowed"))
+}
+
+pub fn upgrade_allowed(host: str, origin: str, address: str, cors: bool, upgrade: str) -> bool {
+  if hemium.lower(upgrade) != "websocket" {
+    return false
+  }
+  return allowed(host, origin, address, cors)
+}
+
+pub fn upgrade_rejection(host: str, origin: str, address: str, cors: bool, upgrade: str) -> Option<hemium.Reply> {
+  if hemium.lower(upgrade) != "websocket" {
+    return .None
+  }
+  if !host_allowed(host, address) {
+    return .Some(forbidden("Invalid Host header"))
+  }
+  if !origin_allowed(origin, cors) {
+    return .Some(forbidden("Browser-origin requests are not allowed"))
+  }
+  return .None
+}
+
+pub fn cors_headers(origin: str, cors: bool) -> Map<str,str> {
+  let headers = Map.new<str,str>()
+  if !cors {
+    return headers
+  }
+
+  let allow_origin: str = "*"
+  if !origin.is_empty() {
+    allow_origin = origin.clone()
+  }
+
+  let k1 = "Access-Control-Allow-Origin"
+  let v1 = allow_origin
+  headers.insert(move k1, move v1)
+
+  let k2 = "Access-Control-Allow-Credentials"
+  let v2 = "true"
+  headers.insert(move k2, move v2)
+
+  let k3 = "Access-Control-Allow-Methods"
+  let v3 = "GET,HEAD,PUT,PATCH,POST,DELETE,OPTIONS"
+  headers.insert(move k3, move v3)
+
+  let k4 = "Access-Control-Allow-Headers"
+  let v4 = "Content-Type,Origin,Accept,X-Requested-With,X-Idempotency-Key"
+  headers.insert(move k4, move v4)
+
+  let k5 = "Vary"
+  let v5 = "Origin"
+  headers.insert(move k5, move v5)
+
+  return headers
+}
+
+pub fn preflight_response(method: str, origin: str, cors: bool) -> Option<hemium.Reply> {
+  if hemium.lower(method) != "options" {
+    return .None
+  }
+  if !origin_allowed(origin, cors) {
+    return .Some(forbidden("Browser-origin requests are not allowed"))
+  }
+  return .Some(hemium.ok("{}"))
+}
+
+pub fn default_content_type(current: str) -> str {
+  if current.trim().is_empty() {
+    return "application/json"
+  }
+  return current.clone()
+}
+
+pub fn parse_json_body(body: str) -> Map<str,str> {
+  if hemium.kind(body) == "object" {
+    return hemium.obj(body)
+  }
+  return Map.new<str,str>()
+}
+
+pub fn body_valid(body: str) -> bool {
+  return !hemium.kind(body).is_empty()
+}
+
+pub fn catch_all_error(body: str) -> hemium.Reply {
+  if hemium.kind(body).is_empty() {
+    return hemium.err("invalid argument", "Body is not valid JSON")
+  }
+  return hemium.err("unknown error", "Unhandled error")
+}
+
+fn header_value(headers: Map<str,str>, name: str) -> str {
+  let wanted = hemium.lower(name)
+  let keys = headers.keys_view().to_vec()
+  for i in 0..keys.len() {
+    let k = keys.get_cloned(i) ?? ""
+    if hemium.lower(k) == wanted {
+      let got = headers.lookup(k)
+      if got is .Some(v) {
+        if v.is_empty() {
+          return ""
+        }
+        let comma: u64 = v.find(",") ?? v.len()
+        return v[0..comma].trim().clone()
+      }
+    }
+  }
+  return ""
+}
+
+pub fn request_id(headers: Map<str,str>, fallback: str) -> str {
+  let provided = header_value(headers, "x-request-id")
+  if !provided.trim().is_empty() {
+    return provided
+  }
+  if fallback.is_empty() {
+    return "generated-request"
+  }
+  return fallback.clone()
+}
+
+pub fn upgrade_path(raw_url: str) -> str {
+  if raw_url.is_empty() {
+    return "/"
+  }
+
+  let target: str = raw_url.clone()
+  if raw_url.contains("://") {
+    let scheme_end: u64 = raw_url.find("://") ?? 0
+    if scheme_end + 3 >= raw_url.len() {
+      return "/"
+    }
+    let after = raw_url[scheme_end + 3..raw_url.len()].clone()
+    let slash: u64 = after.find("/") ?? (after.len() + 1)
+    if slash <= after.len() {
+      target = after[slash..after.len()].clone()
+    } else {
+      target = "/"
+    }
+  }
+
+  let q: u64 = target.find("?") ?? target.len()
+  let h: u64 = target.find("#") ?? target.len()
+  let end: u64 = if q < h {
+    q
+  } else {
+    h
+  }
+
+  if end == 0 {
+    return "/"
+  }
+
+  let path = target[0..end].clone()
+  if path.is_empty() {
+    return "/"
+  }
+  if path.starts_with("/") {
+    return path
+  }
+  return "/${path}"
+}
+
+pub fn route_match(pattern: str, path: str) -> bool {
+  if pattern.is_empty() {
+    return false
+  }
+  if pattern == path {
+    return true
+  }
+
+  let pparts = pattern.split("/")
+  let sparts = path.split("/")
+  if pparts.len() != sparts.len() {
+    return false
+  }
+
+  for i in 0..pparts.len() {
+    let p = pparts.get_cloned(i) ?? ""
+    let s = sparts.get_cloned(i) ?? ""
+    if p != s {
+      if p.starts_with(":") {
+        if s.is_empty() {
+          return false
+        }
+      } else if p == "*" {
+        // Wildcard consumes one segment.
+      } else {
+        return false
+      }
+    }
+  }
+
+  return true
+}
+
+pub fn match_upgrade_route(routes: Vec<str>, raw_url: str) -> Option<str> {
+  let path = upgrade_path(raw_url)
+  for i in 0..routes.len() {
+    let pattern = routes.get_cloned(i) ?? ""
+    if route_match(pattern, path) {
+      return .Some(pattern)
+    }
+  }
+  return .None
+}
+
+pub fn session_id_from_path(path: str) -> str {
+  let clean = upgrade_path(path)
+  let parts = clean.split("/")
+  for i in 0..parts.len() {
+    let part = parts.get_cloned(i) ?? ""
+    if part == "session" && i + 1 < parts.len() {
+      let id = parts.get_cloned(i + 1) ?? ""
+      if !id.is_empty() {
+        return id
+      }
+    }
+  }
+  return ""
+}
+
+fn global_get(state: Map<str,str>, name: str) -> str {
+  let k = "idem:${name}"
+  let got = state.lookup(k)
+  if got is .Some(v) {
+    return v.clone()
+  }
+  return ""
+}
+
+fn global_set(mut state: Map<str,str>, name: str, value: str) {
+  let k = "idem:${name}"
+  let v = value.clone()
+  state.insert(move k, move v)
+}
+
+fn next_sequence(mut state: Map<str,str>) -> u64 {
+  let current = parse_u64_plain(global_get(state, "seq"))
+  let next = current + 1
+  global_set(mut state, "seq", std.text.show(next))
+  return next
+}
+
+fn get_entry_field(state: Map<str,str>, slot: u64, field: str) -> str {
+  let k = "idem:slot:${std.text.show(slot)}:${field}"
+  let got = state.lookup(k)
+  if got is .Some(v) {
+    return v.clone()
+  }
+  return ""
+}
+
+fn set_entry_field(mut state: Map<str,str>, slot: u64, field: str, value: str) {
+  let k = "idem:slot:${std.text.show(slot)}:${field}"
+  let v = value.clone()
+  state.insert(move k, move v)
+}
+
+fn remove_field(mut state: Map<str,str>, slot: u64, field: str) {
+  let k = "idem:slot:${std.text.show(slot)}:${field}"
+  let _ = state.remove(k)
+}
+
+fn clear_slot(mut state: Map<str,str>, slot: u64) {
+  remove_field(mut state, slot, "used")
+  remove_field(mut state, slot, "key")
+  remove_field(mut state, slot, "status")
+  remove_field(mut state, slot, "body")
+  remove_field(mut state, slot, "ts")
+  remove_field(mut state, slot, "seq")
+}
+
+fn is_expired(stored: u64, now: u64) -> bool {
+  if now > stored {
+    return now - stored > cache_ttl_ms()
+  }
+  return false
+}
+
+fn find_slot(state: Map<str,str>, key: str) -> Option<u64> {
+  for i in 0..max_cache_entries() {
+    if get_entry_field(state, i, "used") == "1" {
+      if get_entry_field(state, i, "key") == key {
+        return .Some(i)
+      }
+    }
+  }
+  return .None
+}
+
+fn choose_slot(state: Map<str,str>, now: u64) -> u64 {
+  let min_slot: u64 = 0
+  let min_seq: u64 = std.u64.MAX
+
+  for i in 0..max_cache_entries() {
+    if get_entry_field(state, i, "used") != "1" {
+      return i
+    }
+
+    let stored = parse_u64_plain(get_entry_field(state, i, "ts"))
+    if is_expired(stored, now) {
+      return i
+    }
+
+    let seq_value = parse_u64_plain(get_entry_field(state, i, "seq"))
+    if seq_value < min_seq {
+      min_seq = seq_value
+      min_slot = i
+    }
+  }
+
+  return min_slot
+}
+
+pub fn cache_len(state: Map<str,str>) -> u64 {
+  let total: u64 = 0
+  for i in 0..max_cache_entries() {
+    if get_entry_field(state, i, "used") == "1" {
+      total += 1
+    }
+  }
+  return total
+}
+
+pub fn lookup(mut state: Map<str,str>, key: str, now: u64) -> Option<hemium.Reply> {
+  if key.is_empty() {
+    return .None
+  }
+
+  let maybe_slot = find_slot(state, key)
+  if maybe_slot is .Some(slot) {
+    let stored = parse_u64_plain(get_entry_field(state, slot, "ts"))
+    if is_expired(stored, now) {
+      clear_slot(mut state, slot)
+      return .None
+    }
+
+    let seq = next_sequence(mut state)
+    set_entry_field(mut state, slot, "ts", std.text.show(now))
+    set_entry_field(mut state, slot, "seq", std.text.show(seq))
+
+    let status = parse_u64_plain(get_entry_field(state, slot, "status"))
+    let body = get_entry_field(state, slot, "body")
+    let reply = hemium.ok(body)
+    reply.status = status
+    return .Some(reply)
+  }
+
+  return .None
+}
+
+pub fn remember(mut state: Map<str,str>, key: str, now: u64, reply: hemium.Reply) {
+  if key.is_empty() {
+    return
+  }
+
+  let existing = find_slot(state, key)
+  if reply.body.len() > cache_payload_limit() {
+    if existing is .Some(old_slot) {
+      clear_slot(mut state, old_slot)
+    }
+    return
+  }
+
+  let seq = next_sequence(mut state)
+  let slot: u64 = 0
+  if existing is .Some(found_slot) {
+    slot = found_slot
+  } else {
+    slot = choose_slot(state, now)
+  }
+
+  set_entry_field(mut state, slot, "used", "1")
+  set_entry_field(mut state, slot, "key", key.clone())
+  set_entry_field(mut state, slot, "status", std.text.show(reply.status))
+  set_entry_field(mut state, slot, "body", reply.body.clone())
+  set_entry_field(mut state, slot, "ts", std.text.show(now))
+  set_entry_field(mut state, slot, "seq", std.text.show(seq))
+}

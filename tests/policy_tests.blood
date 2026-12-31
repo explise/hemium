@@ -1,0 +1,396 @@
+namespace hemium.policy
+
+// ---------------------------------------------------------------------------
+// Insecure feature tests
+// ---------------------------------------------------------------------------
+
+test "feature names require a non-empty prefix and feature" {
+  assert feature_name_valid("*:adb_shell")
+  assert feature_name_valid("uiautomator2:foo:bar")
+  assert !feature_name_valid("adb_shell")
+  assert !feature_name_valid(":adb_shell")
+  assert !feature_name_valid("*:")
+  assert !feature_name_valid(":")
+}
+
+test "parses comma and whitespace separated feature lists" {
+  let items = parse_insecure_features("uiautomator2:adb_shell, *:foo:bar ,,\n xcuitest:usePrebuiltWDA")
+  assert items.len() == 3
+  assert items.contains("uiautomator2:adb_shell")
+  assert items.contains("*:foo:bar")
+  assert items.contains("xcuitest:usePrebuiltWDA")
+}
+
+test "validates all feature entries" {
+  let good: Vec<str> = ["*:foo", "uiautomator2:bar:baz"]
+  let bad: Vec<str> = ["*:ok", "adb_shell"]
+  assert validate_insecure_features(good)
+  assert !validate_insecure_features(bad)
+}
+
+test "filters features using wildcard or matching driver prefix" {
+  let features: Vec<str> = ["*:foo", "uiautomator2:bar", "xcuitest:baz", "badfeature"]
+  let filtered = filter_features_for_driver(features, "UIAutomator2")
+  assert filtered.len() == 2
+  assert filtered.contains("*:foo")
+  assert filtered.contains("uiautomator2:bar")
+}
+
+test "detects install-name prefixes that are not automation names" {
+  let features: Vec<str> = ["fake:foo"]
+  let known: Vec<str> = ["FakeAutomation"]
+  assert feature_uses_install_name(features, "fake", known)
+  let known_as_install: Vec<str> = ["fake"]
+  assert !feature_uses_install_name(features, "fake", known_as_install)
+}
+
+test "wildcard allow permits feature and is case insensitive" {
+  let allow: Vec<str> = ["*:adb_shell"]
+  let deny: Vec<str> = []
+  assert permitted("ADB_SHELL", "uiautomator2", allow, deny, false)
+  assert permitted("adb_shell", "xcuitest", allow, deny, false)
+}
+
+test "driver scoped allow does not grant other drivers" {
+  let allow: Vec<str> = ["uiautomator2:adb_shell"]
+  let deny: Vec<str> = []
+  assert permitted("adb_shell", "uiautomator2", allow, deny, false)
+  assert !permitted("adb_shell", "xcuitest", allow, deny, false)
+}
+
+test "deny always overrides allow and relaxed mode" {
+  let allow: Vec<str> = ["*:adb_shell"]
+  let deny: Vec<str> = ["uiautomator2:adb_shell"]
+  assert !permitted("adb_shell", "uiautomator2", allow, deny, true)
+  assert permitted("adb_shell", "xcuitest", allow, deny, true)
+}
+
+test "relaxed mode enables unspecified features unless denied" {
+  let allow: Vec<str> = []
+  let deny: Vec<str> = ["*:dangerous"]
+  assert permitted("safe_feature", "fake", allow, deny, true)
+  assert !permitted("dangerous", "fake", allow, deny, true)
+  assert !permitted("safe_feature", "fake", allow, deny, false)
+}
+
+test "invalid entries are ignored by permission checks" {
+  let allow: Vec<str> = ["adb_shell"]
+  let deny: Vec<str> = ["not-a-feature"]
+  assert !permitted("adb_shell", "fake", allow, deny, false)
+}
+
+// ---------------------------------------------------------------------------
+// App URL rule validation tests
+// ---------------------------------------------------------------------------
+
+test "empty rule configurations are valid" {
+  assert validate_app_url_rules("")
+  assert validate_app_url_rules("{}")
+  assert validate_app_url_rules("  ")
+  assert validate_app_url_rules("not-json") == false
+}
+
+test "validates known app URL rule fields" {
+  let cfg = "{\"allow\":[\"*.example.com\",\"127.0.0.1\",\"10.0.0.0/24\",\"[::1]\"],\"deny\":[\"bad.example.com\"],\"httpsOnly\":true,\"allowCredentials\":false,\"maxRedirects\":3}"
+  assert validate_app_url_rules(cfg)
+}
+
+test "rejects unknown app URL rules" {
+  assert !validate_app_url_rules("{\"allow\":[\"*\"],\"unknown\":true}")
+  assert !validate_app_url_rules("{\"https_only\":true}")
+}
+
+test "rejects malformed app URL rule values" {
+  assert !validate_app_url_rules("{\"allow\":\"*\"}")
+  assert !validate_app_url_rules("{\"allow\":[1]}")
+  assert !validate_app_url_rules("{\"httpsOnly\":\"true\"}")
+  assert !validate_app_url_rules("{\"maxRedirects\":\"3\"}")
+  assert !validate_app_url_rules("{\"maxRedirects\":-1}")
+  assert validate_app_url_rules("{\"maxRedirects\":null}")
+}
+
+test "validates host patterns and CIDR ranges" {
+  assert validate_host_rule("*.example.com")
+  assert validate_host_rule("127.0.0.1")
+  assert validate_host_rule("10.0.0.0/8")
+  assert validate_host_rule("[::1]")
+  assert validate_host_rule("::1/128")
+  assert !validate_host_rule("")
+  assert !validate_host_rule("bad host")
+  assert !validate_host_rule("host/24")
+  assert !validate_host_rule("10.0.0.0/nope")
+  assert !validate_host_rule("10.0.0.0/33")
+  assert !validate_host_rule("10.0.0.0/8/9")
+  assert !validate_host_rule("::1/129")
+}
+
+test "reads maxRedirects only when configured" {
+  let with_limit = max_redirects_from_rules("{\"maxRedirects\":5}")
+  assert with_limit.is_some()
+  if with_limit is .Some(n) { assert n == 5 }
+  let without = max_redirects_from_rules("{}")
+  assert !without.is_some()
+  assert app_url_max_redirects("{}", 10) == 10
+  assert app_url_max_redirects("{\"maxRedirects\":0}", 10) == 0
+}
+
+// ---------------------------------------------------------------------------
+// App URL enforcement tests
+// ---------------------------------------------------------------------------
+
+test "no rules allows valid http and https URLs" {
+  assert app_url_allowed("", "http://example.com/app.apk")
+  assert app_url_allowed("{}", "https://example.com/app.apk")
+  assert !app_url_allowed("{}", "not-a-url")
+  assert !app_url_allowed("{}", "http://")
+}
+
+test "httpsOnly rejects insecure schemes" {
+  let cfg = "{\"httpsOnly\":true}"
+  assert app_url_allowed(cfg, "https://example.com/app.apk")
+  assert !app_url_allowed(cfg, "http://example.com/app.apk")
+}
+
+test "allowCredentials false rejects userinfo" {
+  let cfg = "{\"allowCredentials\":false}"
+  assert app_url_allowed(cfg, "https://example.com/app.apk")
+  assert !app_url_allowed(cfg, "https://user:secret@example.com/app.apk")
+  assert !app_url_allowed(cfg, "https://token@example.com/app.apk")
+}
+
+test "allow globs and deny hostnames with deny precedence" {
+  let cfg = "{\"allow\":[\"*.example.com\"],\"deny\":[\"bad.example.com\"]}"
+  assert app_url_allowed(cfg, "https://good.example.com/app.apk")
+  assert !app_url_allowed(cfg, "https://bad.example.com/app.apk")
+  assert !app_url_allowed(cfg, "https://example.com/app.apk")
+}
+
+test "hostname patterns match dots and wildcards" {
+  let cfg = "{\"allow\":[\"*\"]}"
+  assert app_url_allowed(cfg, "https://anything.invalid/app.apk")
+  let dotted = "{\"allow\":[\"api?.example.com\"]}"
+  assert app_url_allowed(dotted, "https://api1.example.com/a")
+  assert !app_url_allowed(dotted, "https://api12.example.com/a")
+}
+
+test "IPv4 allow and deny rules use addresses" {
+  let cfg = "{\"allow\":[\"127.0.0.0/8\"],\"deny\":[\"127.0.0.1\"]}"
+  assert app_url_allowed(cfg, "http://127.0.0.2/app.apk")
+  assert !app_url_allowed(cfg, "http://127.0.0.1/app.apk")
+  assert !app_url_allowed(cfg, "http://10.0.0.1/app.apk")
+}
+
+test "IPv6 allow rules match bracketed URLs" {
+  let cfg = "{\"allow\":[\"[::1]\"]}"
+  assert app_url_allowed(cfg, "http://[::1]:4723/app.apk")
+  assert !app_url_allowed(cfg, "http://[::2]/app.apk")
+  assert app_url_allowed("{\"allow\":[\"fd00::/8\"]}", "http://[fd12::1]/app.apk")
+  assert !app_url_allowed("{\"allow\":[\"fd00::/8\"]}", "http://[fe80::1]/app.apk")
+}
+
+test "invalid configurations fail closed" {
+  assert !app_url_allowed("{\"bogus\":true}", "https://example.com/app.apk")
+  assert !app_url_allowed("{\"allow\":[\"10.0.0.0/99\"]}", "https://example.com/app.apk")
+}
+
+test "rejection messages are generic and redact credentials" {
+  let cfg = "{\"httpsOnly\":true}"
+  let msg = app_url_rejection(cfg, "http://user:secret@example.com/app.apk")
+  assert !msg.is_empty()
+  assert !msg.contains("user")
+  assert !msg.contains("secret")
+  assert msg.contains("example.com")
+  assert !msg.contains("deny")
+  assert redacted_url("http://user:secret@example.com/app.apk") == "http://example.com/app.apk"
+}
+
+// ---------------------------------------------------------------------------
+// Request proxying and resolved address tests
+// ---------------------------------------------------------------------------
+
+test "address rules reject proxied requests" {
+  let cfg = "{\"allow\":[\"93.184.216.0/24\"]}"
+  let url = "http://example.com/app.apk"
+  assert app_request_allowed(cfg, url, "")
+  assert !app_request_allowed(cfg, url, "http://proxy.local:8080")
+  let env = Map.new<str,str>()
+  env.insert("HTTP_PROXY", "http://env.proxy:8080")
+  assert !app_request_allowed_with_env(cfg, url, "", env)
+  assert app_request_allowed_with_env(cfg, url, "false", env)
+}
+
+test "hostname-only rules allow proxied requests" {
+  let cfg = "{\"allow\":[\"*.example.com\"]}"
+  let url = "https://good.example.com/app.apk"
+  assert app_request_allowed(cfg, url, "http://proxy.local:8080")
+  assert app_redirect_allowed(cfg, url, "http://proxy.local:8080")
+  let env = Map.new<str,str>()
+  env.insert("HTTPS_PROXY", "http://env.proxy:8080")
+  assert app_redirect_allowed_with_env(cfg, url, "", env)
+}
+
+test "resolved addresses are filtered by allow rules" {
+  let cfg = "{\"allow\":[\"93.184.216.0/24\"]}"
+  let addresses: Vec<str> = ["93.184.216.34", "10.0.0.5"]
+  assert resolved_addresses_allowed(cfg, "example.com", addresses)
+  let filtered = filter_resolved_addresses(cfg, "example.com", addresses)
+  assert filtered.len() == 1
+  assert filtered.contains("93.184.216.34")
+  assert !filtered.contains("10.0.0.5")
+}
+
+test "resolved addresses reject denied addresses" {
+  let cfg = "{\"allow\":[\"*.example.com\"],\"deny\":[\"93.184.216.34\"]}"
+  let addresses: Vec<str> = ["93.184.216.34", "93.184.216.35"]
+  assert !resolved_addresses_allowed(cfg, "example.com", addresses)
+  let filtered = filter_resolved_addresses(cfg, "example.com", addresses)
+  assert filtered.len() == 0
+}
+
+test "hostname allow grants all resolved addresses" {
+  let cfg = "{\"allow\":[\"*.example.com\"]}"
+  let addresses: Vec<str> = ["10.0.0.1", "10.0.0.2"]
+  assert resolved_addresses_allowed(cfg, "sub.example.com", addresses)
+  let filtered = filter_resolved_addresses(cfg, "sub.example.com", addresses)
+  assert filtered.len() == 2
+}
+
+// ---------------------------------------------------------------------------
+// Environment proxy tests
+// ---------------------------------------------------------------------------
+
+test "no proxy environment means direct request" {
+  let env = Map.new<str,str>()
+  assert get_proxy_for_url("http://example.com/app.apk", env) == ""
+  assert get_proxy_for_url("https://example.com/app.apk", env) == ""
+}
+
+test "proxy selection uses scheme and all_proxy fallback" {
+  let env = Map.new<str,str>()
+  env.insert("HTTP_PROXY", "http://http.proxy:8080")
+  env.insert("https_proxy", "http://https.proxy:8080")
+  assert get_proxy_for_url("http://example.com/app.apk", env) == "http://http.proxy:8080"
+  assert get_proxy_for_url("https://example.com/app.apk", env) == "http://https.proxy:8080"
+  let fallback = Map.new<str,str>()
+  fallback.insert("ALL_PROXY", "all.proxy:3128")
+  assert get_proxy_for_url("http://example.com/a", fallback) == "http://all.proxy:3128"
+  assert get_proxy_for_url("https://example.com/a", fallback) == "https://all.proxy:3128"
+}
+
+test "npm proxy variables are ignored" {
+  let env = Map.new<str,str>()
+  env.insert("npm_config_proxy", "http://npm.proxy:8080")
+  env.insert("npm_config_http_proxy", "http://npm.proxy:8080")
+  env.insert("npm_config_https_proxy", "http://npm.proxy:8080")
+  assert get_proxy_for_url("http://example.com/a", env) == ""
+  assert get_proxy_for_url("https://example.com/a", env) == ""
+  env.insert("HTTP_PROXY", "http://http.proxy:8080")
+  env.insert("npm_config_no_proxy", "*")
+  assert get_proxy_for_url("http://example.com/a", env) == "http://http.proxy:8080"
+}
+
+test "no_proxy entries match exact suffixes ports and IPv6 literals" {
+  assert !should_proxy("example.com", 80, "*")
+  assert !should_proxy("example.com", 80, "example.com")
+  assert !should_proxy("example.com", 80, "EXAMPLE.com")
+  assert should_proxy("sub.example.com", 80, "example.com")
+  assert !should_proxy("sub.example.com", 80, ".example.com")
+  assert !should_proxy("sub.example.com", 80, "*.example.com")
+  assert !should_proxy("notexample.com", 80, "*example.com")
+  assert !should_proxy("example.com", 8080, "example.com:8080")
+  assert should_proxy("example.com", 80, "example.com:8080")
+  assert !should_proxy("example.com", 80, "example.com:80")
+  assert !should_proxy("example.com", 80, "example.net, example.com")
+  assert should_proxy("example.com", 80, "example.net example.org")
+  assert !should_proxy("[::1]", 4723, "[::1]")
+  assert should_proxy("[::1]", 4723, "::1")
+}
+
+test "no_proxy suppresses environment proxy" {
+  let env = Map.new<str,str>()
+  env.insert("HTTP_PROXY", "http://http.proxy:8080")
+  env.insert("NO_PROXY", "example.com, .internal")
+  assert get_proxy_for_url("http://example.com/a", env) == ""
+  assert get_proxy_for_url("http://host.internal/a", env) == ""
+  assert get_proxy_for_url("http://other.org/a", env) == "http://http.proxy:8080"
+}
+
+// ---------------------------------------------------------------------------
+// Cache tests
+// ---------------------------------------------------------------------------
+
+test "cache-control directives are parsed case insensitively" {
+  assert cache_control_immutable("public, max-age=60, IMMUTABLE")
+  assert !cache_control_immutable("notimmutable")
+  assert cache_control_no_store("private, No-Store")
+  assert cache_control_no_cache("NO-CACHE")
+  let age = cache_control_max_age("public, Max-Age=3600")
+  assert age.is_some()
+  if age is .Some(v) { assert v == 3600 }
+  let quoted = cache_control_max_age("max-age=\"120\"")
+  assert quoted.is_some()
+  if quoted is .Some(v) { assert v == 120 }
+  assert !cache_control_max_age("max-age=nope").is_some()
+}
+
+test "cache freshness honors immutable and max age" {
+  assert cache_is_fresh(100, 150, 60, false)
+  assert !cache_is_fresh(100, 200, 60, false)
+  assert cache_is_fresh(100, 99999, 0, true)
+  assert !cache_is_fresh(100, 100, 0, false)
+  assert cache_should_reuse(true, false, 10, 3600, false)
+  assert cache_should_reuse(true, false, 4000, 3600, true)
+  assert !cache_should_reuse(false, true, 0, 0, true)
+}
+
+test "cache response policy respects no-store no-cache and immutable" {
+  assert !cache_response_reusable("no-store", true, 0, true)
+  assert cache_response_reusable("no-cache", true, 0, true)
+  assert !cache_response_reusable("no-cache", true, 0, false)
+  assert cache_response_reusable("immutable", true, 999999, false)
+  assert cache_response_reusable("max-age=60", true, 30, false)
+  assert !cache_response_reusable("max-age=60", true, 61, false)
+  assert cache_needs_revalidation(true, false, 61, 60)
+  assert !cache_needs_revalidation(true, true, 61, 60)
+  assert cache_requires_download(false, false, false, false)
+  assert !cache_requires_download(true, false, true, false)
+  assert !cache_requires_download(true, false, false, true)
+  assert cache_requires_download(true, false, false, false)
+}
+
+test "validators and conditional headers are handled" {
+  assert cache_validators_unchanged("\"abc\"", "\"abc\"", "", "")
+  assert !cache_validators_unchanged("\"abc\"", "\"def\"", "", "")
+  assert cache_validators_unchanged("", "", "Wed, 01 Jan 2025 00:00:00 GMT", "Wed, 01 Jan 2025 00:00:00 GMT")
+  assert !cache_validators_unchanged("", "", "", "")
+  let headers = conditional_cache_headers("\"abc\"", "Wed, 01 Jan 2025 00:00:00 GMT")
+  assert hemium.read(headers, "If-None-Match") == "\"abc\""
+  assert hemium.read(headers, "If-Modified-Since") == "Wed, 01 Jan 2025 00:00:00 GMT"
+}
+
+test "content disposition filenames are extracted and sanitized" {
+  let f = filename_from_content_disposition("attachment; filename=\"app.apk\"")
+  assert f.is_some()
+  if f is .Some(name) { assert name == "app.apk" }
+  let ext = filename_from_content_disposition("attachment; filename*=UTF-8''my%20app.apk")
+  assert ext.is_some()
+  if ext is .Some(name) { assert name == "my app.apk" }
+  let traversal = filename_from_content_disposition("attachment; filename=\"../../evil.apk\"")
+  assert traversal.is_some()
+  if traversal is .Some(name) { assert name == "evil.apk" }
+  assert !filename_from_content_disposition("inline; filename=\"app.apk\"").is_some()
+  assert sanitize_filename("../..") == ""
+  assert sanitize_filename("a:b?.apk") == "a_b_.apk"
+}
+
+test "URL and cache filenames fall back and remain stable" {
+  assert filename_from_url("https://example.com/path/My%20App.apk?token=1") == "My App.apk"
+  assert filename_from_url("https://example.com/") == ""
+  assert cache_entry_filename("https://example.com/app.apk", "") == "app.apk"
+  assert cache_entry_filename("https://example.com/app.apk", "inline; filename=x.apk") == "app.apk"
+  assert cache_entry_filename("https://example.com/", "") == "app.cache"
+  assert cache_key("https://example.com/a") == cache_key("https://example.com/a")
+  assert !cache_key("https://example.com/a").is_empty()
+  let name = cache_download_name("https://example.com/app.apk", "attachment; filename=\"renamed.apk\"")
+  assert name.contains("renamed.apk")
+}
