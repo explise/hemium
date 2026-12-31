@@ -1,0 +1,70 @@
+namespace hemium.driver_prefix
+
+test "driver_prefix parses aliases and scoped packages without a shell" {
+    let .Ok(a) = parse(["driver", "install", "--prefix=./device drivers", "uiautomator2@10.13.4",
+                        "--offline", "--dry-run"]) else { assert false; return }
+    assert a.prefix == "./device drivers" && a.offline && a.preview
+    let .Ok(driver) = resolve_spec(a.subject, a.source) else { assert false; return }
+    let argv = npm_args(a.prefix, driver.argument, a.offline)
+    assert argv[2] == "./device drivers" && argv.contains("--ignore-scripts") && argv.contains("--offline")
+    assert argv.contains("appium@4.2.0") && argv.contains("@appium/http-server@1.1.0")
+    assert argv[argv.len()-1] == "appium-uiautomator2-driver@10.13.4"
+    let .Ok(b) = parse(["driver", "install", "--source", "npm", "@appium/fake-driver@7.1.1", "--prefix", "tmp"]) else {
+        assert false; return
+    }
+    let .Ok(fake) = resolve_spec(b.subject, b.source) else { assert false; return }
+    assert fake.name == "@appium/fake-driver" && fake.version == "7.1.1"
+    assert !npm_args(b.prefix, fake.argument, false).contains("--offline")
+}
+
+test "driver_prefix rejects unsupported sources, conflicting inputs and host dependency substitutions" {
+    assert !requested(["plugin", "list", "--prefix", "tmp"])
+    assert !requested(["driver", "list", "--manifest", "list.json"])
+    assert parse(["driver", "list", "--prefix"]).is_err()
+    assert parse(["driver", "install", "--prefix=tmp"]).is_err()
+    assert parse(["driver", "install", "one", "two", "--prefix=tmp"]).is_err()
+    assert parse(["driver", "install", "one", "--prefix=tmp", "--source=git"]).is_err()
+    assert parse(["driver", "list", "--prefix=tmp", "--prefix=other"]).is_err()
+    assert parse(["driver", "doctor", "--prefix=tmp", "--offline"]).is_err()
+    assert parse(["driver", "install", "one", "--prefix=tmp", "--manifest=file"]).is_err()
+    assert resolve_spec("unknown", "").is_err()
+    for subject in ["appium", "@appium/base-driver@1", "@appium/http-server", "file:./driver", "../driver",
+                    "--global", "a@npm:b", "one@1;no", "@appium/Bad", "https://example.test"] {
+        assert resolve_spec(subject, "npm").is_err()
+    }
+}
+
+test "driver_prefix dry run and metadata inspection stay read only" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        let preview = run(["driver", "install", "gecko", "--prefix=/test", "--dry-run"])
+        assert preview.status == 200 && hemium.field(preview.body, "dryRun") == "true"
+        assert hemium.array(hemium.field(preview.body, "args")).contains(hemium.quote("appium-geckodriver"))
+        assert !(std.sys.Fs.exists("/test") ?? true)
+        assert run(["driver", "list", "--prefix=/test"]).status == 400
+        assert !(std.sys.Fs.exists("/test") ?? true)
+    }
+}
+
+test "driver_prefix list and doctor validate live package metadata, versions and the host" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        let root = "/device/node_modules"
+        for dep in ["appium", "@appium/base-driver", "@appium/http-server", "demo"] {
+            std.sys.Fs.make_dir_all("$root/$dep")?
+        }
+        std.sys.Fs.write("/device/package.json", b"{\"private\":true,\"hemiumDriver\":\"demo@1.2.3\"}")?
+        let driver = r#"{"name":"demo","version":"1.2.3","appium":{"driverName":"example","automationName":"Example","mainClass":"Demo","platformNames":["Android"]},"peerDependencies":{"appium":"^4.0.0"}}"#
+        std.sys.Fs.write("$root/demo/package.json", std.bytes.of_str(driver))?
+        assert run(["driver", "list", "--prefix=/device"]).status == 400
+        std.sys.Fs.write("$root/appium/package.json", b"{\"name\":\"appium\",\"version\":\"4.2.0\"}")?
+        std.sys.Fs.write("$root/@appium/base-driver/package.json", b"{\"name\":\"@appium/base-driver\",\"version\":\"11.1.0\"}")?
+        std.sys.Fs.write("$root/@appium/http-server/package.json", b"{\"name\":\"@appium/http-server\",\"version\":\"1.1.0\"}")?
+        let listing = run(["driver", "list", "--prefix=/device"])
+        assert listing.status == 200
+        let data = hemium.array(listing.body)
+        assert data.len() == 1 && hemium.text(data[0], "automationName") == "Example"
+        let diagnosis = run(["driver", "doctor", "example", "--prefix=/device"])
+        assert diagnosis.status == 200 && hemium.field(diagnosis.body, "ok") == "true"
+        std.sys.Fs.write("$root/demo/package.json", std.bytes.of_str(driver.replace("1.2.3", "1.2.4")))?
+        assert run(["driver", "list", "--prefix=/device"]).status == 400
+    }
+}

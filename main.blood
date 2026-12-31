@@ -5,6 +5,8 @@ Hemium • local WebDriver automation
 
   hemium [server] [options]
   hemium driver list | plugin list | driver doctor [--manifest FILE]
+  hemium driver install NAME[@VERSION] --prefix NEW_DIR [--source npm] [--offline] [--dry-run]
+  hemium driver list | driver doctor [NAME] --prefix DIR
   hemium setup [mobile|browser|desktop|reset] --dry-run [--manifest FILE]
 
   JSON and LIST values may also be paths to UTF-8 files (maximum 2 MiB).\n\n  -p, --port N                   Listen on 127.0.0.1 (default 4723)
@@ -69,7 +71,7 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     if args.contains("-h") || args.contains("--help") { return print_result(HELP) }
     if args.contains("-v") || args.contains("--version") { return print_result(VERSION) }
     if !args.is_empty() && (args[0] == "driver" || args[0] == "plugin" || args[0] == "setup") {
-        let result = extension_cli(args)
+        let result = if hemium.driver_prefix.requested(args) { hemium.driver_prefix.run(args) } else { extension_cli(args) }
         if result.status != 200 { return diagnostic(text(result.body, "message")) }
         return print_result(result.body)
     }

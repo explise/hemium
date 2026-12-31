@@ -75,19 +75,21 @@ Start each external WebDriver on its own loopback port with the default `/` base
 ./hemium --driver-ports '{"UiAutomator2":4724,"XCUITest":4725}'
 ```
 
-You can also use `--driver-port 4724` as a default for non-Fake sessions. Hemium maps session IDs, forwards custom commands, and relays compatible BiDi connections. The operator manages the downstream software, including device access and driver installation. `./hemium setup mobile --dry-run` prints a setup plan without installing packages.
+You can also use `--driver-port 4724` as a default for non-Fake sessions. Hemium maps session IDs, forwards custom commands, and relays compatible BiDi connections. The operator manages the downstream software and device access. `./hemium setup mobile --dry-run` prints a setup plan without installing packages.
 
 ### Use an installed Appium driver
 
 The optional [driver host](tools/driver-host.mjs) loads one trusted Appium 4 driver with Node.js. The following example uses Node 24.22.1, a configured [Android SDK and JDK](https://github.com/appium/appium-uiautomator2-driver) and an Android emulator. Start this process in a separate terminal from the repository root.
 
 ```sh
-npm install --prefix ./node-drivers --ignore-scripts --no-save --no-audit --no-fund \
-  appium@4.2.0 @appium/base-driver@11.1.0 @appium/http-server@1.1.0 appium-uiautomator2-driver@10.13.4
+./hemium driver install uiautomator2@10.13.4 --prefix ./node-drivers
+./hemium driver doctor uiautomator2 --prefix ./node-drivers
 node tools/driver-host.mjs ./node-drivers appium-uiautomator2-driver 4724
 ```
 
 Then run `./hemium --driver-ports '{"UiAutomator2":4724}'`. Point your client at Hemium on port 4723 and request `platformName: Android`, `appium:automationName: UiAutomator2` and the intended emulator's `appium:udid`. End the session before stopping the processes. See the [Android check](CONTRIBUTING.md#android-emulator) for a complete client example.
+
+Choose a new directory for each driver. Hemium runs npm with package scripts disabled, pins the host dependencies and checks the installed driver metadata. Use `--dry-run` to see the npm arguments or `--offline` to install from a populated npm cache. To install a scoped driver by package name, use `--source=npm`. Run `./hemium driver list --prefix ./node-drivers` to inspect it. The doctor command checks package metadata and host versions. It does not run the driver's own checks or test the Android SDK.
 
 The host runs the installed package with your account's permissions. Use only trusted packages. It binds to IPv4 loopback and creates a fresh driver instance for each session. For overlapping device sessions choose separate devices and driver-specific ports, such as `appium:systemPort` on Android. The operator manages the packages and devices. Node plugins are unsupported.
 

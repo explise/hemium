@@ -32,6 +32,7 @@ trap cleanup_hemium_check EXIT
 blood check --offline --frozen
 blood test --offline --frozen "$mode"
 blood build --offline --frozen "$mode" -o "$temp_dir/hemium"
+python3 -B tools/driver_install.py "$temp_dir/hemium"
 python3 -B tools/smoke.py "$temp_dir/hemium"
 python3 -B tools/driver_queue.py "$temp_dir/hemium"
 if command -v openssl >/dev/null; then

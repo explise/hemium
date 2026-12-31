@@ -15,6 +15,8 @@ bash tools/check.sh
 
 Use `bash tools/check.sh --release` for the uncached release suite and a portable CPU target. The script defaults to two compiler jobs and two threads. It builds a temporary executable, runs the loopback checks, and removes the executable. The [scheduling check](tools/driver_queue.py) blocks one simulated device command and verifies progress on a second session, queue order and retry coalescing. If `openssl` is on the path, the HTTPS check creates a temporary identity, verifies a client connection and checks listener cleanup. Its test key stays in a temporary directory.
 
+After the Fake driver and its dependencies have been cached by npm, run `python3 -B tools/driver_install.py ./hemium --cached` to verify a complete offline installation in a temporary directory. The default check exercises the preview and, when npm is available, an existing directory and an empty cache.
+
 ## Client integration
 
 Use a clean, trusted [Appium checkout at the pinned commit](https://github.com/appium/appium/tree/2d6de5e09b2faf968e8ff7f733388845f205b5c7), Python 3.10+ and Node 24.22.1. These extra packages are test dependencies. Run this block in Bash from the Hemium repository. The subshell keeps the Python environment and package prefixes temporary.
