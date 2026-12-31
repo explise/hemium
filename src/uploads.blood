@@ -1,9 +1,10 @@
-// The storage plugin pairs one binary stream with one or more event sockets.
-// Upload IDs and checksums follow packages/storage-plugin/lib/plugin.ts.
+// Storage routes, stream ownership and notifications from packages/storage-plugin/lib/plugin.ts.
 namespace hemium
 
 pub const UPLOAD_TTL: u64 = 300000
-priv const MAX_UPLOAD_BYTES: u64 = 8388608
+priv const MAX_PENDING_UPLOADS: u64 = 20
+priv const MAX_UPLOAD_RECORDS: u64 = 64
+priv const MAX_UPLOAD_FAILURES: u64 = 16
 
 pub struct Upload {
     pub name: str
@@ -14,29 +15,72 @@ pub struct Upload {
     pub data: hemium.base64_stream.Encoder = hemium.base64_stream.Encoder {}
     pub digest: std.crypto.Sha1 = std.crypto.Sha1.new()
     pub notice: str = ""
+    pub revision: u64 = 0
+    pub failures: Vec<str> = Vec.new<str>()
+}
+
+// Completed records survive briefly for already connected observers. They
+// do not count against the plugin's cache of prepared stream/event pairs.
+priv fn Server.make_upload_room(mut server: Server) -> bool {
+    let pending: u64 = 0
+    let oldest = ""
+    let oldest_time: u64 = 0
+    let oldest_generation: u64 = 0
+    let completed = ""
+    let completed_time: u64 = 0
+    for key in server.uploads.keys_view() {
+        if server.uploads.get_view(key) is .Some(item) {
+            if !item.notice.is_empty() {
+                if completed.is_empty() || item.updated < completed_time {
+                    completed = key.clone()
+                    completed_time = item.updated
+                }
+                continue
+            }
+            pending += 1
+            if item.writer == 0 && (oldest.is_empty() || item.updated < oldest_time ||
+                    (item.updated == oldest_time && item.generation < oldest_generation)) {
+                oldest = key.clone()
+                oldest_time = item.updated
+                oldest_generation = item.generation
+            }
+        }
+    }
+    if pending >= MAX_PENDING_UPLOADS {
+        if oldest.is_empty() { return false }
+        let _ = server.uploads.remove(oldest)
+    } else if server.uploads.len() >= MAX_UPLOAD_RECORDS {
+        if completed.is_empty() { return false }
+        let _ = server.uploads.remove(completed)
+    }
+    true
 }
 
 pub fn Server.prepare_upload(mut server: Server, prefix: str, body: str, now: u64) -> Reply {
-    if kind(body) != "object" { return err("invalid argument", "Expected an upload options object") }
-    let name = text(body, "name")
-    let expected = lower(text(body, "sha1"))
-    let issue = hemium.storage.validate_storage_item_name(name)
-    if !issue.is_empty() { return err("invalid argument", issue) }
-    if name.len() > 255 { return err("invalid argument", "File name is too long") }
-    if !hemium.storage.is_valid_sha1(expected) {
-        return err("invalid argument", "Expected a 40-character SHA1 hex digest")
+    if kind(body) != "object" { return err("invalid argument", "The request body must be a valid JSON object") }
+    for required in ["name", "sha1"] {
+        if field(body, required).is_empty() {
+            return err("invalid argument", "The required argument '$required' is missing (expected [\"name\",\"sha1\"])")
+        }
     }
-    let id = hemium.storage.sha1_hex("[${quote(name)},${quote(expected)}]")
+    let name = text(body, "name")
+    let expected = text(body, "sha1")
+    let issue = hemium.storage.validate_add_options(name, expected)
+    if !issue.is_empty() { return err("invalid argument", issue) }
+    if !hemium.storage.initialize(mut server.storage) {
+        return err("unknown error", "Could not initialize in-memory storage")
+    }
+    let id = hemium.storage.sha1_hex("[${quote(name)},${quote(lower(expected))}]")
     let key = "$prefix/add/$id"
-    let existing = server.uploads.remove(key)
-    if existing is .Some(item) {
+    server.expire_uploads(now)
+    if server.uploads.remove(key) is .Some(item) {
         if item.notice.is_empty() {
             item.updated = now
             server.uploads.insert(key.clone(), move item)
         }
     }
     if !server.uploads.contains(key) {
-        if server.uploads.len() >= 64 { return err("unknown error", "Too many pending uploads") }
+        if !server.make_upload_room() { return err("unknown error", "Too many pending uploads") }
         server.generation += 1
         let upload = Upload { name: name.clone(), expected: expected.clone(), updated: now, generation: server.generation }
         server.uploads.insert(key.clone(), move upload)
@@ -47,6 +91,14 @@ pub fn Server.prepare_upload(mut server: Server, prefix: str, body: str, now: u6
     ok("{\"ws\":{\"stream\":$stream,\"events\":$events},\"ttlMs\":$UPLOAD_TTL}")
 }
 
+priv fn Upload.release_writer(mut item: Upload, mut storage: Map<str,str>) {
+    if item.writer != 0 { hemium.storage.release_socket(mut storage, item.name) }
+    item.writer = 0
+    item.data = hemium.base64_stream.Encoder {}
+    item.digest.wipe()
+    item.digest = std.crypto.Sha1.new()
+}
+
 pub fn Server.expire_uploads(mut server: Server, now: u64) {
     let stale = Vec.new<str>()
     for key in server.uploads.keys_view() {
@@ -55,73 +107,111 @@ pub fn Server.expire_uploads(mut server: Server, now: u64) {
             if now >= item.updated && now - item.updated >= limit { stale.push(key.clone()) }
         }
     }
-    for key in stale { let _ = server.uploads.remove(key) }
+    for key in stale {
+        if server.uploads.remove(key) is .Some(item) { item.release_writer(mut server.storage) }
+    }
 }
 
-priv fn invalid_upload(message: str) -> str {
-    let problem = err("invalid argument", message)
-    "{\"value\":${problem.body}}"
+// Only success retires the paths. Each connected observer has an independent
+// cursor so a failed attempt and an immediate retry can both be delivered.
+priv fn Upload.report_failure(mut item: Upload, code: str, message: str) {
+    let problem = err(code, message)
+    if item.failures.len() >= MAX_UPLOAD_FAILURES { let _ = item.failures.try_remove(0) }
+    item.failures.push("{\"value\":${problem.body}}")
+    item.revision += 1
+}
+
+pub fn SocketState.claim_upload(mut ws: SocketState, mut server: Server, now: u64) -> bool {
+    if ws.closing { return false }
+    if !ws.writer || ws.ticket == 0 { ws.finish_socket(1003); return false }
+    let expired = false
+    if server.uploads.get_view(ws.upload) is .Some(current) {
+        if current.generation != ws.generation || !current.notice.is_empty() {
+            ws.finish_socket(1000)
+            return false
+        }
+        expired = now >= current.updated && now - current.updated >= UPLOAD_TTL
+        if !expired && current.writer == ws.ticket { return true }
+    }
+    if expired {
+        server.expire_uploads(now)
+        ws.finish_socket(1001)
+        return false
+    }
+    let .Some(item) = server.uploads.remove(ws.upload) else { ws.finish_socket(1008); return false }
+    if item.writer != 0 || !hemium.storage.reserve_socket(mut server.storage, item.name) {
+        let reason = hemium.storage.busy_message(item.name)
+        item.report_failure("invalid argument", reason)
+        server.uploads.insert(ws.upload.clone(), move item)
+        ws.finish_socket(1013)
+        return false
+    }
+    item.writer = ws.ticket
+    server.uploads.insert(ws.upload.clone(), move item)
+    true
+}
+
+pub fn SocketState.abort_upload(mut ws: SocketState, mut server: Server, now: u64) {
+    if !ws.writer || ws.ticket == 0 { return }
+    let .Some(item) = server.uploads.remove(ws.upload) else { return }
+    if item.generation == ws.generation && item.writer == ws.ticket {
+        item.updated = now
+        item.report_failure("unknown error", "Upload stream closed unexpectedly")
+        item.release_writer(mut server.storage)
+        ws.finish_socket(1011)
+    }
+    server.uploads.insert(ws.upload.clone(), move item)
 }
 
 pub fn SocketState.upload_chunk(mut ws: SocketState, mut server: Server, payload: [u8], now: u64, end: bool) {
-    if !ws.writer { ws.finish_socket(1003); return }
+    if !ws.claim_upload(mut server, now) { return }
     let .Some(item) = server.uploads.remove(ws.upload) else { ws.finish_socket(1008); return }
-    if item.generation != ws.generation || !item.notice.is_empty() {
-        server.uploads.insert(ws.upload.clone(), move item)
-        ws.finish_socket(1000)
-        return
-    }
-    if item.writer != 0 && item.writer != ws.ticket {
-        server.uploads.insert(ws.upload.clone(), move item)
-        ws.finish_socket(1013)
-        return
-    }
-    if item.writer == 0 {
-        for key in server.uploads.keys_view() {
-            if server.uploads.get_view(key) is .Some(other) {
-                if other.writer != 0 && other.notice.is_empty() && lower(other.name) == lower(item.name) {
-                    server.uploads.insert(ws.upload.clone(), move item)
-                    ws.finish_socket(1013)
-                    return
-                }
-            }
-        }
-    }
-    item.writer = ws.ticket
     item.updated = now
     let pending = item.data.size
     for key in server.uploads.keys_view() {
         if server.uploads.get_view(key) is .Some(other) { pending += other.data.size }
     }
-    if item.data.size + payload.len() > MAX_UPLOAD_BYTES || pending + payload.len() > 2 * MAX_UPLOAD_BYTES {
-        item.notice = invalid_upload("In-memory upload limit exceeded")
+    let failure = ""
+    let limit = hemium.storage.MAX_ITEM_BYTES
+    if item.data.size + payload.len() > limit || pending + payload.len() > 2 * limit {
+        failure = "In-memory upload limit exceeded"
     } else {
         item.data.push(payload)
         item.digest.update(payload)
         let hash = Vec.filled<u8>(20, 0)
         item.digest.finish_into(mut hash)
         let actual = std.enc.hex_str(hash)
-        if actual == item.expected {
+        if actual == lower(item.expected) {
             let stream = std.mem.replace(mut item.data, hemium.base64_stream.Encoder {})
             if !hemium.storage.save_upload(mut server.storage, item.name, actual, move stream) {
-                item.notice = invalid_upload("In-memory storage limit exceeded")
+                failure = "In-memory storage limit exceeded"
             } else {
-                item.notice = "{\"value\":{\"success\":true,\"name\":${quote(item.name)},\"sha1\":${quote(actual)}}}"
+                item.notice = "{\"value\":{\"success\":true,\"name\":${quote(item.name)},\"sha1\":${quote(item.expected)}}}"
             }
         } else if end {
-            item.notice = invalid_upload("SHA1 checksum mismatch for ${item.name}")
+            failure = hemium.storage.mismatch_message(item.name, item.expected, actual)
         }
     }
-    if !item.notice.is_empty() {
-        item.data = hemium.base64_stream.Encoder {}
-        item.digest.wipe()
+    if !failure.is_empty() {
+        item.report_failure("invalid argument", failure)
+        ws.finish_socket(1000)
     }
+    if !failure.is_empty() || !item.notice.is_empty() { item.release_writer(mut server.storage) }
     server.uploads.insert(ws.upload.clone(), move item)
 }
 
 pub fn SocketState.upload_notice(mut ws: SocketState, server: Server) {
+    if ws.closing { return }
     let .Some(item) = server.uploads.get_view(ws.upload) else { ws.finish_socket(1001); return }
     if item.generation != ws.generation { ws.finish_socket(1001); return }
+    if !ws.writer {
+        let first = item.revision - item.failures.len()
+        if ws.upload_revision < first { ws.upload_revision = first }
+        while ws.upload_revision < item.revision {
+            ws.send_text(item.failures[ws.upload_revision - first])
+            ws.upload_revision += 1
+        }
+    }
     if item.notice.is_empty() { return }
     if !ws.writer { ws.send_text(item.notice) }
     ws.finish_socket(1000)

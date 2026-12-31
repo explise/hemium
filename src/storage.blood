@@ -1,4 +1,28 @@
+// In-memory port of packages/storage-plugin/lib/storage.ts.
 namespace hemium.storage
+
+pub const MAX_ITEM_BYTES: u64 = 8388608
+priv const MAX_STORAGE_BYTES: u64 = 33554432
+priv const MAX_PENDING_BYTES: u64 = 16777216
+priv const MAX_QUEUED_WRITES: u64 = 64
+
+// Reject a malformed or over-budget restored store before advertising sockets.
+// A failed initialization is retryable after the embedding application repairs it.
+pub fn initialize(mut state: Map<str,str>) -> bool {
+  if hemium.read(state, "storage.initialized") == "true" { return true }
+  if state.get_view("storage.items") is .Some(raw) {
+    if raw.len() > MAX_STORAGE_BYTES || hemium.kind(raw) != "array" { return false }
+  }
+  if state.get_view("storage.pending") is .Some(raw) {
+    if raw.len() > MAX_PENDING_BYTES || hemium.kind(raw) != "array" { return false }
+  }
+  if state.get_view("storage.seq") is .Some(seq) {
+    let parsed: Option<u64> = try std.num.parse_u64(seq)
+    if parsed is .None { return false }
+  }
+  state.insert("storage.initialized", "true")
+  true
+}
 
 pub fn validate_storage_item_name(name: str) -> str {
   validate_segment(name, "file name")
@@ -21,16 +45,12 @@ priv fn validate_segment(value: str, label: str) -> str {
   if hemium.lower(value).ends_with(".filepart") {
     return "The provided $label '$value' must not end with the reserved '.filepart' suffix"
   }
-  let i: u64 = 0
-  while i < value.len() {
-    let b: u8 = value.byte(i)
-    if b < 32 || b == 127 {
-      return "The provided $label '$value' must be a valid file name"
+  let suggestion = hemium.filesystem.sanitize_name(value, "_")
+  if value != suggestion {
+    if label == "file name" {
+      return "The provided name value '$value' must be a valid file name. Did you mean '$suggestion'?"
     }
-    if b == 58 || b == 47 || b == 92 || b == 42 || b == 63 || b == 34 || b == 60 || b == 62 || b == 124 {
-      return "The provided $label '$value' must be a valid file name. Did you mean to replace invalid characters with '_'?"
-    }
-    i += 1
+    return "The provided $label '$value' must be a valid file name. Did you mean '$suggestion'?"
   }
   ""
 }
@@ -78,7 +98,7 @@ priv fn pick_value(body: str, params: Map<str,str>, key: str) -> str {
 
 priv fn name_of(body: str, params: Map<str,str>) -> str {
   let v: str = pick_value(body, params, "name")
-  if v.is_empty() {
+  if v.is_empty() && hemium.field(body, "name").is_empty() {
     v = pick_value(body, params, "file")
   }
   v
@@ -123,7 +143,8 @@ priv fn state_flag(state: Map<str,str>, key: str) -> bool {
 }
 
 priv fn should_preserve_files(state: Map<str,str>) -> bool {
-  state_flag(state, "storage.preserveFiles") || state_flag(state, "preserveFiles") || state_flag(state, "storage.keepAll")
+  if !hemium.read(state, "storage.keepAll").is_empty() { return state_flag(state, "storage.keepAll") }
+  state_flag(state, "storage.preserveFiles") || state_flag(state, "preserveFiles")
 }
 
 priv fn item_path(ns: str, name: str) -> str {
@@ -145,22 +166,14 @@ priv fn item_json(ns: str, name: str, data: str, sha1: str, seq: u64) -> str {
   hemium.pack(m)
 }
 
-priv fn pending_json(ns: str, name: str, sha1: str, data: str, qns: str, qname: str, qsha1: str, qdata: str, hasq: bool) -> str {
-  let m: Map<str,str> = Map.new<str,str>()
-  m.insert("namespace", hemium.quote(ns))
-  m.insert("name", hemium.quote(name))
-  m.insert("sha1", hemium.quote(sha1))
-  m.insert("data", hemium.quote(data))
-  m.insert("queuedNamespace", hemium.quote(qns))
-  m.insert("queuedName", hemium.quote(qname))
-  m.insert("queuedSha1", hemium.quote(qsha1))
-  m.insert("queuedData", hemium.quote(qdata))
-  if hasq {
-    m.insert("hasQueued", "true")
-  } else {
-    m.insert("hasQueued", "false")
-  }
-  hemium.pack(m)
+priv fn pending_json(ns: str, name: str, sha1: str, data: str, queue: Vec<str>) -> str {
+  let entry = Map.new<str,str>()
+  entry.insert("namespace", hemium.quote(ns))
+  entry.insert("name", hemium.quote(name))
+  entry.insert("sha1", hemium.quote(sha1))
+  entry.insert("data", hemium.quote(data))
+  entry.insert("queue", hemium.list(queue))
+  hemium.pack(entry)
 }
 
 priv fn success_json(ns: str, name: str, data: str, sha1: str, pending: bool, queued: bool) -> str {
@@ -211,7 +224,7 @@ pub fn handle(mut state: Map<str,str>, cmd: str, params: Map<str,str>, body: str
   hemium.err("unknown command", cmd)
 }
 
-priv fn validate_add_options(name: str, sha1: str) -> str {
+pub fn validate_add_options(name: str, sha1: str) -> str {
   let name_err: str = validate_storage_item_name(name)
   if !name_err.is_empty() {
     return name_err
@@ -242,119 +255,114 @@ priv fn handle_add(mut state: Map<str,str>, params: Map<str,str>, body: str) -> 
   let is_begin: bool = flag(body, "begin") || flag(body, "stream") || mode == "begin" || mode == "start"
   let is_queue: bool = flag(body, "queue") || mode == "queue"
   let data: str = body_data(body)
-  if is_finish {
-    return finish_upload(mut state, ns, name, data)
+  let sha1 = pick_value(body, params, "sha1")
+  let expected = hemium.lower(sha1)
+  if is_finish || is_chunk || mode == "abort" {
+    return update_upload(mut state, ns, name, expected, data, is_finish, mode == "abort")
   }
-  if is_chunk {
-    return append_chunk(mut state, ns, name, data)
+  let issue = validate_add_options(name, sha1)
+  if !issue.is_empty() { return hemium.err("invalid argument", issue) }
+  if data.len() > MAX_ITEM_BYTES { return capacity_error() }
+
+  let pending = get_pending(state, ns, name)
+  if !pending.is_empty() && (!is_queue || is_begin) {
+    return hemium.err("invalid argument", busy_message(name))
   }
   if is_begin {
-    return begin_upload(mut state, ns, name, body, data)
-  }
-  let sha1: str = pick_value(body, params, "sha1")
-  let opt_err: str = validate_add_options(name, sha1)
-  if !opt_err.is_empty() {
-    return hemium.err("invalid argument", opt_err)
-  }
-  let expected: str = hemium.lower(sha1)
-  let pending: str = get_pending(state, ns, name)
-  if !pending.is_empty() {
-    if is_queue {
-      return queue_upload(mut state, ns, name, expected, data, pending)
+    if !store_pending(mut state, ns, name, pending_json(ns, name, expected, data, [])) {
+      return capacity_error()
     }
-    return hemium.err("invalid argument", "An upload of '$name' is already in progress. Retry after it completes.")
+    return hemium.ok(success_json(ns, name, data, expected, true, false))
   }
-  let actual: str = sha1_hex(data)
-  if actual != expected {
-    return hemium.err("invalid argument", "The actual SHA1 hash value '$actual' must be equal to the expected hash value of '$expected' for '$name'")
+  let actual = sha1_hex(data)
+  if actual != expected { return hemium.err("invalid argument", mismatch_message(name, sha1, actual)) }
+  if !pending.is_empty() {
+    let queue = hemium.array(hemium.field(pending, "queue"))
+    if queue.len() >= MAX_QUEUED_WRITES { return capacity_error() }
+    queue.push(item_json(ns, name, data, expected, 0))
+    let next = hemium.obj(pending)
+    next.insert("queue", hemium.list(queue))
+    if !store_pending(mut state, ns, name, hemium.pack(next)) { return capacity_error() }
+    return hemium.ok(success_json(ns, name, data, expected, true, true))
   }
-  save_item(mut state, ns, name, data, expected)
+  commit_text(mut state, ns, name, data, expected)
+}
+
+pub fn busy_message(name: str) -> str {
+  "An upload of '$name' is already in progress. Retry after it completes."
+}
+
+pub fn mismatch_message(name: str, expected: str, actual: str) -> str {
+  "The actual SHA1 hash value '$actual' must be equal to the expected hash value of '$expected' for '$name'"
+}
+
+priv fn capacity_error() -> hemium.Reply {
+  hemium.err("invalid argument", "In-memory storage limit exceeded")
+}
+
+priv fn commit_text(mut state: Map<str,str>, ns: str, name: str, data: str, expected: str) -> hemium.Reply {
+  let prev = std.num.parse_u64(hemium.read(state, "storage.seq")) ?? 0
+  if prev == std.u64.MAX { return capacity_error() }
+  let seq = prev + 1
+  if !replace_item(mut state, ns, name, item_json(ns, name, data, expected, seq)) { return capacity_error() }
+  state.insert("storage.seq", "$seq")
   hemium.ok(success_json(ns, name, data, expected, false, false))
 }
 
-priv fn begin_upload(mut state: Map<str,str>, ns: str, name: str, body: str, data: str) -> hemium.Reply {
-  let sha1: str = pick_value(body, Map.new<str,str>(), "sha1")
-  let opt_err: str = validate_add_options(name, sha1)
-  if !opt_err.is_empty() {
-    return hemium.err("invalid argument", opt_err)
+// Every waiting stream has already passed its checksum check. Process the
+// complete queue even when a preceding writer aborted or failed verification.
+priv fn drain_queue(mut state: Map<str,str>, pending: str, first: hemium.Reply) -> hemium.Reply {
+  let result = hemium.Reply { status: first.status, body: first.body.clone() }
+  for queued in hemium.array(hemium.field(pending, "queue")) {
+    let saved = commit_text(mut state, hemium.text(queued, "namespace"), hemium.text(queued, "name"),
+                            hemium.text(queued, "data"), hemium.text(queued, "sha1"))
+    if result.status == 200 { result = saved }
   }
-  let expected: str = hemium.lower(sha1)
-  let existing: str = get_pending(state, ns, name)
-  if !existing.is_empty() {
-    return hemium.err("invalid argument", "An upload of '$name' is already in progress. Retry after it completes.")
-  }
-  store_pending(mut state, ns, name, expected, data, "", "", "", "", false)
-  hemium.ok(success_json(ns, name, data, expected, true, false))
+  result
 }
 
-priv fn append_chunk(mut state: Map<str,str>, ns: str, name: str, chunk: str) -> hemium.Reply {
-  let pending: str = get_pending(state, ns, name)
-  if pending.is_empty() {
-    return hemium.err("invalid argument", "No upload is in progress for '$name'")
+priv fn update_upload(mut state: Map<str,str>, ns: str, name: str, expected: str, chunk: str, finish: bool, abort: bool) -> hemium.Reply {
+  let pending = get_pending(state, ns, name)
+  if pending.is_empty() { return hemium.err("invalid argument", "No upload is in progress for '$name'") }
+  let sha1 = hemium.text(pending, "sha1")
+  if sha1.is_empty() || name != hemium.text(pending, "name") || (!expected.is_empty() && expected != sha1) {
+    return hemium.err("invalid argument", busy_message(name))
   }
-  let base_ns: str = hemium.text(pending, "namespace")
-  let base_name: str = hemium.text(pending, "name")
-  let base_sha: str = hemium.text(pending, "sha1")
-  let base_data: str = hemium.text(pending, "data")
-  let combined: str = "${base_data}${chunk}"
-  let qns: str = hemium.text(pending, "queuedNamespace")
-  let qname: str = hemium.text(pending, "queuedName")
-  let qsha: str = hemium.text(pending, "queuedSha1")
-  let qdata: str = hemium.text(pending, "queuedData")
-  let hasq: bool = hemium.field(pending, "hasQueued") == "true"
-  store_pending(mut state, base_ns, base_name, base_sha, combined, qns, qname, qsha, qdata, hasq)
-  hemium.ok(success_json(base_ns, base_name, combined, base_sha, true, false))
-}
-
-priv fn finish_upload(mut state: Map<str,str>, ns: str, name: str, chunk: str) -> hemium.Reply {
-  let pending: str = take_pending(mut state, ns, name)
-  if pending.is_empty() {
-    return hemium.err("invalid argument", "No upload is in progress for '$name'")
+  let data = hemium.text(pending, "data")
+  if abort || data.len() + chunk.len() > MAX_ITEM_BYTES {
+    let _ = take_pending(mut state, ns, name)
+    let problem = if abort { hemium.ok("null") } else { capacity_error() }
+    return drain_queue(mut state, pending, problem)
   }
-  let base_ns: str = hemium.text(pending, "namespace")
-  let base_name: str = hemium.text(pending, "name")
-  let base_sha: str = hemium.text(pending, "sha1")
-  let base_data: str = hemium.text(pending, "data")
-  let combined: str = "${base_data}${chunk}"
-  let actual: str = sha1_hex(combined)
-  if actual != base_sha {
-    return hemium.err("invalid argument", "The actual SHA1 hash value '$actual' must be equal to the expected hash value of '$base_sha' for '$base_name'")
-  }
-  save_item(mut state, base_ns, base_name, combined, base_sha)
-  let hasq: bool = hemium.field(pending, "hasQueued") == "true"
-  let final_ns: str = base_ns
-  let final_name: str = base_name
-  let final_data: str = combined
-  let final_sha: str = base_sha
-  if hasq {
-    let qns: str = hemium.text(pending, "queuedNamespace")
-    let qname: str = hemium.text(pending, "queuedName")
-    let qsha: str = hemium.lower(hemium.text(pending, "queuedSha1"))
-    let qdata: str = hemium.text(pending, "queuedData")
-    let qactual: str = sha1_hex(qdata)
-    if qactual != qsha {
-      return hemium.err("invalid argument", "The actual SHA1 hash value '$qactual' must be equal to the expected hash value of '$qsha' for '$qname'")
+  data.push(chunk)
+  if !finish {
+    let next = hemium.obj(pending)
+    next.insert("data", hemium.quote(data))
+    if !store_pending(mut state, ns, name, hemium.pack(next)) {
+      let _ = take_pending(mut state, ns, name)
+      return drain_queue(mut state, pending, capacity_error())
     }
-    save_item(mut state, qns, qname, qdata, qsha)
-    final_ns = qns
-    final_name = qname
-    final_data = qdata
-    final_sha = qsha
+    return hemium.ok(success_json(ns, name, data, sha1, true, false))
   }
-  hemium.ok(success_json(final_ns, final_name, final_data, final_sha, false, false))
+  let _ = take_pending(mut state, ns, name)
+  let actual = sha1_hex(data)
+  let result = if actual == sha1 { commit_text(mut state, ns, name, data, sha1) }
+               else { hemium.err("invalid argument", mismatch_message(name, sha1, actual)) }
+  drain_queue(mut state, pending, result)
 }
 
-priv fn queue_upload(mut state: Map<str,str>, ns: str, name: str, expected: str, data: str, pending: str) -> hemium.Reply {
-  let actual: str = sha1_hex(data)
-  if actual != expected {
-    return hemium.err("invalid argument", "The actual SHA1 hash value '$actual' must be equal to the expected hash value of '$expected' for '$name'")
-  }
-  let base_ns: str = hemium.text(pending, "namespace")
-  let base_name: str = hemium.text(pending, "name")
-  let base_sha: str = hemium.text(pending, "sha1")
-  let base_data: str = hemium.text(pending, "data")
-  store_pending(mut state, base_ns, base_name, base_sha, base_data, ns, name, expected, data, true)
-  hemium.ok(success_json(ns, name, data, expected, true, true))
+// An empty checksum marks a socket reservation. Its payload lives only in
+// the incremental encoder, so a text command cannot append to its bytes.
+pub fn reserve_socket(mut state: Map<str,str>, name: str) -> bool {
+  if !get_pending(state, "default", name).is_empty() { return false }
+  store_pending(mut state, "default", name, pending_json("default", name, "", "", []))
+}
+
+pub fn release_socket(mut state: Map<str,str>, name: str) {
+  let pending = get_pending(state, "default", name)
+  if pending.is_empty() || !hemium.text(pending, "sha1").is_empty() { return }
+  let _ = take_pending(mut state, "default", name)
+  let _ = drain_queue(mut state, pending, hemium.ok("null"))
 }
 
 priv fn handle_list(state: Map<str,str>, params: Map<str,str>, body: str) -> hemium.Reply {
@@ -378,9 +386,10 @@ priv fn list_items(state: Map<str,str>, filter: str) -> Vec<str> {
     let opt: Option<str> = items.get_cloned(i)
     if opt is .Some(raw) {
       let item_ns: str = hemium.text(raw, "namespace")
-      if filter.is_empty() || item_ns == filter {
+      let name = hemium.text(raw, "name")
+      if (filter.is_empty() || item_ns == filter) && !name.starts_with(".") && !hemium.lower(name).ends_with(".filepart") {
         let m: Map<str,str> = Map.new<str,str>()
-        m.insert("name", hemium.quote(hemium.text(raw, "name")))
+        m.insert("name", hemium.quote(name))
         m.insert("path", hemium.quote(hemium.text(raw, "path")))
         let size_raw: str = hemium.field(raw, "size")
         if size_raw.is_empty() {
@@ -495,6 +504,12 @@ priv fn handle_reset(mut state: Map<str,str>) -> hemium.Reply {
   if !preserve {
     state.insert("storage.items", "[]")
     state.insert("storage.seq", "0")
+  } else {
+    let kept = Vec.new<str>()
+    for item in hemium.array(hemium.read(state, "storage.items")) {
+      if !hemium.lower(hemium.text(item, "name")).ends_with(".filepart") { kept.push(item.clone()) }
+    }
+    state.insert("storage.items", hemium.list(kept))
   }
   hemium.ok("null")
 }
@@ -580,29 +595,22 @@ priv fn find_item(state: Map<str,str>, ns: str, name: str) -> str {
   ""
 }
 
-priv fn save_item(mut state: Map<str,str>, ns: str, name: str, data: str, sha1: str) {
-  let seq_raw: str = hemium.read(state, "storage.seq")
-  let prev: u64 = std.num.parse_u64(seq_raw) ?? 0
-  let next: u64 = prev + 1
-  let seq_text: str = "${next}"
-  state.insert("storage.seq", move seq_text)
-  replace_item(mut state, ns, name, item_json(ns, name, data, sha1, next))
-}
-
 pub fn save_upload(mut state: Map<str,str>, name: str, sha1: str, move stream: hemium.base64_stream.Encoder) -> bool {
   let size = stream.size
-  if size > 8388608 || hemium.read(state, "storage.items").len() + size * 2 > 33554432 { return false }
-  let seq = (std.num.parse_u64(hemium.read(state, "storage.seq")) ?? 0) + 1
-  state.insert("storage.seq", "$seq")
+  if size > MAX_ITEM_BYTES || !validate_add_options(name, sha1).is_empty() { return false }
+  let prev = std.num.parse_u64(hemium.read(state, "storage.seq")) ?? 0
+  if prev == std.u64.MAX { return false }
+  let seq = prev + 1
   let data = hemium.base64_stream.Encoder.finish(move stream)
   let entry = hemium.obj(item_json("default", name, data, sha1, seq))
   entry.insert("size", "$size")
   entry.insert("encoding", "\"base64\"")
-  replace_item(mut state, "default", name, hemium.pack(entry))
+  if !replace_item(mut state, "default", name, hemium.pack(entry)) { return false }
+  state.insert("storage.seq", "$seq")
   true
 }
 
-priv fn replace_item(mut state: Map<str,str>, ns: str, name: str, move new_raw: str) {
+priv fn replace_item(mut state: Map<str,str>, ns: str, name: str, move new_raw: str) -> bool {
   let raw_items: str = hemium.read(state, "storage.items")
   let items: Vec<str> = hemium.array(raw_items)
   let kept: Vec<str> = Vec.new<str>()
@@ -619,7 +627,9 @@ priv fn replace_item(mut state: Map<str,str>, ns: str, name: str, move new_raw: 
   }
   kept.push(move new_raw)
   let packed: str = hemium.list(kept)
+  if packed.len() > MAX_STORAGE_BYTES { return false }
   state.insert("storage.items", move packed)
+  true
 }
 
 priv fn get_pending(state: Map<str,str>, ns: str, name: str) -> str {
@@ -662,7 +672,7 @@ priv fn take_pending(mut state: Map<str,str>, ns: str, name: str) -> str {
   out
 }
 
-priv fn store_pending(mut state: Map<str,str>, ns: str, name: str, sha1: str, data: str, qns: str, qname: str, qsha1: str, qdata: str, hasq: bool) {
+priv fn store_pending(mut state: Map<str,str>, ns: str, name: str, move entry_new: str) -> bool {
   let raw: str = hemium.read(state, "storage.pending")
   let items: Vec<str> = hemium.array(raw)
   let kept: Vec<str> = Vec.new<str>()
@@ -677,8 +687,9 @@ priv fn store_pending(mut state: Map<str,str>, ns: str, name: str, sha1: str, da
     }
     i += 1
   }
-  let entry_new: str = pending_json(ns, name, sha1, data, qns, qname, qsha1, qdata, hasq)
   kept.push(move entry_new)
   let packed: str = hemium.list(kept)
+  if packed.len() > MAX_PENDING_BYTES { return false }
   state.insert("storage.pending", move packed)
+  true
 }

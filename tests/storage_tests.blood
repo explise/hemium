@@ -1,3 +1,4 @@
+// Port of packages/storage-plugin/test/unit/{storage,concurrent-upload}.spec.ts.
 namespace hemium.storage
 
 pub fn test_upload_body(ns: str, name: str, sha1: str, data: str, extra: str) -> str {
@@ -211,4 +212,91 @@ test "failed hash verification cleans partial upload and allows retry" {
   assert r.status == 200
   r = handle(mut state, "content", params, "{\"name\":\"retry.apk\"}")
   assert hemium.string(r.body) == "abc"
+}
+
+test "storeport invalid names offer a sanitized suggestion and reject device names and incomplete suffixes" {
+  assert validate_storage_item_name("foo/bar") == "The provided name value 'foo/bar' must be a valid file name. Did you mean 'foo_bar'?"
+  assert validate_storage_item_name("") == "The provided file name '' must not be empty"
+  assert validate_storage_item_name("app.filepart.apk").is_empty()
+  assert validate_storage_item_name("foo-bar_baz").is_empty()
+  for name in [".", "..", ".hidden", "foo.filePART", "aux.apk", "LPT1", "app.", "app ", std.text.repeat("界", 86)] {
+    let issue = validate_storage_item_name(name)
+    assert !issue.is_empty()
+    let state = Map.new<str,str>()
+    let failed = handle(mut state, "add", Map.new(), test_upload_body("default", name, sha1_hex("ok"), "ok", ""))
+    assert failed.status == 400 && hemium.text(failed.body, "message") == issue
+    assert state.is_empty()
+  }
+}
+
+test "storeport preserve settings keep committed entries and drop partial records even after restoration" {
+  let state = Map.new<str,str>()
+  let params = Map.new<str,str>()
+  let valid = test_upload_body("default", "keep.apk", sha1_hex("abc"), "abc", "")
+  assert handle(mut state, "add", params, valid).status == 200
+  let files = hemium.array(hemium.read(state, "storage.items"))
+  files.push(r#"{"name":"temp.FILEPART","namespace":"default"}"#)
+  state.insert("storage.items", hemium.list(files))
+  assert hemium.array(handle(mut state, "list", params, "").body).len() == 1
+  assert handle(mut state, "delete", params, r#"{"name":"temp.FILEPART"}"#).body == "false"
+  state.insert("storage.keepAll", "YeS")
+  assert handle(mut state, "reset", params, "").status == 200
+  assert !hemium.read(state, "storage.items").contains("temp.FILEPART")
+  assert handle(mut state, "exists", params, valid).body == "true"
+  state.insert("storage.preserveFiles", "true")
+  state.insert("storage.keepAll", "false")
+  assert handle(mut state, "reset", params, "").body == "null"
+  assert handle(mut state, "list", params, "").body == "[]"
+}
+
+test "storeport a failed replacement or source abort leaves the old committed content intact" {
+  let state = Map.new<str,str>()
+  let params = Map.new<str,str>()
+  let prior = test_upload_body("default", "same.apk", sha1_hex("old"), "old", "")
+  let begin = test_upload_body("default", "same.apk", sha1_hex("new"), "n", "\"begin\":true")
+  assert handle(mut state, "add", params, prior).status == 200
+  for mode in ["abort", "finish"] {
+    assert handle(mut state, "add", params, begin).status == 200
+    let end = test_upload_body("default", "same.apk", sha1_hex("new"), "wrong", "\"mode\":\"$mode\"")
+    let result = handle(mut state, "add", params, end)
+    if mode == "abort" { assert result.status == 200 } else { assert result.status == 400 }
+    assert hemium.read(state, "storage.pending") == "[]"
+    assert hemium.string(handle(mut state, "content", params, prior).body) == "old"
+    assert hemium.read(state, "storage.seq") == "1"
+  }
+}
+
+test "storeport stream ownership cannot be changed by appending with a different checksum or case" {
+  let state = Map.new<str,str>()
+  let params = Map.new<str,str>()
+  let expected = sha1_hex("abc")
+  let begin = test_upload_body("default", "asset", expected, "ab", "\"begin\":true")
+  assert handle(mut state, "add", params, begin).status == 200
+  let wrong = test_upload_body("default", "asset", sha1_hex("wrong"), "x", "\"finish\":true")
+  let other = test_upload_body("default", "ASSET", expected, "x", "\"chunk\":true")
+  for body in [wrong, other] {
+    let failure = handle(mut state, "add", params, body)
+    assert failure.status == 400 && failure.body.contains("already in progress")
+  }
+  let finish = test_upload_body("default", "asset", expected, "c", "\"finish\":true")
+  assert handle(mut state, "add", params, finish).status == 200
+  assert hemium.string(handle(mut state, "content", params, begin).body) == "abc"
+}
+
+test "storeport multiple ordinary writers queue in order and proceed after a failed first writer" {
+  let state = Map.new<str,str>()
+  let params = Map.new<str,str>()
+  let begin = test_upload_body("default", "queued", sha1_hex("abc"), "a", "\"begin\":true")
+  assert handle(mut state, "add", params, begin).status == 200
+  for content in ["first", "second", "last"] {
+    let waiting = test_upload_body("default", "queued", sha1_hex(content), content, "\"queue\":true")
+    let accepted = handle(mut state, "add", params, waiting)
+    assert accepted.status == 200 && hemium.field(accepted.body, "queued") == "true"
+  }
+  assert handle(mut state, "list", params, "").body == "[]"
+  let failed = test_upload_body("default", "queued", sha1_hex("abc"), "x", "\"finish\":true")
+  assert handle(mut state, "add", params, failed).status == 400
+  assert hemium.read(state, "storage.seq") == "3"
+  assert hemium.string(handle(mut state, "content", params, begin).body) == "last"
+  assert hemium.read(state, "storage.pending") == "[]"
 }

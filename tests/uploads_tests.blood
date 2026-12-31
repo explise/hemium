@@ -1,4 +1,4 @@
-// Storage plugin stream, TTL, duplicate upload and error propagation behaviors.
+// Port of packages/storage-plugin/test/unit/{plugin,concurrent-upload,first-upload}.spec.ts.
 namespace hemium
 
 priv const UPLOAD_ARGS: str = "{\"name\":\"example.apk\",\"sha1\":\"a9993e364706816aba3e25717850c26c9cd0d89d\"}"
@@ -62,4 +62,336 @@ test "uploads discard partial data on checksum mismatch and prevent stale writer
     first.upload_chunk(mut server, b"abc", 13, false)
     assert first.closing
     assert !server.storage.contains("storage.items")
+}
+
+priv fn storeport_args(name: str, sha1: str) -> str {
+    "{\"name\":${quote(name)},\"sha1\":${quote(sha1)}}"
+}
+
+priv fn storeport_peer(server: Server, prepared: Reply, writer: bool, ticket: u64) -> SocketState {
+    let url = text(field(prepared.body, "ws"), "stream")
+    let key = url[server.options.base.len()..url.len()-7]
+    let .Some(item) = server.uploads.get_view(key) else { return SocketState { session: "" } }
+    SocketState { session: "", upload: key.clone(), writer: writer, ticket: ticket,
+                  generation: item.generation, upload_revision: item.revision }
+}
+
+priv fn storeport_status(mut socket: SocketState) -> str {
+    let decoded = http.ws_decode_frame(socket.tx.view_of(), 1048576)
+    let .Frame { frame, consumed } = decoded else { return "" }
+    socket.tx.consume(consumed)
+    if frame.opcode != 1 { return "" }
+    field(std.text.from_utf8_slice(frame.payload) ?? "", "value")
+}
+
+test "storeport add requires an object with both arguments and a hexadecimal checksum" {
+    let server = Server.new(Options {})
+    assert text(server.prepare_upload("/storage", "[]", 0).body, "message") == "The request body must be a valid JSON object"
+    for body in ["{}", r#"{"name":"abc"}"#] {
+        let response = server.prepare_upload("/storage", body, 0)
+        assert response.status == 400
+        assert text(response.body, "message").contains("is missing (expected [\"name\",\"sha1\"])")
+    }
+    let fields = Vec.new<str>()
+    for _ in 0..40 { fields.push("\"a\"") }
+    for bad in [quote(std.text.repeat("[", 40)), quote(std.text.repeat("/", 40)),
+                quote(std.text.repeat("g", 40)), list(fields), "null", "true", "1"] {
+        let response = server.prepare_upload("/storage", "{\"name\":\"abc\",\"sha1\":$bad}", 0)
+        assert response.status == 400
+        assert text(response.body, "error") == "invalid argument"
+        assert text(response.body, "message").contains("valid SHA1 string")
+    }
+    assert server.uploads.is_empty()
+}
+
+test "storeport first upload initializes storage before exposing sockets and can recover after a bad restore" {
+    let server = Server.new(Options {})
+    server.storage.insert("storage.items", "broken")
+    let failed = server.prepare_upload("/appium/storage", UPLOAD_ARGS, 0)
+    assert failed.status == 500 && text(failed.body, "error") == "unknown error"
+    assert server.uploads.is_empty()
+    server.storage.insert("storage.items", "[]")
+    let prepared = server.prepare_upload("/appium/storage", UPLOAD_ARGS, 1)
+    assert prepared.status == 200
+    let event = storeport_peer(server, prepared, false, 10)
+    let writer = storeport_peer(server, prepared, true, 11)
+    writer.upload_chunk(mut server, b"abc", 1, false)
+    event.upload_notice(server)
+    let result = storeport_status(mut event)
+    assert field(result, "success") == "true"
+    assert text(result, "name") == text(UPLOAD_ARGS, "name")
+    assert text(result, "sha1") == text(UPLOAD_ARGS, "sha1")
+    assert event.closing
+}
+
+test "storeport closed events sockets are ignored and independent observers see success once" {
+    let server = Server.new(Options {})
+    let prepared = server.prepare_upload("/storage", UPLOAD_ARGS, 0)
+    let closed = storeport_peer(server, prepared, false, 10)
+    let first = storeport_peer(server, prepared, false, 11)
+    let second = storeport_peer(server, prepared, false, 12)
+    let writer = storeport_peer(server, prepared, true, 13)
+    closed.finish_socket(1000)
+    let close_len = closed.tx.len()
+    writer.upload_chunk(mut server, b"abc", 1, false)
+    writer.upload_chunk(mut server, b"ignored", 2, false)
+    first.upload_notice(server)
+    second.upload_notice(server)
+    closed.upload_notice(server)
+    assert closed.tx.len() == close_len
+    let status = storeport_status(mut first)
+    assert field(status, "success") == "true" && status == storeport_status(mut second)
+    let remaining = first.tx.len()
+    first.upload_notice(server)
+    assert first.tx.len() == remaining && read(server.storage, "storage.seq") == "1"
+}
+
+test "storeport checksum errors carry both digests and keep the observer connected for a fresh writer" {
+    let server = Server.new(Options {})
+    let prepared = server.prepare_upload("/storage", UPLOAD_ARGS, 10)
+    let observer = storeport_peer(server, prepared, false, 1)
+    let failed = storeport_peer(server, prepared, true, 2)
+    failed.upload_chunk(mut server, b"wrong", 11, true)
+    observer.upload_notice(server)
+    let issue = storeport_status(mut observer)
+    assert text(issue, "error") == "invalid argument"
+    let message = text(issue, "message")
+    assert message.contains(hemium.storage.sha1_hex("wrong")) && message.contains(text(UPLOAD_ARGS, "sha1"))
+    assert failed.closing && !observer.closing && read(server.storage, "storage.pending") == "[]"
+    observer.upload_notice(server)
+    assert observer.tx.len() == 0
+    let retry = storeport_peer(server, prepared, true, 3)
+    retry.upload_chunk(mut server, b"abc", 12, false)
+    observer.upload_notice(server)
+    assert field(storeport_status(mut observer), "success") == "true"
+    assert observer.closing && read(server.storage, "storage.seq") == "1"
+}
+
+test "storeport failed and successful attempts in one poll retain event order and avoid replay to new observers" {
+    let server = Server.new(Options {})
+    let prepared = server.prepare_upload("/storage", UPLOAD_ARGS, 0)
+    let observer = storeport_peer(server, prepared, false, 1)
+    let interrupted = storeport_peer(server, prepared, true, 2)
+    interrupted.upload_chunk(mut server, b"par", 10, false)
+    interrupted.abort_upload(mut server, 11)
+    assert interrupted.closing && read(server.storage, "storage.pending") == "[]"
+    assert !server.storage.contains("storage.items")
+    let late = storeport_peer(server, prepared, false, 3)
+    let retry = storeport_peer(server, prepared, true, 4)
+    retry.upload_chunk(mut server, b"abc", 12, false)
+    observer.upload_notice(server)
+    late.upload_notice(server)
+    assert text(storeport_status(mut observer), "error") == "unknown error"
+    let ok = storeport_status(mut observer)
+    assert field(ok, "success") == "true" && storeport_status(mut late) == ok
+}
+
+test "storeport busy sockets reject before the first frame and report 1013 without canceling the owner" {
+    let server = Server.new(Options {})
+    let first = server.prepare_upload("/storage", UPLOAD_ARGS, 0)
+    let alias = storeport_args("EXAMPLE.apk", text(UPLOAD_ARGS, "sha1"))
+    let second = server.prepare_upload("/appium/storage", alias, 1)
+    let owner = storeport_peer(server, first, true, 1)
+    let rejected = storeport_peer(server, second, true, 2)
+    let event = storeport_peer(server, second, false, 3)
+    assert owner.claim_upload(mut server, 2)
+    assert !rejected.claim_upload(mut server, 3)
+    assert rejected.closing && rejected.tx.len() == 4
+    assert rejected.tx.view_of()[2] == 3 && rejected.tx.view_of()[3] == 245
+    rejected.abort_upload(mut server, 4)
+    event.upload_notice(server)
+    assert text(storeport_status(mut event), "message").contains("already in progress")
+    assert !event.closing
+    owner.upload_chunk(mut server, b"abc", 5, false)
+    let retry = storeport_peer(server, second, true, 4)
+    retry.upload_chunk(mut server, b"abc", 6, false)
+    event.upload_notice(server)
+    assert field(storeport_status(mut event), "success") == "true"
+    assert read(server.storage, "storage.seq") == "2"
+}
+
+test "storeport ordinary streams and websocket writers share a case insensitive reservation" {
+    let server = Server.new(Options {})
+    let params = Map.new<str,str>()
+    let sha = text(UPLOAD_ARGS, "sha1")
+    let begin = hemium.storage.test_upload_body("default", "EXAMPLE.apk", sha, "a", "\"begin\":true")
+    assert hemium.storage.handle(mut server.storage, "add", params, begin).status == 200
+    let prepared = server.prepare_upload("/storage", UPLOAD_ARGS, 10)
+    let busy = storeport_peer(server, prepared, true, 2)
+    assert !busy.claim_upload(mut server, 11) && busy.closing
+    let finish = hemium.storage.test_upload_body("default", "EXAMPLE.apk", sha, "bc", "\"finish\":true")
+    assert hemium.storage.handle(mut server.storage, "add", params, finish).status == 200
+    let writer = storeport_peer(server, prepared, true, 3)
+    assert writer.claim_upload(mut server, 12)
+    assert hemium.storage.handle(mut server.storage, "add", params, begin).status == 400
+    assert hemium.storage.handle(mut server.storage, "add", params, finish).status == 400
+    let queued = hemium.storage.test_upload_body("default", "example.apk", hemium.storage.sha1_hex("last"), "last", "\"queue\":true")
+    assert hemium.storage.handle(mut server.storage, "add", params, queued).status == 200
+    writer.upload_chunk(mut server, b"abc", 13, false)
+    assert read(server.storage, "storage.seq") == "3"
+    assert string(hemium.storage.handle(mut server.storage, "content", params, UPLOAD_ARGS).body) == "last"
+}
+
+test "storeport split binary frames preserve byte size and checksum case while the URL uses normalized SHA1" {
+    let server = Server.new(Options { base: "/wd/hub" })
+    let payload: [u8;4] = [255, 0, 128, 65]
+    let expected = std.enc.hex_str(std.crypto.sha1(payload))
+    let upper = std.text.ascii_upper_str(expected)
+    let body = storeport_args("payload.bin", upper)
+    let first = server.prepare_upload("/appium/storage", body, 0)
+    let retry = server.prepare_upload("/appium/storage", storeport_args("payload.bin", expected), 1)
+    assert first.body == retry.body && server.uploads.len() == 1
+    let digest = hemium.storage.sha1_hex("[\"payload.bin\",\"$expected\"]")
+    assert text(field(first.body, "ws"), "stream") == "/wd/hub/appium/storage/add/$digest/stream"
+    let observer = storeport_peer(server, first, false, 1)
+    let writer = storeport_peer(server, first, true, 2)
+    writer.upload_chunk(mut server, payload[0..2], 10, false)
+    writer.upload_chunk(mut server, payload[2..4], 11, false)
+    observer.upload_notice(server)
+    assert text(storeport_status(mut observer), "sha1") == upper
+    let item = hemium.storage.handle(mut server.storage, "read", Map.new(), body)
+    assert text(item.body, "data") == "/wCAQQ==" && field(item.body, "size") == "4"
+    assert text(item.body, "sha1") == expected
+}
+
+test "storeport empty streams finish on a clean close and never commit on a transport failure" {
+    let server = Server.new(Options {})
+    let body = storeport_args("empty", hemium.storage.sha1_hex(""))
+    let ready = server.prepare_upload("/storage", body, 0)
+    let aborted = storeport_peer(server, ready, true, 1)
+    assert aborted.claim_upload(mut server, 1)
+    aborted.abort_upload(mut server, 2)
+    assert !server.storage.contains("storage.items")
+    let writer = storeport_peer(server, ready, true, 2)
+    writer.upload_chunk(mut server, b"", 3, true)
+    let saved = hemium.storage.handle(mut server.storage, "read", Map.new(), body)
+    assert saved.status == 200 && field(saved.body, "size") == "0"
+}
+
+test "storeport identical content under distinct names supports repeated preparation and independent deletion" {
+    let server = Server.new(Options {})
+    let hash = text(UPLOAD_ARGS, "sha1")
+    let a = storeport_args("a.apk", hash)
+    let b = storeport_args("b.apk", hash)
+    let first = server.prepare_upload("/appium/storage", a, 0)
+    let second = server.prepare_upload("/appium/storage", b, 0)
+    assert first.body != second.body
+    let left = storeport_peer(server, first, true, 1)
+    let right = storeport_peer(server, second, true, 2)
+    left.upload_chunk(mut server, b"a", 1, false)
+    right.upload_chunk(mut server, b"ab", 1, false)
+    assert server.prepare_upload("/appium/storage", a, 2).body == first.body
+    assert server.prepare_upload("/appium/storage", b, 2).body == second.body
+    left.upload_chunk(mut server, b"bc", 3, false)
+    right.upload_chunk(mut server, b"c", 4, false)
+    let listing = array(hemium.storage.handle(mut server.storage, "list", Map.new(), "").body)
+    assert listing.len() == 2
+    for item in listing { assert field(item, "size") == "3" }
+    assert hemium.storage.handle(mut server.storage, "delete", Map.new(), a).body == "true"
+    assert hemium.storage.handle(mut server.storage, "delete", Map.new(), a).body == "false"
+    assert hemium.storage.handle(mut server.storage, "exists", Map.new(), b).body == "true"
+    assert hemium.storage.handle(mut server.storage, "reset", Map.new(), "").body == "null"
+    assert hemium.storage.handle(mut server.storage, "list", Map.new(), "").body == "[]"
+}
+
+test "storeport route aliases and servers keep separate lifetimes and registrations" {
+    let first = Server.new(Options {})
+    let second = Server.new(Options {})
+    let current = first.prepare_upload("/appium/storage", UPLOAD_ARGS, 0)
+    let alias = first.prepare_upload("/storage", UPLOAD_ARGS, 1)
+    assert current.body != alias.body && first.uploads.len() == 2
+    assert second.prepare_upload("/storage", UPLOAD_ARGS, 2).body == alias.body
+    first.expire_uploads(UPLOAD_TTL + 1)
+    assert first.uploads.is_empty() && second.uploads.len() == 1
+    second.expire_uploads(UPLOAD_TTL + 2)
+    assert second.uploads.is_empty()
+}
+
+test "storeport each complete message renews the idle deadline and stale sockets lose their reservation" {
+    let server = Server.new(Options {})
+    let prepared = server.prepare_upload("/storage", UPLOAD_ARGS, 0)
+    let writer = storeport_peer(server, prepared, true, 1)
+    writer.upload_chunk(mut server, b"a", 100, false)
+    server.expire_uploads(UPLOAD_TTL)
+    assert server.uploads.len() == 1
+    writer.upload_chunk(mut server, b"b", UPLOAD_TTL + 1, false)
+    server.expire_uploads(UPLOAD_TTL * 2)
+    assert server.uploads.len() == 1
+    server.expire_uploads(UPLOAD_TTL * 2 + 1)
+    assert server.uploads.is_empty() && read(server.storage, "storage.pending") == "[]"
+    let next = server.prepare_upload("/storage", UPLOAD_ARGS, UPLOAD_TTL * 2 + 2)
+    let retry = storeport_peer(server, next, true, 2)
+    assert next.body == prepared.body && retry.generation != writer.generation
+    writer.upload_chunk(mut server, b"c", UPLOAD_TTL * 2 + 3, false)
+    assert writer.closing && !server.storage.contains("storage.items")
+    retry.upload_chunk(mut server, b"abc", UPLOAD_TTL * 2 + 4, false)
+    assert read(server.storage, "storage.seq") == "1"
+}
+
+test "storeport LRU renewals protect active and recently prepared endpoints under cache pressure" {
+    let server = Server.new(Options {})
+    let sha = text(UPLOAD_ARGS, "sha1")
+    let active = server.prepare_upload("/storage", UPLOAD_ARGS, 0)
+    let owner = storeport_peer(server, active, true, 1)
+    assert owner.claim_upload(mut server, 0)
+    let body = storeport_args("refreshed.apk", sha)
+    let recent = server.prepare_upload("/storage", body, 1)
+    let stale = server.prepare_upload("/storage", storeport_args("stale.apk", sha), 2)
+    let old = storeport_peer(server, stale, false, 3)
+    for i in 3..20 {
+        assert server.prepare_upload("/storage", storeport_args("file-$i", sha), i).status == 200
+    }
+    assert server.uploads.len() == 20
+    assert server.prepare_upload("/storage", body, 20).body == recent.body
+    assert server.prepare_upload("/storage", storeport_args("extra", sha), 21).status == 200
+    assert server.uploads.len() == 20 && !server.uploads.contains(old.upload)
+    old.upload_notice(server)
+    assert old.closing && server.uploads.contains(owner.upload)
+    let renewed = storeport_peer(server, recent, true, 4)
+    assert renewed.generation == 2
+    owner.upload_chunk(mut server, b"abc", 22, false)
+    assert read(server.storage, "storage.seq") == "1"
+}
+
+test "storeport idle connect alone does not renew preparation and late frames cannot resurrect a stream" {
+    let server = Server.new(Options {})
+    let ready = server.prepare_upload("/storage", UPLOAD_ARGS, 0)
+    let writer = storeport_peer(server, ready, true, 1)
+    assert writer.claim_upload(mut server, UPLOAD_TTL - 1)
+    writer.upload_chunk(mut server, b"abc", UPLOAD_TTL, false)
+    assert writer.closing && server.uploads.is_empty()
+    assert read(server.storage, "storage.pending") == "[]" && !server.storage.contains("storage.items")
+}
+
+test "storeport plugin routes and fragmented websocket messages commit through the server together" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options { base: "/wd/hub" })
+        assert server.dispatch("POST", "/storage/add", UPLOAD_ARGS, 1, 1).status == 404
+        server.options.plugins.push("storage")
+        let ready = server.dispatch("POST", "/appium/storage/add", UPLOAD_ARGS, 2, 2)
+        assert ready.status == 200
+        assert text(field(ready.body, "ws"), "stream").starts_with("/wd/hub/appium/storage/add/")
+        let events = storeport_peer(server, ready, false, 1)
+        let writer = storeport_peer(server, ready, true, 2)
+        assert writer.claim_upload(mut server, 2)
+        writer.process_frame(mut server, http.WsFrame { opcode: 2, fin: false, masked: true, payload: [97] }, 3)
+        assert writer.partial && server.dispatch("GET", "/storage/list", "{}", 3, 3).body == "[]"
+        writer.process_frame(mut server, http.WsFrame { opcode: 0, fin: true, masked: true, payload: [98, 99] }, 4)
+        events.upload_notice(server)
+        assert field(storeport_status(mut events), "success") == "true"
+        assert !writer.partial && array(server.dispatch("GET", "/storage/list", "{}", 4, 4).body).len() == 1
+        for bad in [r#"{"file":"example.apk"}"#, r#"{"name":"","file":"example.apk"}"#, "null"] {
+            assert server.dispatch("POST", "/storage/delete", bad, 5, 5).body == "false"
+        }
+        assert server.dispatch("POST", "/appium/storage/delete", UPLOAD_ARGS, 5, 5).body == "true"
+        assert server.dispatch("POST", "/storage/delete", UPLOAD_ARGS, 6, 6).body == "false"
+        let again = server.dispatch("POST", "/storage/add", UPLOAD_ARGS, 7, 7)
+        let streaming = storeport_peer(server, again, true, 3)
+        streaming.upload_chunk(mut server, b"a", 8, false)
+        assert server.dispatch("POST", "/appium/storage/reset", "{}", 9, 9).status == 200
+        assert server.uploads.is_empty() && read(server.storage, "storage.pending") == "[]"
+        streaming.upload_chunk(mut server, b"bc", 10, false)
+        assert streaming.closing && server.dispatch("GET", "/storage/list", "{}", 10, 10).body == "[]"
+        assert http.ClientStubCtrl.request_count() == 0
+    }
 }

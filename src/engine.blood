@@ -176,6 +176,7 @@ priv fn storage_route(mut server: Server, method: str, path: str, body: str, now
         return server.prepare_upload(prefix, body, now)
     }
     if name == "reset" && method == "POST" { server.uploads.clear() }
+    if name == "delete" && method == "POST" && kind(field(body, "name")) != "string" { return ok("false") }
     if (name == "list" && method == "GET") ||
         ((name == "delete" || name == "reset" || name == "read") && method == "POST") {
         return hemium.storage.handle(mut server.storage, name, Map.new(), body)
