@@ -1,0 +1,156 @@
+// Appium Android driver 17.0.24, commands/app-management.ts and time.ts.
+// Device commands use fixed argument lists. Format strings stay on the host.
+namespace hemium.android
+
+priv fn installed_packages(raw: str) -> str {
+    let apps = Map.new<str,str>()
+    for line in raw.split("\n") {
+        if !line.starts_with("package:") { continue }
+        let tokens = line.trim().split(" ")
+        let app = tokens[0][8..tokens[0].len()].clone()
+        if !identifier(app, false) { continue }
+        let code = "null"
+        for token in tokens {
+            if !token.starts_with("versionCode:") { continue }
+            let parsed: Option<u64> = try std.num.parse_u64(token[12..token.len()])
+            if parsed is .Some(version) {
+                code = std.text.show(version)
+            }
+        }
+        let name = hemium.quote(app)
+        apps.insert(move app, "{\"packageName\":$name,\"versionCode\":$code}")
+    }
+    hemium.pack(apps)
+}
+
+priv fn list_apps(d: Device, args: str) -> hemium.Reply needs { std.sys.Process } {
+    let user = hemium.field(args, "user")
+    let argv: Vec<str> = ["shell", "pm", "list", "packages", "--show-versioncode"]
+    if hemium.support.has_json_value(user) {
+        let id = if hemium.kind(user) == "string" { hemium.string(user) } else { user.clone() }
+        let number = std.num.parse_u64(id) ?? std.u64.MAX
+        if number > 2147483647 && id != "current" {
+            return hemium.err("invalid argument", "Expected an Android user ID or current")
+        }
+        argv.push("--user")
+        argv.push(if id == "current" { "current" } else { std.text.show(number) })
+    }
+    let .Ok(output) = invoke(d, argv) else { return hemium.err("unknown error", "Cannot list Android packages") }
+    if !output.contains("package:") { return hemium.err("unknown error", "No Android package list returned") }
+    hemium.ok(installed_packages(output))
+}
+
+priv fn background_delay(args: str) -> Result<Option<u64>,str> {
+    let raw = hemium.field(args, "seconds")
+    if raw.is_empty() { return .Ok(.None) }
+    let .Ok(seconds) = try std.num.parse_f64(raw) else { return .Err("Expected numeric seconds") }
+    if hemium.kind(raw) != "number" || !std.f64.is_finite(seconds) || seconds > 180.0 {
+        return .Err("Expected numeric seconds up to 180, or a negative value to leave the app in the background")
+    }
+    if seconds < 0.0 { return .Ok(.None) }
+    .Ok(.Some((seconds * 1000.0).to_u64()))
+}
+
+priv fn background(d: Device, args: str, legacy: bool) -> hemium.Reply needs { std.sys.Process, std.sys.Clock } {
+    let delay = match background_delay(args) {
+        .Ok(ms) => ms,
+        .Err(message) => return hemium.err("invalid argument", message),
+    }
+    let pkg = ""
+    if delay is .Some(_) {
+        let current = device_command(d, "getCurrentPackage", "{}")
+        if current.status != 200 { return current }
+        pkg = hemium.string(current.body)
+    }
+    if invoke(d, ["shell", "input", "keyevent", "KEYCODE_HOME"]).is_err() {
+        return hemium.err("unknown error", "Could not background the current activity")
+    }
+    if delay is .Some(ms) {
+        if ms > 0 { std.sys.Clock.sleep(std.time.nanos(ms * 1000000)) }
+        if !launch(d, pkg, "", false) { return hemium.err("unknown error", "Cannot restore the background app") }
+    }
+    hemium.ok(if legacy { "true" } else { "null" })
+}
+
+priv fn unpadded(raw: str) -> str {
+    if raw.starts_with("0") { raw[1..raw.len()].clone() } else { raw.clone() }
+}
+
+// The device supplies local civil time, weekday and zone in a single sample.
+// Render Day.js tokens in one pass so literals cannot become new tokens.
+priv fn formatted_time(stamp: str, pattern: str) -> Option<str> {
+    if stamp.len() != 20 || pattern.len() > 1024 { return .None }
+    for i in 0..stamp.len() {
+        let c = stamp.byte(i)
+        if i == 15 {
+            if c != 43 && c != 45 { return .None }
+        } else if !std.text.is_ascii_digit(c) { return .None }
+    }
+    let month = std.num.parse_u64(stamp[4..6]) ?? 0
+    let weekday = std.num.parse_u64(stamp[14..15]) ?? 7
+    let hour = std.num.parse_u64(stamp[8..10]) ?? 24
+    let day = std.num.parse_u64(stamp[6..8]) ?? 0
+    if month < 1 || month > 12 || day < 1 || day > 31 || weekday > 6 || hour > 23 ||
+        (std.num.parse_u64(stamp[10..12]) ?? 60) > 59 || (std.num.parse_u64(stamp[12..14]) ?? 60) > 59 ||
+        (std.num.parse_u64(stamp[16..18]) ?? 24) > 23 || (std.num.parse_u64(stamp[18..20]) ?? 60) > 59 { return .None }
+    let months: Vec<str> = ["January","February","March","April","May","June","July","August","September","October","November","December"]
+    let days: Vec<str> = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"]
+    let month_name = months[month-1]
+    let day_name = days[weekday]
+    let h12 = std.text.show((hour+11) % 12 + 1)
+    let rendered = ""
+    let i = 0u64
+    while i < pattern.len() {
+        let start = i
+        if pattern.byte(i) == 91 {
+            let end = std.text.find_byte_in(pattern, i+1, pattern.len(), 93)
+            if end < pattern.len() {
+                rendered.push(pattern[i+1..end])
+                i = end+1
+                continue
+            }
+        }
+        for token in ["YYYY","YY","MMMM","MMM","MM","M","DD","D","dddd","ddd","dd","d","HH","H","hh","h","mm","m","ss","s","SSS","ZZ","Z","A","a"] {
+            if !pattern[i..pattern.len()].starts_with(token) { continue }
+            let replacement = match token {
+                "YYYY" => stamp[0..4].clone(), "YY" => stamp[2..4].clone(),
+                "MMMM" => month_name.clone(), "MMM" => month_name[0..3].clone(),
+                "MM" => stamp[4..6].clone(), "M" => unpadded(stamp[4..6].clone()),
+                "DD" => stamp[6..8].clone(), "D" => unpadded(stamp[6..8].clone()),
+                "dddd" => day_name.clone(), "ddd" => day_name[0..3].clone(),
+                "dd" => day_name[0..2].clone(), "d" => stamp[14..15].clone(),
+                "HH" => stamp[8..10].clone(), "H" => unpadded(stamp[8..10].clone()),
+                "hh" => if h12.len() == 1 { "0$h12" } else { h12.clone() }, "h" => h12.clone(),
+                "mm" => stamp[10..12].clone(), "m" => unpadded(stamp[10..12].clone()),
+                "ss" => stamp[12..14].clone(), "s" => unpadded(stamp[12..14].clone()), "SSS" => "000",
+                "A" => if hour < 12 { "AM" } else { "PM" },
+                "a" => if hour < 12 { "am" } else { "pm" },
+                "ZZ" => stamp[15..20].clone(), _ => "${stamp[15..18]}:${stamp[18..20]}",
+            }
+            rendered.push(replacement)
+            i += token.len()
+            break
+        }
+        if i == start {
+            i += 1
+            while i < pattern.len() && (pattern.byte(i) & 192) == 128 { i += 1 }
+            rendered.push(pattern[start..i])
+        }
+    }
+    .Some(move rendered)
+}
+
+priv fn device_time(d: Device, args: str) -> hemium.Reply needs { std.sys.Process } {
+    let format = hemium.field(args, "format")
+    if !format.is_empty() && (hemium.kind(format) != "string" || hemium.string(format).len() > 1024) {
+        return hemium.err("invalid argument", "Expected a time format string of at most 1024 bytes")
+    }
+    let pattern = if hemium.string(format).is_empty() { "YYYY-MM-DDTHH:mm:ssZ" } else { hemium.string(format) }
+    let .Ok(stamp) = invoke(d, ["shell", "date", "+%Y%m%d%H%M%S%w%z"]) else {
+        return hemium.err("unknown error", "Could not get the device time")
+    }
+    let .Some(value) = formatted_time(stamp, pattern) else {
+        return hemium.err("unknown error", "Unexpected Android date format")
+    }
+    hemium.ok(hemium.quote(value))
+}

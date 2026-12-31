@@ -189,6 +189,7 @@ priv fn mobile(action: str, args: str) -> Result<Command,str> {
             .Ok(Command { route: move route, body: fields(args, ["name"]) })
         },
         "viewportRect" | "viewportScreenshot" => .Ok(Command { local: action.clone() }),
+        "getDeviceTime" | "listApps" | "backgroundApp" |
         "getCurrentPackage" | "getCurrentActivity" | "activateApp" | "terminateApp" | "isAppInstalled" | "installApp" |
         "queryAppState" | "isKeyboardShown" | "hideKeyboard" => .Ok(Command { local: action.clone(), body: args.clone() }),
         _ => unsupported(),
@@ -527,6 +528,13 @@ pub fn translate(method: str, tail: str, body: str) -> Result<Command,str> {
     if method == "POST" && (tail == "/context" || tail == "/appium/context") {
         return .Ok(Command { local: "setContext", body: body.clone() })
     }
+    if tail == "/appium/device/system_time" && (method == "GET" || method == "POST") {
+        return mobile("getDeviceTime", body)
+    }
+    if tail == "/appium/app/background" && method == "POST" {
+        if hemium.field(body, "seconds").is_empty() { return .Err("Expected seconds") }
+        return .Ok(Command { local: "background", body: body.clone() })
+    }
     if tail.starts_with("/appium/device/") {
         let local = match tail {
             "/appium/device/current_activity" => "getCurrentActivity", "/appium/device/current_package" => "getCurrentPackage",
@@ -655,6 +663,11 @@ pub fn request(d: Device, method: str, path: str, body: str, implicit_ms: u64) -
         }
         if cmd.local == "viewportRect" || cmd.local == "viewportScreenshot" {
             return viewport(d, base, cmd.local == "viewportScreenshot")
+        }
+        if cmd.local == "getDeviceTime" { return device_time(d, cmd.body) }
+        if cmd.local == "listApps" { return list_apps(d, cmd.body) }
+        if cmd.local == "background" || cmd.local == "backgroundApp" {
+            return background(d, cmd.body, cmd.local == "background")
         }
         return device_command(d, cmd.local, cmd.body)
     }

@@ -12,6 +12,7 @@ priv fn android_sample_args(spec: str) -> str {
       "buttonLabel":"OK","text":"hello","value":["a","b"],
       "keycode":62,"metastate":0,"flags":0,"isLongPress":false,"source":0,
       "name":"poll","steps":[],"maxPass":1,"maxFail":1,"times":1,"intervalMs":50,"maxHistoryItems":5,
+      "seconds":0.25,"user":0,"format":"YYYY-MM-DD",
       "filters":[],"skipScreenshots":true
     }
     """)
@@ -40,7 +41,7 @@ test "android_inspector every advertised mobile method translates with the param
     let rest = hemium.field(result, "rest")
     assert hemium.field(result, "bidi").is_empty() && hemium.field(rest, "base").is_empty()
     let scripts = hemium.obj(hemium.field(rest, "driver"))
-    assert scripts.len() == 39
+    assert scripts.len() == 42
     for name in scripts.keys_view() {
         assert name.starts_with("mobile: ")
         let spec = hemium.read(scripts, name)
@@ -81,7 +82,7 @@ test "android_inspector lists only translated non-base HTTP routes with their de
     let rest = hemium.field(result, "rest")
     let base = hemium.obj(hemium.field(rest, "base"))
     let driver = hemium.obj(hemium.field(rest, "driver"))
-    assert base.contains("/session/:sessionId/orientation") && driver.len() == 15
+    assert base.contains("/session/:sessionId/orientation") && driver.len() == 16
     assert hemium.field(hemium.field(result, "bidi"), "driver") == "{}"
     for path in driver.keys_view() {
         assert path.starts_with("/session/:sessionId/") && !base.contains(path)

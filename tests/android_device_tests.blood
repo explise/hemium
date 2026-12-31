@@ -1,0 +1,47 @@
+namespace hemium.android
+
+test "android_native package lists keep numeric versions and represent absent versions as null" {
+    let apps = installed_packages("package:org.demo versionCode:18\npackage:org.other  versionCode:0\npackage:org.unversioned\npackage:bad/name\nignored\n")
+    assert hemium.support.is_equal(apps, """
+    {
+      "org.demo":{"packageName":"org.demo","versionCode":18},
+      "org.other":{"packageName":"org.other","versionCode":0},
+      "org.unversioned":{"packageName":"org.unversioned","versionCode":null}
+    }
+    """)
+    provide { AndroidProcess } {
+        for user in ["-1", "1.5", "[]", "true", "\"current user\""] {
+            assert list_apps(Device {}, "{\"user\":$user}").status == 400
+        }
+    }
+}
+
+test "android_native formats device local time with fractional time zones, weekday and literals" {
+    let sample = "202701010608395+0530"
+    assert (formatted_time(sample, "YYYY-MM-DDTHH:mm:ssZ") ?? "") == "2027-01-01T06:08:39+05:30"
+    assert (formatted_time(sample, "dddd MMMM D, YY hh:m:ss a ZZ") ?? "") == "Friday January 1, 27 06:8:39 am +0530"
+    assert (formatted_time(sample, "🕐 [Month] MMM M: d dd ddd H h A SSS") ?? "") == "🕐 Month Jan 1: 5 Fr Fri 6 6 AM 000"
+    assert (formatted_time("202612311224597-0400", "HH") ?? "invalid") == "invalid"
+    assert (formatted_time("202612311224594-0400", "hh:mm A Z") ?? "") == "12:24 PM -04:00"
+    assert (formatted_time("202701010000005+0000", "h A") ?? "") == "12 AM"
+    for value in ["", "date", "202700010608395+0530", "202701012408395+0530", "202701010608395?0530",
+                  "202701010661395+0530", "202701010608395+0599"] {
+        assert formatted_time(value, "YYYY") is .None
+    }
+}
+
+test "android_native timed app backgrounding distinguishes fractional waits from no restore" {
+    assert background_delay("{}") is .Ok(.None)
+    assert background_delay(r#"{"seconds":-1}"#) is .Ok(.None)
+    assert background_delay(r#"{"seconds":0}"#) is .Ok(.Some(0))
+    assert background_delay(r#"{"seconds":0.25}"#) is .Ok(.Some(250))
+    assert background_delay(r#"{"seconds":180}"#) is .Ok(.Some(180000))
+    for raw in ["null", "\"4\"", "false", "180.5", "1e100", "1e1000"] {
+        assert background_delay("{\"seconds\":$raw}").is_err()
+    }
+    for method in ["GET","POST"] {
+        let .Ok(cmd) = translate(method, "/appium/device/system_time", "{}") else { assert false; return }
+        assert cmd.local == "getDeviceTime"
+    }
+    assert translate("POST", "/appium/app/background", "{}").is_err()
+}

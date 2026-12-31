@@ -8,6 +8,9 @@ namespace hemium.inspector
 // Do not expose private servlet actions as additional Appium extensions.
 pub const ANDROID_EXECUTE: str = """
 {
+  "mobile: getDeviceTime": {"command":"mobileGetDeviceTime","params":{"optional":["format"]}},
+  "mobile: listApps": {"command":"mobileListApps","params":{"optional":["user"]}},
+  "mobile: backgroundApp": {"command":"mobileBackgroundApp","params":{"optional":["seconds"]}},
   "mobile: isAppInstalled": {"command":"mobileIsAppInstalled","params":{"required":["appId"]}},
   "mobile: installApp": {"command":"mobileInstallApp","params":{"required":["appPath"]}},
   "mobile: queryAppState": {"command":"queryAppState","params":{"required":["appId"]}},
@@ -81,6 +84,9 @@ pub const ANDROID_EXECUTE: str = """
 // Paths already present in the base method map stay in rest.base.
 pub const ANDROID_METHODS: str = """
 {
+  "/session/:sessionId/appium/app/background": {
+    "POST":{"command":"background","payloadParams":{"required":["seconds"]},"deprecated":true}
+  },
   "/session/:sessionId/window/:windowhandle/size": {"GET":{"command":"getWindowSize","deprecated":true}},
   "/session/:sessionId/keys": {"POST":{"command":"keys","payloadParams":{"required":["value"]},"deprecated":true}},
   "/session/:sessionId/element/:elementId/location": {"GET":{"command":"getLocation","deprecated":true}},
