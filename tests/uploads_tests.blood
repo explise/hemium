@@ -395,3 +395,81 @@ test "storeport plugin routes and fragmented websocket messages commit through t
         assert http.ClientStubCtrl.request_count() == 0
     }
 }
+
+test "storageunit configured roots reject file ancestors before retrying a first upload" {
+    let server = Server.new(Options { plugins: ["storage"], base: "/wd/hub" })
+    let files = Map.new<str,str>()
+    files.insert("/docs/file", "")
+    assert !server.mount_storage("/docs/file/storage", files, false, "")
+    assert server.upload_paths().is_empty() && server.storage.is_empty()
+    assert server.mount_storage("/docs", files, true, "false")
+    assert hemium.storage.files(server.storage).is_empty()
+    let routes = server.storage_routes()
+    assert routes.contains(("POST", "/wd/hub/appium/storage/add"))
+    assert routes.contains(("GET", "/wd/hub/storage/list"))
+    assert server.storage_request("POST", "/storage/add", UPLOAD_ARGS, 1).status == 404
+    let reply = server.storage_request("POST", "/wd/hub/appium/storage/add", UPLOAD_ARGS, 2)
+    let paths = field(reply.body, "ws")
+    assert server.upload_paths().len() == 2
+    assert (server.upload_deadline() ?? 0) == 2 + UPLOAD_TTL
+    let .Some(writer) = server.connect_upload(text(paths, "stream"), 1, 3) else { assert false; return }
+    let .Some(reader) = server.connect_upload(text(paths, "events"), 2, 3) else { assert false; return }
+    writer.upload_chunk(mut server, b"abc", 4, false)
+    assert server.upload_paths().is_empty() && server.upload_deadline().is_none()
+    assert server.connect_upload(text(paths, "events"), 3, 5).is_none()
+    reader.upload_notice(server)
+    assert field(storeport_status(mut reader), "success") == "true"
+    assert read(hemium.storage.files(server.storage), "/docs/example.apk") == "YWJj"
+}
+
+// The original Java-client sequence opens a loopback server. Exercise the
+// same 65535-byte frames directly with two event observers and no transport.
+test "storageunit Java client chunks and retries store identical binary content under independent names" {
+    let server = Server.new(Options { plugins: ["storage"] })
+    assert server.mount_storage("/apps", Map.new(), false, "false")
+    let content = Vec.filled<u8>(131071, 0)
+    for i in 0..content.len() { content[i] = (i % 251).to_u8() }
+    let sha1 = std.enc.hex_str(std.crypto.sha1(content))
+    let add = "/appium/storage/add"
+    let a = storeport_args("a.apk", sha1)
+    let b = storeport_args("b.apk", sha1)
+    let first = server.storage_request("POST", add, a, 1)
+    let second = server.storage_request("POST", add, b, 2)
+    assert first.status == 200 && second.status == 200
+    assert field(first.body, "ws") != field(second.body, "ws")
+    let witness_path = text(field(first.body, "ws"), "events")
+    let .Some(witness) = server.connect_upload(witness_path, 1, 3) else { assert false; return }
+    let number: u64 = 2
+    for input in [a.clone(), b.clone()] {
+        let retry = server.storage_request("POST", add, input, 4)
+        assert retry.body == (if number == 2 { first.body } else { second.body })
+        let paths = field(retry.body, "ws")
+        let .Some(writer) = server.connect_upload(text(paths, "stream"), number, 5) else { assert false; return }
+        let .Some(reader) = server.connect_upload(text(paths, "events"), number + 1, 6) else { assert false; return }
+        writer.upload_chunk(mut server, content[0..65535], 7, false)
+        writer.upload_chunk(mut server, content[65535..131070], 8, false)
+        reader.upload_notice(server)
+        assert reader.tx.len() == 0
+        writer.upload_chunk(mut server, content[131070..131071], 9, false)
+        writer.upload_chunk(mut server, b"", 10, true)
+        reader.upload_notice(server)
+        let message = storeport_status(mut reader)
+        assert field(message, "success") == "true" && text(message, "name") == text(input, "name")
+        assert text(message, "sha1") == sha1
+        number += 2
+    }
+    witness.upload_notice(server)
+    assert text(storeport_status(mut witness), "name") == "a.apk"
+    let files = hemium.storage.files(server.storage)
+    let listing = array(server.storage_request("GET", "/appium/storage/list", "{}", 12).body)
+    assert listing.len() == 2
+    for item in listing {
+        assert field(item, "size") == "131071"
+        let data = std.enc.base64_decode_vec(read(files, text(item, "path")), .Standard) ?? []
+        assert data == content
+    }
+    assert server.storage_request("POST", "/appium/storage/delete", a, 13).body == "true"
+    assert server.storage_request("POST", "/appium/storage/delete", a, 14).body == "false"
+    assert server.storage_request("POST", "/appium/storage/reset", "{}", 15).status == 200
+    assert server.storage_request("GET", "/appium/storage/list", "{}", 16).body == "[]"
+}

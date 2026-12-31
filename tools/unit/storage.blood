@@ -1,0 +1,178 @@
+// Adapter for packages/storage-plugin/test/unit/*.spec.ts. Replay the ordered
+// source events in one native object without exporting its unfinished digest.
+namespace hemium.unit_api
+
+priv fn storage_files(raw: str) -> Map<str,str> {
+    let result = Map.new<str,str>()
+    let files = hemium.obj(hemium.field(raw, "files"))
+    for name in files.keys_view() { result.insert(name.clone(), hemium.string(hemium.read(files, name))) }
+    result
+}
+
+priv fn storage_snapshot(files: Map<str,str>) -> str {
+    let fields = Map.new<str,str>()
+    for name in files.keys_view() { fields.insert(name.clone(), hemium.quote(hemium.read(files, name))) }
+    hemium.pack(fields)
+}
+
+priv fn storage_id(op: str) -> u64 {
+    hemium.support.parse_u64_strict(hemium.field(op, "id")) ?? 0
+}
+
+priv fn storage_direct(mut store: hemium.storage.Storage, op: str) -> hemium.Reply {
+    let kind = hemium.text(op, "kind")
+    let id = storage_id(op)
+    match kind {
+        "list" => store.list(),
+        "reset" => store.reset(),
+        "delete" => store.delete(hemium.text(op, "name")),
+        "begin" => {
+            let opts = hemium.field(op, "opts")
+            let result = store.begin(hemium.text(opts, "name"), hemium.text(opts, "sha1"), hemium.field(op, "socket") == "true")
+            match result {
+                .Err(issue) => hemium.err("invalid argument", issue),
+                .Ok(permit) => hemium.ok("{\"id\":${permit.id},\"waiting\":${permit.waiting},\"path\":${hemium.quote(permit.temporary_path)}}"),
+            }
+        },
+        "write" => {
+            // Raw DEFLATE keeps large, repetitive test buffers in the small
+            // argument transport. The storage layer still sees every byte.
+            let compressed = std.enc.base64_decode_vec(hemium.text(op, "chunk"), .Standard) ?? []
+            let .Ok(chunk) = try std.compress.deflate.inflate_raw(compressed, hemium.storage.MAX_ITEM_BYTES) else {
+                return hemium.err("unknown error", "Invalid compressed storage fixture")
+            }
+            match store.write(id, chunk, hemium.field(op, "end") == "true") {
+                .Err(issue) => hemium.err("invalid argument", issue),
+                .Ok(complete) => hemium.ok(std.json.encode(complete)),
+            }
+        },
+        "release" => hemium.ok(std.json.encode(store.release(id) ?? 0)),
+        _ => hemium.err("unknown command", kind),
+    }
+}
+
+priv fn storage_replay(host: str, history: str) -> hemium.Reply {
+    let store = hemium.storage.Storage.new()
+    let mounted = hemium.storage.mount(mut store.state, hemium.text(host, "root"), storage_files(host),
+        hemium.field(host, "preserveRoot") == "true", hemium.field(host, "preserveFiles") == "true")
+    if !mounted { return hemium.err("unknown error", "Cannot initialize the storage directory") }
+    let result = hemium.ok("null")
+    for event in hemium.array(history) { result = storage_direct(mut store, event) }
+    if result.status != 200 { return result }
+    hemium.ok("{\"value\":${result.body},\"root\":${hemium.quote(store.root())},\"files\":${storage_snapshot(store.snapshot())}}")
+}
+
+priv fn storage_server(base: str) -> hemium.Server {
+    hemium.Server.new(hemium.Options { plugins: ["storage"], base: base.clone() })
+}
+
+priv fn storage_routes(base: str) -> hemium.Reply {
+    let routes = Vec.new<str>()
+    for route in storage_server(base).storage_routes() {
+        let (method, path) = route
+        routes.push("[${hemium.quote(method)},${hemium.quote(path)}]")
+    }
+    hemium.ok(hemium.list(routes))
+}
+
+priv fn storage_dispatch(mut server: hemium.Server, mut sockets: Map<u64,hemium.SocketState>, op: str, now: u64) -> hemium.Reply {
+    let kind = hemium.text(op, "kind")
+    let id = storage_id(op)
+    let path = hemium.text(op, "path")
+    match kind {
+        "http" => {
+            let host = hemium.field(op, "host")
+            let ready = server.mount_storage(hemium.text(host, "root"), storage_files(host),
+                hemium.field(host, "present") == "true", hemium.text(host, "keepAll"))
+            if !ready { return hemium.err("unknown error", "Cannot initialize the storage directory") }
+            server.storage_request(hemium.text(op, "method"), path, hemium.field(op, "body"), now)
+        },
+        "connection" => {
+            if server.connect_upload(path, id, now) is .Some(socket) { sockets.insert(id, move socket) }
+            hemium.ok("null")
+        },
+        "tick" => {
+            server.expire_uploads(now)
+            hemium.ok("null")
+        },
+        "message" | "close" | "error" => {
+            let .Some(socket) = sockets.remove(id) else { return hemium.ok("null") }
+            if !socket.writer {
+                if kind != "message" { socket.finish_socket(1000) }
+            } else if kind == "error" {
+                socket.abort_upload(mut server, now)
+            } else {
+                let chunk = std.enc.base64_decode_vec(hemium.text(op, "chunk"), .Standard) ?? []
+                socket.upload_chunk(mut server, chunk, now, kind == "close")
+            }
+            sockets.insert(id, move socket)
+            hemium.ok("null")
+        },
+        _ => hemium.err("unknown command", kind),
+    }
+}
+
+// Return the messages as transmitted by Blood, after decoding WebSocket frames.
+priv fn storage_poll(server: hemium.Server, mut sockets: Map<u64,hemium.SocketState>) -> Vec<str> {
+    let output = Vec.new<str>()
+    for id in sockets.keys() {
+        let .Some(socket) = sockets.remove(id) else { continue }
+        socket.upload_notice(server)
+        while socket.tx.len() > 0 {
+            let .Frame { frame, consumed } = http.ws_decode_frame(socket.tx.view_of(), 1048576) else { break }
+            socket.tx.consume(consumed)
+            if frame.opcode == 1 {
+                let text = std.text.from_utf8_slice(frame.payload) ?? ""
+                output.push("[$id,${hemium.quote(text)}]")
+            }
+        }
+        if !socket.closing { sockets.insert(id, move socket) }
+    }
+    output
+}
+
+priv fn storage_plugin(base: str, raw: str) -> hemium.Reply {
+    let server = storage_server(base)
+    let sockets = Map.new<u64,hemium.SocketState>()
+    let events = hemium.array(raw)
+    let prior = Vec.new<str>()
+    let messages = Vec.new<str>()
+    let reply = hemium.ok("null")
+    for i in 0..events.len() {
+        if i + 1 == events.len() { prior = server.upload_paths() }
+        let now = hemium.support.parse_u64_strict(hemium.field(events[i], "now")) ?? 0
+        reply = storage_dispatch(mut server, mut sockets, events[i], now)
+        messages = storage_poll(server, mut sockets)
+    }
+    let paths = server.upload_paths()
+    let added = Vec.new<str>()
+    let removed = Vec.new<str>()
+    for path in paths { if !prior.contains(path) { added.push(path.clone()) } }
+    for path in prior { if !paths.contains(path) { removed.push(path.clone()) } }
+    let result = Map.new<str,str>()
+    result.insert("status", "${reply.status}")
+    result.insert("body", "{\"value\":${reply.body}}")
+    result.insert("added", std.json.encode(added))
+    result.insert("removed", std.json.encode(removed))
+    result.insert("messages", hemium.list(messages))
+    result.insert("root", hemium.quote(hemium.read(server.storage, "storage.root")))
+    result.insert("files", storage_snapshot(hemium.storage.files(server.storage)))
+    if server.upload_deadline() is .Some(deadline) { result.insert("deadline", "$deadline") }
+    hemium.ok(hemium.pack(result))
+}
+
+pub fn test_storage(name: str, args: Vec<str>) -> hemium.Reply {
+    let a = args.get(0) ?? "null"
+    let b = args.get(1) ?? "[]"
+    match name {
+        "validateStorageItemName" => {
+            let issue = hemium.storage.validate_storage_item_name(hemium.string(a))
+            if !issue.is_empty() { return hemium.err("invalid argument", issue) }
+            hemium.ok("null")
+        },
+        "directory" => storage_replay(a, b),
+        "routes" => storage_routes(hemium.string(a)),
+        "plugin" => storage_plugin(hemium.string(a), b),
+        _ => hemium.err("unknown command", name),
+    }
+}

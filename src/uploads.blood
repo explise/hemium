@@ -216,3 +216,79 @@ pub fn SocketState.upload_notice(mut ws: SocketState, server: Server) {
     if !ws.writer { ws.send_text(item.notice) }
     ws.finish_socket(1000)
 }
+
+// In-process counterpart of StoragePlugin.updateServer. Route registration
+// and simulated requests share the engine's method table and dispatch path.
+pub fn Server.storage_routes(server: Server) -> Vec<(str,str)> {
+    let routes = Vec.new<(str,str)>()
+    if !server.options.plugins.contains("storage") { return routes }
+    for prefix in ["/appium/storage", "/storage"] {
+        for action in ["add", "list", "delete", "reset", "read"] {
+            let path = "$prefix/$action"
+            for method in server.allowed_methods(path) {
+                routes.push((method.clone(), "${server.options.base}$path"))
+            }
+        }
+    }
+    routes
+}
+
+pub fn Server.storage_request(mut server: Server, method: str, endpoint: str, body: str, now: u64) -> Reply {
+    let path = hemium.routes.normalize(endpoint, server.options.base)
+    if !server.options.plugins.contains("storage") || path.is_empty() { return err("unknown command", endpoint) }
+    storage_route(mut server, method, path, body, now)
+}
+
+/// A configured root is a virtual directory. A conflicting parent file must
+/// prevent registration of either endpoint, and leave the next attempt free.
+pub fn Server.mount_storage(mut server: Server, root: str, existing: Map<str,str>, present: bool, keep_all: str) -> bool {
+    if read(server.storage, "storage.initialized") == "true" { return true }
+    if root.is_empty() {
+        if !hemium.storage.initialize(mut server.storage) { return false }
+        if !keep_all.is_empty() { server.storage.insert("storage.keepAll", keep_all.clone()) }
+        return true
+    }
+    if !hemium.storage.mount(mut server.storage, root, existing, present, present, keep_all) { return false }
+    let _ = hemium.storage.handle(mut server.storage, "reset", Map.new(), "{}")
+    true
+}
+
+/// Only pending uploads can accept new connections. Completed records remain
+/// in memory just long enough for already-connected observers to drain.
+pub fn Server.upload_paths(server: Server) -> Vec<str> {
+    let paths = Vec.new<str>()
+    for key in server.uploads.keys_view() {
+        let .Some(item) = server.uploads.get_view(key) else { continue }
+        if !item.notice.is_empty() { continue }
+        let root = "${server.options.base}$key"
+        paths.push("$root/stream")
+        paths.push("$root/events")
+    }
+    paths
+}
+
+pub fn Server.upload_deadline(server: Server) -> Option<u64> {
+    let earliest = std.u64.MAX
+    for key in server.uploads.keys_view() {
+        let .Some(item) = server.uploads.get_view(key) else { continue }
+        if item.notice.is_empty() && item.updated < earliest { earliest = item.updated }
+    }
+    if earliest > std.u64.MAX - UPLOAD_TTL { return .None }
+    .Some(earliest + UPLOAD_TTL)
+}
+
+pub fn Server.connect_upload(mut server: Server, endpoint: str, ticket: u64, now: u64) -> Option<SocketState> {
+    if !server.options.plugins.contains("storage") { return .None }
+    let path = hemium.routes.normalize(endpoint, server.options.base)
+    if ticket == 0 || !(path.ends_with("/stream") || path.ends_with("/events")) { return .None }
+    server.expire_uploads(now)
+    let key = path[0..path.len()-7].clone()
+    let .Some(item) = server.uploads.get_view(key) else { return .None }
+    if !item.notice.is_empty() { return .None }
+    let socket = SocketState {
+        session: "", upload: move key, ticket, writer: path.ends_with("/stream"),
+        generation: item.generation, upload_revision: item.revision,
+    }
+    if socket.writer { let _ = socket.claim_upload(mut server, now) }
+    .Some(move socket)
+}

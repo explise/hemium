@@ -390,7 +390,7 @@ priv fn list_items(state: Map<str,str>, filter: str) -> Vec<str> {
       if (filter.is_empty() || item_ns == filter) && !name.starts_with(".") && !hemium.lower(name).ends_with(".filepart") {
         let m: Map<str,str> = Map.new<str,str>()
         m.insert("name", hemium.quote(name))
-        m.insert("path", hemium.quote(hemium.text(raw, "path")))
+        m.insert("path", hemium.quote(rooted(state, hemium.text(raw, "path"))))
         let size_raw: str = hemium.field(raw, "size")
         if size_raw.is_empty() {
           m.insert("size", "0")
@@ -421,7 +421,7 @@ priv fn handle_read(state: Map<str,str>, params: Map<str,str>, body: str) -> hem
   if raw.is_empty() {
     return hemium.err("invalid argument", "no such file: The storage item '$name' does not exist")
   }
-  hemium.ok(read_response(raw))
+  hemium.ok(read_response(state, raw))
 }
 
 priv fn handle_content(state: Map<str,str>, params: Map<str,str>, body: str) -> hemium.Reply {
@@ -442,11 +442,11 @@ priv fn handle_content(state: Map<str,str>, params: Map<str,str>, body: str) -> 
   hemium.ok(hemium.quote(hemium.text(raw, "data")))
 }
 
-priv fn read_response(raw: str) -> str {
+priv fn read_response(state: Map<str,str>, raw: str) -> str {
   let m: Map<str,str> = Map.new<str,str>()
   m.insert("name", hemium.quote(hemium.text(raw, "name")))
   m.insert("namespace", hemium.quote(hemium.text(raw, "namespace")))
-  m.insert("path", hemium.quote(hemium.text(raw, "path")))
+  m.insert("path", hemium.quote(rooted(state, hemium.text(raw, "path"))))
   let size_raw: str = hemium.field(raw, "size")
   if size_raw.is_empty() {
     m.insert("size", "0")
@@ -470,47 +470,34 @@ priv fn handle_delete(mut state: Map<str,str>, params: Map<str,str>, body: str) 
   if !ns_err.is_empty() {
     return hemium.err("invalid argument", ns_err)
   }
-  let raw_items: str = hemium.read(state, "storage.items")
-  let items: Vec<str> = hemium.array(raw_items)
-  let kept: Vec<str> = Vec.new<str>()
-  let removed: bool = false
-  let i: u64 = 0
-  while i < items.len() {
-    let opt: Option<str> = items.get_cloned(i)
-    if opt is .Some(entry) {
-      let same: bool = hemium.text(entry, "namespace") == ns && hemium.text(entry, "name") == name
-      if same {
-        removed = true
-      } else {
-        kept.push(move entry)
-      }
-    }
-    i += 1
+  hemium.ok(std.json.encode(remove_item(mut state, ns, name)))
+}
+
+priv fn remove_item(mut state: Map<str,str>, ns: str, name: str) -> bool {
+  let items = hemium.array(hemium.read(state, "storage.items"))
+  let kept = Vec.new<str>()
+  for item in items {
+    if hemium.text(item, "namespace") != ns || hemium.text(item, "name") != name { kept.push(item.clone()) }
   }
-  if removed {
-    let packed: str = hemium.list(kept)
-    state.insert("storage.items", move packed)
-  }
-  if removed {
-    hemium.ok("true")
-  } else {
-    hemium.ok("false")
-  }
+  if kept.len() == items.len() { return false }
+  state.insert("storage.items", hemium.list(kept))
+  true
 }
 
 priv fn handle_reset(mut state: Map<str,str>) -> hemium.Reply {
   let preserve: bool = should_preserve_files(state)
   state.insert("storage.pending", "[]")
-  if !preserve {
-    state.insert("storage.items", "[]")
-    state.insert("storage.seq", "0")
-  } else {
-    let kept = Vec.new<str>()
+  let kept = Vec.new<str>()
+  if !preserve { state.insert("storage.seq", "0") }
+  if preserve || state_flag(state, "storage.preserveRoot") {
     for item in hemium.array(hemium.read(state, "storage.items")) {
-      if !hemium.lower(hemium.text(item, "name")).ends_with(".filepart") { kept.push(item.clone()) }
+      let name = hemium.text(item, "name")
+      if name.starts_with(".") || (preserve && !hemium.lower(name).ends_with(".filepart")) {
+        kept.push(item.clone())
+      }
     }
-    state.insert("storage.items", hemium.list(kept))
   }
+  state.insert("storage.items", hemium.list(kept))
   hemium.ok("null")
 }
 
@@ -692,4 +679,215 @@ priv fn store_pending(mut state: Map<str,str>, ns: str, name: str, move entry_ne
   if packed.len() > MAX_PENDING_BYTES { return false }
   state.insert("storage.pending", move packed)
   true
+}
+
+// In-memory directory model for the Storage class. Supplied paths are opaque
+// keys. Neither restoration nor the subsequent writes touch a host directory.
+priv fn rooted(state: Map<str,str>, name: str) -> str {
+  let root = hemium.read(state, "storage.root")
+  if root.is_empty() { return name.clone() }
+  std.path.join_in(.Posix, root, name)
+}
+
+/// Existing files are supplied as absolute paths mapped to base64 contents.
+/// Build a fresh state before publishing it, so a failed open can be retried.
+pub fn mount(mut state: Map<str,str>, root: str, files: Map<str,str>, preserve_root: bool,
+             preserve_files: bool, keep_all: str = "") -> bool {
+  let dir = std.path.normalize_in(.Posix, root)
+  if !std.path.is_abs_in(.Posix, dir) { return false }
+  let next = Map.new<str,str>()
+  next.insert("storage.root", dir.clone())
+  next.insert("storage.preserveRoot", std.json.encode(preserve_root))
+  next.insert("storage.preserveFiles", std.json.encode(preserve_files))
+  if !keep_all.is_empty() { next.insert("storage.keepAll", keep_all.clone()) }
+  let items = Vec.new<str>()
+  let total: u64 = 2
+  for path in files.keys_view() {
+    if path == dir || dir.starts_with("$path/") { return false }
+    if (std.path.parent_in(.Posix, path) ?? "") != dir { continue }
+    let parts = path.split("/")
+    let name = parts[parts.len() - 1].clone()
+    if name.is_empty() || name == "." || name == ".." { return false }
+    let encoded = hemium.read(files, path)
+    if encoded.len() > std.enc.base64_encoded_len(MAX_ITEM_BYTES, .Standard) { return false }
+    let .Ok(data) = try std.enc.base64_decode_vec(encoded, .Standard) else { return false }
+    if data.len() > MAX_ITEM_BYTES { return false }
+    let sha1 = std.enc.hex_str(std.crypto.sha1(data))
+    let entry = hemium.obj(item_json("default", name, encoded, sha1, items.len() + 1))
+    entry.insert("encoding", "\"base64\"")
+    entry.insert("size", "${data.len()}")
+    let raw = hemium.pack(entry)
+    total += raw.len() + 1
+    if total > MAX_STORAGE_BYTES { return false }
+    items.push(move raw)
+  }
+  next.insert("storage.items", hemium.list(items))
+  next.insert("storage.seq", "${items.len()}")
+  if !initialize(mut next) { return false }
+  state = move next
+  true
+}
+
+/// Return a snapshot of the virtual files, including any restored partials.
+pub fn files(state: Map<str,str>) -> Map<str,str> {
+  let result = Map.new<str,str>()
+  for raw in hemium.array(hemium.read(state, "storage.items")) {
+    let path = rooted(state, hemium.text(raw, "path"))
+    let data = hemium.text(raw, "data")
+    if hemium.text(raw, "encoding") == "base64" { result.insert(move path, move data) }
+    else { result.insert(move path, std.enc.base64_str(data, .Standard)) }
+  }
+  result
+}
+
+/// The direct Storage.delete API rejects invalid names. The HTTP handler
+/// translates a malformed delete body to false as required by the plugin.
+pub fn delete_item(mut state: Map<str,str>, name: str) -> hemium.Reply {
+  if hemium.lower(name).ends_with(".filepart") { return hemium.ok("false") }
+  let issue = validate_storage_item_name(name)
+  if !issue.is_empty() { return hemium.err("invalid argument", issue) }
+  handle_delete(mut state, Map.new(), "{\"name\":${hemium.quote(name)}}")
+}
+
+priv struct Writer {
+  priv id: u64
+  priv name: str
+  priv expected: str
+  priv socket: bool
+  priv data: hemium.base64_stream.Encoder = hemium.base64_stream.Encoder {}
+  priv digest: std.crypto.Sha1 = std.crypto.Sha1.new()
+  priv complete: bool = false
+  priv failed: bool = false
+}
+
+pub struct WritePermit {
+  pub id: u64
+  pub temporary_path: str
+  pub waiting: bool
+}
+
+/// A caller owns its source until granted a turn. This permits a queued
+/// stream to resume in its own async context without losing the first byte.
+pub struct Storage {
+  pub state: Map<str,str> = Map.new()
+  priv writers: Vec<Writer> = []
+  priv serial: u64 = 0
+}
+
+pub fn Storage.new() -> Storage { Storage {} }
+
+pub fn Storage.root(store: Storage) -> str { hemium.read(store.state, "storage.root") }
+
+pub fn Storage.list(store: Storage) -> hemium.Reply { handle_list(store.state, Map.new(), "{}") }
+
+pub fn Storage.delete(mut store: Storage, name: str) -> hemium.Reply {
+  delete_item(mut store.state, name)
+}
+
+pub fn Storage.reset(mut store: Storage) -> hemium.Reply {
+  for i in 0..store.writers.len() { store.writers[i].digest.wipe() }
+  store.writers.clear()
+  handle_reset(mut store.state)
+}
+
+/// Reset recreates the root. Final cleanup also removes a disposable root
+/// once it no longer contains anything that the caller asked to retain.
+pub fn Storage.cleanup(mut store: Storage) {
+  let _ = store.reset()
+  if !state_flag(store.state, "storage.preserveRoot") && list_items(store.state, "").is_empty() {
+    store.state.clear()
+  }
+}
+
+pub fn Storage.begin(mut store: Storage, name: str, sha1: str, socket: bool = false) -> Result<WritePermit,str> {
+  let issue = validate_add_options(name, sha1)
+  if !issue.is_empty() { return .Err(move issue) }
+  let waiting = false
+  for writer in store.writers {
+    if hemium.lower(writer.name) == hemium.lower(name) {
+      if socket { return .Err(busy_message(name)) }
+      waiting = true
+      break
+    }
+  }
+  if store.writers.len() >= MAX_QUEUED_WRITES || store.serial == std.u64.MAX {
+    return .Err("In-memory storage limit exceeded")
+  }
+  if !waiting { let _ = remove_item(mut store.state, "default", "$name.filepart") }
+  store.serial += 1
+  store.writers.push(Writer { id: store.serial, name: name.clone(), expected: sha1.clone(), socket })
+  .Ok(WritePermit { id: store.serial, temporary_path: rooted(store.state, "$name.filepart"), waiting })
+}
+
+priv fn Storage.turn(store: Storage, id: u64) -> Option<u64> {
+  for i in 0..store.writers.len() {
+    if store.writers[i].id != id { continue }
+    let key = hemium.lower(store.writers[i].name)
+    for j in 0..i {
+      if hemium.lower(store.writers[j].name) == key { return .None }
+    }
+    return .Some(i)
+  }
+  .None
+}
+
+/// Ordinary streams finalize on EOF. A socket may finish immediately when
+/// its running digest matches. A rejected stream never replaces old content.
+pub fn Storage.write(mut store: Storage, id: u64, bytes: [u8], eof: bool = false) -> Result<bool,str> {
+  let .Some(index) = store.turn(id) else { return .Err("Writer does not own this upload") }
+  if store.writers[index].complete { return .Ok(true) }
+  if store.writers[index].failed { return .Err("Writer is already closed") }
+  let pending: u64 = 0
+  for writer in store.writers { pending += writer.data.size }
+  if bytes.len() > MAX_ITEM_BYTES - store.writers[index].data.size || bytes.len() > MAX_PENDING_BYTES - pending {
+    store.writers[index].failed = true
+    return .Err("In-memory storage limit exceeded")
+  }
+  store.writers[index].data.push(bytes)
+  store.writers[index].digest.update(bytes)
+  if !eof && !store.writers[index].socket { return .Ok(false) }
+  let sum = Vec.filled<u8>(20, 0)
+  store.writers[index].digest.finish_into(mut sum)
+  let actual = std.enc.hex_str(sum)
+  let expected = store.writers[index].expected.clone()
+  let name = store.writers[index].name.clone()
+  if actual != hemium.lower(expected) {
+    if !eof { return .Ok(false) }
+    store.writers[index].failed = true
+    return .Err(mismatch_message(name, expected, actual))
+  }
+  let data = std.mem.replace(mut store.writers[index].data, hemium.base64_stream.Encoder {})
+  if !save_upload(mut store.state, name, actual, move data) {
+    store.writers[index].failed = true
+    return .Err("In-memory storage limit exceeded")
+  }
+  store.writers[index].complete = true
+  .Ok(true)
+}
+
+/// Release on both success and source errors. Return the next same-name
+/// writer's ticket, if present. Unrelated names can proceed independently.
+pub fn Storage.release(mut store: Storage, id: u64) -> Option<u64> {
+  let .Some(index) = store.turn(id) else { return .None }
+  let .Some(done) = store.writers.try_remove(index) else { return .None }
+  done.digest.wipe()
+  let key = hemium.lower(done.name)
+  for writer in store.writers {
+    if hemium.lower(writer.name) == key {
+      let _ = remove_item(mut store.state, "default", "${writer.name}.filepart")
+      return .Some(writer.id)
+    }
+  }
+  .None
+}
+
+pub fn Storage.snapshot(store: Storage) -> Map<str,str> {
+  let result = files(store.state)
+  for writer in store.writers {
+    if !writer.complete && !writer.failed && store.turn(writer.id).is_some() {
+      let copy = writer.data.clone()
+      result.insert(rooted(store.state, "${writer.name}.filepart"), hemium.base64_stream.Encoder.finish(move copy))
+    }
+  }
+  result
 }

@@ -300,3 +300,105 @@ test "storeport multiple ordinary writers queue in order and proceed after a fai
   assert hemium.string(handle(mut state, "content", params, begin).body) == "last"
   assert hemium.read(state, "storage.pending") == "[]"
 }
+
+test "storageunit restored directories preserve committed files and drop temporary files on reset" {
+  let store = Storage {}
+  let input = Map.new<str,str>()
+  input.insert("/root/a.apk", "YQ==")
+  input.insert("/root/b.FILEPART", "Yg==")
+  input.insert("/outside", "Yw==")
+  assert mount(mut store.state, "/root", input, true, true)
+  assert store.snapshot().len() == 2
+  let listing = hemium.array(handle(mut store.state, "list", Map.new(), "{}").body)
+  assert listing.len() == 1 && hemium.text(listing[0], "path") == "/root/a.apk"
+  assert handle(mut store.state, "reset", Map.new(), "{}").status == 200
+  assert store.snapshot().len() == 1 && hemium.read(store.snapshot(), "/root/a.apk") == "YQ=="
+  assert delete_item(mut store.state, "../outside").status == 400
+  assert delete_item(mut store.state, ".").status == 400
+  assert delete_item(mut store.state, "some.filepart").body == "false"
+  assert delete_item(mut store.state, "a.apk").body == "true"
+  assert store.snapshot().is_empty()
+}
+
+test "storageunit direct byte streams queue by folded name and release independently after interruption" {
+  let store = Storage {}
+  let data: [u8; 4] = [0, 255, 128, 5]
+  let hash = std.enc.hex_str(std.crypto.sha1(data))
+  let .Ok(first) = store.begin("app.apk", hash) else { assert false; return }
+  let .Ok(second) = store.begin("APP.apk", hash) else { assert false; return }
+  let .Ok(other) = store.begin("independent.apk", hash) else { assert false; return }
+  assert !first.waiting && second.waiting && !other.waiting
+  assert store.begin("App.apk", hash, true).is_err()
+  assert store.write(second.id, data, true).is_err()
+  let .Ok(early) = store.write(first.id, data[0..1]) else { assert false; return }
+  assert !early
+  assert store.snapshot().contains("app.apk.filepart")
+  let .Ok(saved) = store.write(other.id, data, true) else { assert false; return }
+  assert saved
+  assert store.release(other.id).is_none()
+  assert (store.release(first.id) ?? 0) == second.id
+  let .Ok(waiting) = store.write(second.id, data[0..3]) else { assert false; return }
+  let .Ok(done) = store.write(second.id, data[3..4], true) else { assert false; return }
+  assert !waiting && done
+  assert store.release(second.id).is_none()
+  assert store.snapshot().len() == 2
+  assert hemium.read(store.snapshot(), "APP.apk") == std.enc.base64_str(data, .Standard)
+}
+
+test "storageunit failures retire temporary files while keeping old bytes and unblocking later writers" {
+  let store = Storage.new()
+  let input = Map.new<str,str>()
+  input.insert("/root/app.apk", "b2xk")
+  input.insert("/root/app.apk.filepart", "c3RhbGU=")
+  assert mount(mut store.state, "/root", input, true, true)
+  let hash = sha1_hex("new")
+  let .Ok(first) = store.begin("app.apk", hash) else { assert false; return }
+  let .Ok(next) = store.begin("app.apk", hash) else { assert false; return }
+  assert first.temporary_path == "/root/app.apk.filepart" && next.waiting
+  assert store.write(first.id, b"broken", true).is_err()
+  assert store.write(first.id, b"new", true).is_err()
+  assert !store.snapshot().contains(first.temporary_path)
+  assert hemium.read(store.snapshot(), "/root/app.apk") == "b2xk"
+  assert (store.release(first.id) ?? 0) == next.id
+  assert store.write(next.id, b"new", true).is_ok()
+  assert store.release(next.id).is_none()
+  assert hemium.read(store.snapshot(), "/root/app.apk") == "bmV3"
+  assert !store.snapshot().contains(first.temporary_path)
+}
+
+test "storageunit resetting disposes reservations and cleanup observes root and file retention separately" {
+  for keep_root in [true, false] {
+    for keep_files in [true, false] {
+      let store = Storage.new()
+      let input = Map.new<str,str>()
+      input.insert("/root/kept", "YQ==")
+      assert mount(mut store.state, "/root", input, keep_root, keep_files)
+      let .Ok(ticket) = store.begin("partial", sha1_hex("abc")) else { assert false; return }
+      assert store.write(ticket.id, b"ab").is_ok()
+      assert store.reset().status == 200
+      assert store.root() == "/root"
+      assert !store.snapshot().contains(ticket.temporary_path)
+      assert store.write(ticket.id, b"c", true).is_err()
+      store.cleanup()
+      assert store.snapshot().contains("/root/kept") == keep_files
+      assert store.root().is_empty() == (!keep_root && !keep_files)
+    }
+  }
+}
+
+test "storageunit socket retry starts only after the case-insensitive stream owner released its ticket" {
+  let store = Storage.new()
+  let hash = sha1_hex("a complete upload")
+  let .Ok(owner) = store.begin("app.apk", hash) else { assert false; return }
+  let .Err(issue) = store.begin("APP.apk", hash, true) else { assert false; return }
+  assert issue.contains("already in progress")
+  assert store.write(owner.id, b"a complete upload", true).is_ok()
+  assert store.release(owner.id).is_none()
+  let .Ok(retry) = store.begin("app.apk", hash, true) else { assert false; return }
+  let .Ok(first) = store.write(retry.id, b"a complete ") else { assert false; return }
+  let .Ok(last) = store.write(retry.id, b"upload") else { assert false; return }
+  assert !first && last
+  assert store.release(retry.id).is_none()
+  assert hemium.array(store.list().body).len() == 1
+  assert hemium.read(store.snapshot(), "app.apk") == std.enc.base64_str(b"a complete upload", .Standard)
+}
