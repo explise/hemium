@@ -1,0 +1,135 @@
+// The only process provider in these tests is an in-memory ADB fixture.
+namespace hemium.android
+
+priv const SCREEN_LIST: str = """
+Display 4619827259835644672 (HWC display 0): port=0 pnpId=GGL displayName="EMU_display_0"
+Display 0 (HWC display 1): no identification data
+Display 11529215049243506835 (Virtual display): displayName="Emulator 2D Display" uniqueId="virtual:example"
+"""
+
+priv fn screen_png(id: str) -> str {
+    let image = hemium.images.blank_image(2, 1)
+    let red: u8 = if id == "0" { 0 } else if id == "4619827259835644672" { 1 } else { 2 }
+    hemium.images.set_pixel(mut image, 0, 0, red, 0, 0)
+    hemium.images.image_to_base64(image)
+}
+
+priv layer DisplayProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        assert cmd.program == "/sdk/adb" && cmd.timeout_ns > 0
+        let args = cmd.args
+        assert args[0] == "-P" && args[1] == "15037" && args[2] == "-s" && args[4] == "shell"
+        let serial = args[3].clone()
+        let data = ""
+        if args[5] == "dumpsys" {
+            assert args.len() == 8 && args[6] == "SurfaceFlinger" && args[7] == "--display-id"
+            assert serial != "reject-before-adb"
+            if serial == "offline" { return std.sys.Output { status: .Code(1), stdout: "", stderr: "device offline" } }
+            data = if serial == "empty" { "No connected displays" } else { SCREEN_LIST.clone() }
+        } else {
+            assert args.len() == 11 && args[5] == "screencap" && args[6] == "-p" && args[7] == "-d"
+            assert args[9] == "|" && args[10] == "base64"
+            let id = args[8].clone()
+            assert id == "0" || id == "4619827259835644672" || id == "11529215049243506835"
+            assert serial != "inventory-only"
+            if serial == "one" { assert id == "0" }
+            if serial == "virtual" { assert id == "11529215049243506835" }
+            if serial == "gone" { return std.sys.Output { status: .Code(1), stdout: "", stderr: "display detached" } }
+            if serial != "empty-pipe" {
+                let png = screen_png(id)
+                data = "${png[0..48]}\r\n${png[48..png.len()]}\n"
+            }
+        }
+        std.sys.Output { status: .Code(0), stdout: move data, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/hemium" }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { assert false }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) { assert false }
+}
+
+priv fn screen_device(serial: str) -> Device {
+    Device { adb: "/sdk/adb", adb_port: 15037, serial: serial.clone() }
+}
+
+test "android_screens SurfaceFlinger preserves HWC and virtual ids without relying on line order" {
+    let raw = "Display 19 (Virtual display): displayName=\"\"\r\nDisplay\t8  (HWC  display  0): no identification data\r\n"
+    let .Ok(displays) = surface_displays(raw) else { assert false; return }
+    assert displays.len() == 2
+    assert hemium.support.is_equal(hemium.read(displays, "19"), r#"{"id":"19","isDefault":false}"#)
+    assert hemium.support.is_equal(hemium.read(displays, "8"), r#"{"id":"8","isDefault":true}"#)
+    let .Ok(list) = surface_displays(SCREEN_LIST) else { assert false; return }
+    assert list.len() == 3
+    assert hemium.text(hemium.read(list, "4619827259835644672"), "name") == "EMU_display_0"
+    assert hemium.text(hemium.read(list, "11529215049243506835"), "name") == "Emulator 2D Display"
+}
+
+test "android_screens ignores malformed or detached entries and bounds the display inventory" {
+    for line in ["Display 4 (HWC display 0): disconnected", "Display -4 (HWC display 0): invalid",
+        "Display 18446744073709551616 (Virtual display): overflow", "Display 1x (Virtual display): invalid",
+        "Display 1 (HWC display ?): invalid", "Display 1 (virtual): invalid", "unrelated dumpsys text"] {
+        assert surface_displays(line).is_err()
+    }
+    assert display_number("18446744073709551615")
+    let many = ""
+    for i in 0..17 { many.push("Display $i (Virtual display): x\n") }
+    assert surface_displays(many).is_err()
+}
+
+test "android_screens captures each display by its own identifier and returns named PNG payloads" {
+    provide { DisplayProcess } {
+        for args in ["{}", r#"{"displayId":null}"#, r#"{"displayId":""}"#] {
+            let result = display_screenshots(screen_device("all"), args)
+            assert result.status == 200
+            let screens = hemium.obj(result.body)
+            assert screens.len() == 3
+            for id in ["0", "4619827259835644672", "11529215049243506835"] {
+                let info = hemium.read(screens, id)
+                assert hemium.text(info, "id") == id
+                assert hemium.text(info, "payload") == screen_png(id)
+                assert (hemium.field(info, "isDefault") == "true") == (id == "4619827259835644672")
+            }
+            assert hemium.field(hemium.read(screens, "0"), "name").is_empty()
+        }
+    }
+}
+
+test "android_screens selects numeric zero and exact unsigned 64-bit string ids" {
+    provide { DisplayProcess } {
+        let one = display_screenshots(screen_device("one"), r#"{"displayId":0}"#)
+        assert one.status == 200 && hemium.obj(one.body).len() == 1
+        assert hemium.text(hemium.field(one.body, "0"), "payload") == screen_png("0")
+        let other = display_screenshots(screen_device("virtual"), r#"{"displayId":"11529215049243506835"}"#)
+        assert other.status == 200 && hemium.obj(other.body).len() == 1
+        assert hemium.text(hemium.field(other.body, "11529215049243506835"), "name") == "Emulator 2D Display"
+    }
+}
+
+test "android_screens rejects malformed selections before ADB and missing displays before capture" {
+    provide { DisplayProcess } {
+        assert display_screenshots(screen_device("reject-before-adb"), "null").status == 400
+        for invalid in ["-1", "1.5", "1e3", "true", "[]", "{}", "\"1 2\"", "\"+1\"", "\"1|2\"",
+            "\"01\"", "\"18446744073709551616\""] {
+            let result = display_screenshots(screen_device("reject-before-adb"), "{\"displayId\":$invalid}")
+            assert result.status == 400 && hemium.text(result.body, "error") == "invalid argument"
+        }
+        let bad = display_screenshots(screen_device("inventory-only"), r#"{"displayId":88}"#)
+        assert bad.status == 500
+        assert hemium.text(bad.body, "message").contains("'88' is not known")
+        assert hemium.text(bad.body, "message").contains("EMU_display_0")
+        for serial in ["offline", "empty", "gone", "empty-pipe"] {
+            let result = display_screenshots(screen_device(serial), "{}")
+            assert result.status == 500 && !result.body.contains("payload")
+        }
+    }
+}
+
+test "android_screens enforces response budget and rejects broken capture output" {
+    let png = screen_png("0")
+    assert display_png(png, png.len()).is_ok()
+    assert display_png(png, png.len() - 1).is_err()
+    assert display_png(png[0..png.len()-8].clone(), png.len()).is_err()
+    assert display_png("not a PNG", 100).is_err()
+    assert display_png("YmFkCg==", 100).is_err()
+}

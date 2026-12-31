@@ -1,0 +1,214 @@
+// Port of appium-android-driver 17.0.24 lib/commands/performance.ts.
+// Appium returns a header and string-valued samples, with nulls for absent
+// columns. Only the named numeric fields leave the diagnostic parsers.
+namespace hemium.android
+
+priv const PERFORMANCE_TYPES: str = r#"["cpuinfo","memoryinfo","batteryinfo","networkinfo"]"#
+priv const MEMORY_COLUMNS: str = """
+["totalPrivateDirty","nativePrivateDirty","dalvikPrivateDirty","eglPrivateDirty","glPrivateDirty",
+ "totalPss","nativePss","dalvikPss","eglPss","glPss","nativeHeapAllocatedSize","nativeHeapSize",
+ "nativeRss","dalvikRss","totalRss"]
+"""
+
+priv fn performance_package(name: str) -> bool {
+    if !identifier(name, false) { return false }
+    // A numeric argument to dumpsys meminfo selects a pid, not a package.
+    for part in name.split(".") {
+        if part.is_empty() || !std.text.is_ascii_alpha(part.byte(0)) { return false }
+    }
+    true
+}
+
+priv fn metric(raw: str) -> str {
+    if hemium.support.parse_u64_strict(raw).is_none() { return "null" }
+    hemium.quote(raw)
+}
+
+priv fn memory_cell(row: Vec<str>, index: u64) -> str {
+    metric(row.get(index) ?? "")
+}
+
+priv fn performance_memory(raw: str, package_name: str) -> Option<str> {
+    let native = Vec.new<str>()
+    let dalvik = Vec.new<str>()
+    let egl = Vec.new<str>()
+    let gl = Vec.new<str>()
+    let selected = true
+    for line in raw.lines() {
+        let text = line.trim()
+        if text.starts_with("** MEMINFO in pid ") {
+            selected = text.contains("[$package_name]")
+            native.clear()
+            dalvik.clear()
+            egl.clear()
+            gl.clear()
+            continue
+        }
+        if !selected { continue }
+        let cells = std.text.split_whitespace(text)
+        if cells.len() < 2 { continue }
+        if cells[0] == "Native" && cells[1] == "Heap" { native = move cells; continue }
+        if cells[0] == "Dalvik" && cells[1] == "Heap" { dalvik = move cells; continue }
+        if cells[0] == "EGL" && cells[1] == "mtrack" { egl = move cells; continue }
+        if cells[0] == "GL" && cells[1] == "mtrack" { gl = move cells; continue }
+        // Ignore the summary's TOTAL PSS line. The full TOTAL row tells
+        // us whether the RSS column introduced in API 30 is present.
+        if cells[0] != "TOTAL" || (cells.len() != 8 && cells.len() != 9) { continue }
+        if memory_cell(cells, 1) == "null" || memory_cell(cells, 2) == "null" { continue }
+        let rss = cells.len() == 9
+        let heap: u64 = if rss { 7 } else { 6 }
+        let values: Vec<str> = [
+            memory_cell(cells, 2), memory_cell(native, 3), memory_cell(dalvik, 3), memory_cell(egl, 3), memory_cell(gl, 3),
+            memory_cell(cells, 1), memory_cell(native, 2), memory_cell(dalvik, 2), memory_cell(egl, 2), memory_cell(gl, 2),
+            memory_cell(native, heap + 1), memory_cell(native, heap),
+            if rss { memory_cell(native, 6) } else { "null" },
+            if rss { memory_cell(dalvik, 6) } else { "null" },
+            if rss { memory_cell(cells, 5) } else { "null" },
+        ]
+        return .Some("[$MEMORY_COLUMNS,${hemium.list(values)}]")
+    }
+    .None
+}
+
+priv fn performance_battery(raw: str) -> Option<str> {
+    for line in raw.lines() {
+        let text = line.trim()
+        if !text.starts_with("level:") { continue }
+        let .Some(level) = hemium.support.parse_u64_strict(text[6..text.len()].trim()) else { continue }
+        if level <= 100 { return .Some("[[\"power\"],[\"$level\"]]") }
+    }
+    .None
+}
+
+priv fn usage_percent(raw: str) -> str {
+    if !raw.ends_with("%") { return "" }
+    let value = raw[0..raw.len()-1].clone()
+    let parts = value.split(".")
+    if parts.len() > 2 { return "" }
+    for part in parts {
+        if hemium.support.parse_u64_strict(part).is_none() { return "" }
+    }
+    value
+}
+
+priv fn performance_cpu(raw: str, package_name: str) -> Option<str> {
+    let target = "/$package_name:"
+    for line in raw.lines() {
+        if !line.contains(target) { continue }
+        let words = std.text.split_whitespace(line)
+        for i in 0..words.len() {
+            if i + 5 >= words.len() || !words[i].ends_with(target) { continue }
+            let pid = words[i][0..words[i].len()-target.len()]
+            if hemium.support.parse_u64_strict(pid).is_none() { continue }
+            if words[i+2] != "user" || words[i+3] != "+" || words[i+5] != "kernel" { continue }
+            let user = usage_percent(words[i+1])
+            let kernel = usage_percent(words[i+4])
+            if !user.is_empty() && !kernel.is_empty() {
+                return .Some("[[\"user\",\"kernel\"],[\"$user\",\"$kernel\"]]")
+            }
+        }
+    }
+    .None
+}
+
+priv fn net_fields(line: str) -> Map<str,str> {
+    let values = Map.new<str,str>()
+    for word in std.text.split_whitespace(line) {
+        let pair = word.split("=")
+        if pair.len() == 2 { values.insert(pair[0].clone(), pair[1].clone()) }
+    }
+    values
+}
+
+priv fn performance_network(raw: str) -> Option<str> {
+    // Only the aggregate Xt history is public. Never consume per-UID
+    // histories, subscriber IDs, interface names or network identifiers.
+    let in_xt = false
+    let aggregate = true
+    let has_pending_count = false
+    let saw_sample = false
+    let duration = "null"
+    let columns = Vec.new<str>()
+    let rows = Vec.new<str>()
+    for line in raw.lines() {
+        let text = line.trim()
+        if !in_xt {
+            if text == "Xt stats:" { in_xt = true }
+            continue
+        }
+        if text.ends_with("stats:") { break }
+        if text.starts_with("Pending bytes:") {
+            has_pending_count = hemium.support.parse_u64_strict(text[14..text.len()].trim()).is_some()
+            continue
+        }
+        if text.starts_with("ident=") {
+            aggregate = true
+            for field in std.text.split_whitespace(text) {
+                if field.starts_with("uid=") && field != "uid=-1" { aggregate = false }
+            }
+            duration = "null"
+            continue
+        }
+        if !aggregate { continue }
+        if text.starts_with("NetworkStatsHistory:") {
+            duration = metric(hemium.read(net_fields(text), "bucketDuration"))
+            continue
+        }
+        if !text.starts_with("bucketStart=") && !text.starts_with("st=") { continue }
+        saw_sample = true
+        if duration == "null" { continue }
+        if columns.is_empty() {
+            columns = if text.starts_with("st=") {
+                ["st","activeTime","rb","rp","tb","tp","op","bucketDuration"]
+            } else {
+                ["bucketStart","activeTime","rxBytes","rxPackets","txBytes","txPackets","operations","bucketDuration"]
+            }
+        }
+        let sample = net_fields(text)
+        let values = Vec.new<str>()
+        for name in columns {
+            if name == "bucketDuration" { values.push(duration.clone()) }
+            else { values.push(metric(hemium.read(sample, name))) }
+        }
+        if values[0] == "null" || (values[2] == "null" && values[4] == "null") { continue }
+        if rows.is_empty() { rows.push(std.json.encode(columns)) }
+        rows.push(hemium.list(values))
+    }
+    // Android can report pending bytes before the first bucket closes.
+    // Appium returns an empty array in that case, with no invented header.
+    if rows.is_empty() && (!has_pending_count || saw_sample) { return .None }
+    .Some(hemium.list(rows))
+}
+
+pub fn performance_data(d: Device, action: str, args: str) -> hemium.Reply needs { std.sys.Process } {
+    if action == "getPerformanceDataTypes" { return hemium.ok(PERFORMANCE_TYPES) }
+    if action != "getPerformanceData" { return hemium.err("unknown method", "Unknown performance command") }
+    let package_name = hemium.text(args, "packageName")
+    if !performance_package(package_name) { return hemium.err("invalid argument", "Expected an Android packageName") }
+    let kind = hemium.lower(hemium.text(args, "dataType"))
+    let argv: Vec<str> = match kind {
+        "cpuinfo" => ["shell", "dumpsys", "cpuinfo"],
+        "memoryinfo" => ["shell", "dumpsys", "meminfo", package_name.clone()],
+        "batteryinfo" => ["shell", "dumpsys", "battery"],
+        "networkinfo" => ["shell", "dumpsys", "netstats"],
+        _ => return hemium.err("invalid argument", "Expected a performance dataType from $PERFORMANCE_TYPES"),
+    }
+    // The legacy endpoint's dataReadTimeout argument counts attempts.
+    // Bound the total number of read-only diagnostic invocations.
+    let timeout = hemium.field(args, "dataReadTimeout")
+    let attempts = if timeout.is_empty() { 2u64 } else { hemium.support.parse_u64_strict(timeout) ?? 0 }
+    if attempts == 0 || attempts > 5 {
+        return hemium.err("invalid argument", "Expected dataReadTimeout from 1 to 5")
+    }
+    for _ in 0..attempts {
+        let .Ok(output) = invoke(d, argv) else { continue }
+        let sample = match kind {
+            "cpuinfo" => performance_cpu(output, package_name),
+            "memoryinfo" => performance_memory(output, package_name),
+            "batteryinfo" => performance_battery(output),
+            _ => performance_network(output),
+        }
+        if sample is .Some(table) { return hemium.ok(table) }
+    }
+    hemium.err("unknown error", "No readable $kind sample was returned by Android")
+}

@@ -1,0 +1,185 @@
+// appium-android-driver 17.0.24 commands/{appearance,network,geolocation,
+// lock/exports,system-bars} and appium-adb tools/{device-settings,lockmgmt}.
+namespace hemium.android
+
+priv fn status_matches(pattern: str, output: str) -> bool {
+    let .Ok(matcher) = try regex.Matcher.compile(pattern, regex.CompileOptions {}) else { return false }
+    regex.is_match(matcher, output)
+}
+
+// Multiple displays can report different mScreenOnFully flags. A missing
+// flag, or at least one fully lit display, counts as on for this check.
+priv fn screen_locked(window: str, power: str) -> bool {
+    if window.contains("mShowingLockscreen=true") || window.contains("mDreamingLockscreen=true") { return true }
+    if window.contains("mInputRestricted=true") &&
+        status_matches(r#"KeyguardStateMonitor\s+mIsShowing=true"#, window) &&
+        status_matches(r#"\s+mInputRestricted=true"#, window) { return true }
+    let display = hemium.lower(window)
+    if display.contains("keyguard") && status_matches(r#"mcurrentfocus.+keyguard"#, display) { return true }
+    if display.contains("mscreenonfully=") && status_matches(r#"mscreenonfully=\w+"#, display) &&
+        !status_matches(r#"mscreenonfully=true\b"#, display) { return true }
+    if display.contains("screenstate=screen_state_off") &&
+        status_matches(r#"\s+screenstate=screen_state_off"#, display) { return true }
+    status_matches(r#"(?im)^[\s\w]+wakefulness[^=]*=Dozing\r?$"#, power)
+}
+
+priv fn gps_enabled(output: str, modern: bool) -> bool {
+    if modern { return output.contains("true") }
+    for provider in output.split(",") {
+        if provider.trim() == "gps" { return true }
+    }
+    false
+}
+
+priv fn location_status(d: Device) -> hemium.Reply needs { std.sys.Process } {
+    let .Ok(raw) = invoke(d, ["shell", "getprop", "ro.build.version.sdk"]) else {
+        return hemium.err("unknown error", "Cannot read Android API level")
+    }
+    let api = std.num.parse_u64(raw) ?? 0
+    if api == 0 { return hemium.err("unknown error", "Invalid Android API level") }
+    // Android S previews still reported SDK 30. Android 12 stopped exposing
+    // the provider list, so Appium uses the system location switch instead.
+    let modern = api >= 31
+    if api == 30 {
+        if invoke(d, ["shell", "getprop", "ro.build.version.release"]) is .Ok(release) {
+            modern = hemium.lower(release) == "s"
+        }
+    }
+    let result = if modern {
+        invoke(d, ["shell", "cmd", "location", "is-location-enabled"])
+    } else {
+        invoke(d, ["shell", "settings", "get", "secure", "location_providers_allowed"])
+    }
+    let .Ok(output) = result else { return hemium.err("unknown error", "Cannot read Android location state") }
+    hemium.ok(std.json.encode(gps_enabled(output, modern)))
+}
+
+priv fn connectivity_services(raw: str) -> Option<Vec<str>> {
+    if raw.is_empty() { return .Some(["wifi", "data", "airplaneMode"]) }
+    let services = Vec.new<str>()
+    if hemium.kind(raw) == "string" { services.push(hemium.string(raw)) }
+    else {
+        let .Ok(names) = try std.json.decode<Vec<str>>(raw) else { return .None }
+        services = move names
+    }
+    for name in services {
+        if name != "wifi" && name != "data" && name != "airplaneMode" { return .None }
+    }
+    .Some(move services)
+}
+
+// appium-adb treats only a numeric zero as off. An unset setting returned
+// by Android as "null" has the same result as a nonzero value.
+priv fn connectivity_setting(raw: str) -> u64 {
+    let value = raw.trim()
+    let start = if value.starts_with("+") || value.starts_with("-") { 1u64 } else { 0u64 }
+    let end = start
+    while end < value.len() && std.text.is_ascii_digit(value.byte(end)) { end += 1 }
+    let number = std.num.parse_u64(value[start..end]) ?? 1
+    if value.starts_with("-") && number != 0 { return 1 }
+    number
+}
+
+priv fn connectivity(d: Device, args: str) -> hemium.Reply needs { std.sys.Process } {
+    let .Some(services) = connectivity_services(hemium.field(args, "services")) else {
+        return hemium.err("invalid argument", "Expected one or more of wifi, data, airplaneMode")
+    }
+    let result = Map.new<str,str>()
+    let wifi = 0u64
+    if services.contains("wifi") {
+        let .Ok(value) = invoke(d, ["shell", "settings", "get", "global", "wifi_on"]) else {
+            return hemium.err("unknown error", "Cannot read Android Wi-Fi state")
+        }
+        wifi = connectivity_setting(value)
+    }
+    if services.contains("data") {
+        let .Ok(value) = invoke(d, ["shell", "settings", "get", "global", "mobile_data"]) else {
+            return hemium.err("unknown error", "Cannot read Android mobile data state")
+        }
+        result.insert("data", std.json.encode(connectivity_setting(value) != 0))
+    }
+    // Wi-Fi state 3 survives disabling airplane mode on some older Android
+    // releases. Read the switch even for a Wi-Fi-only request in that case.
+    let airplane = false
+    if wifi == 3 || services.contains("airplaneMode") {
+        let .Ok(value) = invoke(d, ["shell", "settings", "get", "global", "airplane_mode_on"]) else {
+            return hemium.err("unknown error", "Cannot read Android airplane mode")
+        }
+        airplane = connectivity_setting(value) != 0
+        if services.contains("airplaneMode") { result.insert("airplaneMode", std.json.encode(airplane)) }
+    }
+    if services.contains("wifi") {
+        result.insert("wifi", std.json.encode(wifi != 0 && (wifi != 3 || !airplane)))
+    }
+    hemium.ok(hemium.pack(result))
+}
+
+priv fn ui_mode_value(raw: str) -> Option<str> {
+    let .Ok(pattern) = try regex.Matcher.compile(r#":\s+(\w+)"#, regex.CompileOptions {}) else { return .None }
+    let .Some(matched) = pattern.captures(raw) else { return .None }
+    matched.text(raw, 1)
+}
+
+priv fn ui_mode(d: Device, args: str, setter: bool) -> hemium.Reply needs { std.sys.Process } {
+    let mode = match hemium.text(args, "mode") {
+        "night" => "night",
+        "car" => "car",
+        _ => return hemium.err("invalid argument", "Expected Android UI mode night or car"),
+    }
+    let argv: Vec<str> = ["shell", "cmd", "uimode", mode.clone()]
+    if setter {
+        let value = match hemium.text(args, "value") {
+            "yes" => "yes",
+            "no" => "no",
+            "auto" => "auto",
+            "custom_schedule" => "custom_schedule",
+            "custom_bedtime" => "custom_bedtime",
+            _ => return hemium.err("invalid argument", "Unsupported Android UI mode value"),
+        }
+        if mode == "car" && value != "yes" && value != "no" {
+            return hemium.err("invalid argument", "Android car mode accepts only yes or no")
+        }
+        argv.push(move value)
+    }
+    let .Ok(output) = invoke(d, argv) else { return hemium.err("unknown error", "Android UI mode command failed") }
+    if setter { return hemium.ok("null") }
+    let .Some(value) = ui_mode_value(output) else {
+        return hemium.err("unknown error", "Cannot parse the Android UI mode response")
+    }
+    hemium.ok(hemium.quote(value))
+}
+
+priv fn status_bar(d: Device, args: str) -> hemium.Reply needs { std.sys.Process } {
+    let command = match hemium.text(args, "command") {
+        "expandNotifications" => "expand-notifications",
+        "expandSettings" => "expand-settings",
+        "collapse" => "collapse",
+        "getStatusIcons" => "get-status-icons",
+        _ => return hemium.err("invalid argument",
+            "Expected status bar command expandNotifications, expandSettings, collapse or getStatusIcons"),
+    }
+    let .Ok(output) = invoke(d, ["shell", "cmd", "statusbar", command.clone()]) else {
+        return hemium.err("unknown error", "Android status bar command failed")
+    }
+    hemium.ok(hemium.quote(output))
+}
+
+pub fn device_status(d: Device, action: str, args: str) -> hemium.Reply needs { std.sys.Process } {
+    match action {
+        "isLocked" => {
+            let .Ok(window) = invoke(d, ["shell", "dumpsys", "window"]) else {
+                return hemium.err("unknown error", "Cannot read Android window state")
+            }
+            let .Ok(power) = invoke(d, ["shell", "dumpsys", "power"]) else {
+                return hemium.err("unknown error", "Cannot read Android power state")
+            }
+            hemium.ok(std.json.encode(screen_locked(window, power)))
+        },
+        "isGpsEnabled" => location_status(d),
+        "getConnectivity" => connectivity(d, args),
+        "getUiMode" => ui_mode(d, args, false),
+        "setUiMode" => ui_mode(d, args, true),
+        "statusBar" => status_bar(d, args),
+        _ => hemium.err("unknown method", "Unsupported Android device status operation"),
+    }
+}

@@ -1,0 +1,189 @@
+// Device outputs and argument vectors for appium-android-driver 17.0.24.
+// Tests use a local Process layer with no device, shell or executable.
+namespace hemium.android
+
+test "android_status lock detection combines display, focus, keyguard and power state" {
+    assert !screen_locked("", "")
+    assert !screen_locked("mScreenOnFully=false\n  mScreenOnFully=TRUE", "mWakefulness=Awake")
+    assert !screen_locked("mCurrentFocus=Window{App}\nKeyguardStateMonitor\n  mIsShowing=true\n  mInputRestricted=false", "")
+    assert !screen_locked("mIsShowing=true\n mInputRestricted=true\n mScreenOnFully=true", "mWakefulness=Asleep")
+    for output in ["mShowingLockscreen=true", "mDreamingLockscreen=true",
+                   "KeyguardStateMonitor\n   mIsShowing=true\n   mInputRestricted=true",
+                   "mCurrentFocus=Window{123 u0 Keyguard}", "mScreenOnFully=false",
+                   "  screenState=SCREEN_STATE_OFF"] {
+        assert screen_locked(output, "")
+    }
+    assert screen_locked("", "Power Manager State:\n  mWakefulness=Dozing\n  other=true")
+    assert screen_locked("mScreenOnFully=true", "  getWakefulnessLocked()=Dozing")
+}
+
+test "android_status parses provider tokens, UI mode responses and settings values" {
+    assert gps_enabled("  network, gps,passive  ", false)
+    assert !gps_enabled("network,notgps", false)
+    assert !gps_enabled("null", false)
+    assert gps_enabled("true\n", true)
+    assert !gps_enabled("false", true)
+    assert (ui_mode_value("Night mode: no") ?? "") == "no"
+    assert (ui_mode_value("Night mode:   custom_bedtime (automatic)") ?? "") == "custom_bedtime"
+    assert (ui_mode_value("Car mode:\tyes") ?? "") == "yes"
+    assert ui_mode_value("Night mode:") is .None
+    assert ui_mode_value("unsupported") is .None
+    assert connectivity_setting("0\n") == 0
+    assert connectivity_setting("2") == 2
+    assert connectivity_setting("003") == 3
+    assert connectivity_setting("null") != 0
+}
+
+priv fn status_device(serial: str = "current") -> Device {
+    Device { serial: serial.clone(), adb: "/sdk/adb", adb_port: 15037 }
+}
+
+priv layer StatusProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        assert cmd.program == "/sdk/adb" && cmd.timeout_ns > 0
+        assert cmd.args.len() >= 7
+        assert cmd.args[0] == "-P" && cmd.args[1] == "15037" && cmd.args[2] == "-s"
+        let serial = cmd.args[3].clone()
+        let full = std.text.join(cmd.args, "|")
+        let prefix = "-P|15037|-s|$serial|"
+        let action = full[prefix.len()..full.len()]
+        if serial == "failure" { return std.sys.Output { status: .Code(1), stdout: "", stderr: "offline" } }
+        assert serial != "reject"
+        let out = match action {
+            "shell|dumpsys|window" => "mScreenOnFully=true",
+            "shell|dumpsys|power" => if serial == "doze" { "mWakefulness=Dozing" } else { "mWakefulness=Awake" },
+            "shell|getprop|ro.build.version.sdk" => if serial == "old" || serial == "preview" { "30" } else { "35" },
+            "shell|getprop|ro.build.version.release" => if serial == "preview" { "S" } else { "11" },
+            "shell|cmd|location|is-location-enabled" => {
+                assert serial != "old"
+                "true"
+            },
+            "shell|settings|get|secure|location_providers_allowed" => {
+                assert serial == "old"
+                "network,passive"
+            },
+            "shell|settings|get|global|wifi_on" => {
+                if serial == "override" { "2" } else if serial == "off" { "0" } else { "3" }
+            },
+            "shell|settings|get|global|mobile_data" => {
+                assert serial == "current" || serial == "data"
+                "0"
+            },
+            "shell|settings|get|global|airplane_mode_on" => {
+                assert serial != "data" && serial != "off"
+                if serial == "restored" { "0" } else { "1" }
+            },
+            "shell|cmd|uimode|night" => if serial == "malformed" { "unsupported" } else { "Night mode: auto" },
+            "shell|cmd|uimode|car" => "Car mode: no",
+            "shell|cmd|uimode|night|yes" | "shell|cmd|uimode|night|no" | "shell|cmd|uimode|night|auto" |
+            "shell|cmd|uimode|night|custom_schedule" | "shell|cmd|uimode|night|custom_bedtime" |
+            "shell|cmd|uimode|car|yes" | "shell|cmd|uimode|car|no" => "Changed",
+            "shell|cmd|statusbar|expand-notifications" | "shell|cmd|statusbar|expand-settings" |
+            "shell|cmd|statusbar|collapse" => "",
+            "shell|cmd|statusbar|get-status-icons" => "alarm_clock\nwifi\n",
+            _ => { assert false; "" },
+        }
+        std.sys.Output { status: .Code(0), stdout: move out, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/hemium" }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { assert false }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) { assert false }
+}
+
+test "android_status returns lock and location booleans across Android SDK generations" {
+    provide { StatusProcess } {
+        assert device_status(status_device(), "isLocked", "{}").body == "false"
+        assert device_status(status_device("doze"), "isLocked", "{}").body == "true"
+        assert device_status(status_device(), "isGpsEnabled", "{}").body == "true"
+        assert device_status(status_device("old"), "isGpsEnabled", "{}").body == "false"
+        assert device_status(status_device("preview"), "isGpsEnabled", "{}").body == "true"
+    }
+}
+
+test "android_status filters connectivity and distinguishes airplane overrides from restored Wi-Fi" {
+    provide { StatusProcess } {
+        let all = device_status(status_device(), "getConnectivity", "{}")
+        assert all.status == 200 && hemium.support.is_equal(all.body, r#"{"wifi":false,"data":false,"airplaneMode":true}"#)
+        let wifi = r#"{"services":"wifi"}"#
+        assert device_status(status_device("restored"), "getConnectivity", wifi).body == r#"{"wifi":true}"#
+        assert device_status(status_device("off"), "getConnectivity", wifi).body == r#"{"wifi":false}"#
+        assert device_status(status_device("data"), "getConnectivity", r#"{"services":"data"}"#).body == r#"{"data":false}"#
+        let subset = device_status(status_device("override"), "getConnectivity", r#"{"services":["airplaneMode","wifi","wifi"]}"#)
+        assert hemium.support.is_equal(subset.body, r#"{"wifi":true,"airplaneMode":true}"#)
+        assert device_status(status_device("reject"), "getConnectivity", r#"{"services":[]}"#).body == "{}"
+    }
+}
+
+test "android_status validates connectivity services before the first settings read" {
+    provide { StatusProcess } {
+        let d = status_device("reject")
+        for services in [r#"["wifi","bluetooth"]"#, r#""airplane""#, "null", "1", "false", "{}", "[true]", r#"["wifi",null]"#] {
+            let reply = device_status(d, "getConnectivity", "{\"services\":$services}")
+            assert reply.status == 400 && hemium.text(reply.body, "error") == "invalid argument"
+        }
+    }
+}
+
+test "android_status UI mode getters return strings and successful writes return null" {
+    provide { StatusProcess } {
+        let d = status_device()
+        assert device_status(d, "getUiMode", r#"{"mode":"night"}"#).body == "\"auto\""
+        assert device_status(d, "getUiMode", r#"{"mode":"car"}"#).body == "\"no\""
+        for mode in ["car", "night"] {
+            for value in ["yes", "no", "auto", "custom_schedule", "custom_bedtime"] {
+                let args = "{\"mode\":\"$mode\",\"value\":\"$value\"}"
+                if mode == "car" && value != "yes" && value != "no" {
+                    assert device_status(status_device("reject"), "setUiMode", args).status == 400
+                } else {
+                    let reply = device_status(d, "setUiMode", args)
+                    assert reply.status == 200 && reply.body == "null"
+                }
+            }
+        }
+        let bad = device_status(status_device("malformed"), "getUiMode", r#"{"mode":"night"}"#)
+        assert bad.status == 500 && hemium.text(bad.body, "error") == "unknown error"
+    }
+}
+
+test "android_status status bar returns raw text including empty results and icon lines" {
+    provide { StatusProcess } {
+        let d = status_device()
+        for command in ["expandNotifications", "expandSettings", "collapse"] {
+            let reply = device_status(d, "statusBar", "{\"command\":\"$command\"}")
+            assert reply.status == 200 && reply.body == "\"\""
+        }
+        let icons = device_status(d, "statusBar", r#"{"command":"getStatusIcons","component":"unused"}"#)
+        assert icons.status == 200 && hemium.string(icons.body) == "alarm_clock\nwifi"
+    }
+}
+
+test "android_status rejects unsupported commands and values without contacting Android" {
+    provide { StatusProcess } {
+        let d = status_device("reject")
+        for args in ["{}", r#"{"mode":"night yes"}"#, r#"{"mode":"car extra"}"#, r#"{"mode":true}"#] {
+            assert device_status(d, "getUiMode", args).status == 400
+        }
+        for args in [r#"{"mode":"night"}"#, r#"{"mode":"car","value":true}"#, r#"{"mode":"night","value":"yes extra"}"#] {
+            assert device_status(d, "setUiMode", args).status == 400
+        }
+        for command in ["addTile", "removeTile", "clickTile", "collapse now", "get-status-icons", ""] {
+            assert device_status(d, "statusBar", "{\"command\":\"$command\"}").status == 400
+        }
+        for action in ["unlock", "lock", "setConnectivity", "toggleGps", "shell"] {
+            assert device_status(d, action, "{}").status != 200
+        }
+    }
+}
+
+test "android_status propagates ADB failures without manufacturing status values" {
+    provide { StatusProcess } {
+        let d = status_device("failure")
+        let params = r#"{"mode":"night","value":"no","command":"collapse"}"#
+        for action in ["getConnectivity", "isGpsEnabled", "isLocked", "statusBar", "setUiMode", "getUiMode"] {
+            let reply = device_status(d, action, params)
+            assert reply.status == 500 && hemium.text(reply.body, "error") == "unknown error"
+        }
+    }
+}

@@ -1,0 +1,118 @@
+// UiAutomator2 10.13.4 commands/screenshot.ts, mobile: screenshots.
+// SurfaceFlinger IDs are unsigned 64-bit numbers, not Android logical
+// display indices. Keep the exact decimal spelling across the JSON boundary.
+namespace hemium.android
+
+priv const MAX_DISPLAYS: u64 = 16
+priv const SCREENSHOTS_LIMIT: u64 = 33554432
+priv const DISPLAY_PNG_LIMIT: u64 = 16777216
+
+priv fn display_number(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 20 { return false }
+    for i in 0..raw.len() { if !std.text.is_ascii_digit(raw.byte(i)) { return false } }
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    let .Some(id) = parsed else { return false }
+    std.text.show(id) == raw
+}
+
+priv fn display_words(raw: str) -> Vec<str> {
+    let words = Vec.new<str>()
+    for token in raw.replace("\t", " ").split(" ") {
+        if !token.is_empty() { words.push(token.clone()) }
+    }
+    words
+}
+
+// Both HWC panels without EDID and virtual displays may have no name.
+// The default flag is tied to HWC 0, never to the order of the lines.
+priv fn surface_displays(raw: str) -> Result<Map<str,str>,str> {
+    if raw.len() > 1048576 { return .Err("Android display information is too large") }
+    let displays = Map.new<str,str>()
+    for line in raw.split("\n") {
+        if !line.starts_with("Display") || line.len() > 8192 { continue }
+        let open = std.text.find(line, "(") ?? line.len()
+        if open == line.len() || open == 0 || !std.text.is_ascii_space(line.byte(open-1)) { continue }
+        let end = std.text.find_from(line, "):", open + 1) ?? line.len()
+        if end == line.len() { continue }
+        let header = display_words(line[0..open].clone())
+        if header.len() != 2 || header[0] != "Display" || !display_number(header[1]) { continue }
+        let id = header[1].clone()
+        let kind = display_words(line[open+1..end].clone())
+        let primary = false
+        if kind.len() == 3 && kind[0] == "HWC" && kind[1] == "display" && display_number(kind[2]) {
+            primary = kind[2] == "0"
+        } else if kind.len() != 2 || kind[0] != "Virtual" || kind[1] != "display" { continue }
+        let details = line[end+2..line.len()].trim()
+        if details == "disconnected" { continue }
+        let meta = "{\"id\":\"$id\",\"isDefault\":$primary"
+        let marker = "displayName=\""
+        if (try std.text.find(details, marker)) is .Ok(index) {
+            let start = index + marker.len()
+            let stop = std.text.find_byte_in(details, start, details.len(), 34)
+            if stop > start && stop < details.len() { meta.push(",\"name\":${hemium.quote(details[start..stop])}") }
+        }
+        meta.push("}")
+        displays.insert(move id, move meta)
+        if displays.len() > MAX_DISPLAYS { return .Err("Too many Android displays") }
+    }
+    if displays.is_empty() { return .Err("Cannot determine the information about connected Android displays") }
+    .Ok(move displays)
+}
+
+// A remote shell pipeline may exit successfully if screencap failed and the
+// encoder read nothing. Require a complete PNG envelope before returning it.
+priv fn display_png(raw: str, limit: u64) -> Result<str,str> {
+    if raw.len() > limit + limit / 16 { return .Err("Android screenshot exceeds the size limit") }
+    let data = raw.replace("\r", "").replace("\n", "")
+    if data.len() > limit { return .Err("Android screenshot exceeds the size limit") }
+    let .Ok(bytes) = try std.enc.base64_decode_vec(data, .Standard) else { return .Err("Invalid screenshot encoding") }
+    if bytes.len() < 45 || !std.bytes.starts_with(bytes, [137u8,80,78,71,13,10,26,10]) ||
+        !std.bytes.ends_with(bytes, [0u8,0,0,0,73,69,78,68,174,66,96,130]) {
+        return .Err("Missing or incomplete Android display screenshot")
+    }
+    .Ok(move data)
+}
+
+pub fn display_screenshots(d: Device, args: str) -> hemium.Reply needs { std.sys.Process } {
+    if hemium.kind(args) != "object" { return hemium.err("invalid argument", "Expected screenshot options") }
+    let input = hemium.field(args, "displayId")
+    let selected = if input.is_empty() || input == "null" { "" }
+        else if hemium.kind(input) == "string" { hemium.string(input) }
+        else { input.clone() }
+    if !selected.is_empty() && !display_number(selected) {
+        return hemium.err("invalid argument", "Expected a decimal Android display identifier")
+    }
+    let .Ok(raw) = invoke(d, ["shell", "dumpsys", "SurfaceFlinger", "--display-id"]) else {
+        return hemium.err("unknown error", "Cannot query connected Android displays")
+    }
+    let displays = match surface_displays(raw) {
+        .Ok(infos) => move infos,
+        .Err(reason) => return hemium.err("unknown error", reason),
+    }
+    if !selected.is_empty() && !displays.contains(selected) {
+        return hemium.err("unknown error", "The provided display identifier '$selected' is not known. Only the following displays have been detected: ${hemium.pack(displays)}")
+    }
+    // Serial capture bounds process count and peak memory. Only a validated
+    // identifier from SurfaceFlinger's inventory enters the fixed pipeline.
+    let out = "{"
+    for id in displays.keys_view() {
+        if !selected.is_empty() && selected != id { continue }
+        let info = hemium.read(displays, id)
+        if out.len() > 1 { out.push(",") }
+        out.push("\"$id\":")
+        out.push(info[0..info.len()-1])
+        out.push(",\"payload\":\"")
+        if out.len() + 3 >= SCREENSHOTS_LIMIT { return hemium.err("unknown error", "Android screenshots exceed the size limit") }
+        let room = std.num.min(DISPLAY_PNG_LIMIT, SCREENSHOTS_LIMIT - out.len() - 3)
+        let .Ok(encoded) = invoke(d, ["shell", "screencap", "-p", "-d", id.clone(), "|", "base64"]) else {
+            return hemium.err("unknown error", "Cannot capture Android display $id")
+        }
+        match display_png(encoded, room) {
+            .Ok(payload) => out.push(payload),
+            .Err(reason) => return hemium.err("unknown error", "$reason (display $id)"),
+        }
+        out.push("\"}")
+    }
+    out.push("}")
+    hemium.Reply { body: move out }
+}

@@ -1,0 +1,165 @@
+// Fixed samples of Android's dumpsys table formats. No device is used.
+namespace hemium.android
+
+priv const MEMORY_SAMPLE: str = """
+** MEMINFO in pid 821 [org.demo:worker] **
+  Native Heap 180 110 0 0 240 160 80
+  TOTAL   180 110 0 0 240 160 80
+** MEMINFO in pid 820 [org.demo] **
+                 Pss  Private  Private  SwapPss  Rss  Heap  Heap  Heap
+               Total    Dirty    Clean    Dirty Total Size Alloc  Free
+  Native Heap   8406     8296        0        0 12240 26519 10344 16175
+  Dalvik Heap   7024     6132        0        0 21678 12000  9000  3000
+  Dalvik Other   901      200        0        0   987
+  EGL mtrack    1250     1200        0        0  1250
+  GL mtrack     2200     2100        0        0  2200
+     TOTAL     42588    18360     1234      120 55011 38519 19344 19175
+   TOTAL PSS: 42588    TOTAL RSS: 55011    TOTAL SWAP PSS: 120
+"""
+
+priv const CPU_SAMPLE: str = """
+CPU usage from 10ms to 0ms ago:
+  10% 998/org.demo.extra: 6.5% user + 3.5% kernel
+  10% 999/org.demo:worker: 1% user + 9% kernel
+  +0% 820/org.demo: 0.1% user + 0.2% kernel / faults: 70 minor
+  11% TOTAL: 9% user + 2% kernel
+"""
+
+priv const NETWORK_SAMPLE: str = """
+Dev stats:
+  NetworkStatsHistory: bucketDuration=13
+    st=99 rb=12 tb=23
+Xt stats:
+  Pending bytes: 0
+  History since boot:
+  ident=[{type=MOBILE, subscriberId=unrelated}] uid=-1 set=ALL tag=0x0
+    NetworkStatsHistory: bucketDuration=3600
+      (omitting 12 buckets)
+      st=1483984800 rb=0 rp=0 tb=12031 tp=184 op=0
+      st=1483988400 rb=12 tb=38476 tp=587 op=0
+  ident=[{type=WIFI, networkId=omitted}] uid=-1 set=ALL tag=0x0
+    NetworkStatsHistory: bucketDuration=7200
+      st=1483999200 rb=31 rp=4 tb=94 tp=3 op=2
+Uid stats:
+    NetworkStatsHistory: bucketDuration=1
+      st=9999999999 rb=111 rp=222 tb=333 tp=444 op=5
+"""
+
+priv layer PerformanceProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        assert cmd.program == "/sdk/adb" && cmd.timeout_ns > 0
+        let prefix: Vec<str> = ["-P", "15037", "-s", "emulator-5558", "shell", "dumpsys"]
+        assert cmd.args.len() >= 7
+        for i in 0..prefix.len() { assert cmd.args[i] == prefix[i] }
+        let name = cmd.args[6]
+        if name == "meminfo" {
+            assert cmd.args.len() == 8 && cmd.args[7] == "org.demo"
+        } else { assert cmd.args.len() == 7 }
+        let raw = match name {
+            "meminfo" => MEMORY_SAMPLE.clone(),
+            "cpuinfo" => CPU_SAMPLE.clone(),
+            "battery" => "Current Battery Service state:\n  status: 2\r\n  level: 87\r\n  scale: 100\n",
+            "netstats" => NETWORK_SAMPLE.clone(),
+            _ => { assert false; "" },
+        }
+        std.sys.Output { status: .Code(0), stdout: move raw, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/hemium" }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { assert false }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) { assert false }
+}
+
+test "android_performance discovery and fixed diagnostic invocations return Appium tables" {
+    provide { PerformanceProcess } {
+        let d = test_device()
+        let types = performance_data(d, "getPerformanceDataTypes", "{}")
+        assert types.status == 200 && types.body == r#"["cpuinfo","memoryinfo","batteryinfo","networkinfo"]"#
+        for kind in hemium.array(types.body) {
+            let args = "{\"packageName\":\"org.demo\",\"dataType\":$kind}"
+            let result = performance_data(d, "getPerformanceData", args)
+            assert result.status == 200
+            let rows = hemium.array(result.body)
+            assert rows.len() >= 2 && hemium.array(rows[0]).len() == hemium.array(rows[1]).len()
+            if hemium.string(kind) == "cpuinfo" { assert result.body == r#"[["user","kernel"],["0.1","0.2"]]"# }
+            if hemium.string(kind) == "batteryinfo" { assert result.body == r#"[["power"],["87"]]"# }
+            if hemium.string(kind) == "networkinfo" { assert rows.len() == 4 }
+            if hemium.string(kind) == "memoryinfo" { assert hemium.array(rows[0]).len() == 15 }
+        }
+        let mixed = performance_data(d, "getPerformanceData", r#"{"packageName":"org.demo","dataType":"BatteryInfo","dataReadTimeout":1}"#)
+        assert mixed.status == 200 && mixed.body == r#"[["power"],["87"]]"#
+    }
+}
+
+test "android_performance memory supports API 26 and API 30 layouts without borrowing another process's counters" {
+    let current = performance_memory(MEMORY_SAMPLE, "org.demo") ?? "[]"
+    let table = hemium.array(current)
+    assert table.len() == 2
+    assert hemium.support.is_equal(table[0], """
+    ["totalPrivateDirty","nativePrivateDirty","dalvikPrivateDirty","eglPrivateDirty","glPrivateDirty",
+     "totalPss","nativePss","dalvikPss","eglPss","glPss","nativeHeapAllocatedSize","nativeHeapSize",
+     "nativeRss","dalvikRss","totalRss"]
+    """)
+    assert table[1] == r#"["18360","8296","6132","1200","2100","42588","8406","7024","1250","2200","10344","26519","12240","21678","55011"]"#
+    let legacy = "  Native Heap\t11  12  13  14  15  16 17\r\n Dalvik Heap 21 22 23 24 25 26 27\n TOTAL 31 32 33 34 35 36 37\n"
+    let old = hemium.array(performance_memory(legacy, "org.demo") ?? "[]")
+    assert old.len() == 2
+    assert old[1] == r#"["32","12","22",null,null,"31","11","21",null,null,"16","15",null,null,null]"#
+    assert performance_memory(MEMORY_SAMPLE, "org.other").is_none()
+    assert performance_memory("TOTAL PSS: 31 TOTAL RSS: 99 TOTAL SWAP PSS: 12", "org.demo").is_none()
+    assert performance_memory("TOTAL 31 nodex 3 4 5 6 7", "org.demo").is_none()
+}
+
+test "android_performance battery and CPU require named numeric metrics and an exact process" {
+    assert performance_battery("  level: 0\n  scale: 100") == .Some(r#"[["power"],["0"]]"#)
+    assert performance_battery("level: 100") == .Some(r#"[["power"],["100"]]"#)
+    for bad in ["plugged: true", "low level: 41", "level: 101", "level: no value", "level: -1"] {
+        assert performance_battery(bad).is_none()
+    }
+    assert performance_cpu(CPU_SAMPLE, "org").is_none()
+    assert performance_cpu("8% 42/org.demo: 5% user + 3% kernel", "org.demo") == .Some(r#"[["user","kernel"],["5","3"]]"#)
+    assert performance_cpu("8% 42/org.demo: 5.% user + 3% kernel", "org.demo").is_none()
+}
+
+test "android_performance aggregate network rows preserve the two key formats and isolate missing fields" {
+    let small = performance_network(NETWORK_SAMPLE) ?? "[]"
+    assert hemium.support.is_equal(small, """
+    [["st","activeTime","rb","rp","tb","tp","op","bucketDuration"],
+     ["1483984800",null,"0","0","12031","184","0","3600"],
+     ["1483988400",null,"12",null,"38476","587","0","3600"],
+     ["1483999200",null,"31","4","94","3","2","7200"]]
+    """)
+    let large = performance_network("""
+    Xt stats:
+      Pending bytes: 39250
+      NetworkStatsHistory: bucketDuration=3600000
+      bucketStart=1478098800000 activeTime=31824 rxBytes=21502 rxPackets=78 txBytes=17748 txPackets=90 operations=0
+    """) ?? "[]"
+    assert hemium.support.is_equal(large, """
+    [["bucketStart","activeTime","rxBytes","rxPackets","txBytes","txPackets","operations","bucketDuration"],
+     ["1478098800000","31824","21502","78","17748","90","0","3600000"]]
+    """)
+    assert performance_network("Xt stats:\n ident=[{}] uid=10001\n NetworkStatsHistory: bucketDuration=1\n st=1 rb=2 tb=3").is_none()
+    assert performance_network("Xt stats:\n NetworkStatsHistory: bucketDuration=1\n (omitting 5 buckets)").is_none()
+    assert performance_network("Xt stats:\n  Pending bytes: 0\n  History since boot:\nUid stats:") == .Some("[]")
+    assert performance_network("Xt stats:\n  Pending bytes: 1\n  st=19 rb=1 tb=3").is_none()
+}
+
+test "android_performance validates each request before reading data and reports absent samples" {
+    provide { PerformanceProcess } {
+        let d = test_device()
+        for pkg in ["", "1234", "bad name", ".org", "org.", "org..demo", "org.1app", "bad/name", "-n"] {
+            let args = "{\"packageName\":${hemium.quote(pkg)},\"dataType\":\"memoryinfo\"}"
+            assert performance_data(d, "getPerformanceData", args).status == 400
+        }
+        for bad in ["{}", r#"{"packageName":"org.demo","dataType":"other"}"#,
+                r#"{"packageName":"org.demo","dataType":"cpuinfo","dataReadTimeout":0}"#,
+                r#"{"packageName":"org.demo","dataType":"cpuinfo","dataReadTimeout":6}"#] {
+            assert performance_data(d, "getPerformanceData", bad).status == 400
+        }
+        let missing = performance_data(d, "getPerformanceData", r#"{"packageName":"org.missing","dataType":"cpuinfo"}"#)
+        assert missing.status == 500 && !missing.body.contains("org.demo")
+        assert performance_data(d, "unknown", "{}").status == 405
+    }
+}
