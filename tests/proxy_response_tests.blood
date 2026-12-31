@@ -221,3 +221,12 @@ test "proxyport unexpected diagnostics are bounded and preserve valid UTF-8" {
     assert result.status == 500 && msg.contains("502") && msg.contains("日…")
     assert !msg.contains(detail)
 }
+
+test "proxyport allows the Appium request deadline during driver provisioning" {
+    for path in ["/session", "/session/remote/element"] {
+        let .Ok(req) = prepare_request(8100, "POST", path, "{}", Map.new<str,str>()) else { assert false; return }
+        assert req.timeout.connect_ms == 10000
+        assert req.timeout.headers_ms == 240000 && req.timeout.total_ms == 240000
+        assert req.timeout.idle_ms == req.timeout.total_ms
+    }
+}

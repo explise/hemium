@@ -66,7 +66,10 @@ pub fn prepare_request(port: u16, method: str, path: str, body: str, headers: Ma
         _ => return .Err(hemium.err("unknown method", method)),
     }
     let url = hemium.network.appium_url(hemium.network.TEST_HOST, port, "", path)
-    let req = http.ClientRequest.new(verb, url).with_max_response_bytes(33554432)
+    // Appium's WebDriverProxy allows up to four minutes per request.
+    // A first Android session may provision the driver before sending headers.
+    let deadline = http.ClientTimeout { headers_ms: 240000, idle_ms: 240000, total_ms: 240000 }
+    let req = http.ClientRequest.new(verb, url).with_max_response_bytes(33554432).with_timeout(deadline)
     if !(verb is .Get) && !body.is_empty() {
         let kind = hemium.kind(body)
         if kind.is_empty() {
