@@ -2,13 +2,14 @@
 // The five pinned suites only import Node builtins and one session helper.
 import assert from 'node:assert/strict';
 import {launch} from './loopback.mjs';
+import {http} from './suites.mjs';
 import {startDriver} from './driver-host.mjs';
 import {createHash} from 'node:crypto';
 import {mkdtemp, readFile, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {registerHooks} from 'node:module';
 import {resolve} from 'node:path';
-import {after, before, describe} from 'node:test';
+import {after, before, describe, it} from 'node:test';
 import {pathToFileURL} from 'node:url';
 
 const [checkout, binary, dependencies, reference] = process.argv.slice(2);
@@ -17,8 +18,7 @@ const root = resolve(checkout, 'packages/fake-driver');
 const lib = resolve(dependencies, 'node_modules/webdriverio');
 assert.equal(JSON.parse(await readFile(resolve(lib, 'package.json'))).version, '10.3.0');
 const webdriver = pathToFileURL(resolve(lib, 'build/node.js')).href;
-// Keep the upstream driver.e2e.spec.ts execution order. Its standalone
-// driver reuses a single instance, and the alerts suite leaves a dialog up.
+// Keep the upstream driver.e2e.spec.ts execution order.
 const suites = [
   ['context', 'contextTests', '3e8d75544b4e08fda262973d84545831af57bd6dcffb053d1e56cb2a54e25a50'],
   ['find-element', 'findElementTests', 'db4b8dd72a8d41e0b972559ba6fc1cbeafe8f3bd5a12be25bcc4b65a55824550'],
@@ -111,8 +111,9 @@ describe('Appium 4.2.0 assertions against Hemium with ' + driver, {concurrency: 
       const {port, address} = upstream.address();
       assert.equal(address, '127.0.0.1');
       assert(port > 0);
+      assert.equal(upstream.routeName, 'Reference');
       options = [
-        '--driver-ports', JSON.stringify({Reference: port}),
+        '--driver-ports', JSON.stringify({[upstream.routeName]: port}),
         '--default-capabilities', '{"appium:automationName":"Reference"}',
       ];
     }
@@ -128,4 +129,47 @@ describe('Appium 4.2.0 assertions against Hemium with ' + driver, {concurrency: 
     }
   });
   for (const check of checks) check(context);
+  // A Hemium integration case, separate from the pinned upstream assertions.
+  it('keeps dialogs and custom state local to each overlapping session', async () => {
+    const open = new Set();
+    const call = async (method, path, body, status = 200) => {
+      const response = await http(method, processHandle.base + path, body, {throwOnError: false});
+      assert.equal(response.status, status, JSON.stringify(response.data));
+      return response.data.value;
+    };
+    async function create() {
+      const {sessionId} = await call('POST', '/session', {capabilities: {alwaysMatch: {
+        platformName: 'Fake', 'appium:app': xml, 'appium:deviceName': 'Commodore 64',
+      }}});
+      assert.ok(sessionId);
+      const path = '/session/' + encodeURIComponent(sessionId);
+      assert.ok(!open.has(path));
+      open.add(path);
+      return path;
+    }
+    async function close(path) {
+      await call('DELETE', path);
+      open.delete(path);
+    }
+    async function clean(path) {
+      assert.equal((await call('GET', path + '/alert/text', undefined, 404)).error, 'no such alert');
+      assert.equal(await call('GET', path + '/fakedriver'), null);
+    }
+    try {
+      const first = await create();
+      await call('POST', first + '/fakedriver', {thing: 'first'});
+      const element = await call('POST', first + '/element', {using: 'id', value: 'AlertButton'});
+      await call('POST', first + '/element/' + encodeURIComponent(element['element-6066-11e4-a52e-4f735466cecf']) + '/click', {});
+      const second = await create();
+      await clean(second);
+      await call('POST', second + '/fakedriver', {thing: 'second'});
+      assert.equal(await call('GET', first + '/alert/text'), 'Fake Alert');
+      await close(first);
+      assert.equal((await call('GET', first + '/fakedriver', undefined, 404)).error, 'invalid session id');
+      await clean(await create());
+      assert.equal(await call('GET', second + '/fakedriver'), 'second');
+    } finally {
+      for (const path of open) await close(path);
+    }
+  });
 });

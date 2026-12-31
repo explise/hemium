@@ -89,7 +89,7 @@ node tools/driver-host.mjs ./node-drivers appium-uiautomator2-driver 4724
 
 Then run `./hemium --driver-ports '{"UiAutomator2":4724}'`. Point your client at Hemium on port 4723 and request `platformName: Android`, `appium:automationName: UiAutomator2` and the intended emulator's `appium:udid`. End the session before stopping the processes. See the [Android check](CONTRIBUTING.md#android-emulator) for a complete client example.
 
-The host runs the installed package with your account's permissions. Use only trusted packages. It binds to IPv4 loopback, serves one driver instance and accepts one active session. The operator manages the packages and devices. Node plugins are unsupported.
+The host runs the installed package with your account's permissions. Use only trusted packages. It binds to IPv4 loopback and creates a fresh driver instance for each session. For overlapping device sessions choose separate devices and driver-specific ports, such as `appium:systemPort` on Android. The operator manages the packages and devices. Node plugins are unsupported.
 
 ## Check a build
 
