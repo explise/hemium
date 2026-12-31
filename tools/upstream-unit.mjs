@@ -138,7 +138,7 @@ if (!selected || selected === 'core') {
     errors,
   });
 }
-const groups = ['archward', 'caps', 'docutils', 'errors', 'logger', 'manifest', 'network', 'objects', 'proxy', 'schema', 'timeouts', 'util', 'xml'];
+const groups = ['archward', 'caps', 'docutils', 'errors', 'logger', 'manifest', 'network', 'objects', 'proxy', 'routes', 'schema', 'timeouts', 'util', 'xml'];
 if (selected && selected !== 'core' && !groups.includes(selected)) throw new Error(`Unknown group ${selected}`);
 for (const group of groups) {
   if (selected && selected !== group) continue;

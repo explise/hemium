@@ -1,0 +1,36 @@
+// Native entry points for Appium protocol and inspector assertions.
+namespace hemium.unit_api
+
+priv fn routes_catalog() -> hemium.Reply {
+    let routes = hemium.routes.compile()
+    let specs = Vec.new<str>()
+    for route in routes { specs.push(route.definition()) }
+    let data = Map.new<str,str>()
+    data.insert("specs", hemium.list(specs))
+    data.insert("full", std.json.encode(hemium.routes.method_index(routes)))
+    data.insert("w3c", std.json.encode(hemium.routes.method_index(routes, "core", true)))
+    data.insert("CREATE_SESSION_COMMAND", hemium.quote(hemium.routes.CREATE_SESSION_COMMAND))
+    data.insert("DELETE_SESSION_COMMAND", hemium.quote(hemium.routes.DELETE_SESSION_COMMAND))
+    data.insert("GET_STATUS_COMMAND", hemium.quote(hemium.routes.GET_STATUS_COMMAND))
+    data.insert("NO_SESSION_ID_COMMANDS", std.json.encode(hemium.routes.no_session_id_commands()))
+    data.insert("BIDI_COMMANDS", hemium.inspector.BIDI.clone())
+    hemium.ok(hemium.pack(data))
+}
+
+pub fn test_routes(name: str, args: Vec<str>) -> hemium.Reply {
+    let a = args.get(0) ?? "null"
+    let b = args.get(1) ?? "null"
+    let c = args.get(2) ?? "null"
+    match name {
+        "catalog" => routes_catalog(),
+        "routeToCommandName" => {
+            let command = hemium.routes.name(hemium.routes.compile(), hemium.string(a), hemium.string(b), hemium.string(c), "core")
+            hemium.ok(if command.is_empty() { "null" } else { hemium.quote(command) })
+        },
+        "getSessionId" => hemium.ok(std.json.encode(hemium.routes.get_session_id(a))),
+        "hostQueries" => hemium.ok(std.json.encode(hemium.inspector.host_queries(hemium.string(a)))),
+        "listCommands" | "listExtensions" => hemium.ok(hemium.inspector.inspect_metadata(
+            hemium.routes.compile(), name == "listExtensions", a, hemium.array(b))),
+        _ => hemium.err("unknown command", name),
+    }
+}

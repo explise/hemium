@@ -51,3 +51,69 @@ test "all upstream routes resolve through default and custom base paths without 
     assert name(routes, "/session/a", "DELETE", "") == "deleteSession"
     assert name(routes, "/status", "GET", "") == "getStatus"
 }
+
+// base-driver/test/unit/protocol/{session,routes,routes-w3c}.spec.ts.
+test "upstream-routes normalizes Express wildcard session parameters once" {
+    assert (get_session_id(r#"{"sessionId":["first","second"]}"#) ?? "") == "first"
+    assert (get_session_id(r#"{"sessionId":"one"}"#) ?? "") == "one"
+    assert (get_session_id(r#"{"sessionId":""}"#) ?? "missing") == ""
+    for missing in ["{}", r#"{"sessionId":[]}"#, r#"{"sessionId":null}"#] {
+        assert get_session_id(missing).is_none()
+    }
+}
+
+test "upstream-routes method indices keep W3C provenance and the full table independent" {
+    let routes = compile()
+    let full = method_index(routes)
+    let standard = method_index(routes, "core", true)
+    let count: u64 = 0
+    for path in standard.keys_view() {
+        let verbs = standard.get(path) ?? Map.new()
+        let combined = full.get(path) ?? Map.new()
+        for verb in verbs.keys_view() {
+            let id = verbs.get(verb) ?? std.u64.MAX
+            assert id < W3C_COUNT && (combined.get(verb) ?? std.u64.MAX) == id
+            assert routes[id].w3c && routes[id].driver == "core"
+            count += 1
+        }
+    }
+    assert count == W3C_COUNT && standard.len() < full.len()
+    let replacement = routes[0].clone()
+    replacement.w3c = false
+    replacement.command = "override"
+    routes.push(move replacement)
+    let all = method_map(routes)
+    let w3c = method_map(routes, "core", true)
+    assert hemium.text(hemium.field(hemium.field(all, "/session"), "POST"), "command") == "override"
+    assert hemium.text(hemium.field(hemium.field(w3c, "/session"), "POST"), "command") == CREATE_SESSION_COMMAND
+}
+
+test "upstream-routes distinguishes empty parameter declarations from absent ones" {
+    let routes = compile()
+    let core = method_map(routes)
+    let status = hemium.field(hemium.field(core, "/status"), "GET")
+    let time = hemium.field(hemium.field(core, "/session/:sessionId/appium/device/system_time"), "GET")
+    assert hemium.field(status, "payloadParams").is_empty()
+    assert hemium.field(time, "payloadParams") == "{}"
+    assert lookup(routes, "GET", "/status").payload == "{}"
+    let deprecated = hemium.field(hemium.field(core, "/session/:sessionId/orientation"), "GET")
+    assert hemium.field(deprecated, "deprecated") == "true"
+    assert hemium.field(core, "/session/:sessionId/deprecated").is_empty()
+    let bypass = no_session_id_commands()
+    assert bypass.contains(CREATE_SESSION_COMMAND) && bypass.contains(GET_STATUS_COMMAND)
+    assert bypass.contains("getAppiumSessions") && !bypass.contains(DELETE_SESSION_COMMAND)
+}
+
+test "upstream-routes resolves fragments and pre-stripped optional prefixes without relaxing dispatch" {
+    let routes = compile()
+    assert name(routes, "status#details", "get", "/wd/hub") == GET_STATUS_COMMAND
+    assert name(routes, "/wd/hub/session/s/url?x=1#a", "POST", "/wd/hub") == "setUrl"
+    assert name(routes, "STATUS/", "get", "") == GET_STATUS_COMMAND
+    assert name(routes, "/session/s/element/%FF/attribute/%", "GET", "") == "getAttribute"
+    assert name(routes, "timeouts", "", "") == "getTimeouts"
+    assert name(routes, "deprecated", "POST", "", "core").is_empty()
+    assert !name(routes, "deprecated", "POST", "", "fake").is_empty()
+    assert normalize("/status", "/wd/hub").is_empty()
+    assert lookup(routes, "GET", "/STATUS").command.is_empty()
+    assert lookup(routes, "GET", "/url").command.is_empty()
+}

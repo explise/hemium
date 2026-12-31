@@ -1,6 +1,23 @@
 // Port of packages/base-driver/lib/protocol/routes/index.ts.
 namespace hemium.routes
 
+pub const CREATE_SESSION_COMMAND: str = "createSession"
+pub const DELETE_SESSION_COMMAND: str = "deleteSession"
+pub const GET_STATUS_COMMAND: str = "getStatus"
+
+pub fn no_session_id_commands() -> Vec<str> {
+    [CREATE_SESSION_COMMAND.clone(), GET_STATUS_COMMAND.clone(), "getAppiumSessions"]
+}
+
+/// Express wildcard parameters arrive as arrays. Preserve a present empty
+/// string while distinguishing missing or empty-array parameters.
+pub fn get_session_id(params: str) -> Option<str> {
+    let value = hemium.field(params, "sessionId")
+    if hemium.kind(value) == "array" { value = hemium.array(value).get_cloned(0) ?? "" }
+    if hemium.kind(value) != "string" { return .None }
+    .Some(hemium.string(value))
+}
+
 pub struct Route {
     pub method: str
     pub pattern: str
@@ -9,6 +26,8 @@ pub struct Route {
     pub payload: str
     pub deprecated: bool
     pub driver: str
+    pub has_payload: bool = false
+    pub w3c: bool = false
 }
 
 pub struct Hit {
@@ -26,13 +45,54 @@ pub fn compile() -> Vec<Route> {
         if line.trim().is_empty() { continue }
         let parts = line.split(" ")
         assert parts.len() == 6
+        let w3c = result.len() < W3C_COUNT
         result.push(Route {
             method: parts[0].clone(), pattern: parts[1].clone(), segments: parts[1].split("/"),
-            command: parts[2].clone(), payload: parts[3].clone(), deprecated: parts[4] == "true",
-            driver: parts[5].clone(),
+            command: parts[2].clone(), deprecated: parts[4] == "true", driver: parts[5].clone(),
+            payload: if parts[3] == "null" { "{}" } else { parts[3].clone() },
+            has_payload: parts[3] != "null", w3c,
         })
     }
     result
+}
+
+/// Both maps refer to the same compiled rows. A duplicate method in a later
+/// group changes the full index without changing the W3C definitions.
+pub fn method_index(routes: Vec<Route>, driver: str = "core", w3c_only: bool = false) -> Map<str,Map<str,u64>> {
+    let index = Map.new<str,Map<str,u64>>()
+    for i in 0..routes.len() {
+        let route = routes[i]
+        if route.driver != driver || (w3c_only && !route.w3c) { continue }
+        let methods = index.get(route.pattern) ?? Map.new()
+        methods.insert(route.method.clone(), i)
+        index.insert(route.pattern.clone(), move methods)
+    }
+    index
+}
+
+/// Reconstruct serializable DriverMethodDef fields. A declared but empty
+/// payloadParams object remains distinct from an omitted declaration.
+pub fn Route.definition(route: Route) -> str {
+    let spec = Map.new<str,str>()
+    spec.insert("command", hemium.quote(route.command))
+    if route.has_payload || route.payload != "{}" { spec.insert("payloadParams", route.payload.clone()) }
+    if route.deprecated { spec.insert("deprecated", "true") }
+    hemium.pack(spec)
+}
+
+pub fn method_map(routes: Vec<Route>, driver: str = "core", w3c_only: bool = false) -> str {
+    let index = method_index(routes, driver, w3c_only)
+    let result = Map.new<str,str>()
+    for path in index.keys_view() {
+        let ids = index.get(path) ?? Map.new()
+        let specs = Map.new<str,str>()
+        for method in ids.keys_view() {
+            let id = ids.get(method) ?? 0
+            specs.insert(method.clone(), routes[id].definition())
+        }
+        result.insert(path.clone(), hemium.pack(specs))
+    }
+    hemium.pack(result)
 }
 
 /// See normalizeBasePath in packages/http-server/lib/server.ts.
@@ -55,12 +115,14 @@ pub fn normalize(endpoint: str, base: str) -> str {
     value
 }
 
-priv fn matches(route: Route, parts: Vec<str>) -> bool {
+priv fn matches(route: Route, parts: Vec<str>, ignore_case: bool = false) -> bool {
     if route.segments.len() != parts.len() { return false }
     for i in 0..parts.len() {
         if route.segments[i].starts_with(":") {
             if parts[i].is_empty() { return false }
-        } else if route.segments[i] != parts[i] { return false }
+        } else if route.segments[i] != parts[i] {
+            if !ignore_case || !std.text.eq_ignore_ascii_case(route.segments[i], parts[i]) { return false }
+        }
     }
     true
 }
@@ -93,14 +155,25 @@ pub fn lookup(routes: Vec<Route>, method: str, path: str) -> Hit {
 
 /// Upstream helper also accepts paths relative to an existing session.
 /// HTTP dispatch uses strict lookup, so a missing session ID cannot be inferred.
-pub fn name(routes: Vec<Route>, endpoint: str, method: str, base: str) -> str {
-    let path = normalize(endpoint, base)
-    if path.is_empty() { return "" }
-    if !path.starts_with("/session/") {
-        let short = lookup(routes, method, "/session/any-session-id$path")
-        if !short.command.is_empty() { return short.command.clone() }
+pub fn name(routes: Vec<Route>, endpoint: str, method: str, base: str, driver: str = "") -> str {
+    // An optional helper prefix may already have been removed by the caller.
+    let stripped = if !base.is_empty() && endpoint.starts_with(base) {
+        endpoint[base.len()..endpoint.len()].clone()
+    } else { endpoint.clone() }
+    let path = normalize(stripped.split("#")[0], "")
+    let parts = path.split("/")
+    let relative: Vec<str> = if path.starts_with("/session/") { [] } else {
+        "/session/any-session-id$path".split("/")
     }
-    lookup(routes, method, path).command.clone()
+    let verb = std.text.ascii_upper_str(method)
+    // Resolve by shape in declaration order. Percent-encoded parameter values
+    // matter only during HTTP dispatch and need not be decoded for this helper.
+    for route in routes {
+        if !driver.is_empty() && route.driver != driver { continue }
+        if !verb.is_empty() && route.method != verb { continue }
+        if matches(route, parts, true) || matches(route, relative, true) { return route.command.clone() }
+    }
+    ""
 }
 
 /// Enumerate methods without decoding arguments, consulting a session, or

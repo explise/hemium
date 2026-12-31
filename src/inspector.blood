@@ -1,10 +1,10 @@
 // Adapted from packages/appium/lib/inspector-commands.ts.
 namespace hemium.inspector
 
-priv fn describe(command: str, payload: str, deprecated: bool, info: str) -> str {
+priv fn describe(command: str, payload: str, deprecated: bool, info: str, declared: bool = false) -> str {
     let data = Map.new<str,str>()
     data.insert("command", hemium.quote(command))
-    if deprecated { data.insert("deprecated", "true") }
+    if deprecated || declared { data.insert("deprecated", std.json.encode(deprecated)) }
     if !info.is_empty() { data.insert("info", info.clone()) }
     let params = Vec.new<str>()
     for group in ["required", "optional"] {
@@ -20,50 +20,80 @@ priv fn describe(command: str, payload: str, deprecated: bool, info: str) -> str
     hemium.pack(data)
 }
 
-priv fn methods(raw: str) -> str {
+priv fn methods(raw: str, payload_key: str = "params") -> str {
     let entries = hemium.obj(raw)
     let result = Map.new<str,str>()
     for key in entries.keys_view() {
         let spec = hemium.read(entries, key)
-        result.insert(key.clone(), describe(hemium.text(spec, "command"), hemium.field(spec, "params"),
-            hemium.field(spec, "deprecated") == "true", hemium.field(spec, "info")))
+        let deprecated = hemium.field(spec, "deprecated")
+        result.insert(key.clone(), describe(hemium.text(spec, "command"), hemium.field(spec, payload_key),
+            deprecated == "true", hemium.field(spec, "info"), deprecated == "false"))
     }
     hemium.pack(result)
 }
 
-priv fn domains(raw: str) -> str {
+priv fn domains(raw: str, payload_key: str = "params") -> str {
     let entries = hemium.obj(raw)
     let result = Map.new<str,str>()
     for key in entries.keys_view() {
-        result.insert(key.clone(), methods(hemium.read(entries, key)))
-    }
-    hemium.pack(result)
-}
-
-priv fn rest(routes: Vec<hemium.routes.Route>, driver: str) -> str {
-    let result = Map.new<str,str>()
-    for route in routes {
-        if route.driver != driver { continue }
-        let map = hemium.obj(hemium.read(result, route.pattern))
-        map.insert(route.method.clone(), describe(route.command, route.payload, route.deprecated, ""))
-        result.insert(route.pattern.clone(), hemium.pack(map))
+        result.insert(key.clone(), methods(hemium.read(entries, key), payload_key))
     }
     hemium.pack(result)
 }
 
 pub fn commands(routes: Vec<hemium.routes.Route>, fake: bool) -> str {
-    let base = rest(routes, "core")
-    let driver = if fake { rest(routes, "fake") } else { "{}" }
-    let bidi = domains(BIDI)
-    let extra = if fake { domains(FAKE_BIDI) } else { "{}" }
-    let http_map = "{\"base\":$base,\"driver\":$driver,\"plugins\":{}}"
-    let bidi_map = "{\"base\":$bidi,\"driver\":$extra,\"plugins\":{}}"
-    "{\"rest\":$http_map,\"bidi\":$bidi_map}"
+    let driver = Map.new<str,str>()
+    if fake {
+        driver.insert("newMethodMap", hemium.routes.method_map(routes, "fake"))
+        driver.insert("newBidiCommands", FAKE_BIDI.clone())
+    }
+    inspect_metadata(routes, false, hemium.pack(driver), [])
 }
 
 pub fn extensions(fake: bool) -> str {
-    let driver = if fake { methods(EXECUTE) } else { "{}" }
-    "{\"rest\":{\"driver\":$driver,\"plugins\":{}}}"
+    let driver = if fake { "{\"executeMethodMap\":$EXECUTE}" } else { "{}" }
+    inspect_metadata([], true, driver, [])
+}
+
+/// Describe which InspectorHost providers must be consulted, in order.
+/// A missing session exposes only base metadata and requires no callbacks.
+pub fn host_queries(session_id: str) -> Vec<str> {
+    if session_id.is_empty() { return [] }
+    ["driverForSession", "pluginsForSession"]
+}
+
+priv fn class_metadata(source: str, category: str) -> str {
+    match category {
+        "rest" => domains(hemium.field(source, "newMethodMap"), "payloadParams"),
+        "bidi" => domains(hemium.field(source, "newBidiCommands")),
+        _ => methods(hemium.field(source, "executeMethodMap")),
+    }
+}
+
+priv fn metadata_group(category: str, driver: str, plugins: Vec<str>, base: str = "") -> str {
+    let group = Map.new<str,str>()
+    if !base.is_empty() { group.insert("base", base.clone()) }
+    group.insert("driver", class_metadata(driver, category))
+    let by_class = Map.new<str,str>()
+    for plugin in plugins {
+        by_class.insert(hemium.text(plugin, "name"), class_metadata(plugin, category))
+    }
+    group.insert("plugins", hemium.pack(by_class))
+    hemium.pack(group)
+}
+
+/// Convert the collected static method maps without loading any modules.
+/// The plugin list remains available when no driver is associated with the session.
+pub fn inspect_metadata(routes: Vec<hemium.routes.Route>, scripts: bool, driver: str, plugins: Vec<str>) -> str {
+    let response = Map.new<str,str>()
+    if scripts {
+        response.insert("rest", metadata_group("execute", driver, plugins))
+    } else {
+        let base = domains(hemium.routes.method_map(routes), "payloadParams")
+        response.insert("rest", metadata_group("rest", driver, plugins, base))
+        response.insert("bidi", metadata_group("bidi", driver, plugins, domains(BIDI)))
+    }
+    hemium.pack(response)
 }
 
 priv fn params_csv(required: str, optional: str) -> str {

@@ -8,7 +8,7 @@ import {http} from './suites.mjs';
 const table = await readFile(new URL('../src/route_table.blood', import.meta.url), 'utf8');
 const routes = table.split('\n').filter(line => /^(GET|POST|DELETE) \//.test(line)).map(line => {
   const [method, pattern, command, params, , scope] = line.split(' ');
-  return {method, pattern, command, params: JSON.parse(params), scope};
+  return {method, pattern, command, params: JSON.parse(params) ?? {}, scope};
 });
 assert.equal(routes.filter(r => r.scope === 'core').length, 131);
 assert.equal(routes.length, 136);

@@ -47,7 +47,7 @@ for (const [group, routes] of [['core', table], ['fake', fake.NEW_METHOD_MAP]]) 
   for (const [path, methods] of Object.entries(routes)) {
     for (const [method, spec] of Object.entries(methods)) {
       if (!spec.command) throw new Error('Unnamed method ' + method + ' ' + path);
-      rows.push([method, path, spec.command, JSON.stringify(spec.payloadParams ?? {}),
+      rows.push([method, path, spec.command, JSON.stringify(spec.payloadParams ?? null),
                  String(!!spec.deprecated), group].join(' '));
     }
   }

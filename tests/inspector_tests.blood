@@ -69,3 +69,61 @@ test "inspector lists plugin scripts without requiring a driver script map" {
     assert hemium.text(hemium.field(fake, "fake: plugMeIn"), "command") == "plugMeIn"
     assert hemium.text(hemium.field(xml, "universalXml: isEnabled"), "command") == "isTranslationEnabled"
 }
+
+test "upstream-routes inspector preserves explicit false, description and ordered alternatives" {
+    let driver = """
+    {
+      "name":"Example",
+      "newMethodMap":{
+        "/choose":{"POST":{
+          "command":"choose","deprecated":false,"info":"Choose one",
+          "payloadParams":{"required":["x",["one","other"],7,[],[false]],"optional":["z",null]}
+        }}
+      },
+      "newBidiCommands":{"example":{"noArgs":{"command":"ping","params":{}}}}
+    }
+    """
+    let output = inspect_metadata([], false, driver, [])
+    let methods = hemium.field(hemium.field(output, "rest"), "driver")
+    let choose = hemium.field(hemium.field(methods, "/choose"), "POST")
+    assert hemium.text(choose, "info") == "Choose one"
+    assert hemium.field(choose, "deprecated") == "false"
+    let params = hemium.array(hemium.field(choose, "params"))
+    assert params.len() == 3
+    assert hemium.text(params[0], "name") == "x" && hemium.field(params[0], "required") == "true"
+    assert hemium.text(params[1], "name") == "one" && hemium.field(params[1], "required") == "false"
+    assert hemium.text(params[2], "name") == "z" && hemium.field(params[2], "required") == "false"
+    let bidi = hemium.field(hemium.field(output, "bidi"), "driver")
+    assert hemium.field(hemium.field(bidi, "example"), "noArgs") == r#"{"command":"ping"}"#
+}
+
+test "upstream-routes inspector consults only session providers and keeps plugins without a driver" {
+    assert host_queries("").is_empty()
+    assert std.text.join(host_queries("session"), " ") == "driverForSession pluginsForSession"
+    let bare = r#"{"name":"Bare"}"#
+    let plugin = r#"{"name":"Independent","newBidiCommands":{"tools":{"ping":{"command":"notify"}}},"executeMethodMap":{"tool: ping":{"command":"notify","params":{"optional":["body"]}}}}"#
+    let output = inspect_metadata([], false, "null", [bare, plugin.clone()])
+    let bidi = hemium.field(output, "bidi")
+    assert hemium.field(bidi, "driver") == "{}"
+    let grouped = hemium.field(bidi, "plugins")
+    assert hemium.field(grouped, "Bare") == "{}"
+    let tools = hemium.field(hemium.field(grouped, "Independent"), "tools")
+    assert hemium.text(hemium.field(tools, "ping"), "command") == "notify"
+    let scripts = inspect_metadata([], true, "null", [plugin])
+    assert hemium.field(scripts, "bidi").is_empty()
+    let rest = hemium.field(scripts, "rest")
+    assert hemium.field(rest, "driver") == "{}" && hemium.field(rest, "base").is_empty()
+    let methods = hemium.field(hemium.field(rest, "plugins"), "Independent")
+    assert hemium.field(hemium.field(methods, "tool: ping"), "params") == r#"[{"name":"body","required":false}]"#
+}
+
+test "upstream-routes inspector uses the last occurrence of each plugin class" {
+    let first = r#"{"name":"Shared","newMethodMap":{"/earlier":{"GET":{"command":"early"}}}}"#
+    let later = r#"{"name":"Shared","newMethodMap":{"/later":{"DELETE":{"command":"late"}}}}"#
+    let output = inspect_metadata([], false, "{}", [first, later])
+    let plugins = hemium.field(hemium.field(output, "rest"), "plugins")
+    assert hemium.obj(plugins).len() == 1
+    let routes = hemium.field(plugins, "Shared")
+    assert hemium.field(routes, "/earlier").is_empty()
+    assert hemium.text(hemium.field(hemium.field(routes, "/later"), "DELETE"), "command") == "late"
+}
