@@ -1,0 +1,163 @@
+// Asynchronous response capture for packages/base-driver/lib/protocol/idempotency.ts.
+namespace hemium.middleware
+
+// Wire responses and serialized session responses have different replay paths.
+// Binary data uses base64 only in the cache. Limits apply to the original bytes.
+@derive(std.Json)
+pub struct CapturedResponse {
+  pub socket: bool = false
+  pub status: u64 = 200
+  pub headers: str = "{}"
+  pub body: str = ""
+}
+
+@derive(std.Json)
+priv struct Capture {
+  group: ReplayGroup
+  bytes: Vec<u8> = []
+  overflow: bool = false
+}
+
+// The transport retains only handles for live clients. The controller owns
+// all cache entries, in-flight groups, and owner/retry transitions.
+@derive(std.Json)
+pub struct ReplayController {
+  cache: Map<str,str> = Map.new()
+  pending: Vec<Capture> = []
+}
+
+@derive(std.Json)
+pub struct ReplayActions {
+  pub pass: Option<u64> = .None
+  pub capture: Option<u64> = .None
+  pub wait: Option<u64> = .None
+  pub release: Vec<u64> = []
+  pub recipients: Vec<u64> = []
+  pub response: Option<CapturedResponse> = .None
+  pub preserved: bool = false
+  pub abandoned: bool = false
+}
+
+priv fn ReplayController.locate(store: ReplayController, client: u64) -> Option<u64> {
+  for i in 0..store.pending.len() {
+    let group = store.pending[i].group
+    if group.owner == client || group.waiters.contains(client) { return .Some(i) }
+  }
+  .None
+}
+
+// A zero internal status reserves an LRU slot for work in progress. A late
+// completion after expiry or eviction may serve its own waiters only.
+priv fn ReplayController.reserved(store: ReplayController, group: ReplayGroup, now: u64) -> bool {
+  let .Some(slot) = find_slot(store.cache, group.plan.cache_key) else { return false }
+  get_entry_field(store.cache, slot, "status") == "0" &&
+    get_entry_field(store.cache, slot, "body") == "${group.owner}" &&
+    !is_expired(parse_u64_plain(get_entry_field(store.cache, slot, "ts")), now)
+}
+
+priv fn ReplayController.reserve(mut store: ReplayController, group: ReplayGroup, now: u64) {
+  save_reply(mut store.cache, group.plan.cache_key, group.plan.route, now,
+    hemium.Reply { status: 0, body: "${group.owner}" })
+}
+
+priv fn ReplayController.forget(mut store: ReplayController, group: ReplayGroup, now: u64) {
+  if !store.reserved(group, now) { return }
+  if find_slot(store.cache, group.plan.cache_key) is .Some(slot) { clear_slot(mut store.cache, slot) }
+}
+
+pub fn ReplayController.begin(mut store: ReplayController, id: u64, method: str, path: str,
+    key: str, now: u64, client: ResponseState) -> ReplayActions {
+  let plan = begin_request(mut store.cache, method, path, key, now, "", client)
+  if plan.ignored { return ReplayActions { release: [id] } }
+  if plan.replay is .Some(hit) {
+    if hit.status != 0 {
+      let .Ok(response) = try std.json.decode<CapturedResponse>(hit.body) else {
+        return ReplayActions { pass: .Some(id) }
+      }
+      return ReplayActions { recipients: [id], release: [id], response: .Some(move response) }
+    }
+    if store.locate(parse_u64_plain(hit.body)) is .Some(i) {
+      let current = store.pending[i].group.plan.clone()
+      if store.pending[i].group.join(current, id) { return ReplayActions { wait: .Some(id) } }
+    }
+    return ReplayActions { release: [id] }
+  }
+  if plan.cache_key.is_empty() || store.pending.len() >= max_cache_entries() {
+    return ReplayActions { pass: .Some(id) }
+  }
+  let group = ReplayGroup { plan: move plan, owner: id }
+  store.reserve(group, now)
+  store.pending.push(Capture { group: move group })
+  ReplayActions { capture: .Some(id) }
+}
+
+pub fn ReplayController.write(mut store: ReplayController, id: u64, chunk: [u8]) {
+  let .Some(i) = store.locate(id) else { return }
+  if store.pending[i].group.owner != id || store.pending[i].group.preserved || store.pending[i].overflow { return }
+  if chunk.len() > cache_payload_limit() - store.pending[i].bytes.len() {
+    store.pending[i].bytes = []
+    store.pending[i].overflow = true
+    return
+  }
+  for byte in chunk { store.pending[i].bytes.push(byte) }
+}
+
+pub fn ReplayController.preserve(mut store: ReplayController, id: u64) -> ReplayActions {
+  let .Some(i) = store.locate(id) else { return ReplayActions {} }
+  if store.pending[i].group.owner != id || !store.pending[i].group.preserve_session() { return ReplayActions {} }
+  store.pending[i].bytes = []
+  ReplayActions { preserved: true }
+}
+
+pub fn ReplayController.abandon(mut store: ReplayController, id: u64, now: u64, active: u64 -> bool) -> ReplayActions {
+  let .Some(i) = store.locate(id) else { return ReplayActions {} }
+  if store.pending[i].group.owner != id { return ReplayActions {} }
+  let clients = store.pending[i].group.waiters.clone()
+  if !store.pending[i].group.abandon_if_disconnected(active) { return ReplayActions {} }
+  let .Some(previous) = store.pending.try_remove(i) else { return ReplayActions {} }
+  store.forget(previous.group, now)
+  clients.push(id)
+  ReplayActions { release: move clients, abandoned: true }
+}
+
+pub fn ReplayController.disconnect(mut store: ReplayController, id: u64, now: u64, active: u64 -> bool) -> ReplayActions {
+  let .Some(i) = store.locate(id) else { return ReplayActions {} }
+  let previous = store.pending[i].group.clone()
+  let promoted = store.pending[i].group.disconnect(id, active)
+  if previous.owner != id { return ReplayActions { release: [id] } }
+  if previous.preserved { return ReplayActions {} }
+  let actions = ReplayActions { release: [id] }
+  for waiter in previous.waiters {
+    if !active(waiter) { actions.release.push(waiter) }
+  }
+  if promoted is .Some(next) {
+    let group = store.pending[i].group.clone()
+    if store.reserved(previous, now) { store.reserve(group, now) }
+    store.pending[i].bytes = []
+    store.pending[i].overflow = false
+    actions.capture = .Some(next)
+  } else {
+    store.forget(previous, now)
+    let _ = store.pending.try_remove(i)
+  }
+  actions
+}
+
+pub fn ReplayController.finish(mut store: ReplayController, id: u64, now: u64, active: u64 -> bool,
+    session: Option<CapturedResponse> = .None) -> ReplayActions {
+  let .Some(i) = store.locate(id) else { return ReplayActions {} }
+  if store.pending[i].group.owner != id || store.pending[i].group.preserved != session.is_some() {
+    return ReplayActions {}
+  }
+  if store.pending[i].overflow && session.is_none() { return store.disconnect(id, now, active) }
+  let .Some(capture) = store.pending.try_remove(i) else { return ReplayActions {} }
+  let response = session.clone() ?? CapturedResponse { socket: true, body: hemium.support.base64_encode(capture.bytes) }
+  let size = if response.socket { capture.bytes.len() } else { response.body.len() }
+  let group = capture.group.clone()
+  let release = group.waiters.clone()
+  release.push(id)
+  if !store.reserved(group, now) { group.plan.cache_key = "" }
+  let cached = hemium.ok(std.json.encode(response))
+  let recipients = group.complete(id, mut store.cache, now, cached, active, .Some(size))
+  ReplayActions { release, recipients, response: .Some(move response) }
+}

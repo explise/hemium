@@ -1,0 +1,227 @@
+// Driver callbacks for packages/base-driver/lib/protocol/{route-handler,proxy}.ts.
+// The transport supplies driver capabilities and executes the selected callback.
+namespace hemium.protocol
+
+@derive(std.Json)
+pub struct Handler {
+  pub path: str
+  pub method: str
+  pub command: str = ""
+  pub payload: str = "{}"
+  pub allow: str = ""
+  pub session: bool = false
+  pub deprecated: bool = false
+  pub never_proxy: bool = false
+}
+
+pub fn validate_driver(session_exists: bool, execute_command: bool, execute: bool) -> hemium.Reply {
+  if !session_exists { return hemium.err("invalid argument", "Drivers must implement `sessionExists` property") }
+  if !execute_command && !execute {
+    return hemium.err("invalid argument", "Drivers must implement `executeCommand` or `execute` method")
+  }
+  hemium.ok("null")
+}
+
+pub fn handler(path: str, method: str, spec: str) -> Handler {
+  let command = hemium.text(spec, "command")
+  let payload = hemium.field(spec, "payloadParams")
+  Handler {
+    path: path.clone(), method: method.clone(), command: command.clone(),
+    payload: if hemium.kind(payload) == "object" { payload.clone() } else { "{}" },
+    session: !command.is_empty() && !hemium.routes.no_session_id_commands().contains(command),
+    deprecated: hemium.field(spec, "deprecated") == "true",
+    never_proxy: hemium.field(spec, "neverProxy") == "true",
+  }
+}
+
+// Replacing a registered path replaces its full method map. Register HEAD
+// before GET to keep transports with implicit GET fallbacks from invoking it.
+pub fn handlers(base: str, extra: str) -> Vec<Handler> {
+  let routes = hemium.obj(hemium.routes.method_map(hemium.routes.compile()))
+  let extensions = hemium.obj(extra)
+  for path in extensions.keys_view() { routes.insert(path.clone(), hemium.read(extensions, path)) }
+  let out = Vec.new<Handler>()
+  for suffix in routes.keys_view() {
+    let path = "$base$suffix"
+    let methods = hemium.obj(hemium.read(routes, suffix))
+    if methods.contains("HEAD") {
+      out.push(handler(path, "HEAD", hemium.read(methods, "HEAD")))
+    } else if methods.contains("GET") {
+      out.push(Handler { path: path.clone(), method: "HEAD", allow: std.text.join(methods.keys(), ", ") })
+    }
+    for method in methods.keys_view() {
+      if method != "HEAD" { out.push(handler(path, method, hemium.read(methods, method))) }
+    }
+  }
+  out
+}
+
+@derive(std.Json)
+pub struct ProxyOptions {
+  pub active: bool = false
+  pub avoided: bool = false
+  pub can_proxy: bool = false
+  pub plugin: bool = false
+}
+
+pub fn driver_should_proxy(command: str, proxy: ProxyOptions) -> bool {
+  proxy.active && command != hemium.routes.DELETE_SESSION_COMMAND && !proxy.avoided
+}
+
+pub fn proxy_outcome(route: Handler, proxy: ProxyOptions) -> hemium.Reply {
+  if !route.session || route.never_proxy || route.command.is_empty() || !driver_should_proxy(route.command, proxy) {
+    return hemium.ok("\"not-proxied\"")
+  }
+  if proxy.plugin { return hemium.ok("\"plugin-override\"") }
+  if !proxy.can_proxy { return hemium.err("unknown error", "Trying to proxy to a server but the driver is unable to proxy") }
+  hemium.ok("\"handled\"")
+}
+
+pub fn proxy_failure(error: str) -> hemium.Reply {
+  if hemium.text(error, "name") == "ProxyRequestError" { return hemium.errors.resolve(error).reply() }
+  let message = hemium.text(error, "message")
+  if message.is_empty() { message = if hemium.kind(error) == "string" { hemium.string(error) } else { error.clone() } }
+  hemium.err("unknown error", "Could not proxy. Proxy error: $message")
+}
+
+@derive(std.Json)
+pub struct CommandPlan {
+  pub command: str = ""
+  pub args: Vec<str> = []
+  pub proxy: bool = false
+  pub proxy_context: bool = false
+  pub create_session: bool = false
+  pub warning: str = ""
+  pub reply: Option<hemium.Reply> = .None
+  pub allow: str = ""
+}
+
+pub struct Request {
+  pub method: str
+  pub params: str = "{}"
+  pub body: str = ""
+  pub content_length: str = ""
+  pub parse_error: str = ""
+  pub session_exists: bool = true
+  pub proxy: ProxyOptions = ProxyOptions {}
+}
+
+priv fn omitted(length: str) -> bool {
+  if length.is_empty() { return false }
+  let n = length.trim()
+  n.is_empty() || (std.num.parse_f64(n) ?? -1.0) == 0.0
+}
+
+// Run after JSON parsing and session lookup, before probing a proxy. The
+// parser may have normalized a zero-length POST to an empty JSON object.
+pub fn post_body_error(method: str, payload: str, body: str, content_length: str = "") -> Option<hemium.Reply> {
+  if method != "POST" { return .None }
+  let kind = hemium.kind(body)
+  if kind == "object" && !omitted(content_length) { return .None }
+  if !kind.is_empty() && kind != "object" && kind != "null" && !hemium.text(payload, "wrap").is_empty() {
+    return .None
+  }
+  .Some(hemium.err("invalid argument", "HTTP request body must be a JSON object"))
+}
+
+priv fn dispatch(route: Handler, req: Request) -> CommandPlan {
+  if !route.allow.is_empty() {
+    return CommandPlan { reply: .Some(hemium.Reply { status: 405 }), allow: route.allow.clone() }
+  }
+  if route.session && !req.session_exists {
+    return CommandPlan { reply: .Some(hemium.err("invalid session id", "")) }
+  }
+  if !req.parse_error.is_empty() { return CommandPlan { reply: .Some(hemium.err("invalid argument", req.parse_error)) } }
+  if post_body_error(req.method, route.payload, req.body, req.content_length) is .Some(error) {
+    return CommandPlan { reply: .Some(move error) }
+  }
+  let outcome = proxy_outcome(route, req.proxy)
+  if outcome.status != 200 { return CommandPlan { reply: .Some(move outcome) } }
+  if outcome.body == "\"handled\"" { return CommandPlan { command: "proxyReqRes", proxy: true } }
+  let plugin = outcome.body == "\"plugin-override\""
+  if route.command.is_empty() { return CommandPlan { reply: .Some(hemium.err("unknown method", "Method is not implemented")) } }
+  let body = hemium.payload.unwrap_params(route.payload, hemium.payload.wrap_params(route.payload, req.body))
+  if body.is_empty() || body == "null" { body = "{}" }
+  if !plugin {
+    let checked = hemium.payload.check_params(route.payload, body, true)
+    if checked.status != 200 { return CommandPlan { reply: .Some(move checked) } }
+    let error = hemium.payload.validate_command(route.command, body)
+    if !error.is_empty() { return CommandPlan { reply: .Some(hemium.err("invalid argument", error)) } }
+  }
+  CommandPlan {
+    command: route.command.clone(), args: hemium.payload.driver_args(route.command, req.params, body, route.payload),
+    proxy_context: plugin, create_session: route.command == hemium.routes.CREATE_SESSION_COMMAND,
+  }
+}
+
+pub fn prepare(route: Handler, req: Request, mut warned: Set<str>) -> CommandPlan {
+  let plan = dispatch(route, req)
+  if route.deprecated && !route.command.is_empty() && warned.insert(route.command.clone()) {
+    plan.warning = "The ${route.method} ${route.path} endpoint has been deprecated and will be removed in a future version of Appium or your driver/plugin."
+  }
+  plan
+}
+
+@derive(std.Json)
+pub struct CommandResult {
+  pub reply: hemium.Reply
+  pub session_id: str = ""
+  pub warning: str = ""
+}
+
+priv fn exception(raw: str) -> CommandResult {
+  let fields = hemium.obj(raw)
+  if fields.contains("message") && (fields.contains("stack") || fields.contains("stacktrace") || fields.contains("w3cStatus")) {
+    return CommandResult { reply: hemium.errors.resolve(raw).reply() }
+  }
+  CommandResult {
+    reply: hemium.err("unknown error", "An unknown error has occurred. Check the server logs for more details."),
+    warning: "The thrown error object does not seem to be a valid instance of the Error class. This might be a genuine bug of a driver or a plugin.",
+  }
+}
+
+pub fn finish(command: str, result: str, thrown: bool = false) -> CommandResult {
+  if thrown { return exception(result) }
+  let value = result.clone()
+  if hemium.payload.is_protocol_response_envelope(value) {
+    let error = hemium.field(value, "error")
+    if !error.is_empty() && error != "null" { return exception(error) }
+    value = hemium.field(value, "value")
+  }
+  if command == hemium.routes.CREATE_SESSION_COMMAND {
+    let pair = hemium.array(value)
+    let id = hemium.string(pair.get(0) ?? "")
+    if id.is_empty() { return CommandResult { reply: hemium.err("session not created", "Driver returned no session ID") } }
+    let caps = pair.get(1) ?? "{}"
+    let payload = "{\"sessionId\":${hemium.quote(id)},\"capabilities\":$caps}"
+    return CommandResult { session_id: move id, reply: hemium.ok(payload) }
+  }
+  if command == hemium.routes.DELETE_SESSION_COMMAND { return CommandResult { reply: hemium.ok("null") } }
+  if hemium.field(value, "protocol").is_empty() && !hemium.text(hemium.field(value, "value"), "error").is_empty() {
+    return CommandResult { reply: hemium.errors.downstream(value) }
+  }
+  CommandResult { reply: hemium.ok(hemium.payload.format_response_value(value)) }
+}
+
+// Snapshot writableFinished at close. A later send on a disconnected socket
+// may set it to true even though the client never received a response.
+pub fn response_closed(client: hemium.middleware.ResponseState, socket_destroyed: bool,
+    closed: bool, finished: bool) -> Option<bool> {
+  if closed || finished || socket_destroyed || !client.active() { return .Some(!finished) }
+  .None
+}
+
+pub fn abandoned_session(session_id: str, closed_before_finish: bool, preserved: Option<bool>) -> CommandPlan {
+  if !session_id.is_empty() && (preserved ?? closed_before_finish) {
+    return CommandPlan { command: hemium.routes.DELETE_SESSION_COMMAND.clone(), args: [hemium.quote(session_id)] }
+  }
+  CommandPlan {}
+}
+
+pub fn cleanup_warning(session_id: str, result: str, thrown: bool) -> str {
+  let error = if thrown { result.clone() } else { hemium.field(result, "error") }
+  if error.is_empty() || error == "null" { return "" }
+  let message = hemium.text(error, "message")
+  if message.is_empty() { message = if hemium.kind(error) == "string" { hemium.string(error) } else { error.clone() } }
+  "Could not delete abandoned session $session_id: $message"
+}

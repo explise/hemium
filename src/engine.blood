@@ -241,12 +241,7 @@ pub fn Server.plan_command(mut server: Server, method: str, path: str, body: str
     if !id.is_empty() && !server.sessions.contains(id) { return err("invalid session id", "") }
     // Validate the transport envelope before a proxy or plugin can see it.
     // Leave the command-specific field checks to the owning remote end.
-    if method == "POST" && !body.trim().starts_with("{") {
-        let wrapper = text(hit.payload, "wrap")
-        if wrapper.is_empty() || body.is_empty() || kind(body) == "null" {
-            return err("invalid argument", "HTTP request body must be a JSON object")
-        }
-    }
+    if hemium.protocol.post_body_error(method, hit.payload, body) is .Some(error) { return error }
     if hit.command == "createSession" { return create(mut server, body, now, wall) }
     if hit.command == "getAppiumSessions" { return server.discover() }
     let .Some(s) = server.sessions.remove(id) else { return err("invalid session id", "") }

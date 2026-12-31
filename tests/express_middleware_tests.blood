@@ -1,0 +1,36 @@
+// From packages/http-server/test/unit/{host-upgrade,express/websocket-upgrade}.spec.ts.
+namespace hemium.middleware
+
+test "mwbridge HTTP and WebSocket rejections share a warning window and never reflect a foreign host" {
+    let validator = HostValidator.new(["test.local"])
+    let (reply, warning) = validator.check(.Some("foreign.example"), 10)
+    assert (reply ?? hemium.ok("null")).status == 403 && !warning.is_empty()
+    let routes: Vec<str> = ["/session/:id/bidi"]
+    let plan = validator.prepare_upgrade("websocket", "/session/abc/bidi", routes, .Some("foreign.example"), .None, true, 12)
+    assert plan.handled && plan.route.is_empty() && plan.warning.is_empty()
+    let parts = plan.response.split("\r\n\r\n")
+    assert parts.len() == 2 && parts[0].starts_with("HTTP/1.1 403")
+    assert parts[0].contains("Content-Length: ${parts[1].len()}")
+    assert !parts[1].contains("foreign.example")
+    assert hemium.text(hemium.field(parts[1], "value"), "message") == "Invalid Host header"
+    let restored = std.json.decode<HostValidator>(std.json.encode(validator))?
+    let (_, summary) = restored.check(.Some("foreign.example"), 10010)
+    assert summary.contains("(1 similar warning(s) suppressed)")
+}
+
+test "mwbridge admission keeps raw route names and checks header presence even for empty values" {
+    let validator = HostValidator.new(["test.local."])
+    let routes: Vec<str> = ["/bidi/:id"]
+    let missing = validator.prepare_upgrade("WebSocket", "/bidi/%FF", routes, .None, .None, false, 0)
+    assert missing.handled && missing.route == routes[0]
+    let allowed = validator.prepare_upgrade("websocket", "/bidi/a%2Fb?query", routes, .Some("Test.Local:4723"), .None, false, 0)
+    assert allowed.handled && allowed.route == routes[0]
+    let no_match = validator.prepare_upgrade("websocket", "/other", routes, .None, .None, false, 0)
+    assert !no_match.handled
+    let ignored = validator.prepare_upgrade("other", "/bidi/test", routes, .Some(""), .None, false, 0)
+    assert !ignored.handled
+    let blocked = validator.prepare_upgrade("websocket", "/bidi/test", routes, .Some("localhost"), .Some(""), false, 0)
+    assert blocked.handled && blocked.route.is_empty() && blocked.response.contains("Content-Length: 0")
+    assert browser_rejection("POST", .Some("")).is_some()
+    assert browser_rejection("GET", .Some("")).is_none()
+}

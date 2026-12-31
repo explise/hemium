@@ -178,6 +178,10 @@ pub fn host_header_allowed(host: Option<str>, address: str) -> bool {
 // WebSocket handshakes have stricter Origin rules than ordinary GET requests.
 pub fn http_rejection(host: str, origin: Option<str>, method: str, address: str, cors: bool) -> Option<hemium.Reply> {
   if !host_allowed(host, address) { return .Some(forbidden("Invalid Host header")) }
+  browser_rejection(method, origin, cors)
+}
+
+pub fn browser_rejection(method: str, origin: Option<str>, cors: bool = false) -> Option<hemium.Reply> {
   if !cors && !safe_method(method) && origin.is_some() {
     return .Some(forbidden("Browser-origin requests are not allowed"))
   }
@@ -214,13 +218,7 @@ pub fn safe_method(method: str) -> bool {
 }
 
 pub fn reject_browser_origin(method: str, origin: str) -> Option<hemium.Reply> {
-  if safe_method(method) {
-    return .None
-  }
-  if origin.is_empty() {
-    return .None
-  }
-  return .Some(forbidden("Browser-origin requests are not allowed"))
+  browser_rejection(method, if origin.is_empty() { .None } else { .Some(origin.clone()) })
 }
 
 pub fn upgrade_allowed(host: str, origin: str, address: str, cors: bool, upgrade: str) -> bool {
@@ -380,7 +378,11 @@ pub struct UpgradeError { pub message: str }
 
 pub fn dispatch_upgrade(routes: Vec<str>, raw_url: str, handle: str -> Result<(),UpgradeError>) -> UpgradeAction {
   let .Some(route) = match_upgrade_route(routes, raw_url) else { return .Pass }
-  if handle(route).is_err() { return .Close }
+  complete_upgrade(handle(route))
+}
+
+pub fn complete_upgrade(result: Result<(),UpgradeError>) -> UpgradeAction {
+  if result.is_err() { return .Close }
   .Handled
 }
 
@@ -551,13 +553,14 @@ pub fn remember(mut state: Map<str,str>, key: str, now: u64, reply: hemium.Reply
   save_reply(mut state, key, "", now, reply)
 }
 
-priv fn save_reply(mut state: Map<str,str>, key: str, route: str, now: u64, reply: hemium.Reply) {
+priv fn save_reply(mut state: Map<str,str>, key: str, route: str, now: u64, reply: hemium.Reply,
+    wire_bytes: Option<u64> = .None) {
   if key.is_empty() {
     return
   }
 
   let existing = find_slot(state, key)
-  if reply.body.len() > cache_payload_limit() {
+  if (wire_bytes ?? reply.body.len()) > cache_payload_limit() {
     if existing is .Some(old_slot) {
       clear_slot(mut state, old_slot)
     }
@@ -593,6 +596,7 @@ pub fn ResponseState.active(client: ResponseState) -> bool {
 
 // Hemium serializes dispatch on its reactor. A plan carries the lookup result
 // across the dispatch, including whether the response may be committed.
+@derive(std.Json)
 pub struct ReplayPlan {
   pub ignored: bool = false
   pub replay: Option<hemium.Reply> = .None
@@ -627,6 +631,7 @@ pub fn finish_request(mut state: Map<str,str>, plan: ReplayPlan, now: u64, reply
 
 // For transports that dispatch asynchronously, hold one group per pending
 // key. Connection ids let the transport check writability at delivery time.
+@derive(std.Json)
 pub struct ReplayGroup {
   pub plan: ReplayPlan
   pub owner: u64
@@ -644,7 +649,9 @@ pub fn ReplayGroup.join(mut group: ReplayGroup, plan: ReplayPlan, id: u64) -> bo
 }
 
 pub fn ReplayGroup.preserve_session(mut group: ReplayGroup) -> bool {
-  if group.plan.cache_key.is_empty() || group.plan.route != "POST /session" { return false }
+  // The handler may be mounted under a base path such as /wd/hub.
+  if group.plan.cache_key.is_empty() || !group.plan.route.starts_with("POST /") ||
+      !group.plan.route.ends_with("/session") { return false }
   if group.finished || group.preserved { return false }
   group.preserved = true
   true
@@ -682,15 +689,22 @@ pub fn ReplayGroup.abandon_if_disconnected(mut group: ReplayGroup, active: u64 -
 }
 
 pub fn ReplayGroup.complete(mut group: ReplayGroup, owner: u64, mut state: Map<str,str>, now: u64,
-    reply: hemium.Reply, active: u64 -> bool) -> Vec<u64> {
+    reply: hemium.Reply, active: u64 -> bool, wire_bytes: Option<u64> = .None) -> Vec<u64> {
   if group.finished || group.owner != owner { return [] }
   group.finished = true
-  finish_request(mut state, group.plan, now, reply)
+  // Binary transports and pre-serialized sessions know the exact number
+  // of bytes on the wire, independently of their internal storage format.
+  if wire_bytes.is_some() {
+    save_reply(mut state, group.plan.cache_key, group.plan.route, now, reply, wire_bytes)
+  } else {
+    finish_request(mut state, group.plan, now, reply)
+  }
   group.waiters.retain { candidate => active(candidate) }
   std.mem.replace(mut group.waiters, Vec.new())
 }
 
 // Share one warning window across the HTTP and WebSocket handlers of a server.
+@derive(std.Json)
 pub struct HostWarnings {
   pub window_start: Option<u64> = .None
   pub suppressed: u64 = 0

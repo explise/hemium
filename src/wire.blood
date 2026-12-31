@@ -1,6 +1,7 @@
 namespace hemium
 
 /// A driver returns a JSON value. Only the HTTP transport adds the W3C envelope.
+@derive(std.Json)
 pub struct Reply {
     pub status: u64 = 200
     pub body: str = "null"

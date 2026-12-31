@@ -392,58 +392,41 @@ priv fn reversed_keys(raw: str) -> Vec<str> {
 }
 
 priv fn choose_required(sets: Vec<str>, args: Map<str,str>) -> Vec<str> {
-    let i: u64 = 0
-    while i < sets.len() {
-        let set_raw = sets.get_cloned(i) ?? "[]"
-        let names = strings_of(hemium.array(set_raw))
-        if set_matches(names, args) {
-            return names
-        }
-        i += 1
+    let fallback = Vec.new<str>()
+    for raw in sets {
+        let names = strings_of(hemium.array(raw))
+        if set_matches(names, args) { return names }
+        // A plugin can intercept a proxied request before local validation.
+        // Keep the declared positions even when no alternative was matched.
+        for name in names { fallback.push(name.clone()) }
     }
-    Vec.new<str>()
+    fallback
 }
 
-priv fn value_or_null(raw: str, name: str) -> str {
-    let value = hemium.field(raw, name)
-    if value.is_empty() {
-        return "null"
-    }
-    value
-}
-
-// Ordered positional argument list: matched required set, then spec optional,
-// then URL params in reverse order (session/element ids end up last).
-pub fn make_args(cmd: str, request_params: str, json_obj: str, spec: str) -> str {
-    let url_names = reversed_keys(request_params)
-    let arg_map = hemium.obj(json_obj)
-    let sets = required_set_raws(spec)
-    let chosen = choose_required(sets, arg_map)
-    let out: Vec<str> = Vec.new<str>()
-    let a: u64 = 0
-    while a < chosen.len() {
-        let name = chosen.get_cloned(a) ?? ""
-        out.push(value_or_null(json_obj, name))
-        a += 1
-    }
+// Each argument is a raw JSON value. An empty slot represents undefined,
+// which a driver can distinguish from an explicitly supplied JSON null.
+pub fn driver_args(cmd: str, request_params: str, json_obj: str, spec: str) -> Vec<str> {
+    let chosen = choose_required(required_set_raws(spec), hemium.obj(json_obj))
     let opts = strings_of(hemium.array(hemium.field(spec, "optional")))
-    let b: u64 = 0
-    while b < opts.len() {
-        let name = opts.get_cloned(b) ?? ""
-        out.push(value_or_null(json_obj, name))
-        b += 1
+    let out = Vec.new<str>()
+    // The GET device-time route declares a makeArgs function. Some drivers
+    // read format from the second position, before the trailing session ID.
+    if cmd == "getDeviceTime" && chosen.is_empty() && opts.is_empty() {
+        out.push("")
+        out.push("")
+    } else {
+        for name in chosen { out.push(hemium.field(json_obj, name)) }
+        for name in opts { out.push(hemium.field(json_obj, name)) }
     }
-    let c: u64 = 0
-    while c < url_names.len() {
-        let name = url_names.get_cloned(c) ?? ""
-        out.push(value_or_null(request_params, name))
-        c += 1
-    }
-    let listed = hemium.list(out)
-    if cmd.len() == 0 {
-        return listed
-    }
-    listed
+    for name in reversed_keys(request_params) { out.push(hemium.field(request_params, name)) }
+    out
+}
+
+// JSON represents an undefined array entry as null.
+pub fn make_args(cmd: str, request_params: str, json_obj: str, spec: str) -> str {
+    let args = driver_args(cmd, request_params, json_obj, spec)
+    for i in 0..args.len() { if args[i].is_empty() { args[i] = "null" } }
+    hemium.list(args)
 }
 
 // validateExecuteMethodParams: params is a JSON array with zero or one plain

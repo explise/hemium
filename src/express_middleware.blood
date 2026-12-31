@@ -1,0 +1,55 @@
+// Header validation and upgrade dispatch from packages/http-server/lib/
+// middleware/{reject-foreign-host,websocket-upgrade}.ts.
+namespace hemium.middleware
+
+/// A single validator owns the rejection warning window for both protocols.
+@derive(std.Json)
+pub struct HostValidator {
+    pub allowed: str = ""
+    pub warnings: HostWarnings = HostWarnings {}
+}
+
+pub fn HostValidator.new(hosts: Vec<str>) -> HostValidator {
+    // Each array item is one hostname, even though the server's existing
+    // configuration API stores the list as comma-separated text.
+    let names = hosts.filter { host => !host.contains(",") }
+    HostValidator { allowed: std.text.join(names, ",") }
+}
+
+pub fn HostValidator.check(mut validator: HostValidator, host: Option<str>, now: u64, subject: str = "request")
+    -> (Option<hemium.Reply>, str) {
+    let .Some(value) = host else { return (.None, "") }
+    let .Some(rejection) = host_rejection(value, validator.allowed) else { return (.None, "") }
+    let warning = validator.warnings.rejected(value, now, subject)
+    (.Some(rejection), move warning)
+}
+
+@derive(std.Json)
+pub struct UpgradePlan {
+    pub handled: bool = false
+    pub route: str = ""
+    pub response: str = ""
+    pub warning: str = ""
+}
+
+/// Decide whether to pass, reject or forward before handing a stream to a
+/// WebSocket implementation. Missing and empty header values are distinct.
+pub fn HostValidator.prepare_upgrade(mut validator: HostValidator, upgrade: str, url: str, routes: Vec<str>,
+    host: Option<str>, origin: Option<str>, allow_cors: bool, now: u64) -> UpgradePlan {
+    if hemium.lower(upgrade) != "websocket" { return UpgradePlan {} }
+    let (rejection, warning) = validator.check(host, now, "WebSocket upgrade")
+    if rejection is .Some(reply) {
+        let body = "{\"value\":${reply.body}}"
+        let response = "HTTP/1.1 ${reply.status} Forbidden\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+        return UpgradePlan { handled: true, response: move response, warning: move warning }
+    }
+    if !allow_cors && origin.is_some() {
+        return UpgradePlan {
+            handled: true,
+            response: "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            warning: "Rejected a WebSocket upgrade with a browser Origin header",
+        }
+    }
+    let .Some(route) = match_upgrade_route(routes, url) else { return UpgradePlan {} }
+    UpgradePlan { handled: true, route: move route }
+}
