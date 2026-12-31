@@ -162,7 +162,7 @@ priv fn shutdown_sessions(move store: Mutex<Server>) needs { http.Client } {
 }
 
 pub layer WebDriver(move options: Options): http.Exchange, http.Ticker, http.WorkerLane
-    needs { std.sys.Clock, std.sys.Random, http.Client, std.sys.Net, std.sys.Stdio, std.sys.Fs } {
+    needs { std.sys.Clock, std.sys.Random, http.Client, std.sys.Net, std.sys.Stdio, std.sys.Fs, Ingress } {
     let server: Mutex<Server> = make_server(move options)
     defer shutdown_sessions(move server)
     let peers: Mutex<Vec<Peer>> = Mutex.new(Vec.new<Peer>())
@@ -258,6 +258,7 @@ pub layer WebDriver(move options: Options): http.Exchange, http.Ticker, http.Wor
     }
 
     fn on_tick(now: u64) -> http.TickAction {
+        Ingress.pump(now)
         server.with { mut state =>
             state.expire(now)
             state.expire_handshakes(now)
@@ -268,15 +269,21 @@ pub layer WebDriver(move options: Options): http.Exchange, http.Ticker, http.Wor
     }
 }
 
-pub fn serve(move options: Options) needs { std.sys.Host } fails { std.sys.IoError, http.RouteConflict } {
+pub fn serve(move options: Options) needs { std.sys.Host } fails { std.sys.IoError, http.RouteConflict, BadIdentity } {
     let port = options.port
     let config = http.Config { max_body: 16777216, idle_ms: options.idle_ms, read_progress_ms: options.request_ms }
     let settings = http.ServerConfig { port, config, tick_ms: .Some(20), max_conns: 256, drain_ms: options.shutdown_ms }
     let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     defer { signals.close() ?? () }
     let client = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    if !options.ssl_certificate.is_empty() {
+        provide { http.PipeLane.None, http.SseHub.None, http.LiteralLookup, tls.Unaudited, http.ClientFetch(client) } {
+            serve_secure(move options, move settings, signals)?
+        }
+        return
+    }
     provide { http.PipeLane.None, http.SseHub.None,
-              http.LiteralLookup, tls.Disabled, http.ClientFetch(client), WebDriver(move options) } {
+              http.LiteralLookup, tls.Disabled, http.ClientFetch(client), Ingress.None, WebDriver(move options) } {
         let (server, handle) = http.BoundServer.bind(move settings)?
         defer handle.release()
         server.run_on_signals(signals)?

@@ -105,7 +105,7 @@ test "engine initializes a wrapped app, clock and nonempty webviews from the fix
 test "lifecycleport HTTP preserves script results containing protocol and nested WebDriver errors as ordinary data" {
     let opts = Options { backend: 8100, plugins: ["fake"], base: "/wd/hub" }
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
-              std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig {}), WebDriver(move opts) } {
+              std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig {}), Ingress.None, WebDriver(move opts) } {
         http.ClientStubCtrl.on_post("/session", 200, r#"{"value":{"sessionId":"driver","capabilities":{}}}"#)
         let input = r#"{"capabilities":{"alwaysMatch":{"platformName":"iOS","appium:automationName":"XCUITest"}}}"#
         let created = http.call_exchange(http.TestReq.post("/wd/hub/session").body_json(input))
@@ -181,5 +181,19 @@ test "lifecycleport local BiDi advertisement and discovery agree on base path, l
             assert without.status == 200 && field(field(without.body, "capabilities"), "webSocketUrl").is_empty()
             assert http.ClientStubCtrl.request_count() == 0
         }
+    }
+}
+
+test "engine TLS only advertises BiDi for a requesting Fake client" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options { ssl_certificate: "cert.pem", ssl_key: "key.pem" })
+        let ordinary = server.dispatch("POST", "/session", FAKE_SESSION, 1, 1)
+        assert ordinary.status == 200 && field(field(ordinary.body, "capabilities"), "webSocketUrl").is_empty()
+        let _ = server.dispatch("DELETE", "/session/${text(ordinary.body, "sessionId")}", "{}", 2, 2)
+        let requested = r#"{"capabilities":{"alwaysMatch":{"platformName":"Fake","appium:automationName":"Fake","webSocketUrl":true}}}"#
+        let session = server.dispatch("POST", "/session", requested, 3, 3)
+        let id = text(session.body, "sessionId")
+        let caps = field(session.body, "capabilities")
+        assert !id.is_empty() && text(caps, "webSocketUrl") == "wss://127.0.0.1:4723/bidi/$id"
     }
 }

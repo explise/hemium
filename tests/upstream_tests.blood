@@ -73,3 +73,13 @@ test "upstream session new cleans up a driver missing a local BiDi endpoint" {
         assert http.ClientStubCtrl.request_count() == 2
     }
 }
+
+test "upstream encrypted listener advertises local WSS and keeps the driver's WebSocket target" {
+    let s = Session { id: "local", created: 0, last: 0, remote: "driver", driver_path: "/driver?bidi=1" }
+    s.state.insert("caps", r#"{"platformName":"Android","webSocketUrl":"ws://localhost:8000/driver?bidi=1"}"#)
+    let opts = Options { base: "/wd/hub", backend: 8000, ssl_certificate: "cert.pem", ssl_key: "key.pem" }
+    s.advertise_bidi(opts)
+    assert text(read(s.state, "caps"), "webSocketUrl") == "wss://127.0.0.1:4723/wd/hub/bidi/local"
+    assert text(read(s.state, "caps"), "platformName") == "Android"
+    assert s.driver_path == "/driver?bidi=1"
+}

@@ -6,6 +6,8 @@ pub const VERSION: str = "0.1.0"
 pub struct Options {
     pub port: u16 = 4723
     pub base: str = ""
+    pub ssl_certificate: str = ""
+    pub ssl_key: str = ""
     pub backend: u16 = 0
     pub backends: Map<str,u16> = Map.new()
     pub cors: bool = false

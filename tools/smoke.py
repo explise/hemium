@@ -22,12 +22,12 @@ ELEMENT = "element-6066-11e4-a52e-4f735466cecf"
 
 
 @contextlib.contextmanager
-def running(binary, *flags, output=None):
+def running(binary, *flags, output=None, env=None):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     process = subprocess.Popen([str(binary), "--port", str(port), "--log-level", "silent", *flags],
-                               stdout=output, stderr=output)
+                               stdout=output, stderr=output, env=env)
     try:
         for _ in range(100):
             if process.poll() is not None:
@@ -50,8 +50,9 @@ def running(binary, *flags, output=None):
             process.wait()
 
 
-def call(port, method, path, body=None, *, status=200, headers=None):
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+def call(port, method, path, body=None, *, status=200, headers=None, tls=None):
+    conn = (http.client.HTTPSConnection("127.0.0.1", port, timeout=5, context=tls)
+            if tls else http.client.HTTPConnection("127.0.0.1", port, timeout=5))
     try:
         payload = json.dumps(body) if body is not None and not isinstance(body, bytes) else body
         conn.request(method, path, payload,
@@ -66,9 +67,12 @@ def call(port, method, path, body=None, *, status=200, headers=None):
 
 
 @contextlib.contextmanager
-def websocket(port, path):
+def websocket(port, path, *, tls=None):
     """Minimal RFC 6455 client, with frame boundaries exposed for the checks."""
-    with socket.create_connection(("127.0.0.1", port), timeout=4) as sock:
+    with contextlib.ExitStack() as stack:
+        sock = stack.enter_context(socket.create_connection(("127.0.0.1", port), timeout=4))
+        if tls:
+            sock = stack.enter_context(tls.wrap_socket(sock, server_hostname="127.0.0.1"))
         key = base64.b64encode(os.urandom(16)).decode("ascii")
         sock.sendall((
             f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"

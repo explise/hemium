@@ -14,6 +14,8 @@ Hemium • local WebDriver automation
   --fixture FILE                 Load local Fake driver XML or a ZIP fixture
   --fixtures JSON                Map appium:app names to local XML or ZIP fixtures
   --screenshot FILE              Use a PNG for the Fake driver screenshot
+  --ssl-cert-path FILE           PEM chain for local tests (experimental TLS 1.3)
+  --ssl-key-path FILE            Matching unencrypted PEM private key
   --driver-port N                Default local WebDriver for non-Fake sessions
   --driver-ports JSON            Map automation names to local WebDriver ports
   --use-plugins LIST             Comma-separated fake, images, storage, relaxed-caps, universal-xml
@@ -80,8 +82,10 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
     let raw = parsed.body.clone()
     if field(raw, "showBuildInfo") == "true" { return print_result(build_info()) }
     if field(raw, "showConfig") == "true" { return print_result(raw) }
-    if !text(raw, "sslCertificatePath").is_empty() || !text(raw, "sslKeyPath").is_empty() {
-        return diagnostic("TLS termination is unavailable in this build")
+    let cert = text(raw, "sslCertificatePath")
+    let key = text(raw, "sslKeyPath")
+    if cert.is_empty() != key.is_empty() {
+        return diagnostic("Supply --ssl-cert-path and --ssl-key-path together")
     }
     let address = text(raw, "address")
     if address != "localhost" && address != "127.0.0.1" { return diagnostic("Only loopback binding is supported") }
@@ -116,6 +120,7 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
         file_level = pair[1].clone()
     }
     let options = Options {
+        ssl_certificate: cert.clone(), ssl_key: move key,
         port: port.to_u16(), backend: backend.to_u16(), backends: move backends, base: base.clone(), discover: permissions.discovery,
         cors: permissions.cors, relaxed: plugins.contains("relaxed-caps"),
         plugins: move plugins, drivers: move drivers, override_sessions: field(raw, "sessionOverride") == "true",
@@ -157,7 +162,12 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
         }
         options.screenshot = std.enc.base64_str(data, .Standard)
     }
-    let hint = hemium.network.connection_hint(hemium.network.TEST_HOST, options.port, base, true)
+    let host = if cert.is_empty() { hemium.network.TEST_HOST } else { "https://127.0.0.1" }
+    let hint = hemium.network.connection_hint(host, options.port, base, true)
+    if !cert.is_empty() && hemium.logging.should_log("warn", level) {
+        std.sys.Stdio.eprintln(hemium.logging.startup_line("warn", options.log_format,
+            "Blood TLS is experimental and unaudited. Use only for local testing."))
+    }
     let greeting = hemium.logging.startup_line("info", options.log_format, "Hemium $VERSION • $hint")
     if !options.log_file.is_empty() {
         let record = if hemium.logging.should_log("info", options.file_level) { "$greeting\n" } else { "" }
@@ -166,8 +176,10 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
         }
     }
     if hemium.logging.should_log("info", level) { std.sys.Stdio.eprintln(greeting) }
-    let served: Option<()> = try serve(move options)
-    if served.is_none() { return diagnostic("HTTP server failed. Check the port and listener permissions.") }
+    try { serve(move options)? } catch {
+        BadIdentity { .. } => return diagnostic("Cannot load the TLS certificate chain and matching private key"),
+        _ => return diagnostic("HTTP server failed. Check the port and listener permissions."),
+    }
     0
 }
 

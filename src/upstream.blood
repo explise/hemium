@@ -23,7 +23,8 @@ pub fn driver_target(url: str, port: u16) -> str {
 pub fn Session.advertise_bidi(mut s: Session, options: Options) {
     let caps = obj(read(s.state, "caps"))
     if !s.remote.is_empty() && s.driver_path.is_empty() { return }
-    caps.insert("webSocketUrl", quote("ws://127.0.0.1:${options.port}${options.base}/bidi/${s.id}"))
+    let scheme = if options.ssl_certificate.is_empty() { "ws" } else { "wss" }
+    caps.insert("webSocketUrl", quote("$scheme://127.0.0.1:${options.port}${options.base}/bidi/${s.id}"))
     s.state.insert("caps", pack(caps))
 }
 

@@ -33,6 +33,11 @@ blood check --offline --frozen
 blood test --offline --frozen "$mode"
 blood build --offline --frozen "$mode" -o "$temp_dir/hemium"
 python3 -B tools/smoke.py "$temp_dir/hemium"
+if command -v openssl >/dev/null; then
+    python3 -B tools/secure.py "$temp_dir/hemium"
+else
+    echo "Skipping the HTTPS and WSS check because the openssl command is unavailable" >&2
+fi
 if [[ "$clients" == 1 ]]; then
     python3 -B tools/appium_client.py "$temp_dir/hemium"
     node tools/upstream-fake.mjs "$upstream" "$temp_dir/hemium" "$webdriverio_prefix"
