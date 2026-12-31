@@ -119,3 +119,33 @@ test "driver_lane waits for an image retry on the same device without blocking a
         assert done.in_flight == 0
     }
 }
+
+test "driver_lane removes the session before an outstanding delete can fail" {
+    let requests = std.sync.Channel.new<DriverRequest>(1)
+    let results = std.sync.Channel.new<DriverResult>(1)
+    defer requests.release()
+    defer results.release()
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.MemFs,
+              http.Client.Stub(http.ClientStubConfig {}), DriverWorkers.Live(requests, results, 1) } {
+        let server = driver_fixture()
+        server.options.discover = true
+        let lane = RequestLane {}
+        lane.drivers.limit = DriverWorkers.capacity()
+        let path = "/session/left"
+        let plan = hemium.middleware.begin_request(mut server.cache, "DELETE", path, "", 10)
+        let info = RequestInfo { method: "DELETE", path: path.clone(), context: "", start: 10, wall: 50, plan: move plan }
+        let .Some(id) = lane.drivers.reserve(mut server, path) else { assert false; return }
+        lane.drivers.enqueue(move id, http.ConnId { slot: 1, gen: 1 }, move info, "", "{}")
+        lane.advance_drivers(mut server)
+        let .Ok(pending) = requests.try_recv() else { assert false; return }
+        assert pending.method == "DELETE" && pending.path == "/session/remote-left"
+        assert !server.sessions.contains("left") && server.sessions.contains("right")
+        assert !server.discover().body.contains("left")
+        assert server.dispatch("DELETE", path, "{}", 12, 52).status == 404
+        assert server.dispatch("GET", "$path/source", "{}", 12, 52).status == 404
+        assert results.try_send(DriverResult { id: "left", reply: err("unknown error", "teardown failed") }).is_ok()
+        lane.advance_drivers(mut server)
+        assert lane.drivers.count() == 0 && lane.fits(33554432)
+        assert !server.sessions.contains("left") && http.ClientStubCtrl.request_count() == 0
+    }
+}

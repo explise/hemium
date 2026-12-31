@@ -270,7 +270,9 @@ pub fn Server.plan_command(mut server: Server, method: str, path: str, body: str
     if plan.request.is_some() {
         plan.operation = move operation
         plan.keep = hit.command != "deleteSession"
-        server.sessions.insert(id.clone(), move s)
+        // Stop routing immediately when deletion reaches the worker. The
+        // downstream response, even a failed teardown, never revives the ID.
+        if plan.keep { server.sessions.insert(id.clone(), move s) }
         return reply
     }
     let finish = std.num.max(now, std.sys.Clock.now() / 1000000)
