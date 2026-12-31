@@ -101,11 +101,17 @@ priv fn session_command(mut s: Session, server: Server, hit: hemium.routes.Hit, 
     fake_command(mut s.state, hit, checked.body, server.options)
 }
 
-priv fn storage_route(mut server: Server, method: str, path: str, body: str) -> Reply {
+priv fn storage_route(mut server: Server, method: str, path: str, body: str, now: u64) -> Reply {
     let parts = path.split("/")
     let name = parts[parts.len() - 1].clone()
+    let prefix = if path.starts_with("/appium/") { "/appium/storage" } else { "/storage" }
+    if path != "$prefix/$name" { return err("unknown command", path) }
+    if name == "add" && method == "POST" {
+        return server.prepare_upload(prefix, body, now)
+    }
+    if name == "reset" && method == "POST" { server.uploads.clear() }
     if (name == "list" && method == "GET") ||
-        ((name == "delete" || name == "reset" || name == "add" || name == "read") && method == "POST") {
+        ((name == "delete" || name == "reset" || name == "read") && method == "POST") {
         return hemium.storage.handle(mut server.storage, name, Map.new(), body)
     }
     err("unknown command", path)
@@ -147,7 +153,7 @@ pub fn Server.dispatch(mut server: Server, method: str, path: str, body: str, no
     }
     if server.options.plugins.contains("storage") &&
         (path.starts_with("/appium/storage/") || path.starts_with("/storage/")) {
-        return storage_route(mut server, method, path, body)
+        return storage_route(mut server, method, path, body, now)
     }
     let hit = resolve(server, method, path)
     if hit.command == "" {

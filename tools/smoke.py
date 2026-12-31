@@ -139,6 +139,29 @@ def check_bidi(port, first, caps):
     print("WebDriver BiDi smoke passed")
 
 
+def check_storage(port):
+    prefix = "/wd/hub/appium/storage"
+    data = b"\x00a\xff" + bytes(range(256)) * 3
+    options = {"name": "example.apk", "sha1": hashlib.sha1(data).hexdigest()}
+    prepared = call(port, "POST", prefix + "/add", options)
+    paths = prepared["ws"]
+    assert prepared["ttlMs"] == 300_000
+    assert call(port, "POST", prefix + "/add", options) == prepared
+    with websocket(port, paths["events"]) as (_, status, _):
+        with websocket(port, paths["stream"]) as (send, closed, _):
+            send(data[:19], opcode=2)
+            send(data[19:], opcode=2)
+            assert status()["value"] == {"success": True, **options}
+            assert closed(8) == b"\x03\xe8"
+    items = call(port, "GET", prefix + "/list")
+    assert len(items) == 1 and items[0]["size"] == len(data)
+    item = call(port, "POST", prefix + "/read", {"name": "example.apk"})
+    assert base64.b64decode(item["data"]) == data
+    assert call(port, "POST", prefix + "/delete", {"name": "example.apk"})
+    assert call(port, "GET", prefix + "/list") == []
+    print("Storage WebSocket smoke passed")
+
+
 def check_backend(binary):
     """Act as a separate WebDriver and inspect the actual downstream wire protocol."""
     seen = []
@@ -222,6 +245,7 @@ def smoke(binary):
         first = request("POST", "/session", caps, headers=headers)
         assert first == request("POST", "/session", caps, headers=headers)
         check_bidi(port, first, caps)
+        check_storage(port)
         other = request("POST", "/session", caps)
         assert first["sessionId"] != other["sessionId"]
         base = "/session/" + first["sessionId"]

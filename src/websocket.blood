@@ -7,11 +7,19 @@ priv const WS_LIMIT: u64 = 64
 
 pub struct Handshake {
     pub session: str
+    pub upload: str = ""
+    pub writer: bool = false
+    pub generation: u64 = 0
+    pub ticket: u64 = 0
     pub started: u64
 }
 
 pub struct SocketState {
     pub session: str
+    pub upload: str = ""
+    pub writer: bool = false
+    pub generation: u64 = 0
+    pub ticket: u64 = 0
     pub rx: std.bytes.Bytes = std.bytes.Bytes.new()
     pub tx: std.bytes.Bytes = std.bytes.Bytes.new()
     pub fragments: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -54,7 +62,18 @@ pub fn Server.upgrade(mut server: Server, req: http.Request, ticket: u64) -> htt
     if !valid_upgrade(req) { return .Reply(response(err("invalid argument", "Invalid WebSocket upgrade"), false)) }
     let path = hemium.routes.normalize(std.text.from_utf8_slice(req.path()) ?? "", server.options.base)
     let id = ""
-    if path.starts_with("/bidi/") {
+    let upload = ""
+    let writer = false
+    let generation: u64 = 0
+    if server.options.plugins.contains("storage") && (path.ends_with("/stream") || path.ends_with("/events")) {
+        upload = path[0..path.len()-7].clone()
+        let .Some(item) = server.uploads.get_view(upload) else {
+            return .Reply(response(err("unknown command", "Upload path not found"), false))
+        }
+        if !item.notice.is_empty() { return .Reply(response(err("unknown command", "Upload completed"), false)) }
+        generation = item.generation
+        writer = path.ends_with("/stream")
+    } else if path.starts_with("/bidi/") {
         id = path[6..path.len()].clone()
         let .Some(s) = server.sessions.get_view(id) else {
             return .Reply(response(err("invalid session id", ""), false))
@@ -71,7 +90,10 @@ pub fn Server.upgrade(mut server: Server, req: http.Request, ticket: u64) -> htt
     let _ = try head.headers.set("Connection", "Upgrade")
     let _ = try head.headers.set("Upgrade", "websocket")
     let _ = try head.headers.set("Sec-WebSocket-Accept", http.websocket_accept_key(key))
-    server.waiting.insert(ticket, Handshake { session: move id, started: std.sys.Clock.now() / 1000000 })
+    server.waiting.insert(ticket, Handshake {
+        session: move id, started: std.sys.Clock.now() / 1000000, upload: move upload,
+        generation: generation, ticket: ticket + 1, writer: writer,
+    })
     .Upgrade { head: move head, flight: http.FlightId.new(ticket) }
 }
 
@@ -92,7 +114,10 @@ pub fn connect_peer(mut peers: Vec<Peer>, pending: Handshake, move detached: htt
         std.sys.Net.close_quiet(move fd)
         return
     }
-    let state = SocketState { session: pending.session.clone(), rx: move buffered, last_progress: pending.started }
+    let state = SocketState {
+        session: pending.session.clone(), rx: move buffered, last_progress: pending.started,
+        upload: pending.upload.clone(), generation: pending.generation, ticket: pending.ticket, writer: pending.writer,
+    }
     peers.push(Peer { fd: move fd, state: move state })
 }
 
@@ -125,6 +150,10 @@ pub fn SocketState.finish_socket(mut ws: SocketState, code: u16) {
 
 priv fn deliver_text(mut ws: SocketState, mut server: Server, payload: [u8], now: u64)
     needs { std.sys.Clock, std.sys.Random, http.Client } {
+    if !ws.upload.is_empty() {
+        ws.upload_chunk(mut server, payload, now, false)
+        return
+    }
     let .Ok(raw) = try std.text.from_utf8_slice(payload) else {
         ws.finish_socket(1007)
         return
@@ -152,6 +181,8 @@ pub fn SocketState.process_frame(mut ws: SocketState, mut server: Server, frame:
                 return
             }
         }
+        if ws.writer { ws.upload_chunk(mut server, b"", now, true) }
+        if ws.closing { return }
         http.ws_encode_frame_into(mut ws.tx, true, 8, frame.payload, .None)
         ws.closing = true
         return
@@ -161,8 +192,8 @@ pub fn SocketState.process_frame(mut ws: SocketState, mut server: Server, frame:
         return
     }
     if frame.opcode == 10 { return }
-    if frame.opcode == 2 { ws.finish_socket(1003); return }
-    if (frame.opcode != 1 && frame.opcode != 0) || (frame.opcode == 0) != ws.partial {
+    if frame.opcode == 2 && !ws.writer { ws.finish_socket(1003); return }
+    if frame.opcode > 2 || (frame.opcode == 0) != ws.partial {
         ws.finish_socket(1002)
         return
     }
@@ -207,7 +238,10 @@ priv fn pump_peer(mut peer: Peer, mut server: Server, now: u64) -> bool
         }
         if peer.state.rx.len() > WS_MAX + 14 { peer.state.finish_socket(1009) }
     }
-    if !peer.state.closing { peer.state.send_clock(server, now) }
+    if !peer.state.closing {
+        if peer.state.upload.is_empty() { peer.state.send_clock(server, now) }
+        else { peer.state.upload_notice(server) }
+    }
     if peer.state.tx.len() > 0 {
         match try std.sys.Net.send_from(peer.fd, peer.state.tx, 0) {
             .Ok(n) => {
@@ -219,7 +253,7 @@ priv fn pump_peer(mut peer: Peer, mut server: Server, now: u64) -> bool
         }
     }
     if now > peer.state.last_progress && now - peer.state.last_progress > 30000 &&
-       (peer.state.session.is_empty() || peer.state.tx.len() > 0 || peer.state.partial) { return false }
+       ((peer.state.session.is_empty() && peer.state.upload.is_empty()) || peer.state.tx.len() > 0 || peer.state.partial) { return false }
     !peer.state.closing || peer.state.tx.len() > 0
 }
 
@@ -229,7 +263,10 @@ pub fn pump_peers(mut peers: Vec<Peer>, mut server: Server, now: u64)
     for _ in 0..count {
         if peers.try_remove(0) is .Some(peer) {
             if pump_peer(mut peer, mut server, now) { peers.push(move peer) }
-            else { shutdown_peer(move peer) }
+            else {
+                if peer.state.writer { peer.state.upload_chunk(mut server, b"", now, true) }
+                shutdown_peer(move peer)
+            }
         }
     }
 }

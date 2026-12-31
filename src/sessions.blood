@@ -30,6 +30,8 @@ pub struct Server {
     pub sessions: Map<str,Session> = Map.new()
     pub waiting: Map<u64,Handshake> = Map.new()
     pub cache: Map<str,str> = Map.new()
+    pub uploads: Map<str,Upload> = Map.new()
+    pub generation: u64 = 0
     pub storage: Map<str,str> = Map.new()
 }
 

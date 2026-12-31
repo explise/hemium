@@ -1,0 +1,65 @@
+// Storage plugin stream, TTL, duplicate upload and error propagation behaviors.
+namespace hemium
+
+priv const UPLOAD_ARGS: str = "{\"name\":\"example.apk\",\"sha1\":\"a9993e364706816aba3e25717850c26c9cd0d89d\"}"
+
+priv fn test_writer(server: Server, ticket: u64) -> SocketState {
+    let path = server.uploads.keys()[0].clone()
+    SocketState { session: "", upload: move path, writer: true, ticket: ticket, generation: server.generation }
+}
+
+test "uploads validate the declared filename and checksum before mounting sockets" {
+    let server = Server.new(Options {})
+    for bad in ["null", "[]", "{}", "{\"name\":\"a\",\"sha1\":\"invalid\"}",
+                "{\"name\":\"../a\",\"sha1\":\"a9993e364706816aba3e25717850c26c9cd0d89d\"}"] {
+        assert server.prepare_upload("/storage", bad, 0).status == 400
+    }
+    assert server.uploads.is_empty()
+}
+
+test "uploads reuse a prepared path, refresh the TTL and expire inactive streams" {
+    let server = Server.new(Options { base: "/wd/hub" })
+    let start = server.prepare_upload("/appium/storage", UPLOAD_ARGS, 10)
+    let repeat = server.prepare_upload("/appium/storage", UPLOAD_ARGS, 20)
+    assert repeat.body == start.body
+    assert field(start.body, "ttlMs") == "300000"
+    let paths = field(start.body, "ws")
+    assert text(paths, "stream").starts_with("/wd/hub/appium/storage/add/")
+    assert text(paths, "events").ends_with("/events")
+    assert server.uploads.len() == 1
+    server.expire_uploads(300010)
+    assert server.uploads.len() == 1
+    server.expire_uploads(300020)
+    assert server.uploads.is_empty()
+}
+
+test "uploads reject concurrent writers and store binary data only after a checksum match" {
+    let server = Server.new(Options {})
+    let _ = server.prepare_upload("/storage", UPLOAD_ARGS, 10)
+    let first = test_writer(server, 1)
+    let duplicate = test_writer(server, 2)
+    first.upload_chunk(mut server, b"a", 11, false)
+    duplicate.upload_chunk(mut server, b"ab", 12, false)
+    assert duplicate.closing
+    assert !server.storage.contains("storage.items")
+    first.upload_chunk(mut server, b"bc", 13, false)
+    let result = hemium.storage.handle(mut server.storage, "read", Map.new(), UPLOAD_ARGS)
+    assert result.status == 200
+    assert field(result.body, "size") == "3"
+    assert text(result.body, "encoding") == "base64"
+    assert text(result.body, "data") == "YWJj"
+    first.upload_notice(server)
+    assert first.closing
+}
+
+test "uploads discard partial data on checksum mismatch and prevent stale writers from replacing a retry" {
+    let server = Server.new(Options {})
+    let _ = server.prepare_upload("/storage", UPLOAD_ARGS, 10)
+    let first = test_writer(server, 1)
+    first.upload_chunk(mut server, b"xyz", 11, true)
+    assert !server.storage.contains("storage.items")
+    let _ = server.prepare_upload("/storage", UPLOAD_ARGS, 12)
+    first.upload_chunk(mut server, b"abc", 13, false)
+    assert first.closing
+    assert !server.storage.contains("storage.items")
+}

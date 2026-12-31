@@ -445,6 +445,7 @@ priv fn read_response(raw: str) -> str {
     m.insert("size", move size_raw)
   }
   m.insert("sha1", hemium.quote(hemium.text(raw, "sha1")))
+  if hemium.text(raw, "encoding") == "base64" { m.insert("encoding", "\"base64\"") }
   m.insert("data", hemium.quote(hemium.text(raw, "data")))
   hemium.pack(m)
 }
@@ -585,7 +586,23 @@ priv fn save_item(mut state: Map<str,str>, ns: str, name: str, data: str, sha1: 
   let next: u64 = prev + 1
   let seq_text: str = "${next}"
   state.insert("storage.seq", move seq_text)
-  let new_raw: str = item_json(ns, name, data, sha1, next)
+  replace_item(mut state, ns, name, item_json(ns, name, data, sha1, next))
+}
+
+pub fn save_binary(mut state: Map<str,str>, name: str, sha1: str, bytes: [u8]) -> bool {
+  let size = bytes.len()
+  if size > 8388608 || hemium.read(state, "storage.items").len() + size * 2 > 33554432 { return false }
+  let seq = (std.num.parse_u64(hemium.read(state, "storage.seq")) ?? 0) + 1
+  state.insert("storage.seq", "$seq")
+  let data = std.enc.base64_str(bytes, .Standard)
+  let entry = hemium.obj(item_json("default", name, data, sha1, seq))
+  entry.insert("size", "$size")
+  entry.insert("encoding", "\"base64\"")
+  replace_item(mut state, "default", name, hemium.pack(entry))
+  true
+}
+
+priv fn replace_item(mut state: Map<str,str>, ns: str, name: str, move new_raw: str) {
   let raw_items: str = hemium.read(state, "storage.items")
   let items: Vec<str> = hemium.array(raw_items)
   let kept: Vec<str> = Vec.new<str>()

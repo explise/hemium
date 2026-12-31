@@ -85,6 +85,7 @@ pub layer WebDriver(move options: Options): http.Exchange, http.Ticker
         server.with { mut state =>
             state.expire(now)
             state.expire_handshakes(now)
+            if !state.uploads.is_empty() { state.expire_uploads(now) }
             peers.with { mut pool => pump_peers(mut pool, mut state, now) }
         }
         return .Continue
