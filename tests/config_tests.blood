@@ -104,3 +104,37 @@ test "config applies reset flags only when capability defaults are absent" {
     let defaults = hemium.field(b.body, "defaultCapabilities")
     assert defaults == "{\"appium:noReset\":false}"
 }
+
+test "config_files load JSON objects, security lists and filters only on the CLI" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/caps", b"{\"appium:noReset\":true}")?
+        std.sys.Fs.write("/features", b"*:one, *:two\r\n\r\n  *:three, \n")?
+        std.sys.Fs.write("/rules", b"{\"httpsOnly\":true}")?
+        std.sys.Fs.write("/filters", b"[{\"text\":\"value\"}]")?
+        let parsed = parse_cli(["-dc=/caps", "--allow-insecure", "/features", "--deny-insecure", "*:other",
+            "--app-url-rules", "/rules", "--log-filters=/filters"], "{}")
+        assert parsed.status == 200
+        assert hemium.field(parsed.body, "defaultCapabilities") == "{\"appium:noReset\":true}"
+        assert hemium.field(parsed.body, "allowInsecure") == "[\"*:one\",\"*:two\",\"*:three\"]"
+        assert hemium.field(parsed.body, "denyInsecure") == "[\"*:other\"]"
+        assert hemium.field(parsed.body, "appUrlRules") == "{\"httpsOnly\":true}"
+        assert hemium.field(parsed.body, "logFilters") == "[{\"text\":\"value\"}]"
+        assert parse_cli([], "{\"default-capabilities\":\"/caps\"}").status == 400
+    }
+    assert parse(["-dc=/caps"], "{}").status == 400
+}
+
+test "config_files preserve directories as tokens, reject bad files and concatenate CSV flags" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/bad", b"{broken")?
+        std.sys.Fs.write("/notutf8", [255u8, 254u8])?
+        std.sys.Fs.write("/plugins", b"images\nstorage")?
+        hemium.filesystem.mkdir("/folder")?
+        assert parse_cli(["-dc", "/bad"], "{}").status == 400
+        assert parse_cli(["--allow-insecure", "/notutf8"], "{}").status == 400
+        let parsed = parse_cli(["--use-plugins", "/plugins", "--use-plugins=fake", "--use-drivers=/folder"], "{}")
+        assert parsed.status == 200
+        assert hemium.field(parsed.body, "usePlugins") == "[\"images\",\"storage\",\"fake\"]"
+        assert hemium.field(parsed.body, "useDrivers") == "[\"/folder\"]"
+    }
+}

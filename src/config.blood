@@ -150,7 +150,32 @@ priv fn section(mut state: Map<str,str>, schema: hemium.schema.Schema, raw: str,
     ""
 }
 
-priv fn command_line(mut state: Map<str,str>, schema: hemium.schema.Schema, args: Vec<str>) -> str {
+// Only CLI values for JSON and CSV arguments may refer to a file. A path
+// provided inside a config document, session or capability is always data.
+priv service ArgumentSource {
+    fn resolve(value: str) -> Result<str,str>
+}
+
+priv layer LiteralArguments: ArgumentSource {
+    fn resolve(value: str) -> Result<str,str> { .Ok(value.clone()) }
+}
+
+priv layer FileArguments: ArgumentSource needs { std.sys.Fs } {
+    fn resolve(value: str) -> Result<str,str> {
+        if value.is_empty() || value.len() > 4096 { return .Ok(value.clone()) }
+        let .Ok(info) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(value)) else { return .Ok(value.clone()) }
+        if !(info.kind is .File) { return .Ok(value.clone()) }
+        let .Ok(file) = try std.sys.Fs.read_regular_bounded(value, 2097152) else {
+            return .Err("Cannot read option file or file exceeds 2 MiB")
+        }
+        let .Ok(text) = try std.text.from_utf8_slice(file.view_of()) else {
+            return .Err("Expected a UTF-8 option file")
+        }
+        .Ok(move text)
+    }
+}
+
+priv fn command_line(mut state: Map<str,str>, schema: hemium.schema.Schema, args: Vec<str>) -> str needs { ArgumentSource } {
     let seen = Map.new<str,bool>()
     let allow_unknown = hemium.read(state, "allowUnknownArgs") == "true" || args.contains("--allow-unknown-args") ||
         args.contains("--allow-unknown-args=true")
@@ -176,6 +201,12 @@ priv fn command_line(mut state: Map<str,str>, schema: hemium.schema.Schema, args
             value = args[i].clone()
             i += 1
         }
+        if spec.transformer == "csv" || spec.transformer == "json" {
+            match ArgumentSource.resolve(value) {
+                .Ok(resolved) => { value = move resolved },
+                .Err(message) => return "$flag: $message",
+            }
+        }
         let error = apply(mut state, spec, value, true, seen.contains(key))
         if !error.is_empty() { return error }
         seen.insert(move key, true)
@@ -184,6 +215,14 @@ priv fn command_line(mut state: Map<str,str>, schema: hemium.schema.Schema, args
 }
 
 pub fn parse(args: Vec<str>, config: str) -> hemium.Reply {
+    provide { LiteralArguments } { parse_options(args, config) }
+}
+
+pub fn parse_cli(args: Vec<str>, config: str) -> hemium.Reply needs { std.sys.Fs } {
+    provide { FileArguments } { parse_options(args, config) }
+}
+
+priv fn parse_options(args: Vec<str>, config: str) -> hemium.Reply needs { ArgumentSource } {
     if args.contains("-h") || args.contains("--help") { return hemium.ok("{\"usage\":\"hemium [server] [options]\"}") }
     if args.contains("-v") || args.contains("--version") { return hemium.ok("{\"version\":${hemium.quote(hemium.VERSION)}}") }
     let schema = registry()

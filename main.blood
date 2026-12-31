@@ -6,7 +6,7 @@ Hemium • local WebDriver automation
   hemium [server] [options]
   hemium driver list | plugin list | driver doctor
 
-  -p, --port N                   Listen on 127.0.0.1 (default 4723)
+  JSON and LIST values may also be paths to UTF-8 files (maximum 2 MiB).\n\n  -p, --port N                   Listen on 127.0.0.1 (default 4723)
   -pa, --base-path PATH          Mount the API under a prefix such as /wd/hub
   -c, --config FILE              Read JSON or YAML configuration
   --default-capabilities JSON    Set fallback capabilities
@@ -82,7 +82,7 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host } {
     }
     let config = load_config(args)
     if config.is_empty() { return diagnostic("Cannot read configuration file") }
-    let parsed = hemium.config.parse(args, config)
+    let parsed = hemium.config.parse_cli(args, config)
     if parsed.status != 200 { return diagnostic(text(parsed.body, "message")) }
     let raw = parsed.body.clone()
     if field(raw, "showBuildInfo") == "true" { return print_result(build_info()) }
