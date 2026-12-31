@@ -28,6 +28,10 @@ pub struct SocketState {
     pub closing: bool = false
     pub last_progress: u64 = 0
     pub last_event: u64 = 0
+    pub last_ping: u64 = 0
+    pub missed_pongs: u64 = 0
+    pub overloaded_at: Option<u64> = .None
+    pub congested: bool = false
     pub relay: RelayQueue = RelayQueue {}
     pub local: Map<str,str> = Map.new()
     pub channels: Map<str,str> = Map.new()
@@ -124,7 +128,7 @@ pub fn connect_peer(mut peers: Vec<Peer>, pending: Handshake, move detached: htt
         return
     }
     let state = SocketState {
-        session: pending.session.clone(), relay: RelayQueue { target: pending.target.clone() }, rx: move buffered, last_progress: pending.started,
+        session: pending.session.clone(), relay: RelayQueue { target: pending.target.clone() }, rx: move buffered, last_progress: pending.started, last_ping: pending.started,
         upload: pending.upload.clone(), generation: pending.generation, ticket: pending.ticket, writer: pending.writer,
     }
     peers.push(Peer { fd: move fd, state: move state, link: .None })
@@ -201,7 +205,7 @@ pub fn SocketState.process_frame(mut ws: SocketState, mut server: Server, frame:
         http.ws_encode_frame_into(mut ws.tx, true, 10, frame.payload, .None)
         return
     }
-    if frame.opcode == 10 { return }
+    if frame.opcode == 10 { ws.missed_pongs = 0; return }
     if frame.opcode == 2 && !ws.writer { ws.finish_socket(1003); return }
     if frame.opcode > 2 || (frame.opcode == 0) != ws.partial {
         ws.finish_socket(1002)
@@ -218,6 +222,37 @@ pub fn SocketState.process_frame(mut ws: SocketState, mut server: Server, frame:
         let message = std.mem.replace(mut ws.fragments, std.bytes.Bytes.new())
         deliver_text(mut ws, mut server, message.view_of(), now)
     }
+}
+
+/// Appium BiDi flow control. A heartbeat must not overtake queued data.
+/// The lower resume mark avoids toggling event delivery on every write.
+pub fn SocketState.check_flow(mut ws: SocketState, options: Options, now: u64) -> bool {
+    if ws.closing || !ws.upload.is_empty() { return true }
+    let bytes = ws.tx.len()
+    let limit = options.buffered_bytes
+    if limit > 0 {
+        let soft = if limit / 2 < 2097152 { limit / 2 } else { 2097152 }
+        if bytes <= soft / 2 { ws.congested = false }
+        else if bytes >= soft { ws.congested = true }
+        if bytes > limit {
+            let start = ws.overloaded_at ?? now
+            ws.overloaded_at = .Some(start)
+            if bytes > 2 * limit || (now >= start && now - start >= options.buffered_ms) {
+                ws.finish_socket(1013)
+                return true
+            }
+        } else { ws.overloaded_at = .None }
+    } else {
+        ws.overloaded_at = .None
+        ws.congested = false
+    }
+    if options.heartbeat_ms == 0 || now < ws.last_ping || now - ws.last_ping < options.heartbeat_ms { return true }
+    ws.last_ping = now
+    if bytes > 0 { return true }
+    if ws.missed_pongs >= 2 { return false }
+    ws.missed_pongs += 1
+    http.ws_encode_frame_into(mut ws.tx, true, 9, b"", .None)
+    true
 }
 
 priv fn pump_peer(mut peer: Peer, mut server: Server, now: u64) -> bool
@@ -250,9 +285,11 @@ priv fn pump_peer(mut peer: Peer, mut server: Server, now: u64) -> bool
     }
     if !peer.state.closing {
         if !peer.state.relay.target.is_empty() { peer.pump_driver(mut server, now) }
-        else if peer.state.upload.is_empty() { peer.state.send_clock(server, now) }
-        else { peer.state.upload_notice(server) }
+        else if peer.state.upload.is_empty() {
+            if !peer.state.congested { peer.state.send_clock(server, now) }
+        } else { peer.state.upload_notice(server) }
     }
+    if !peer.state.check_flow(server.options, now) { return false }
     if peer.state.tx.len() > 0 {
         match try std.sys.Net.send_from(peer.fd, peer.state.tx, 0) {
             .Ok(n) => {

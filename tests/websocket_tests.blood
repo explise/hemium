@@ -72,3 +72,44 @@ test "websocket pending upgrades expire when no detached connection arrives" {
     server.expire_handshakes(15002)
     assert server.waiting.is_empty()
 }
+
+test "websocket heartbeat tolerates one late pong and terminates after two missed replies" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options { heartbeat_ms: 100 })
+        let ws = SocketState { session: "a" }
+        assert ws.check_flow(server.options, 99) && ws.tx.len() == 0
+        assert ws.check_flow(server.options, 100) && ws.missed_pongs == 1
+        assert ws.tx.len() == 2 && ws.tx.view_of()[0] == 137
+        assert ws.check_flow(server.options, 200) && ws.missed_pongs == 1
+        ws.tx.consume(2)
+        assert ws.check_flow(server.options, 300) && ws.missed_pongs == 2
+        ws.process_frame(mut server, frame(10, true, "", true), 301)
+        assert ws.missed_pongs == 0
+        ws.tx.consume(2)
+        assert ws.check_flow(server.options, 400)
+        ws.tx.consume(2)
+        assert ws.check_flow(server.options, 500)
+        ws.tx.consume(2)
+        assert !ws.check_flow(server.options, 600)
+        assert ws.check_flow(Options { heartbeat_ms: 0 }, 1000)
+    }
+}
+
+test "websocket flow control resumes at the lower limit and closes slow readers after the grace period" {
+    let options = Options { buffered_bytes: 16, buffered_ms: 50, heartbeat_ms: 0 }
+    let ws = SocketState { session: "a" }
+    ws.tx.push_bytes(b"123456789")
+    assert ws.check_flow(options, 0) && ws.congested
+    ws.tx.consume(3)
+    assert ws.check_flow(options, 1) && ws.congested
+    ws.tx.consume(2)
+    assert ws.check_flow(options, 2) && !ws.congested
+    ws.tx.push_bytes(b"abcdefghijklmn")
+    assert ws.check_flow(options, 3) && !ws.closing
+    assert ws.check_flow(options, 52) && !ws.closing
+    assert ws.check_flow(options, 53) && ws.closing
+    let second = SocketState { session: "b" }
+    second.tx.push_bytes(b"123456789012345678901234567890123")
+    assert second.check_flow(Options { buffered_bytes: 0 }, 0) && !second.closing
+    assert second.check_flow(options, 1) && second.closing
+}

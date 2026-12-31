@@ -294,11 +294,16 @@ def check_backend(binary):
 
 
 def smoke(binary):
-    with running(binary, "--base-path", "/wd/hub", "--use-plugins", "fake,storage,images") as port:
+    info = json.loads(subprocess.check_output([str(binary), "--show-build-info"], timeout=5))
+    assert info["appium"]["version"] == "4.2.0"
+    with running(binary, "--base-path", "/wd/hub", "--use-plugins", "fake,storage,images",
+                 "--bidi-heartbeat-interval", "1", "--driver-fake-silly-web-server-port=1234",
+                 "--plugin-fake-host", "example") as port:
         def request(method, path, *args, **kwargs):
             return call(port, method, "/wd/hub" + path, *args, **kwargs)
 
-        assert request("GET", "/status")["ready"]
+        status = request("GET", "/status")
+        assert status["ready"] and status["build"] == info
         with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=4)) as client:
             client.request("GET", "/wd/hub/fake")
             reply = client.getresponse()
@@ -312,10 +317,20 @@ def smoke(binary):
         assert first == request("POST", "/session", caps, headers=headers)
         check_bidi(port, first, caps)
         check_storage(port)
+        idle_caps = {**caps["capabilities"]["alwaysMatch"], "appium:newCommandTimeout": 1}
+        idle = request("POST", "/session", {"capabilities": {"alwaysMatch": idle_caps}})
+        with websocket(port, "/wd/hub/bidi") as (send, receive, command):
+            assert receive(9) == b""
+            send(b"", opcode=10)
+            assert command(1, "session.status")["ready"]
+        request("GET", "/session/" + idle["sessionId"] + "/source", status=404)
         other = request("POST", "/session", caps)
         assert first["sessionId"] != other["sessionId"]
         base = "/session/" + first["sessionId"]
         peer = "/session/" + other["sessionId"]
+        assert request("GET", base + "/fakedriverargs") == {
+            "sillyWebServerPort": 1234, "sillyWebServerHost": "sillyhost"}
+        assert request("GET", base + "/fakepluginargs") == {"host": "example"}
         png = request("GET", base + "/screenshot")
         assert base64.b64decode(png).startswith(b"\x89PNG")
         image = request("POST", base + "/element", {"using": "-image", "value": png})
