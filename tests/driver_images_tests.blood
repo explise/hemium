@@ -1,0 +1,91 @@
+// Exercise the images plugin through the umbrella driver's dispatch layer.
+namespace hemium
+
+priv fn image_server() -> Server needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on_post("/session", 200, r#"{"value":{"sessionId":"remote","capabilities":{}}}"#)
+    http.ClientStubCtrl.on_get("/session/remote/appium/settings", 200, r#"{"value":{}}"#)
+    http.ClientStubCtrl.on_get("/session/remote/window/rect", 200, r#"{"value":{"width":1,"height":1}}"#)
+    Server.new(Options { plugins: ["images"], backend: 8200 })
+}
+
+priv fn image_base(mut server: Server) -> str needs { std.sys.Random, std.sys.Clock, http.Client } {
+    let caps = r#"{"capabilities":{"alwaysMatch":{"platformName":"Android","appium:automationName":"UiAutomator2"}}}"#
+    let session = server.dispatch("POST", "/session", caps, 1, 1)
+    let id = text(session.body, "sessionId")
+    "/session/$id"
+}
+
+test "driver_images uses the driver's screenshot and never forwards virtual elements" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = image_server()
+        let base = image_base(mut server)
+        let png = quote(hemium.fixture.PNG)
+        http.ClientStubCtrl.on_get("/session/remote/screenshot", 200, "{\"value\":$png}")
+        http.ClientStubCtrl.on_post("/session/remote/actions", 200, "{\"value\":null}")
+        let body = "{\"using\":\"-image\",\"value\":$png,\"screenshot\":\"fake\",\"container\":{\"width\":0}}"
+        let match_reply = server.dispatch("POST", "$base/element", body, 2, 2)
+        let image = hemium.payload.element_id(match_reply.body)
+        assert image.starts_with("appium-image-element-")
+        let path = "$base/element/$image"
+        let before = http.ClientStubCtrl.request_count()
+        let rect = server.dispatch("GET", "$path/rect", "{}", 3, 3)
+        assert rect.status == 200 && (std.num.parse_f64(field(rect.body, "width")) ?? 0.0) == 1.0
+        assert http.ClientStubCtrl.request_count() == before
+        assert server.dispatch("POST", "$path/click", "{}", 4, 4).status == 200
+        let action = "{\"type\":\"pointerMove\",\"origin\":${match_reply.body},\"x\":2,\"y\":3}"
+        let payload = "{\"actions\":[{\"type\":\"pointer\",\"id\":\"a\",\"actions\":[$action]}]}"
+        assert server.dispatch("POST", "$base/actions", payload, 5, 5).status == 200
+        let calls = http.ClientStubCtrl.requests()
+        for call in calls {
+            assert !call.url.contains("appium-image-element-")
+            if call.url.ends_with("/actions") {
+                let .Json { data } = call.body else { assert false; return }
+                assert !data.contains("appium-image-element-") && data.contains("pointerMove")
+            }
+        }
+        assert calls[calls.len() - 1].url.ends_with("/remote/actions")
+        assert calls[calls.len() - 2].url.ends_with("/remote/actions")
+        let id = base[9..base.len()].clone()
+        let .Some(saved) = server.sessions.get_view(id) else { assert false; return }
+        assert !saved.state.contains("screenshot")
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "driver_images uses current native parent bounds and reports downstream action failures" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = image_server()
+        let base = image_base(mut server)
+        let png = quote(hemium.fixture.PNG)
+        http.ClientStubCtrl.on_get("/session/remote/screenshot", 200, "{\"value\":$png}")
+        http.ClientStubCtrl.on_get("/session/remote/element/button/rect", 200,
+            r#"{"value":{"x":0,"y":0,"width":1,"height":1}}"#)
+        http.ClientStubCtrl.on_post("/session/remote/actions", 404,
+            r#"{"value":{"error":"no such element","message":"gone","stacktrace":""}}"#)
+        let match_reply = server.dispatch("POST", "$base/element/button/element", "{\"using\":\"-image\",\"value\":$png}", 2, 2)
+        let image = hemium.payload.element_id(match_reply.body)
+        assert match_reply.status == 200 && image.starts_with("appium-image-element-")
+        let click = server.dispatch("POST", "$base/element/$image/click", "{}", 3, 3)
+        assert click.status == 404 && text(click.body, "message") == "gone"
+        let requests = http.ClientStubCtrl.requests()
+        assert requests[requests.len() - 2].url.ends_with("/element/button/rect")
+        let count = http.ClientStubCtrl.request_count()
+        assert server.dispatch("POST", "$base/element/appium-image-element-missing/click", "{}", 4, 4).status == 404
+        assert http.ClientStubCtrl.request_count() == count
+    }
+}
+
+test "driver_images compares locally and preserves a failed screenshot response" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = image_server()
+        let base = image_base(mut server)
+        let png = quote(hemium.fixture.PNG)
+        let compare = "{\"firstImage\":$png,\"secondImage\":$png,\"mode\":\"getSimilarity\"}"
+        assert server.dispatch("POST", "$base/appium/compare_images", compare, 2, 2).status == 200
+        assert http.ClientStubCtrl.request_count() == 1
+        http.ClientStubCtrl.on_get("/session/remote/screenshot", 500,
+            r#"{"value":{"error":"unknown error","message":"frame unavailable","stacktrace":""}}"#)
+        let reply = server.dispatch("POST", "$base/elements", "{\"using\":\"-image\",\"value\":$png}", 3, 3)
+        assert reply.status == 500 && text(reply.body, "message") == "frame unavailable"
+    }
+}

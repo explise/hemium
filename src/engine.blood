@@ -80,9 +80,7 @@ priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
 
 priv fn fake_command(mut state: Map<str,str>, hit: hemium.routes.Hit, body: str, options: Options) -> Reply {
     let cmd = hit.command.clone()
-    if options.plugins.contains("images") &&
-        (cmd == "compareImages" || text(body, "using") == "-image" ||
-        read(hit.params, "elementId").starts_with("appium-image-element-")) {
+    if options.plugins.contains("images") && image_request(hit, body) {
         return hemium.images.handle(mut state, cmd, hit.params, body)
     }
     if cmd == "callDeprecatedCommand" {
@@ -144,7 +142,11 @@ priv fn session_command(mut s: Session, server: Server, hit: hemium.routes.Hit, 
         }
     }
     let reply = if !s.remote.is_empty() {
-        s.remote_command(server.options, method, path, cmd, body)
+        if server.options.plugins.contains("images") && image_request(hit, body) {
+            s.image_command(server.options, hit, body)
+        } else {
+            s.remote_command(server.options, method, path, cmd, body)
+        }
     } else {
         if cmd == "deleteSession" { return ok("null") }
         let checked = hemium.payload.validate(cmd, body, hit.payload)

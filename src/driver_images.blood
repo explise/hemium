@@ -1,0 +1,76 @@
+// Resolve image references on the server. The WebDriver endpoint only sees
+// native element IDs, standard screen queries and W3C action sequences.
+namespace hemium
+
+priv fn image_lookup(cmd: str) -> bool {
+    cmd == "findElement" || cmd == "findElements" ||
+        cmd == "findElementFromElement" || cmd == "findElementsFromElement"
+}
+
+pub fn image_request(hit: hemium.routes.Hit, body: str) -> bool {
+    let cmd = hit.command.clone()
+    if cmd == "compareImages" || read(hit.params, "elementId").starts_with("appium-image-element-") { return true }
+    if cmd == "performActions" { return body.contains("appium-image-element-") }
+    image_lookup(cmd) && text(body, "using") == "-image"
+}
+
+// Window metrics and Appium settings are optional for a W3C-only backend.
+// Without them the image finder works in screenshot pixels with its defaults.
+priv fn Session.image_screen(mut s: Session, port: u16, native: str, clicking: bool) -> Reply needs { http.Client } {
+    let base = "/session/${s.id}"
+    let settings = s.forward(port, "GET", "$base/appium/settings", "{}")
+    if settings.status == 200 && kind(settings.body) == "object" {
+        s.state.insert("settings", settings.body.clone())
+    }
+    let prefs = read(s.state, "settings")
+    if clicking && field(prefs, "checkForImageElementStaleness") == "false" &&
+        field(prefs, "autoUpdateImageElementPosition") != "true" { return ok("null") }
+    let shot = s.forward(port, "GET", "$base/screenshot", "{}")
+    if shot.status != 200 { return shot }
+    if kind(shot.body) != "string" { return err("unknown error", "Driver supplied an invalid screenshot") }
+    let bounds = s.forward(port, "GET", "$base/window/rect", "{}")
+    for dimension in ["width", "height"] {
+        let value = field(bounds.body, dimension)
+        if bounds.status == 200 && kind(value) == "number" {
+            s.state.insert(dimension.clone(), move value)
+        } else { s.state.remove(dimension) }
+    }
+    if !native.is_empty() {
+        if native == "." || native == ".." { return err("no such element", "") }
+        let escaped = ""
+        std.url.encode_component(mut escaped, native)
+        let rect = s.forward(port, "GET", "$base/element/$escaped/rect", "{}")
+        if rect.status != 200 { return rect }
+        if kind(rect.body) != "object" { return err("unknown error", "Driver supplied an invalid element rectangle") }
+        s.state.insert("imageNativeRect:$native", rect.body.clone())
+    }
+    s.state.insert("screenshot", string(shot.body))
+    ok("null")
+}
+
+pub fn Session.image_command(mut s: Session, options: Options, hit: hemium.routes.Hit, body: str)
+    -> Reply needs { http.Client } {
+    let cmd = hit.command.clone()
+    let checked = hemium.payload.validate(cmd, body, hit.payload)
+    if checked.status != 200 { return checked }
+    let port = s.endpoint(options)
+    let parent = read(hit.params, "elementId")
+    let virtual = parent.starts_with("appium-image-element-")
+    if virtual && !s.state.contains("imgel:$parent") { return err("no such element", "") }
+    let native = if virtual { hemium.images.native_container(s.state, parent) } else { parent.clone() }
+    if image_lookup(cmd) || cmd == "click" {
+        let ready = s.image_screen(port, native, cmd == "click")
+        if ready.status != 200 { return ready }
+    }
+    let action = cmd == "click" || cmd == "performActions"
+    let reply = if action {
+        hemium.images.actions_for_driver(mut s.state, cmd, hit.params, checked.body)
+    } else {
+        hemium.images.handle(mut s.state, cmd, hit.params, checked.body)
+    }
+    // Retain only the finder cache. A new lookup must observe a fresh frame.
+    s.state.remove("screenshot")
+    if !native.is_empty() { s.state.remove("imageNativeRect:$native") }
+    if !action || reply.status != 200 { return reply }
+    s.forward(port, "POST", "/session/${s.id}/actions", reply.body)
+}

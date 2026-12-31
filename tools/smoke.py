@@ -232,6 +232,7 @@ def check_driver_socket(port, endpoint, caps=None):
 def check_backend(binary):
     """Act as a separate WebDriver and inspect the actual downstream wire protocol."""
     seen = []
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
     source = "<hierarchy><android.widget.Button text='OK' resource-id='demo:id/ok'/></hierarchy>"
 
     class Driver(http.server.BaseHTTPRequestHandler):
@@ -250,6 +251,11 @@ def check_backend(binary):
                     "webSocketUrl": f"ws://127.0.0.1:{self.server.server_port}/socket/remote-1?v=1"}},
                 ("GET", "/session/remote-1/title"): "Driver title",
                 ("GET", "/session/remote-1/source"): source,
+                ("GET", "/session/remote-1/screenshot"): png,
+                ("GET", "/session/remote-1/window/rect"): {"width": 1, "height": 1},
+                ("GET", "/session/remote-1/element/button-1/rect"): {"x": 0, "y": 0, "width": 1, "height": 1},
+                ("GET", "/session/remote-1/appium/settings"): {},
+                ("POST", "/session/remote-1/actions"): None,
                 ("GET", "/session/remote-1/appium/context"): "NATIVE_APP",
                 ("POST", "/session/remote-1/element"): {ELEMENT: "button-1"},
                 ("POST", "/session/remote-1/custom/echo"): payload,
@@ -273,7 +279,7 @@ def check_backend(binary):
         try:
             with running(binary, "--driver-ports", json.dumps({"UiAutomator2": upstream.server_port}),
                          "--default-capabilities", '{"noReset":true}', "--allow-insecure", "*:session_discovery",
-                         "--use-plugins", "universal-xml,relaxed-caps") as port:
+                         "--use-plugins", "universal-xml,relaxed-caps,images") as port:
                 caps = {"platformName": "Android", "automationName": "UiAutomator2", "demo:flag": 5}
                 session = call(port, "POST", "/session", {"capabilities": {"alwaysMatch": {**caps, "webSocketUrl": True}}})
                 sid = session["sessionId"]
@@ -290,6 +296,26 @@ def check_backend(binary):
                 query = {"using": "xpath", "value": "//Button"}
                 assert call(port, "POST", base + "/element", query)[ELEMENT] == "button-1"
                 assert "android.widget.Button" in seen[-1][2]["value"]
+                template = {"using": "-image", "value": png}
+                found = call(port, "POST", base + "/element/button-1/element", template)
+                assert found[ELEMENT].startswith("appium-image-element-")
+                image_path = base + "/element/" + found[ELEMENT]
+                rect = {"x": 0, "y": 0, "width": 1, "height": 1}
+                assert call(port, "GET", image_path + "/rect") == rect
+                assert call(port, "POST", image_path + "/click", {}) is None
+                action = seen[-1]
+                assert action[:2] == ("POST", "/session/remote-1/actions")
+                steps = action[2]["actions"][0]["actions"]
+                assert steps[0] == {"type": "pointerMove", "duration": 0, "x": 0.5, "y": 0.5}
+                assert [step["type"] for step in steps[1:]] == ["pointerDown", "pause", "pointerUp"]
+                steps = [{"type": "pointerMove", "origin": found, "x": 2, "y": 3}]
+                actions = {"actions": [{"type": "pointer", "id": "finger", "actions": steps}]}
+                call(port, "POST", base + "/actions", actions)
+                assert seen[-1][2]["actions"][0]["actions"] == [{"type": "pointerMove", "x": 2.5, "y": 3.5}]
+                compare = {"mode": "getSimilarity", "firstImage": png, "secondImage": png}
+                assert call(port, "POST", base + "/appium/compare_images", compare)["score"] == 1
+                assert not any("appium-image-element-" in str(row) for row in seen)
+                print("Downstream image search and actions smoke passed")
                 change = {"script": "universalXml: setEnabled", "args": [{"enabled": False}]}
                 call(port, "POST", base + "/execute/sync", change)
                 assert call(port, "GET", base + "/source") == source
