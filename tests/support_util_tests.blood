@@ -164,7 +164,7 @@ priv fn competing_load(cache: Memo, answer: str) -> str {
 }
 
 test "utilport two scheduled callers observe one cached result for the same key" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         let cache = Memo.new()
         defer cache.close()
         let (left, right) = scope {
