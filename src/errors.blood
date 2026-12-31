@@ -1,95 +1,281 @@
+// Ported from packages/base-driver/lib/protocol/errors.ts and helpers/http-status-codes.ts.
 namespace hemium.errors
 
-// Ported from upstream/base-driver/lib/protocol/errors.ts and
-// upstream/base-driver/lib/helpers/http-status-codes.ts.
-// W3C error catalog: https://w3c.github.io/webdriver/#errors
-// BiDi response shape: https://w3c.github.io/webdriver-bidi/#protocol-definition
+pub const BAD_REQUEST: u64 = 400
+pub const NOT_FOUND: u64 = 404
+pub const METHOD_NOT_ALLOWED: u64 = 405
+pub const INTERNAL_SERVER_ERROR: u64 = 500
 
-// Returns (canonical W3C error code, HTTP status, default message).
-// Code lookup is case-insensitive, matching errorFromW3CJsonCode.
-priv fn lookup(code: str) -> (str, u64, str) {
-    match std.text.ascii_lower_str(code) {
-        "invalid session id" => ("invalid session id", 404, "A session is either terminated or not started"),
-        "no such element" => ("no such element", 404, "An element could not be located on the page using the given search parameters."),
-        "no such shadow root" => ("no such shadow root", 404, "The element does not have a shadow root attached."),
-        "detached shadow root" => ("detached shadow root", 404, "The referenced shadow root is no longer attached to the DOM."),
-        "no such frame" => ("no such frame", 404, "A request to switch to a frame could not be satisfied because the frame could not be found."),
-        "unknown command" => ("unknown command", 404, "The requested resource could not be found, or a request was received using an HTTP method that is not supported by the mapped resource."),
-        "stale element reference" => ("stale element reference", 404, "An element command failed because the referenced element is no longer attached to the DOM."),
-        "element not visible" => ("element not visible", 400, "An element command could not be completed because the element is not visible on the page."),
-        "invalid element state" => ("invalid element state", 400, "An element command could not be completed because the element is in an invalid state (e.g. attempting to click a disabled element)."),
-        "unknown error" => ("unknown error", 500, "An unknown server-side error occurred while processing the command."),
-        "unknown method" => ("unknown method", 405, "The requested command matched a known URL but did not match an method for that URL"),
-        "unsupported operation" => ("unsupported operation", 500, "A server-side error occurred. Command cannot be supported."),
-        "element not selectable" => ("element not selectable", 400, "An attempt was made to select an element that cannot be selected."),
-        "element click intercepted" => ("element click intercepted", 400, "The Element Click command could not be completed because the element receiving the events is obscuring the element that was requested clicked"),
-        "element not interactable" => ("element not interactable", 400, "A command could not be completed because the element is not pointer- or keyboard interactable"),
-        "insecure certificate" => ("insecure certificate", 400, "Navigation caused the user agent to hit a certificate warning, which is usually the result of an expired or invalid TLS certificate"),
-        "javascript error" => ("javascript error", 500, "An error occurred while executing user supplied JavaScript."),
-        "invalid selector" => ("invalid selector", 400, "Argument was an invalid selector (e.g. XPath/CSS)."),
-        "timeout" => ("timeout", 500, "An operation did not complete before its timeout expired."),
-        "no such window" => ("no such window", 404, "A request to switch to a different window could not be satisfied because the window could not be found."),
-        "invalid argument" => ("invalid argument", 400, "The arguments passed to the command are either invalid or malformed"),
-        "invalid cookie domain" => ("invalid cookie domain", 400, "An illegal attempt was made to set a cookie under a different domain than the current page."),
-        "no such cookie" => ("no such cookie", 404, "No cookie matching the given path name was found amongst the associated cookies of the current browsing context’s active document"),
-        "unable to set cookie" => ("unable to set cookie", 500, "A request to set a cookie's value could not be satisfied."),
-        "unexpected alert open" => ("unexpected alert open", 500, "A modal dialog was open, blocking this operation"),
-        "no such alert" => ("no such alert", 404, "An attempt was made to operate on a modal dialog when one was not open."),
-        "script timeout" => ("script timeout", 500, "A script did not complete before its timeout expired."),
-        "invalid coordinates" => ("invalid coordinates", 400, "The coordinates provided to an interactions operation are invalid."),
-        "session not created" => ("session not created", 500, "A new session could not be created."),
-        "move target out of bounds" => ("move target out of bounds", 500, "Target provided for a move action is out of bounds."),
-        "unable to capture screen" => ("unable to capture screen", 500, "A screen capture was made impossible"),
-        _ => ("unknown error", 500, "An unknown server-side error occurred while processing the command."),
+/// A local protocol error carries a driver type as well as its wire code.
+/// Several Appium types share a code but use different default messages.
+/// The optional data field contains one JSON value, or "" when absent.
+pub struct ProtocolError {
+    pub name: str
+    pub code: str
+    pub status: u64
+    pub message: str
+    pub stacktrace: str = ""
+    pub data: str = ""
+}
+
+priv fn entry(name: str, code: str, status: u64, message: str) -> ProtocolError {
+    ProtocolError { name: name.clone(), code: code.clone(), status, message: message.clone() }
+}
+
+// W3C lookups select the final registered class for each shared signature.
+// Class lookups are case-sensitive, protocol signatures are ASCII-folded.
+priv fn lookup(key: str) -> ProtocolError {
+    match key {
+        "invalid session id" | "NoSuchDriverError" =>
+            entry("NoSuchDriverError", "invalid session id", NOT_FOUND, "A session is either terminated or not started"),
+        "no such element" | "NoSuchElementError" =>
+            entry("NoSuchElementError", "no such element", NOT_FOUND, "An element could not be located on the page using the given search parameters."),
+        "no such shadow root" | "NoSuchShadowRootError" =>
+            entry("NoSuchShadowRootError", "no such shadow root", NOT_FOUND, "The element does not have a shadow root attached."),
+        "detached shadow root" | "DetachedShadowRootError" =>
+            entry("DetachedShadowRootError", "detached shadow root", NOT_FOUND, "The referenced shadow root is no longer attached to the DOM."),
+        "no such frame" | "NoSuchFrameError" =>
+            entry("NoSuchFrameError", "no such frame", NOT_FOUND, "A request to switch to a frame could not be satisfied because the frame could not be found."),
+        "unknown command" | "UnknownCommandError" =>
+            entry("UnknownCommandError", "unknown command", NOT_FOUND, "The requested resource could not be found, or a request was received using an HTTP method that is not supported by the mapped resource."),
+        "stale element reference" | "StaleElementReferenceError" =>
+            entry("StaleElementReferenceError", "stale element reference", NOT_FOUND, "An element command failed because the referenced element is no longer attached to the DOM."),
+        "element not visible" | "ElementNotVisibleError" =>
+            entry("ElementNotVisibleError", "element not visible", BAD_REQUEST, "An element command could not be completed because the element is not visible on the page."),
+        "invalid element state" | "InvalidElementStateError" =>
+            entry("InvalidElementStateError", "invalid element state", BAD_REQUEST, "An element command could not be completed because the element is in an invalid state (e.g. attempting to click a disabled element)."),
+        "unknown error" | "UnknownError" =>
+            entry("UnknownError", "unknown error", INTERNAL_SERVER_ERROR, "An unknown server-side error occurred while processing the command."),
+        "unknown method" | "UnknownMethodError" =>
+            entry("UnknownMethodError", "unknown method", METHOD_NOT_ALLOWED, "The requested command matched a known URL but did not match an method for that URL"),
+        "unsupported operation" | "UnsupportedOperationError" =>
+            entry("UnsupportedOperationError", "unsupported operation", INTERNAL_SERVER_ERROR, "A server-side error occurred. Command cannot be supported."),
+        "element not selectable" | "ElementIsNotSelectableError" =>
+            entry("ElementIsNotSelectableError", "element not selectable", BAD_REQUEST, "An attempt was made to select an element that cannot be selected."),
+        "element click intercepted" | "ElementClickInterceptedError" =>
+            entry("ElementClickInterceptedError", "element click intercepted", BAD_REQUEST, "The Element Click command could not be completed because the element receiving the events is obscuring the element that was requested clicked"),
+        "element not interactable" | "ElementNotInteractableError" =>
+            entry("ElementNotInteractableError", "element not interactable", BAD_REQUEST, "A command could not be completed because the element is not pointer- or keyboard interactable"),
+        "insecure certificate" | "InsecureCertificateError" =>
+            entry("InsecureCertificateError", "insecure certificate", BAD_REQUEST, "Navigation caused the user agent to hit a certificate warning, which is usually the result of an expired or invalid TLS certificate"),
+        "javascript error" | "JavaScriptError" =>
+            entry("JavaScriptError", "javascript error", INTERNAL_SERVER_ERROR, "An error occurred while executing user supplied JavaScript."),
+        "invalid selector" | "InvalidSelectorError" =>
+            entry("InvalidSelectorError", "invalid selector", BAD_REQUEST, "Argument was an invalid selector (e.g. XPath/CSS)."),
+        "timeout" | "TimeoutError" =>
+            entry("TimeoutError", "timeout", INTERNAL_SERVER_ERROR, "An operation did not complete before its timeout expired."),
+        "no such window" | "NoSuchWindowError" =>
+            entry("NoSuchWindowError", "no such window", NOT_FOUND, "A request to switch to a different window could not be satisfied because the window could not be found."),
+        "invalid argument" | "InvalidArgumentError" =>
+            entry("InvalidArgumentError", "invalid argument", BAD_REQUEST, "The arguments passed to the command are either invalid or malformed"),
+        "invalid cookie domain" | "InvalidCookieDomainError" =>
+            entry("InvalidCookieDomainError", "invalid cookie domain", BAD_REQUEST, "An illegal attempt was made to set a cookie under a different domain than the current page."),
+        "no such cookie" | "NoSuchCookieError" =>
+            entry("NoSuchCookieError", "no such cookie", NOT_FOUND, "No cookie matching the given path name was found amongst the associated cookies of the current browsing context’s active document"),
+        "unable to set cookie" | "UnableToSetCookieError" =>
+            entry("UnableToSetCookieError", "unable to set cookie", INTERNAL_SERVER_ERROR, "A request to set a cookie's value could not be satisfied."),
+        "unexpected alert open" | "UnexpectedAlertOpenError" =>
+            entry("UnexpectedAlertOpenError", "unexpected alert open", INTERNAL_SERVER_ERROR, "A modal dialog was open, blocking this operation"),
+        "no such alert" | "NoSuchAlertError" =>
+            entry("NoSuchAlertError", "no such alert", NOT_FOUND, "An attempt was made to operate on a modal dialog when one was not open."),
+        "script timeout" | "ScriptTimeoutError" =>
+            entry("ScriptTimeoutError", "script timeout", INTERNAL_SERVER_ERROR, "A script did not complete before its timeout expired."),
+        "invalid coordinates" | "InvalidElementCoordinatesError" =>
+            entry("InvalidElementCoordinatesError", "invalid coordinates", BAD_REQUEST, "The coordinates provided to an interactions operation are invalid."),
+        "session not created" | "SessionNotCreatedError" =>
+            entry("SessionNotCreatedError", "session not created", INTERNAL_SERVER_ERROR, "A new session could not be created."),
+        "move target out of bounds" | "MoveTargetOutOfBoundsError" =>
+            entry("MoveTargetOutOfBoundsError", "move target out of bounds", INTERNAL_SERVER_ERROR, "Target provided for a move action is out of bounds."),
+        "unable to capture screen" | "UnableToCaptureScreen" =>
+            entry("UnableToCaptureScreen", "unable to capture screen", INTERNAL_SERVER_ERROR, "A screen capture was made impossible"),
+        "XPathLookupError" =>
+            entry(key, "invalid selector", BAD_REQUEST, "An error occurred while searching for an element by XPath."),
+        "IMENotAvailableError" =>
+            entry(key, "unsupported operation", INTERNAL_SERVER_ERROR, "IME was not available."),
+        "IMEEngineActivationFailedError" =>
+            entry(key, "unsupported operation", INTERNAL_SERVER_ERROR, "An IME engine could not be started."),
+        "NotYetImplementedError" =>
+            entry(key, "unknown method", METHOD_NOT_ALLOWED, "Method has not yet been implemented"),
+        "NotImplementedError" =>
+            entry(key, "unknown method", METHOD_NOT_ALLOWED, "Method is not implemented"),
+        "NoSuchContextError" =>
+            entry(key, "unknown error", INTERNAL_SERVER_ERROR, "No such context found."),
+        "InvalidContextError" =>
+            entry(key, "unknown error", INTERNAL_SERVER_ERROR, "That command could not be executed in the current context."),
+        "NoAlertOpenError" =>
+            entry(key, "no such alert", NOT_FOUND, "An attempt was made to operate on a modal dialog when one was not open."),
+        "InvalidCoordinatesError" =>
+            entry(key, "invalid coordinates", BAD_REQUEST, "The coordinates provided to an interactions operation are invalid."),
+        _ => entry("UnknownError", "unknown error", INTERNAL_SERVER_ERROR, "An unknown server-side error occurred while processing the command."),
     }
 }
 
-priv fn detail_message(code: str, detail: str, fallback: str) -> str {
-    if detail.len() == 0 {
-        fallback.clone()
-    } else if code == "session not created" {
-        "A new session could not be created. Details: ${detail}"
-    } else {
-        detail.clone()
+priv fn with_details(move error: ProtocolError, detail: str, stacktrace: str, data: str) -> ProtocolError {
+    if !detail.is_empty() {
+        if error.code == "session not created" { error.message.push(" Details: $detail") }
+        else { error.message = detail.clone() }
     }
+    error.stacktrace = stacktrace.clone()
+    error.data = data.clone()
+    error
 }
 
-pub fn status(code: str) -> u64 {
-    let entry = lookup(code)
-    entry.1
+/// Instantiate a particular driver error, preserving legacy class identity.
+pub fn named(name: str, detail: str = "", stacktrace: str = "", data: str = "") -> Option<ProtocolError> {
+    let error = lookup(name)
+    if error.name != name { return .None }
+    .Some(with_details(move error, detail, stacktrace, data))
 }
 
-pub fn message(code: str) -> str {
-    let entry = lookup(code)
-    entry.2.clone()
+pub fn from_w3c_code(code: str, detail: str = "", stacktrace: str = "", data: str = "") -> ProtocolError {
+    with_details(lookup(hemium.lower(code)), detail, stacktrace, data)
 }
 
-// Raw JSON W3C error object. Empty detail uses the catalog default; empty data
-// omits the optional data member entirely. Raw data is embedded as JSON.
+/// Compare exact constructor names before mapping a proxy failure to the
+/// underlying driver error. Two aliases may have the same HTTP signature.
+pub fn is_error_type(actual: str, expected: str) -> bool {
+    !actual.is_empty() && actual == expected
+}
+
+pub fn ProtocolError.is_type(error: ProtocolError, name: str) -> bool {
+    is_error_type(error.name, name)
+}
+
+pub fn status(code: str) -> u64 { lookup(hemium.lower(code)).status }
+
+pub fn message(code: str) -> str { lookup(hemium.lower(code)).message.clone() }
+
+/// Serialize already formatted messages unchanged, including the explanation
+/// added by SessionNotCreatedError. Optional data is present only for HTTP.
+pub fn ProtocolError.value(error: ProtocolError) -> str {
+    let extra = if error.data.is_empty() { "" } else { ",\"data\":${error.data}" }
+    "{\"error\":${hemium.quote(error.code)},\"message\":${hemium.quote(error.message)},\"stacktrace\":${hemium.quote(error.stacktrace)}$extra}"
+}
+
+pub fn ProtocolError.reply(error: ProtocolError) -> hemium.Reply {
+    hemium.Reply { status: error.status, body: error.value() }
+}
+
 pub fn object(code: str, detail: str, stack: str, data: str) -> str {
-    let entry = lookup(code)
-    let msg = detail_message(entry.0, detail, entry.2)
-    let data_field = if data.len() > 0 { ",\"data\":${data}" } else { "" }
-    "{\"error\":${std.json.encode(entry.0)},\"message\":${std.json.encode(msg)},\"stacktrace\":${std.json.encode(stack)}${data_field}}"
+    from_w3c_code(code, detail, stack, data).value()
 }
 
-// BiDi error response conversion, matching ProtocolError.bidiErrObject:
-// integer request id (non-integer input falls back to 0), type "error",
-// error, stacktrace, message, and intentionally no data member.
+// Appium uses the decimal integer prefix of a string request id.
+priv fn request_id(raw: str) -> str {
+    let text = raw.trim()
+    let start: u64 = if text.starts_with("+") || text.starts_with("-") { 1 } else { 0 }
+    let end = start
+    while end < text.len() && text.byte(end) >= 48 && text.byte(end) <= 57 { end += 1 }
+    if start == end { return "0" }
+    let n = std.num.parse_u64(text[start..end]) ?? 0
+    if text.starts_with("-") && n != 0 { return "-$n" }
+    "$n"
+}
+
+pub fn ProtocolError.bidi(error: ProtocolError, id: str) -> str {
+    let numeric = request_id(id)
+    "{\"id\":$numeric,\"type\":\"error\",\"error\":${hemium.quote(error.code)},\"stacktrace\":${hemium.quote(error.stacktrace)},\"message\":${hemium.quote(error.message)}}"
+}
+
 pub fn bidi_object(id: str, code: str, detail: str, stack: str) -> str {
-    let entry = lookup(code)
-    let msg = detail_message(entry.0, detail, entry.2)
-    let numeric = std.num.parse_u64(id) ?? 0
-    "{\"id\":${numeric},\"type\":\"error\",\"error\":${std.json.encode(entry.0)},\"stacktrace\":${std.json.encode(stack)},\"message\":${std.json.encode(msg)}}"
+    from_w3c_code(code, detail, stack).bidi(id)
 }
 
-/// Reconstruct a downstream W3C failure without trusting its HTTP status.
-/// Missing or malformed envelopes are generic WebDriver errors.
+priv fn as_names(raw: str) -> Vec<str> {
+    let names = Vec.new<str>()
+    if hemium.kind(raw) == "string" { names.push(hemium.string(raw)) }
+    if hemium.kind(raw) == "array" {
+        for item in hemium.array(raw) {
+            if hemium.kind(item) == "string" { names.push(hemium.string(item)) }
+        }
+    }
+    names
+}
+
+/// BadParametersError names missing inputs, accepted parameters, and the
+/// caller's actual inputs. Never expose internal path parameters as options.
+pub fn bad_parameters(requirements: str, supplied: str, stack: str = "") -> ProtocolError {
+    let required = as_names(hemium.field(requirements, "required"))
+    let actual = as_names(supplied)
+    let missing = Vec.new<str>()
+    let optional = Vec.new<str>()
+    for key in required {
+        if !actual.contains(key) { missing.push(key.clone()) }
+    }
+    for key in as_names(hemium.field(requirements, "optional")) {
+        if key != "sessionId" && key != "id" { optional.push(key.clone()) }
+    }
+    let message = "Some of the provided parameters are not known"
+    if !missing.is_empty() {
+        let verb = if missing.len() == 1 { " is" } else { "s are" }
+        message = "The following required parameter${verb} missing: ${std.json.encode(missing)}"
+    }
+    if !required.is_empty() { message.push("\nKnown required parameters are: ${std.json.encode(required)}") }
+    if !optional.is_empty() { message.push("\nKnown optional parameters are: ${std.json.encode(optional)}") }
+    if actual.is_empty() { message.push("\nYou have provided none") }
+    else { message.push("\nYou have provided: ${hemium.support.safe_json_parse(supplied)}") }
+    let error = from_w3c_code("invalid argument", message, stack)
+    error.name = "BadParametersError"
+    error
+}
+
+priv fn prefer(value: str, fallback: str) -> str {
+    if value.is_empty() { return fallback.clone() }
+    value.clone()
+}
+
+/// Resolve a ProxyRequestError. The response may be a JSON object, a JSON
+/// string containing the body, or plain text. Only a failed HTTP request with
+/// a W3C value.error may override the local proxy failure.
+pub fn proxy_error(detail: str, response: str, http_status: u64, stack: str = "") -> ProtocolError {
+    let kind = hemium.kind(response)
+    let raw = if kind == "string" { hemium.string(response) } else { response.clone() }
+    let value = if hemium.kind(raw) == "object" { hemium.field(raw, "value") } else { "" }
+    let msg = hemium.text(value, "message")
+    let fallback = detail.clone()
+    if fallback.is_empty() {
+        let original = if hemium.kind(value) == "string" { hemium.string(value) }
+            else if hemium.kind(hemium.field(value, "message")) == "string" { msg.clone() }
+            else if kind == "string" || kind.is_empty() { raw.clone() } else { "" }
+        fallback = "Proxy request unsuccessful."
+        if !original.is_empty() { fallback.push(" $original") }
+    }
+    if http_status >= 300 && hemium.kind(value) == "object" && !hemium.field(value, "error").is_empty() {
+        return from_w3c_code(hemium.text(value, "error"), prefer(msg, fallback),
+            prefer(hemium.text(value, "stacktrace"), stack), hemium.field(value, "data"))
+    }
+    from_w3c_code("unknown error", fallback, stack)
+}
+
+/// Convert a serialized exception into its protocol value. A local error
+/// already has a formatted message. Generic exceptions retain their stack as
+/// the cause of the resulting UnknownError, even without a protocol signature.
+pub fn resolve(record: str) -> ProtocolError {
+    let name = hemium.text(record, "name")
+    let detail = hemium.text(record, "message")
+    let stack = prefer(hemium.text(record, "stacktrace"), hemium.text(record, "stack"))
+    let code = hemium.text(record, "error")
+    let status_raw = hemium.field(record, "w3cStatus")
+    if !code.is_empty() && !status_raw.is_empty() {
+        return ProtocolError {
+            name: move name, code: move code, status: std.num.parse_u64(status_raw) ?? INTERNAL_SERVER_ERROR,
+            message: move detail, stacktrace: move stack, data: hemium.field(record, "data"),
+        }
+    }
+    if name == "ProxyRequestError" {
+        let http_status = std.num.parse_u64(hemium.field(record, "httpStatus")) ?? 0
+        return proxy_error(detail, hemium.field(record, "response"), http_status, stack)
+    }
+    let error = from_w3c_code("unknown error", detail)
+    error.stacktrace = "${error.name}: ${error.message}"
+    if !stack.is_empty() { error.stacktrace.push("\nThe above error is caused by\n$stack") }
+    error
+}
+
+/// A backend call has already established that the response is a failure.
 pub fn downstream(raw: str) -> hemium.Reply {
     let value = hemium.field(raw, "value")
-    let code = hemium.text(value, "error")
     let data = hemium.field(value, "data")
-    let body = object(code, hemium.text(value, "message"), hemium.text(value, "stacktrace"),
-        if hemium.kind(data) == "object" { data.clone() } else { "" })
-    hemium.Reply { status: status(code), body: move body }
+    from_w3c_code(hemium.text(value, "error"), hemium.text(value, "message"),
+        hemium.text(value, "stacktrace"), if hemium.kind(data) == "object" { data.clone() } else { "" }).reply()
 }

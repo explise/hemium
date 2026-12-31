@@ -118,3 +118,70 @@ test "proxy errors preserve optional data, remote stack and W3C code" {
         assert hemium.text(downstream(invalid).body, "error") == "unknown error"
     }
 }
+
+test "errorport named classes preserve defaults distinct from canonical wire lookups" {
+    let .Some(xpath) = named("XPathLookupError") else { assert false; return }
+    assert xpath.code == "invalid selector" && xpath.status == 400
+    assert xpath.message == "An error occurred while searching for an element by XPath."
+    assert from_w3c_code("INVALID SELECTOR").is_type("InvalidSelectorError")
+    assert !from_w3c_code(xpath.code).is_type(xpath.name)
+    assert from_w3c_code("invalid coordinates").is_type("InvalidElementCoordinatesError")
+    assert from_w3c_code("no such alert").is_type("NoSuchAlertError")
+    assert from_w3c_code("unsupported operation").is_type("UnsupportedOperationError")
+    assert from_w3c_code("unknown method").is_type("UnknownMethodError")
+    assert from_w3c_code("NotARealError").is_type("UnknownError")
+    assert from_w3c_code("NoSuchElementError").is_type("UnknownError")
+    assert named("notARealClass").is_none()
+}
+
+test "errorport proxy errors honor downstream protocol codes only for failed requests" {
+    let raw = r#"{"value":{"error":"stale element reference","message":"gone","stacktrace":"remote","data":{"detail":[1,null,false]}}}"#
+    for data in [raw.clone(), hemium.quote(raw)] {
+        let actual = proxy_error("proxy", data, 400, "local")
+        assert actual.is_type("StaleElementReferenceError") && actual.status == 404
+        assert actual.value() == hemium.field(raw, "value")
+        for status in [0u64, 200u64, 299u64] {
+            let fallback = proxy_error("proxy", data, status, "local")
+            assert fallback.is_type("UnknownError") && fallback.message == "proxy"
+        }
+    }
+    assert proxy_error("", "Bad Gateway", 502).message == "Proxy request unsuccessful. Bad Gateway"
+    assert proxy_error("", r#"{"value":"invalid proxy request"}"#, 500).message == "Proxy request unsuccessful. invalid proxy request"
+}
+
+test "errorport a proxy wrapper has its own identity and preserves its own message as a fallback" {
+    let wrapper = r#"{"name":"ProxyRequestError","message":"request failed","stack":"local","response":{"value":{"error":"no such element","data":{}}},"httpStatus":404}"#
+    assert is_error_type(hemium.text(wrapper, "name"), "ProxyRequestError")
+    let actual = resolve(wrapper)
+    assert actual.is_type("NoSuchElementError") && !actual.is_type("ProxyRequestError")
+    assert actual.message == "request failed" && actual.stacktrace == "local"
+    assert hemium.field(actual.value(), "data") == "{}"
+    assert proxy_error("", r#"{"value":{"message":"busy"}}"#, 502).message == "Proxy request unsuccessful. busy"
+}
+
+test "errorport bad parameters report missing values and hide internal path arguments" {
+    let one = bad_parameters(r#"{"required":"foo","optional":["id","sessionId","bar",42]}"#, r#"["baz"]"#)
+    assert one.is_type("BadParametersError") && one.status == 400 && one.code == "invalid argument"
+    assert one.message == "The following required parameter is missing: [\"foo\"]\nKnown required parameters are: [\"foo\"]\nKnown optional parameters are: [\"bar\"]\nYou have provided: [\"baz\"]"
+    let several = bad_parameters(r#"{"required":["a","b"]}"#, "[]")
+    assert several.message.contains("parameters are missing") && several.message.ends_with("You have provided none")
+    assert bad_parameters("{}", r#"["x"]"#).message.starts_with("Some of the provided parameters are not known")
+}
+
+test "errorport exception conversion avoids repeated prefixes and preserves the original cause" {
+    let generic = resolve(r#"{"message":"problem","stack":"Error: problem\n at testing"}"#)
+    assert generic.status == 500 && generic.stacktrace.contains("caused by\nError: problem\n at testing")
+    let error = from_w3c_code("session not created", "driver offline")
+    let record = r#"{"name":"SessionNotCreatedError","w3cStatus":500,"error":"session not created","message":"A new session could not be created. Details: driver offline"}"#
+    assert resolve(record).message == error.message
+    assert !resolve("null").message.is_empty()
+}
+
+test "errorport bidi omits data, keeps the stack, and parses a decimal request ID prefix" {
+    let error = from_w3c_code("unexpected alert open", "alert", "remote", r#"{"text":"pending"}"#)
+    let bidi = error.bidi(" -0042suffix")
+    assert hemium.field(bidi, "id") == "-42" && hemium.field(bidi, "data").is_empty()
+    assert hemium.text(bidi, "stacktrace") == "remote"
+    assert hemium.field(error.bidi("invalid"), "id") == "0"
+    assert hemium.field(error.value(), "data") == r#"{"text":"pending"}"#
+}

@@ -1,0 +1,42 @@
+// Value-only adapter for packages/base-driver/test/unit/protocol/errors.spec.ts.
+namespace hemium.unit_api
+
+priv fn errors_record(error: hemium.errors.ProtocolError) -> hemium.Reply {
+    let fields = hemium.obj(error.value())
+    fields.insert("name", hemium.quote(error.name))
+    fields.insert("w3cStatus", std.json.encode(error.status))
+    hemium.ok(hemium.pack(fields))
+}
+
+pub fn test_errors(name: str, args: Vec<str>) -> hemium.Reply {
+    let a = args.get(0) ?? "null"
+    let b = args.get(1) ?? "null"
+    match name {
+        "httpStatusCodes" => {
+            let values = Map.new<str,u64>()
+            values.insert("BAD_REQUEST", hemium.errors.BAD_REQUEST)
+            values.insert("NOT_FOUND", hemium.errors.NOT_FOUND)
+            values.insert("METHOD_NOT_ALLOWED", hemium.errors.METHOD_NOT_ALLOWED)
+            values.insert("INTERNAL_SERVER_ERROR", hemium.errors.INTERNAL_SERVER_ERROR)
+            hemium.ok(std.json.encode(values))
+        },
+        "named" => {
+            let .Some(error) = hemium.errors.named(hemium.string(a), hemium.string(b)) else { return hemium.ok("null") }
+            errors_record(error)
+        },
+        "badParameters" => errors_record(hemium.errors.bad_parameters(a, b)),
+        "fromW3C" => errors_record(hemium.errors.from_w3c_code(hemium.string(a), hemium.string(b),
+            hemium.string(args.get(2) ?? "null"), args.get(3) ?? "")),
+        "actual" => errors_record(hemium.errors.resolve(a)),
+        "isType" => hemium.ok(std.json.encode(hemium.errors.is_error_type(hemium.text(a, "name"), hemium.string(b)))),
+        "response" => {
+            let reply = hemium.errors.resolve(a).reply()
+            hemium.ok("[${reply.status},{\"value\":${reply.body}}]")
+        },
+        "bidi" => {
+            let id = if hemium.kind(b) == "string" { hemium.string(b) } else { b.clone() }
+            hemium.ok(hemium.errors.resolve(a).bidi(id))
+        },
+        _ => hemium.err("unknown command", name),
+    }
+}

@@ -36,10 +36,14 @@ const opencv = await pinned('opencv/test/unit/opencv.spec.ts',
 
 class InvalidArgumentError extends Error { name = 'InvalidArgumentError'; }
 class SessionNotCreatedError extends Error { name = 'SessionNotCreatedError'; }
-const errors = {InvalidArgumentError, SessionNotCreatedError};
+class NoSuchElementError extends Error { name = 'NoSuchElementError'; }
+class NotImplementedError extends Error { name = 'NotImplementedError'; }
+const errors = {InvalidArgumentError, SessionNotCreatedError, NoSuchElementError, NotImplementedError};
 const classes = new Map([
   ['invalid argument', InvalidArgumentError],
   ['session not created', SessionNotCreatedError],
+  ['no such element', NoSuchElementError],
+  ['unknown method', NotImplementedError],
 ]);
 
 // Linux limits the size of a single argument. For large JSON requests send
@@ -134,7 +138,7 @@ if (!selected || selected === 'core') {
     errors,
   });
 }
-const groups = ['archward', 'caps', 'docutils', 'logger', 'manifest', 'network', 'objects', 'proxy', 'schema', 'timeouts', 'util', 'xml'];
+const groups = ['archward', 'caps', 'docutils', 'errors', 'logger', 'manifest', 'network', 'objects', 'proxy', 'schema', 'timeouts', 'util', 'xml'];
 if (selected && selected !== 'core' && !groups.includes(selected)) throw new Error(`Unknown group ${selected}`);
 for (const group of groups) {
   if (selected && selected !== group) continue;
