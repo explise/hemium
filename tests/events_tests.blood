@@ -46,7 +46,7 @@ test "record command timings in state and event history" {
   state.insert("now", "5000")
   record(mut state, "click", 100, 250)
   record(mut state, "swipe", 250, 200)
-  let timings_raw = hemium.read(state, "commandTimings")
+  let timings_raw = get_command_timings(state)
   let timings = hemium.array(timings_raw)
   assert timings.len() == 2
   let first = timings[0]
@@ -350,11 +350,11 @@ test "queueport bounded event history evicts by arrival and keeps command timing
   log_event(mut state, "recent")
   let history = get_log_events(state, Vec.new<str>())
   assert history == r#"{"commands":[{"cmd":"new","startTime":2,"endTime":3}],"recent":[50,4]}"#
-  let timings = hemium.array(hemium.read(state, "commandTimings"))
+  let timings = hemium.array(get_command_timings(state))
   assert timings.len() == 1 && hemium.text(timings[0], "cmd") == "new"
   log_event(mut state, "last")
   log_event(mut state, "last")
-  assert hemium.read(state, "commandTimings") == "[]"
+  assert get_command_timings(state) == "[]"
   assert get_log_events(state, Vec.new<str>()) == r#"{"commands":[],"recent":[4],"last":[4,4]}"#
 }
 
@@ -364,7 +364,7 @@ test "queueport bounded event history counts encoded bytes and ignores oversize 
   record(mut state, "first", 1, 2)
   record(mut state, "next", 2, 3)
   let history = get_log_events(state, Vec.new<str>())
-  let timings = hemium.read(state, "commandTimings")
+  let timings = get_command_timings(state)
   assert history.len() + timings.len() <= 116
   assert history == r#"{"commands":[{"cmd":"next","startTime":2,"endTime":3}]}"#
   assert hemium.array(timings).len() == 1
@@ -373,13 +373,108 @@ test "queueport bounded event history counts encoded bytes and ignores oversize 
   record(mut state, oversized, 3, 4)
   log_custom_event(mut state, "vendor", oversized)
   assert get_log_events(state, Vec.new<str>()) == history
-  assert hemium.read(state, "commandTimings") == timings
+  assert get_command_timings(state) == timings
   log_event(mut state, "quoted \" event")
   let after = get_log_events(state, Vec.new<str>())
-  assert after.len() + hemium.read(state, "commandTimings").len() <= 116
+  assert after.len() + get_command_timings(state).len() <= 116
   assert hemium.field(after, "commands") == "[]"
-  assert hemium.read(state, "commandTimings") == "[]"
+  assert get_command_timings(state) == "[]"
   assert hemium.field(after, "quoted \" event") == "[0]"
+}
+
+test "queueport history wraps at the default limit and keeps both command streams aligned" {
+  let state = Map.new<str,str>()
+  // A cumulative JSON snapshot here would make each successive command
+  // reparse and rewrite its entire session history.
+  assert get_command_timings(state) == "[]"
+  for i in 0..4096 {
+    record(mut state, "command $i", i, i + 2)
+  }
+  assert !state.contains("events") && !state.contains("commandTimings")
+  assert state.len() <= 1004
+  let events = get_log_events(state, [])
+  let raw_timings = get_command_timings(state)
+  let commands = hemium.array(hemium.field(events, "commands"))
+  let timings = hemium.array(raw_timings)
+  assert commands.len() == 1000 && timings.len() == 1000
+  for i in 0..commands.len() {
+    let seq = i + 3096
+    assert hemium.text(commands[i], "cmd") == "command $seq"
+    assert hemium.text(timings[i], "cmd") == "command $seq"
+    assert hemium.field(timings[i], "duration") == "2"
+  }
+  assert events.len() + raw_timings.len() == history_index(state).bytes
+}
+
+test "queueport mixed history keeps registration order until the last occurrence expires" {
+  let state = Map.new<str,str>()
+  state.insert("eventHistoryMaxEntries", "3")
+  for name in ["a", "b", "a", "c"] { log_event(mut state, name) }
+  assert get_log_events(state, []) == r#"{"commands":[],"a":[0],"b":[0],"c":[0]}"#
+  // The oldest b leaves on the same append that places a new b at the tail.
+  state.insert("now", "9")
+  log_event(mut state, "b")
+  assert get_log_events(state, ["b", "a"]) == r#"{"a":[0],"b":[9]}"#
+  log_event(mut state, "c")
+  log_event(mut state, "a")
+  assert get_log_events(state, []) == r#"{"commands":[],"b":[9],"c":[9],"a":[9]}"#
+  for i in 0..120 { log_event(mut state, "name$i") }
+  assert state.len() < 20
+  assert get_log_events(state, []) == r#"{"commands":[],"name117":[9],"name118":[9],"name119":[9]}"#
+}
+
+test "queueport history charges encoded bytes exactly and drops multiple entries in a single append" {
+  let source = Map.new<str,str>()
+  let escaped = "é\"\\\n"
+  log_event(mut source, escaped)
+  record(mut source, "first", 54, 34)
+  log_event(mut source, escaped)
+  record(mut source, "next", 35, 38)
+  let expected = get_log_events(source, [])
+  let timings = get_command_timings(source)
+  let exact = expected.len() + timings.len()
+  assert exact == history_index(source).bytes
+  let state = Map.new<str,str>()
+  state.insert("eventHistoryMaxBytes", "$exact")
+  for i in 0..20 { log_event(mut state, "x$i") }
+  log_event(mut state, escaped)
+  record(mut state, "first", 54, 34)
+  log_event(mut state, escaped)
+  record(mut state, "next", 35, 38)
+  assert get_log_events(state, []) == expected
+  assert get_command_timings(state) == timings
+  log_event(mut state, escaped)
+  assert get_log_events(state, []) == expected
+  assert get_command_timings(state) == timings
+  state.insert("eventHistoryMaxBytes", "27")
+  log_event(mut state, "z")
+  assert get_log_events(state, []) == r#"{"commands":[],"z":[0]}"#
+  assert get_command_timings(state) == "[]"
+  state.insert("eventHistoryMaxEntries", "0")
+  log_event(mut state, "y")
+  assert get_log_events(state, []) == r#"{"commands":[],"z":[0]}"#
+}
+
+test "queueport grouped snapshots migrate by arrival order and retain custom event values" {
+  let state = Map.new<str,str>()
+  let old = r#"{"commands":[{"cmd":"old","startTime":7,"endTime":9}],"a":[4],"b":[12]}"#
+  let timing = r#"[{"cmd":"old","start":7,"end":9,"duration":2}]"#
+  state.insert("events", old.clone())
+  state.insert("commandTimings", timing.clone())
+  state.insert("eventHistoryOrder", "[2,0,1]")
+  state.insert("eventHistoryMaxEntries", "3")
+  assert get_log_events(state, []) == old
+  assert get_command_timings(state) == timing
+  log_event(mut state, "c")
+  assert get_log_events(state, []) == r#"{"commands":[{"cmd":"old","startTime":7,"endTime":9}],"a":[4],"c":[0]}"#
+  assert get_command_timings(state) == timing
+  log_event(mut state, "d")
+  assert get_log_events(state, []) == r#"{"commands":[],"a":[4],"c":[0],"d":[0]}"#
+  assert get_command_timings(state) == "[]"
+  let direct = Map.new<str,str>()
+  direct.insert("events", r#"{"commands":[],"x":["1","2"]}"#)
+  log_event(mut direct, "x")
+  assert get_log_events(direct, []) == r#"{"commands":[],"x":["1","2",0]}"#
 }
 
 // Appium packages/base-driver/test/unit/basedriver/ipc.spec.ts

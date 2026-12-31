@@ -23,81 +23,218 @@ priv fn history_limit(state: Map<str,str>, key: str, ceiling: u64) -> u64 {
   return std.num.min(value, ceiling)
 }
 
-// Arrival order is independent of wall clock adjustments. Store small key
-// indexes, never a second copy of a potentially long event name.
-priv fn save_history(mut state: Map<str,str>, history: str, timings: str, order: Vec<u64>) {
-  state.insert("events", history.clone())
-  state.insert("commandTimings", timings.clone())
-  state.insert("eventHistoryOrder", std.json.encode(order))
+// The session map holds one JSON row per arrival. Index 0 denotes the two
+// aligned command records, positive indexes are custom-event registrations.
+// Only a read materializes the public grouped arrays.
+priv const MAX_HISTORY_ENTRIES: u64 = 1000
+priv const MAX_HISTORY_BYTES: u64 = 1048576
+priv const COMMAND_ROW: str = "[0,"
+
+priv fn empty_history_bytes() -> u64 { EMPTY_HISTORY.len() + 2 }
+
+@derive(std.Json)
+priv struct History {
+  head: u64 = 0
+  count: u64 = 0
+  commands: u64 = 0
+  last_group: u64 = 0
+  bytes: u64 = empty_history_bytes()
+}
+
+priv fn history_index(state: Map<str,str>) -> History {
+  std.json.decode<History>(hemium.read(state, "eventHistoryIndex")) ?? History {}
+}
+
+priv fn slot_key(history: History, offset: u64) -> str {
+  let slot = (history.head + offset) % MAX_HISTORY_ENTRIES
+  "eventRow:$slot"
+}
+
+// Index a long name once. A hash bucket contains only integer indexes and
+// always compares the full JSON keys, even if two hashes coincide.
+priv fn bucket_key(quoted: str) -> str { "eventBucket:${std.hash.wyhash(quoted, 0)}" }
+
+priv fn register_group(mut state: Map<str,str>, mut history: History, quoted: str) -> u64 {
+  let key = bucket_key(quoted)
+  let ids = std.json.decode<Vec<u64>>(hemium.read(state, key)) ?? []
+  for id in ids {
+    if state.get_view("eventName:$id") is .Some(name) {
+      if name == quoted { return id }
+    }
+  }
+  history.last_group += 1
+  let id = history.last_group
+  ids.push(id)
+  state.insert(move key, std.json.encode(ids))
+  state.insert("eventName:$id", quoted.clone())
+  id
+}
+
+priv fn release_group(mut state: Map<str,str>, id: u64) -> u64 {
+  let _ = state.remove("eventCount:$id")
+  let quoted = state.remove("eventName:$id") ?? ""
+  let key = bucket_key(quoted)
+  let ids = std.json.decode<Vec<u64>>(hemium.read(state, key)) ?? []
+  ids.retain { other => other != id }
+  if ids.is_empty() { let _ = state.remove(key) }
+  else { state.insert(move key, std.json.encode(ids)) }
+  // comma before key, colon, and array brackets
+  quoted.len() + 4
+}
+
+priv fn count_key(id: u64) -> str { "eventCount:$id" }
+
+priv fn evict_oldest(mut state: Map<str,str>, mut history: History) {
+  let old = state.remove(slot_key(history, 0)) ?? ""
+  history.head = (history.head + 1) % MAX_HISTORY_ENTRIES
+  history.count -= 1
+  if old.starts_with(COMMAND_ROW) {
+    // Strip the row prefix, separator and closing bracket. Both output
+    // arrays lose a comma unless they now have no elements.
+    history.bytes -= old.len() - COMMAND_ROW.len() - 2
+    history.commands -= 1
+    if history.commands != 0 { history.bytes -= 2 }
+  } else {
+    let row = hemium.array(old)
+    let id = parse_u64_or_zero(row[0])
+    let key = count_key(id)
+    let left = parse_u64_or_zero(hemium.read(state, key)) - 1
+    history.bytes -= row[1].len()
+    if left == 0 { history.bytes -= release_group(mut state, id) }
+    else {
+      state.insert(move key, "$left")
+      history.bytes -= 1
+    }
+  }
+}
+
+// Upgrade a saved grouped snapshot on its first mutation. The original order
+// vector indexes registration order, not timestamps. Plain user-supplied
+// snapshots without that vector are read in their object/array order.
+priv fn import_history(mut state: Map<str,str>, raw: str) -> History {
+  let old = hemium.obj(raw)
+  let timings = hemium.array(state.remove("commandTimings") ?? "[]")
+  let order = std.json.decode<Vec<u64>>(state.remove("eventHistoryOrder") ?? "[]") ?? []
+  let keys = old.keys()
+  let groups = Vec.new<Vec<str>>()
+  let fallback = order.is_empty()
+  for i in 0..keys.len() {
+    let values = hemium.array(hemium.read(old, keys[i]))
+    if fallback { for _ in values { order.push(i) } }
+    groups.push(move values)
+  }
+  if order.is_empty() || order.len() > MAX_HISTORY_ENTRIES { return History {} }
+  let positions = Vec.filled<u64>(keys.len(), 0)
+  for i in order {
+    if i >= keys.len() || positions[i] >= groups[i].len() { return History {} }
+    positions[i] += 1
+  }
+  let history = History {}
+  let ids = Vec.filled<u64>(keys.len(), 0)
+  for i in 0..keys.len() {
+    let count = positions[i]
+    if count == 0 { continue }
+    if keys[i] == "commands" {
+      if count != timings.len() { return History {} }
+      history.commands = count
+      history.bytes += (count - 1) * 2
+    } else {
+      let name = hemium.quote(keys[i])
+      ids[i] = register_group(mut state, mut history, name)
+      state.insert(count_key(ids[i]), "$count")
+      history.bytes += name.len() + 4 + count - 1
+    }
+    positions[i] = 0
+  }
+  for i in order {
+    let j = positions[i]
+    let value = groups[i][j]
+    let id = ids[i]
+    history.bytes += value.len()
+    let row = if id == 0 {
+      history.bytes += timings[j].len()
+      "$COMMAND_ROW$value,${timings[j]}]"
+    } else { "[$id,$value]" }
+    state.insert(slot_key(history, history.count), move row)
+    history.count += 1
+    positions[i] += 1
+  }
+  history
 }
 
 priv fn append_event_raw(mut state: Map<str,str>, event: str, raw_value: str, timing: str = "") {
-  let max_bytes = history_limit(state, "eventHistoryMaxBytes", 1048576)
-  let max_entries = history_limit(state, "eventHistoryMaxEntries", 1000)
+  let max_bytes = history_limit(state, "eventHistoryMaxBytes", MAX_HISTORY_BYTES)
+  let max_entries = history_limit(state, "eventHistoryMaxEntries", MAX_HISTORY_ENTRIES)
   if max_entries == 0 || event.len() > max_bytes { return }
-  let header: u64 = if event == "commands" { 0 } else { hemium.quote(event).len() + 4 }
-  // A single oversize entry should not evict all previously useful history.
-  if EMPTY_HISTORY.len() + 2 + header + raw_value.len() + timing.len() > max_bytes { return }
-  let history = hemium.obj(read_or(state, "events", EMPTY_HISTORY))
-  let values = hemium.array(hemium.read(history, event))
-  values.push(raw_value.clone())
-  history.insert(event.clone(), hemium.list(values))
-  let keys = history.keys()
-  let order = std.json.decode<Vec<u64>>(hemium.read(state, "eventHistoryOrder")) ?? []
-  for i in 0..keys.len() {
-    if keys[i] == event { order.push(i); break }
-  }
-  let timings = hemium.array(hemium.read(state, "commandTimings"))
-  if timing != "" { timings.push(timing.clone()) }
-  let raw_history = hemium.pack(history)
-  let raw_timings = hemium.list(timings)
-  if order.len() <= max_entries && raw_history.len() + raw_timings.len() <= max_bytes {
-    save_history(mut state, raw_history, raw_timings, order)
-    return
-  }
+  let command = event == "commands"
+  let quoted = if command { "" } else { hemium.quote(event) }
+  let header: u64 = if command { 0 } else { quoted.len() + 4 }
+  let payload = raw_value.len() + timing.len()
+  // An individually oversize item never displaces useful history.
+  if empty_history_bytes() + header + payload > max_bytes { return }
 
-  // Select a contiguous suffix once, even if a large entry displaces many.
-  // Charge the commands and commandTimings entries together.
-  let groups = Vec.new<Vec<str>>()
-  let keep = Vec.new<u64>()
-  for key in keys {
-    groups.push(hemium.array(hemium.read(history, key)))
-    keep.push(0)
+  let cached = state.remove("events")
+  let history = if state.contains("eventHistoryIndex") { history_index(state) }
+    else if cached is .Some(raw) { import_history(mut state, raw) }
+    else { History {} }
+  history.bytes += payload
+  // Account for the new occurrence before evicting. If it replaces an
+  // earlier occurrence of the same group, that group's order must survive.
+  let row = if command {
+    if history.commands != 0 { history.bytes += 2 }
+    history.commands += 1
+    "$COMMAND_ROW$raw_value,$timing]"
+  } else {
+    let id = register_group(mut state, mut history, quoted)
+    let key = count_key(id)
+    let count = parse_u64_or_zero(hemium.read(state, key))
+    history.bytes += if count == 0 { header } else { 1 }
+    state.insert(move key, "${count + 1}")
+    "[$id,$raw_value]"
   }
-  let bytes = EMPTY_HISTORY.len() + 2
-  let start = order.len()
-  while start > 0 && order.len() - start < max_entries {
-    let k = order[start - 1]
-    if k >= keys.len() || keep[k] >= groups[k].len() { break }
-    let retained = keep[k]
-    let additional = groups[k][groups[k].len() - retained - 1].len()
-    if retained > 0 { additional += 1 }
-    if keys[k] == "commands" {
-      if retained >= timings.len() { break }
-      additional += timings[timings.len() - retained - 1].len()
-      if retained > 0 { additional += 1 }
-    } else if retained == 0 {
-      additional += hemium.quote(keys[k]).len() + 4
+  while history.count >= max_entries || history.bytes > max_bytes {
+    evict_oldest(mut state, mut history)
+  }
+  state.insert(slot_key(history, history.count), move row)
+  history.count += 1
+  state.insert("eventHistoryIndex", std.json.encode(history))
+}
+
+pub fn get_command_timings(state: Map<str,str>) -> str {
+  if !state.contains("eventHistoryIndex") { return read_or(state, "commandTimings", "[]") }
+  let history = history_index(state)
+  let out = Vec.new<str>()
+  for i in 0..history.count {
+    let row = hemium.read(state, slot_key(history, i))
+    if row.starts_with(COMMAND_ROW) { out.push(hemium.array(row)[2].clone()) }
+  }
+  hemium.list(out)
+}
+
+priv fn materialize_history(state: Map<str,str>) -> str {
+  if !state.contains("eventHistoryIndex") { return read_or(state, "events", EMPTY_HISTORY) }
+  let history = history_index(state)
+  let groups = Map.new<u64,Vec<str>>()
+  groups.insert(0, [])
+  for i in 0..history.count {
+    let row = hemium.array(hemium.read(state, slot_key(history, i)))
+    let id = parse_u64_or_zero(row[0])
+    groups.push_entry(id, row[1].clone())
+  }
+  let ids = groups.keys()
+  ids.sort()
+  let out = "{"
+  for id in ids {
+    if id == 0 { out.push("\"commands\"") }
+    else {
+      out.push(",")
+      out.push(hemium.read(state, "eventName:$id"))
     }
-    if bytes + additional > max_bytes { break }
-    bytes += additional
-    keep[k] += 1
-    start -= 1
+    out.push(":")
+    if groups.get_view(id) is .Some(values) { out.push(hemium.list(values)) }
   }
-  let selected = Map.new<str,str>()
-  let mapped = Vec.new<u64>()
-  let command_count: u64 = 0
-  for i in 0..keys.len() {
-    mapped.push(selected.len())
-    if keys[i] == "commands" { command_count = keep[i] }
-    else if keep[i] == 0 { continue }
-    let end = groups[i].len()
-    selected.insert(keys[i].clone(), hemium.list(groups[i].slice(end - keep[i], end)))
-  }
-  let remaining = Vec.new<u64>()
-  for j in start..order.len() { remaining.push(mapped[order[j]]) }
-  let aligned = timings.slice(timings.len() - command_count, timings.len())
-  save_history(mut state, hemium.pack(selected), hemium.list(aligned), remaining)
+  out.push("}")
+  out
 }
 
 pub fn try_log_event(mut state: Map<str,str>, event: str) -> hemium.Reply {
@@ -126,10 +263,11 @@ pub fn log_custom_event(mut state: Map<str,str>, vendor: str, event: str) {
 }
 
 pub fn record(mut state: Map<str,str>, cmd: str, start_ms: u64, end_ms: u64) {
-  if cmd.len() > history_limit(state, "eventHistoryMaxBytes", 1048576) { return }
+  if cmd.len() > history_limit(state, "eventHistoryMaxBytes", MAX_HISTORY_BYTES) { return }
   let duration: u64 = if end_ms >= start_ms { end_ms - start_ms } else { 0 }
-  let entry = "{\"cmd\":${hemium.quote(cmd)},\"start\":${std.text.show(start_ms)},\"end\":${std.text.show(end_ms)},\"duration\":${std.text.show(duration)}}"
-  let timing = "{\"cmd\":${hemium.quote(cmd)},\"startTime\":${start_ms},\"endTime\":${end_ms}}"
+  let quoted = hemium.quote(cmd)
+  let entry = "{\"cmd\":$quoted,\"start\":${std.text.show(start_ms)},\"end\":${std.text.show(end_ms)},\"duration\":${std.text.show(duration)}}"
+  let timing = "{\"cmd\":$quoted,\"startTime\":${start_ms},\"endTime\":${end_ms}}"
   append_event_raw(mut state, "commands", timing, entry)
 }
 
@@ -156,7 +294,7 @@ pub fn clarify_command_name(cmd: str, script: str, execute_method_map: str) -> s
 }
 
 pub fn get_log_events(state: Map<str,str>, filters: Vec<str>) -> str {
-  let raw = read_or(state, "events", "{\"commands\":[]}")
+  let raw = materialize_history(state)
   if filters.len() == 0 { return raw }
   let result: Map<str,str> = Map.new()
   let history = hemium.obj(raw)
