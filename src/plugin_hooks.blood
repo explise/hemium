@@ -202,16 +202,41 @@ pub fn execute_params(entry: ExecuteScriptEntry, raw_args: str) -> hemium.Reply 
     hemium.payload.check_params(spec, object, false)
 }
 
-/// Keep the idle timer suspended through the entire fetch and commit, including nested commands.
-pub fn fake_refresh_with(mut p: FakePlugin, mut driver: DriverRuntime, fetch: (mut DriverRuntime) -> hemium.Reply)
-    -> hemium.Reply {
+/// The relaxed-caps plugin forwards the adjusted request to the driver itself.
+/// Calls outside W3C negotiation pass through unchanged.
+pub fn relaxed_create_session(caps: str, create: str -> hemium.Reply) -> hemium.Reply {
+    create(hemium.caps.fix_relaxed_caps(caps)).clone()
+}
+
+/// Keep foreground commands and background fetches on the same idle clock.
+/// A host may retain this value across an asynchronous fetch.
+@derive(std.Json)
+pub struct SessionRefresh {
+    priv session_id: str
+}
+
+pub fn begin_fake_refresh(mut p: FakePlugin, mut driver: DriverRuntime) -> SessionRefresh {
     fake_trace(mut p, "refresh:start")
     timeout_suspend(mut driver.timeout)
+    SessionRefresh { session_id: driver.session_id.clone() }
+}
+
+pub fn SessionRefresh.finish(move refresh: SessionRefresh, mut p: FakePlugin, mut driver: DriverRuntime,
+    result: hemium.Reply) -> hemium.Reply {
+    if refresh.session_id != driver.session_id || !driver.timeout.active {
+        return hemium.err("invalid session id", "The session ended during the background refresh")
+    }
     defer timeout_resume(mut driver.timeout)
-    let reply = fetch(mut driver).clone()
-    if reply.status == 200 { driver.fake_session_data = reply.body.clone() }
+    if result.status == 200 { driver.fake_session_data = result.body.clone() }
     fake_trace(mut p, "refresh:done")
-    reply
+    result.clone()
+}
+
+pub fn fake_refresh_with(mut p: FakePlugin, mut driver: DriverRuntime, fetch: (mut DriverRuntime) -> hemium.Reply)
+    -> hemium.Reply {
+    let pending = begin_fake_refresh(mut p, mut driver)
+    let reply = fetch(mut driver).clone()
+    SessionRefresh.finish(move pending, mut p, mut driver, reply)
 }
 
 // The Fake driver and its plugins exchange messages on the driver's single session bus.

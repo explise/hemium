@@ -276,3 +276,73 @@ test "hookport session-state dispatch follows execute map argument validation" {
     let missing = r#"{"script":"fake: plugMeIn","args":[]}"#
     assert handle(mut state, "execute", Map.new(), missing).status == 400
 }
+
+test "pluginbridge new method declarations and logger derive from the registered plugin" {
+    provide { std.sys.Env.Test } {
+        let base = new_base_plugin("foo", Map.new(), "driver")
+        assert base.new_method_map() == "{}"
+        let logger = base.logger()
+        assert logger.prefix == base.core.log_prefix && logger.prefix.contains("driver")
+        let plugin = new_fake_plugin("fake", Map.new())
+        let methods = plugin.base.new_method_map()
+        let data = hemium.field(methods, "/session/:sessionId/fake_data")
+        assert hemium.text(hemium.field(data, "GET"), "command") == "getFakeSessionData"
+        let post = hemium.field(data, "POST")
+        assert hemium.text(post, "command") == "setFakeSessionData"
+        assert hemium.field(post, "neverProxy") == "true"
+        assert hemium.field(hemium.field(post, "payloadParams"), "required") == "[\"data\"]"
+    }
+}
+
+test "pluginbridge relaxed session forwards the adjusted capabilities and driver's original reply" {
+    let input = r#"{"alwaysMatch":{"browserName":"native","deviceName":"phone"},"firstMatch":[{"vendor:foo":4},{"extra":5}]}"#
+    let calls = Vec.new<str>()
+    let reply = relaxed_create_session(input) { caps =>
+        calls.push(caps.clone())
+        hemium.ok("\"created\"")
+    }
+    assert calls.len() == 1 && reply.body == "\"created\""
+    let always = hemium.field(calls[0], "alwaysMatch")
+    assert hemium.text(always, "browserName") == "native"
+    assert hemium.text(always, "appium:deviceName") == "phone"
+    let first = hemium.array(hemium.field(calls[0], "firstMatch"))
+    assert hemium.field(first[0], "vendor:foo") == "4" && hemium.field(first[1], "appium:extra") == "5"
+    let invalid = relaxed_create_session("null") { caps => hemium.err("invalid argument", caps) }
+    assert invalid.status == 400 && hemium.text(invalid.body, "message") == "null"
+}
+
+test "pluginbridge asynchronous refresh survives a nested command and rearms one idle deadline" {
+    let chain = new_plugin_chain("fake", "", false, "session")
+    chain.driver.timeout = new_command_timeout(1000, "session")
+    chain.driver.fake_session_data = "\"old\""
+    let first = begin_fake_refresh(mut chain.primary, mut chain.driver)
+    let second = begin_fake_refresh(mut chain.primary, mut chain.driver)
+    let stored = std.json.encode(first)
+    let timer = std.json.encode(chain.driver.timeout)
+    chain.driver.timeout = std.json.decode<CommandTimeout>(timer)?
+    assert chain.driver.timeout.next_delay().is_none()
+    assert !chain.driver.advance_idle(2000)
+    assert dispatch_chain(mut chain, "getStatus", Map.new(), "{}").status == 200
+    let failure = hemium.err("unknown error", "retrieval failed")
+    assert SessionRefresh.finish(move second, mut chain.primary, mut chain.driver, failure).status == 500
+    assert chain.driver.fake_session_data == "\"old\"" && chain.driver.timeout.next_delay().is_none()
+    let pending = std.json.decode<SessionRefresh>(stored)?
+    let result = SessionRefresh.finish(move pending, mut chain.primary, mut chain.driver, hemium.ok("\"updated\""))
+    assert result.body == "\"updated\"" && chain.driver.fake_session_data == result.body
+    assert chain.driver.timeout.next_delay() == .Some(1000)
+    assert !chain.driver.advance_idle(999)
+    assert chain.driver.timeout.next_delay() == .Some(1)
+    assert chain.driver.advance_idle(1)
+    assert chain.driver.session_id.is_empty() && chain.driver.timeout.next_delay().is_none()
+}
+
+test "pluginbridge late refresh completion leaves a replacement session untouched" {
+    let plugin = new_fake_plugin("fake", Map.new())
+    let initial = new_driver_runtime("one", 20)
+    let pending = begin_fake_refresh(mut plugin, mut initial)
+    let _ = driver_handle_command(mut initial, "deleteSession", Map.new(), "{}")
+    let replacement = new_driver_runtime("two", 30)
+    let result = SessionRefresh.finish(move pending, mut plugin, mut replacement, hemium.ok("1"))
+    assert result.status == 404 && replacement.fake_session_data == "null"
+    assert replacement.timeout.next_delay() == .Some(30)
+}

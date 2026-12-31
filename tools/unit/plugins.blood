@@ -1,0 +1,121 @@
+// Native plugin hooks for the upstream plugin suites. Only the injected
+// callback identities, timers and mock router stay with the JS harness.
+namespace hemium.unit_api
+
+priv fn plugins_info(plugin: hemium.plugins.BasePlugin) -> hemium.Reply {
+    provide { std.sys.Env.Test } {
+        let logger = plugin.logger()
+        let log = "{\"prefix\":${hemium.quote(logger.prefix)},\"sink\":${std.json.encode(logger.sink)}}"
+        let name = hemium.quote(plugin.name)
+        let options = hemium.pack(plugin.cli_args)
+        let methods = plugin.new_method_map()
+        hemium.ok("{\"name\":$name,\"log\":$log,\"cliArgs\":$options,\"newMethodMap\":$methods}")
+    }
+}
+
+priv fn plugins_server(name: str, options: str, path: str) -> hemium.Reply {
+    let plugin = hemium.plugins.new_fake_plugin("fake", hemium.obj(options))
+    let _ = hemium.plugins.fake_update_server(mut plugin)
+    if name == "updateServer" {
+        let headers = Map.new<str,str>()
+        for key in plugin.server_middleware_headers.keys_view() {
+            headers.insert(key.clone(), hemium.quote(hemium.plugins.fake_front_header(plugin, key)))
+        }
+        let routes = std.json.encode(plugin.static_routes)
+        return hemium.ok("{\"routes\":$routes,\"headers\":${hemium.pack(headers)}}")
+    }
+    let reply = hemium.plugins.fake_serve_static(mut plugin, path)
+    if reply.status != 200 { return reply }
+    hemium.ok(hemium.quote(reply.body))
+}
+
+priv fn plugins_call(name: str, plugin: str, data: str, values: str, next: str) -> hemium.Reply {
+    let chain = hemium.plugins.new_plugin_chain(plugin, "", false, "")
+    chain.driver.fake_session_data = data.clone()
+    if name == "findElement" { chain.driver.element_json = next.clone() }
+    let body = if name == "setFakeSessionData" {
+        let item = hemium.array(values).get_cloned(0) ?? "null"
+        "{\"data\":$item}"
+    } else {
+        "{\"args\":$values}"
+    }
+    let reply = hemium.plugins.dispatch_chain(mut chain, name, Map.new(), body)
+    if reply.status != 200 { return reply }
+    let updates = if name == "setFakeSessionData" {
+        "{\"fakeSessionData\":${chain.driver.fake_session_data}}"
+    } else { "{}" }
+    hemium.ok("{\"value\":${reply.body},\"updates\":$updates}")
+}
+
+priv fn plugins_snapshot(driver: hemium.plugins.DriverRuntime, value: str) -> hemium.Reply {
+    let session = if driver.session_id.is_empty() { "null" } else { hemium.quote(driver.session_id) }
+    let timeout = std.json.encode(driver.timeout)
+    let delay = std.json.encode(driver.timeout.next_delay())
+    let data = driver.fake_session_data
+    hemium.ok("{\"sessionId\":$session,\"timeout\":$timeout,\"delay\":$delay,\"data\":$data,\"value\":$value}")
+}
+
+priv fn plugins_driver(name: str, state: str, arg: str) -> hemium.Reply {
+    let timer = hemium.field(state, "timeout")
+    let .Ok(timeout) = try std.json.decode<hemium.plugins.CommandTimeout>(timer) else {
+        return hemium.err("invalid argument", "Invalid command timeout state")
+    }
+    let chain = hemium.plugins.new_plugin_chain(hemium.text(arg, "plugin"), "", false, hemium.text(state, "sessionId"))
+    chain.driver.timeout = move timeout
+    chain.driver.timeout.session_id = chain.driver.session_id.clone()
+    chain.driver.fake_session_data = hemium.field(state, "data")
+    let value = "null"
+    match name {
+        "startNewCommandTimeout" => hemium.plugins.timeout_start_new_command(mut chain.driver.timeout),
+        "advanceIdle" => { let _ = chain.driver.advance_idle(std.num.parse_u64(arg) ?? 0) },
+        "beginRefresh" => {
+            let pending = hemium.plugins.begin_fake_refresh(mut chain.primary, mut chain.driver)
+            value = std.json.encode(pending)
+        },
+        "finishRefresh" => {
+            let .Ok(pending) = try std.json.decode<hemium.plugins.SessionRefresh>(hemium.field(arg, "pending")) else {
+                return hemium.err("invalid argument", "Invalid refresh token")
+            }
+            let error = hemium.field(arg, "error")
+            let result = if error.is_empty() { hemium.ok(hemium.field(arg, "value")) }
+                else { hemium.err("unknown error", hemium.string(error)) }
+            let reply = hemium.plugins.SessionRefresh.finish(move pending, mut chain.primary, mut chain.driver, result)
+            if reply.status != result.status { return reply }
+        },
+        "executeCommand" => {
+            let command = hemium.string(arg)
+            if command != "getStatus" && command != "deleteSession" { return hemium.err("unknown command", command) }
+            let reply = hemium.plugins.dispatch_chain(mut chain, command, Map.new(), "{}")
+            if reply.status != 200 { return reply }
+            value = move reply.body
+        },
+        _ => return hemium.err("unknown command", name),
+    }
+    plugins_snapshot(chain.driver, value)
+}
+
+pub fn test_plugins(name: str, args: Vec<str>) -> hemium.Reply {
+    let a = args.get(0) ?? "null"
+    let b = args.get(1) ?? "null"
+    let c = args.get(2) ?? "null"
+    match name {
+        "newBasePlugin" => plugins_info(hemium.plugins.new_base_plugin(hemium.string(a), hemium.obj(b), hemium.string(c))),
+        "newFakePlugin" => plugins_info(hemium.plugins.new_fake_plugin(hemium.string(a), hemium.obj(b)).base),
+        "updateServer" | "serveStatic" => plugins_server(name, a, hemium.string(b)),
+        "findElement" | "getPageSource" | "getFakeSessionData" | "setFakeSessionData" =>
+            plugins_call(name, hemium.string(a), b, c, args.get(3) ?? "null"),
+        "newDriver" => plugins_snapshot(hemium.plugins.new_driver_runtime("", 60000), "null"),
+        "startNewCommandTimeout" | "advanceIdle" | "beginRefresh" | "finishRefresh" | "executeCommand" =>
+            plugins_driver(name, a, b),
+        "relaxedCreateSession" => {
+            let calls = Vec.new<str>()
+            let result = hemium.plugins.relaxed_create_session(a) { caps =>
+                calls.push("[$caps]")
+                hemium.ok("null")
+            }
+            if result.status != 200 { return result }
+            hemium.ok(hemium.list(calls))
+        },
+        _ => hemium.err("unknown command", name),
+    }
+}

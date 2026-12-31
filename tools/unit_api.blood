@@ -31,6 +31,7 @@ priv fn run(raw: str) -> hemium.Reply needs { std.sys.Random } {
     if group == "network" { return test_network(name, args) }
     if group == "archward" { return test_archward(name, args) }
     if group == "routes" { return test_routes(name, args) }
+    if group == "plugins" { return test_plugins(name, args) }
     let a = args.get(0) ?? "null"
     let b = args.get(1) ?? "{}"
     let c = args.get(2) ?? "{}"

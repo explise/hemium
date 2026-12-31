@@ -134,6 +134,7 @@ pub fn validate_named_params(required: Vec<str>, optional: Vec<str>, provided: M
   ""
 }
 
+@derive(std.Json)
 pub struct CommandTimeout {
   pub timeout_ms: u64
   pub remaining_ms: u64
@@ -191,6 +192,12 @@ pub fn timeout_tick(mut t: CommandTimeout, elapsed_ms: u64) -> bool {
 
 pub fn timeout_is_active(t: CommandTimeout) -> bool {
   t.active && !t.session_id.is_empty()
+}
+
+/// The host schedules a single idle callback only while idle time can elapse.
+pub fn CommandTimeout.next_delay(t: CommandTimeout) -> Option<u64> {
+  if !timeout_is_active(t) || t.suspended > 0 || t.timeout_ms == 0 { return .None }
+  .Some(t.remaining_ms)
 }
 
 pub fn timeout_delete_session(mut t: CommandTimeout) {
@@ -519,6 +526,28 @@ pub fn new_base_plugin(name: str, cli_args: Map<str,str>, driver_id: str) -> Bas
   }
 }
 
+pub fn BasePlugin.logger(plugin: BasePlugin) -> hemium.logging.Logger needs { std.sys.Env } {
+  hemium.logging.get_logger(plugin.core.log_prefix)
+}
+
+/// Rebuild the nested method map from the same declarations used for dispatch.
+pub fn BasePlugin.new_method_map(plugin: BasePlugin) -> str {
+  let declarations = Map.new<str,str>()
+  for entry in plugin.new_methods {
+    let methods = hemium.obj(hemium.read(declarations, entry.path))
+    let spec = Map.new<str,str>()
+    spec.insert("command", hemium.quote(entry.command))
+    if entry.never_proxy { spec.insert("neverProxy", "true") }
+    if !entry.required_csv.is_empty() {
+      let required = json_name_list(split_csv(entry.required_csv))
+      spec.insert("payloadParams", "{\"required\":$required}")
+    }
+    methods.insert(entry.method.clone(), hemium.pack(spec))
+    declarations.insert(entry.path.clone(), hemium.pack(methods))
+  }
+  hemium.pack(declarations)
+}
+
 pub fn base_lookup_execute(base: BasePlugin, script: str) -> Option<ExecuteScriptEntry> {
   for i in 0..base.execute_methods.len() {
     if base.execute_methods.get_view(i) is .Some(entry) {
@@ -584,6 +613,7 @@ pub fn base_match_route(base: BasePlugin, http_method: str, path: str) -> Option
   .None
 }
 
+@derive(std.Json)
 pub struct HttpRoute {
   pub method: str
   pub path: str
@@ -893,6 +923,12 @@ pub fn new_driver_runtime(session_id: str, timeout_ms: u64) -> DriverRuntime {
     page_source: "<html><body>driver</body></html>"
     core: new_extension_core("Appium Driver")
   }
+}
+
+pub fn DriverRuntime.advance_idle(mut driver: DriverRuntime, elapsed_ms: u64) -> bool {
+  if !timeout_tick(mut driver.timeout, elapsed_ms) { return false }
+  driver.session_id = ""
+  true
 }
 
 pub fn driver_handle_command(mut driver: DriverRuntime, cmd: str, params: Map<str,str>, body: str) -> hemium.Reply {
