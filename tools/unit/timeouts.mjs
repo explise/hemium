@@ -22,6 +22,8 @@ function recorded(fn) {
     calledOnceWithExactly: {
       value: (...args) => calls().length === 1 && isDeepStrictEqual(calls()[0].arguments, args),
     },
+    callsFake: {value: replace},
+    returns: {value: value => replace(() => value)},
     resolves: {value: value => replace(async () => value)},
     rejects: {value: error => replace(async () => { throw error; })},
     throws: {value: error => replace(() => { throw error; })},
