@@ -1,18 +1,21 @@
 // From driver-test-support/index, support/net and http-server/network.
 namespace hemium.network
 
-test "network formats IPv6 literals once and preserves names and IPv4" {
+test "netport formats IPv6 literals once and preserves names and IPv4" {
     for host in ["::", "::1", "2001:db8::1", "::ffff:192.0.2.1"] {
         let bracketed = "[$host]"
+        assert format_hostname_for_url(host) == bracketed
+        assert format_hostname_for_url(bracketed) == bracketed
         assert hemium.proxy.format_host(host) == bracketed
         assert hemium.proxy.format_host(bracketed) == bracketed
     }
     for host in ["127.0.0.1", "localhost", "example.com", ""] {
+        assert format_hostname_for_url(host) == host
         assert hemium.proxy.format_host(host) == host
     }
 }
 
-test "network constructs new and existing session URLs" {
+test "netport constructs new and existing session URLs" {
     assert TEST_HOST == "127.0.0.1"
     assert appium_url(TEST_HOST, 31337, "", "session") == "http://127.0.0.1:31337/session"
     assert appium_url(TEST_HOST, 31337, "12345", "session") == "http://127.0.0.1:31337/session/12345/session"
@@ -22,10 +25,250 @@ test "network constructs new and existing session URLs" {
     assert appium_url("https://[::1]", 4723, "", "status") == "https://[::1]:4723/status"
 }
 
-test "network brackets IPv6 in local connection hints" {
+test "netport brackets IPv6 in local connection hints" {
     assert is_broadcast_ip("::") && is_broadcast_ip("[::]") && is_broadcast_ip("0.0.0.0")
     assert !is_broadcast_ip("::1") && !is_broadcast_ip(TEST_HOST)
     let hint = connection_hint("https://[::1]", 4723, "/wd/hub", true)
     assert hint == "https://[::1]:4723/wd/hub (only accessible from the same host)"
     assert connection_hint(TEST_HOST, 4723, "", false) == "http://127.0.0.1:4723/"
+}
+
+test "netport reuse an Appium URL builder for IPv4 and IPv6 commands" {
+    let endpoint = AppiumUrl.new(TEST_HOST, 31337)
+    assert endpoint.command() == "http://127.0.0.1:31337/"
+    assert endpoint.command("", "session") == "http://127.0.0.1:31337/session"
+    assert endpoint.command("12345", "session") == "http://127.0.0.1:31337/session/12345/session"
+    assert endpoint.command("12345", "moocow") == "http://127.0.0.1:31337/session/12345/moocow"
+    assert AppiumUrl.new("::1", 4723).command("abc", "url") == "http://[::1]:4723/session/abc/url"
+    assert AppiumUrl.new("https://[::1]", 4723).command("", "status") == "https://[::1]:4723/status"
+}
+
+test "netport listener announcements filter the interface snapshot by family" {
+    let interfaces: Vec<Interface> = [
+        Interface { address: "127.0.0.1", internal: true },
+        Interface { address: "192.0.2.7" },
+        Interface { address: "::1", internal: true },
+    ]
+    assert fetch_interfaces(interfaces, 4).len() == 2
+    assert fetch_interfaces(interfaces, 6).len() == 1
+    assert fetch_interfaces(interfaces).len() == 3
+    let ipv6 = log_server_address("https://[::]:4723/wd/hub", interfaces)
+    assert ipv6.len() == 2
+    assert ipv6[1].contains("following URL in")
+    assert ipv6[1].ends_with("\thttps://[::1]:4723/wd/hub (only accessible from the same host)")
+    let ipv4 = log_server_address("http://0.0.0.0:4723/", interfaces)
+    assert ipv4.len() == 2
+    assert ipv4[1].contains("following URLs in")
+    assert ipv4[1].contains("\thttp://127.0.0.1:4723/ (only accessible from the same host)\n")
+    assert ipv4[1].ends_with("\thttp://192.0.2.7:4723/")
+    assert !ipv4[1].contains("::1")
+    assert log_server_address("http://127.0.0.1:4723", interfaces).len() == 1
+    assert log_server_address("https://[::]/wd", interfaces)[1].contains("https://[::1]/wd ")
+}
+
+test "netport local fixture reports listening and released ports without a socket" {
+    let pool = PortPool {}
+    let port = pool.get_free_port()?
+    assert port > 0
+    assert pool.check_port_status(port.to_u64())? == "closed"
+    pool.bindings.insert(port, PortBinding {})
+    assert pool.check_port_status(port.to_u64())? == "open"
+    assert pool.check_port_status(port.to_u64(), TEST_HOST, 1000)? == "open"
+    pool.bindings.insert(port, PortBinding { ready_ms: 500 })
+    assert pool.check_port_status(port.to_u64())? == "closed"
+    assert pool.check_port_status(port.to_u64(), TEST_HOST, 500)? == "open"
+    let _ = pool.bindings.remove(port)
+    assert pool.check_port_status(port.to_u64())? == "closed"
+    for invalid in [0u64, 70000] {
+        assert (try pool.check_port_status(invalid)).is_err()
+    }
+}
+
+test "netport chooses the first available port of an inclusive range" {
+    let pool = PortPool {}
+    pool.bindings.insert(62000, PortBinding {})
+    pool.bindings.insert(62001, PortBinding { host: "0.0.0.0" })
+    assert pool.get_free_port(.Some(PortRange { start: 62000, end: 62003 }))? == 62002
+    assert pool.get_free_port(.Some(PortRange { start: 62000, end: 62002 }))? == 62002
+    assert pool.get_free_port(.Some(PortRange.single(62002)), TEST_HOST)? == 62002
+    assert pool.get_free_port(.Some(PortRange.single(65535)))? == 65535
+    let exhausted = try pool.get_free_port(.Some(PortRange.single(62001)))
+    let .Err(error) = exhausted else { assert false; return }
+    assert error.message() == "No free port available in range 62001..62001"
+    for range in [PortRange { start: 5000, end: 4000 }, PortRange { start: 0, end: 10 },
+                  PortRange.single(0), PortRange.single(65536)] {
+        let result = try pool.get_free_port(.Some(range.clone()))
+        let .Err(issue) = result else { assert false; return }
+        assert issue is .InvalidRange { .. }
+    }
+}
+
+priv fn reserve_batch(ports: Mutex<PortPool>) -> Vec<u16> {
+    let batch = Vec.new<u16>()
+    for _ in 0..10 { batch.push(get_test_port(ports) ?? 0) }
+    batch
+}
+
+test "netport concurrent test port reservations remain unique across a shared pool" {
+    let ports = Mutex.new(PortPool { ephemeral: PortRange { start: 51000, end: 51019 } })
+    let distinct = Set.new<u16>()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (left, right) = scope {
+            let a = fork { reserve_batch(ports) }
+            let b = fork { reserve_batch(ports) }
+            (std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b))
+        }
+        for port in left { assert distinct.insert(port) }
+        for port in right { assert distinct.insert(port) }
+    }
+    assert distinct.len() == 20 && !distinct.contains(0)
+    assert (try get_test_port(ports)).is_err()
+    let _ = std.sync.Mutex.into_inner(move ports)
+}
+
+priv const ORIGIN: str = "http://127.0.0.1:4723"
+
+priv fn upload_text(req: http.ClientRequest) -> str {
+    match req.body {
+        .Bytes { data } => std.text.from_utf8_slice(data) ?? "",
+        _ => "",
+    }
+}
+
+test "netport multipart uploads include the full file and an accurate wire length" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let payload = std.text.repeat("a", 100)
+        std.sys.Fs.write("/payload.bin", std.bytes.of_str(payload))?
+        http.ClientStubCtrl.on_post("/upload", 201, "created")
+        for options in ["{}", r#"{"fileFieldName":"file"}"#] {
+            let .Ok(status) = upload_file("/payload.bin", "$ORIGIN/upload", options) else { assert false; return }
+            assert status == 201
+        }
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 2 && http.ClientStubCtrl.open_body_count() == 0
+        for req in calls {
+            assert req.method is .Post
+            let mime = req.headers.get("Content-Type") ?? ""
+            assert mime.starts_with("multipart/form-data; boundary=")
+            let data = upload_text(req)
+            assert data.len() > payload.len()
+            assert data.contains("name=\"file\"; filename=\"payload.bin\"")
+            assert data.contains("\r\n\r\n$payload\r\n")
+            let head = http.format_request_head(req.method, http.parse_url(req.url)?, "*/*", "", req.body.len(), false)?
+            assert head.contains("Content-Length: ${data.len()}\r\n")
+        }
+    }
+}
+
+test "netport null and empty field names upload raw bytes directly with a proxy configured" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Env.Test, http.Client.Stub(http.ClientStubConfig {}) } {
+        let payload = std.text.repeat("a", 100)
+        std.sys.Env.Test.set("http_proxy", "http://127.0.0.1:1")
+        std.sys.Env.Test.set("HTTP_PROXY", "http://127.0.0.1:1")
+        std.sys.Fs.write("/payload.bin", std.bytes.of_str(payload))?
+        http.ClientStubCtrl.on_post("/upload", 200, "ok")
+        http.ClientStubCtrl.on_put("/upload", 200, "ok")
+        for options in [r#"{"fileFieldName":null}"#, r#"{"fileFieldName":""}"#,
+                        r#"{"fileFieldName":"","method":"PUT","headers":{"Content-Type":"video/mp4","Content-Length":"500"}}"#] {
+            assert upload_file("/payload.bin", "$ORIGIN/upload", options).is_ok()
+        }
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 3
+        for req in calls {
+            assert req.url == "$ORIGIN/upload"
+            assert upload_text(req) == payload
+            assert !req.headers.contains("Content-Length")
+            let mime = req.headers.get("Content-Type") ?? ""
+            assert !mime.contains("multipart")
+            let head = http.format_request_head(req.method, http.parse_url(req.url)?, "*/*", "", req.body.len(), false)?
+            assert head.contains("Content-Length: 100\r\n")
+        }
+        assert calls[2].method is .Put
+        assert (calls[2].headers.get("Content-Type") ?? "") == "video/mp4"
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "netport download handles partial reads and uses the compressed length on the wire" {
+    provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig { chunk_size: 5 }) } {
+        let plain = std.bytes.of_str("plain body")
+        let h1 = http.ClientHeaders.new()
+        h1.set("Content-Length", "${plain.len()}")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/plain" }, 200, move h1, move plain))
+        let payload = std.text.repeat("compressible download payload ", 100)
+        let zipped = std.compress.gzip.compress(std.bytes.of_str(payload))
+        assert zipped.len() < payload.len()
+        let h2 = http.ClientHeaders.new()
+        h2.set("Content-Length", "${zipped.len()}")?
+        h2.set("Content-Encoding", "gzip")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/gzip" }, 200, move h2, move zipped))
+        let opts = r#"{"headers":{"X-Test":"yes"},"timeout":50,"auth":{"user":"user","pass":"pass"}}"#
+        assert download_file("$ORIGIN/plain", "/plain.bin", opts).is_ok()
+        assert std.sys.Fs.read_text("/plain.bin")? == "plain body"
+        let .Ok(count) = download_file("$ORIGIN/gzip", "/gzip.bin") else { assert false; return }
+        assert count == payload.len() && std.sys.Fs.read_text("/gzip.bin")? == payload
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 2 && http.ClientStubCtrl.open_body_count() == 0
+        assert calls[0].timeout.total_ms == 50
+        assert (calls[0].headers.get("X-Test") ?? "") == "yes"
+        assert (calls[0].headers.get("Authorization") ?? "") == "Basic dXNlcjpwYXNz"
+        assert !calls[1].headers.contains("Authorization")
+    }
+}
+
+test "netport download rejects truncated compressed data even if the declared length matches" {
+    provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig {}) } {
+        let zipped = std.compress.gzip.compress(std.bytes.of_str(std.text.repeat("compressed payload ", 100)))
+        let partial = zipped.slice(0, zipped.len() - 4)
+        for size in [zipped.len(), partial.len()] {
+            let h = http.ClientHeaders.new()
+            h.set("Content-Length", "$size")?
+            h.set("Content-Encoding", "gzip")?
+            let path = "/corrupt-$size"
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: path.clone() }, 200, move h, partial.clone()))
+            let .Err(message) = download_file("$ORIGIN$path", "/broken.bin") else { assert false; return }
+            assert message.contains("download the file")
+            assert !std.sys.Fs.exists("/broken.bin")?
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "netport failed requests and interrupted streams leave no unfinished files" {
+    provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig { chunk_size: 3 }) } {
+        http.ClientStubCtrl.on_get("/missing", 404, "not found")
+        http.ClientStubCtrl.add_route(http.StubRoute.any(.Exact { path: "/partial" },
+            .BodyErr { prefix: std.bytes.of_str("partial bytes"), kind: .BodyRead { detail: "closed" } }))
+        let .Err(message) = download_file("$ORIGIN/missing", "/missing.bin") else { assert false; return }
+        assert message.contains("404")
+        assert !std.sys.Fs.exists("/missing.bin")?
+        assert download_file("$ORIGIN/partial", "/partial.bin").is_err()
+        assert !std.sys.Fs.exists("/partial.bin")?
+        std.sys.Fs.write("/existing.bin", std.bytes.of_str("keep me"))?
+        assert download_file("$ORIGIN/partial", "/existing.bin").is_err()
+        assert std.sys.Fs.read_text("/existing.bin")? == "keep me"
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "netport file transfer preserves directories and validates local endpoints before dispatch" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        std.sys.Fs.create_dir("/existing")?
+        std.sys.Fs.write("/existing/keep.txt", std.bytes.of_str("keep me"))?
+        let .Err(message) = download_file("$ORIGIN/file", "/existing") else { assert false; return }
+        assert message.contains("EISDIR")
+        assert std.sys.Fs.read_text("/existing/keep.txt")? == "keep me"
+        assert upload_file("/existing", "$ORIGIN/upload").is_err()
+        assert upload_file("/missing", "$ORIGIN/upload").is_err()
+        std.sys.Fs.symlink("/existing/keep.txt", "/alias")?
+        assert upload_file("/alias", "$ORIGIN/upload").is_err()
+        assert download_file("$ORIGIN/file", "/alias").is_err()
+        assert std.sys.Fs.read_text("/existing/keep.txt")? == "keep me"
+        assert download_file("$ORIGIN/file", "/file", r#"{"timeout":-1}"#).is_err()
+        for url in ["ftp://127.0.0.1/file", "https://example.invalid/file"] {
+            assert upload_file("/existing/keep.txt", url).is_err()
+            assert download_file(url, "/file").is_err()
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
 }

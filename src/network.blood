@@ -1,29 +1,262 @@
-// Appium driver-test-support URL builder and http-server connection hints.
+// Ported from packages/driver-test-support/lib/helpers.ts,
+// packages/http-server/lib/network.ts and packages/support/lib/net.ts.
 namespace hemium.network
 
 pub const TEST_HOST: str = "127.0.0.1"
+pub const V4_BROADCAST_IP: str = "0.0.0.0"
+pub const V6_BROADCAST_IP: str = "::"
+pub const MIN_APPLICATION_CLOSE_CODE: u16 = 3000
+pub const MAX_APPLICATION_CLOSE_CODE: u16 = 4999
 
-/// Format a root endpoint or session command. Keep each session ID opaque.
-pub fn appium_url(address: str, port: u16, session: str, pathname: str) -> str {
-    let scheme = if address.starts_with("https://") { "https" } else { "http" }
-    let host = address.clone()
-    if address.starts_with("http://") || address.starts_with("https://") {
-        host = address[scheme.len()+3..address.len()].clone()
+pub fn format_hostname_for_url(host: str) -> str {
+    if host.contains(":") && !host.starts_with("[") && (try std.sys.Ipv6Addr.parse(host)).is_ok() {
+        return "[$host]"
     }
-    let origin = hemium.proxy.origin_url(scheme, host, port.to_u64())
+    host.clone()
+}
+
+/// A reusable address/port pair is the native counterpart of createAppiumURL(address, port).
+pub struct AppiumUrl {
+    pub origin: str
+}
+
+pub fn AppiumUrl.new(address: str, port: u16) -> AppiumUrl {
+    let host = address.trim()
+    let scheme = if host.starts_with("https://") { "https" } else { "http" }
+    if host.starts_with("http://") || host.starts_with("https://") {
+        host = host[scheme.len()+3..host.len()].clone()
+    }
+    AppiumUrl { origin: hemium.proxy.origin_url(scheme, host, port.to_u64()) }
+}
+
+/// Keep the session ID opaque, including any embedded slashes.
+pub fn AppiumUrl.command(endpoint: AppiumUrl, session: str = "", pathname: str = "") -> str {
     let path = pathname.clone()
     if !path.is_empty() && !path.starts_with("/") { path = "/$path" }
     if !session.is_empty() { path = hemium.backend.session_path(session, path) }
     if path.is_empty() { path = "/" }
-    "$origin$path"
+    "${endpoint.origin}$path"
+}
+
+pub fn appium_url(address: str, port: u16, session: str, pathname: str) -> str {
+    AppiumUrl.new(address, port).command(session, pathname)
 }
 
 pub fn is_broadcast_ip(host: str) -> bool {
-    host == "0.0.0.0" || host == "::" || host == "[::]"
+    host == V4_BROADCAST_IP || host == V6_BROADCAST_IP || host == "[::]"
 }
 
 pub fn connection_hint(address: str, port: u16, base: str, internal: bool) -> str {
     let url = appium_url(address, port, "", base)
     if internal { return "$url (only accessible from the same host)" }
     url
+}
+
+/// Interface snapshots are supplied by the embedding host. Formatting an
+/// announcement never opens sockets or discovers additional interfaces.
+pub struct Interface {
+    pub address: str
+    pub internal: bool = false
+}
+
+pub fn Interface.family(item: Interface) -> u8 {
+    let .Ok(ip) = try std.sys.IpAddr.parse(item.address) else { return 0 }
+    if ip is .V4(_) { return 4 }
+    6
+}
+
+pub fn fetch_interfaces(snapshot: Vec<Interface>, family: u8 = 0) -> Vec<Interface> {
+    let result = Vec.new<Interface>()
+    for item in snapshot {
+        let actual = item.family()
+        if actual != 0 && (family == 0 || family == actual) { result.push(item.clone()) }
+    }
+    result
+}
+
+pub fn log_server_address(url: str, snapshot: Vec<Interface>) -> Vec<str> {
+    let .Ok(listener) = try http.parse_url(url) else { return [] }
+    let lines = Vec.new<str>()
+    lines.push("Hemium REST http interface listener started on $url")
+    if !is_broadcast_ip(listener.host) { return lines }
+    let family: u8 = if listener.host == V4_BROADCAST_IP { 4 } else { 6 }
+    let scheme = if listener.scheme is .Https { "https" } else { "http" }
+    let port = if listener.port == http.default_port(listener.scheme) { 0u16 } else { listener.port }
+    let labels = Vec.new<str>()
+    for item in fetch_interfaces(snapshot, family) {
+        let hint = connection_hint("$scheme://${format_hostname_for_url(item.address)}", port, listener.target, item.internal)
+        labels.push("\t$hint")
+    }
+    let noun = if labels.len() == 1 { "URL" } else { "URLs" }
+    let hints = std.text.join(labels, "\n")
+    lines.push("You can provide the following $noun in your client code to connect to this server:\n$hints")
+    lines
+}
+
+// Test port selection uses only the fixture's local binding table. These
+// reservations have no effect on the real OS or any external listener.
+pub struct PortBinding {
+    pub host: str = "127.0.0.1"
+    pub ready_ms: u64 = 0
+}
+
+pub struct PortRange {
+    pub start: u64
+    pub end: u64
+}
+
+pub fn PortRange.single(port: u64) -> PortRange {
+    PortRange { start: port, end: port }
+}
+
+pub enum PortError {
+    InvalidPort { port: u64 },
+    InvalidRange { start: u64, end: u64 },
+    NoFreePort { start_port: u64, end_port: u64 },
+}
+
+pub fn PortError.message(error: PortError) -> str {
+    match error {
+        .InvalidPort { port } => "Invalid port $port",
+        .InvalidRange { start, end } => "Invalid port range $start..$end",
+        .NoFreePort { start_port, end_port } => "No free port available in range $start_port..$end_port",
+    }
+}
+
+pub struct PortPool {
+    pub bindings: Map<u16,PortBinding> = Map.new()
+    pub ephemeral: PortRange = PortRange { start: 49152, end: 65535 }
+    priv issued: Set<u16> = Set.new()
+}
+
+pub fn PortPool.check_port_status(pool: PortPool, port: u64, host: str = "127.0.0.1", timeout_ms: u64 = 400)
+    -> str fails { PortError } {
+    if port == 0 || port > 65535 { fail .InvalidPort { port: port } }
+    let .Some(listener) = pool.bindings.get_view(port.to_u16()) else { return "closed" }
+    if timeout_ms > 0 && listener.ready_ms > timeout_ms { return "closed" }
+    if listener.host == host || is_broadcast_ip(listener.host) { return "open" }
+    "closed"
+}
+
+pub fn PortPool.get_free_port(pool: PortPool, ports: Option<PortRange> = .None, host: str = "127.0.0.1", timeout_ms: u64 = 400)
+    -> u16 fails { PortError } {
+    let range = ports ?? pool.ephemeral.clone()
+    if range.start == 0 || range.end > 65535 || range.start > range.end {
+        fail .InvalidRange { start: range.start, end: range.end }
+    }
+    for candidate in range.start..=range.end {
+        let port = candidate.to_u16()
+        if pool.issued.contains(port) { continue }
+        if pool.check_port_status(candidate, host, timeout_ms)? == "closed" { return port }
+    }
+    fail .NoFreePort { start_port: range.start, end_port: range.end }
+}
+
+/// Keep selection and reservation under the same lock for callers sharing a pool.
+pub fn get_test_port(ports: Mutex<PortPool>) -> u16 fails { PortError } {
+    ports.with({ mut pool =>
+        let port = pool.get_free_port()?
+        let _ = pool.issued.insert(port)
+        port
+    })
+}
+
+// Only an embedding application supplies the file paths and the HTTP client.
+// These helpers do not expose filesystem access through a WebDriver command.
+priv fn loopback_url(url: str) -> bool {
+    let .Ok(parts) = try http.parse_url(url) else { return false }
+    parts.host == TEST_HOST || parts.host == "::1" || parts.host == "[::1]"
+}
+
+priv fn transfer_options(raw: str) -> Result<hemium.transfer.Upload,str> {
+    if hemium.kind(raw) != "object" { return .Err("Invalid file transfer options") }
+    let config = hemium.obj(raw)
+    let opts = hemium.transfer.Upload {}
+    if config.contains("timeout") {
+        let parsed: Option<u64> = try std.num.parse_u64(hemium.read(config, "timeout"))
+        let .Some(ms) = parsed else { return .Err("Invalid timeout") }
+        opts.timeout_ms = ms
+    }
+    if config.contains("headers") {
+        opts.headers = hemium.read(config, "headers")
+        if hemium.kind(opts.headers) != "object" { return .Err("Expected request headers") }
+    }
+    opts.auth = hemium.read(config, "auth")
+    if config.contains("method") { opts.method = hemium.string(hemium.read(config, "method")) }
+    // Omitting the field picks the multipart default. An explicit null or
+    // empty name passes through as an empty string and sends the raw bytes.
+    if config.contains("fileFieldName") {
+        let field = hemium.read(config, "fileFieldName")
+        if hemium.kind(field) != "string" && field != "null" && field != "false" && field != "0" {
+            return .Err("Invalid file field name")
+        }
+        opts.field = hemium.string(field)
+    }
+    opts.form_fields = hemium.read(config, "formFields")
+    .Ok(move opts)
+}
+
+pub fn upload_file(local_path: str, remote_url: str, options: str = "{}") -> Result<u16,str>
+    needs { std.sys.Fs, http.Client, std.sys.Random } {
+    if !loopback_url(remote_url) { return .Err("Expected a loopback HTTP or HTTPS upload URL") }
+    let opts = match transfer_options(options) {
+        .Ok(value) => value,
+        .Err(message) => return .Err(message),
+    }
+    let .Ok(data) = try std.sys.Fs.read_regular_bounded_nofollow(local_path, hemium.transfer.LIMIT) else {
+        return .Err("Cannot read the upload file")
+    }
+    hemium.transfer.upload(remote_url, local_path, data.view_of(), opts)
+}
+
+pub fn download_file(remote_url: str, dst_path: str, options: str = "{}") -> Result<u64,str>
+    needs { std.sys.Fs, http.Client } {
+    if !loopback_url(remote_url) { return .Err("Expected a loopback HTTP or HTTPS download URL") }
+    let opts = match transfer_options(options) {
+        .Ok(value) => value,
+        .Err(message) => return .Err(message),
+    }
+    match try std.sys.Fs.lstat(dst_path) {
+        .Ok(info) => {
+            if info.kind is .Dir { return .Err("EISDIR: download destination is a directory") }
+            if !(info.kind is .File) { return .Err("Expected a regular download destination") }
+        },
+        .Err(error) => {
+            if !(error.kind is .NotFound) { return .Err("Cannot open the download destination") }
+        },
+    }
+    let ms = opts.timeout_ms
+    let timeout = http.ClientTimeout { connect_ms: ms, headers_ms: ms, idle_ms: ms, total_ms: ms }
+    let req = http.ClientRequest.get(remote_url).with_timeout(timeout).with_max_response_bytes(hemium.transfer.LIMIT)
+    if (try req.headers.set("Accept-Encoding", "gzip, deflate")).is_err() { return .Err("Invalid encoding") }
+    let headers = hemium.obj(opts.headers)
+    for key in headers.keys_view() {
+        let name = hemium.lower(key)
+        if name == "content-length" || name == "transfer-encoding" || name == "host" { continue }
+        let val = hemium.read(headers, key)
+        if hemium.kind(val) != "string" || (try req.headers.set(key, hemium.string(val))).is_err() {
+            return .Err("Invalid request header")
+        }
+    }
+    let auth = hemium.transfer.authorization(opts.auth)
+    if !auth.is_empty() && (try req.headers.set("Authorization", auth)).is_err() { return .Err("Invalid authorization") }
+    let .Ok(res) = try http.Client.execute(req) else { return .Err("Cannot download the file: HTTP request failed") }
+    if !res.is_ok() { return .Err("Cannot download the file: HTTP ${res.status}") }
+    // Content-Length counts bytes on the wire, before decompression.
+    for size in res.headers.get_all("Content-Length") {
+        let parsed: Option<u64> = try std.num.parse_u64(size.trim())
+        let .Some(n) = parsed else { return .Err("Invalid Content-Length") }
+        if n != res.body.len() { return .Err("Cannot download the file: incorrect Content-Length") }
+    }
+    let encoding = std.text.join(res.headers.get_all("Content-Encoding"), ",")
+    let data = if encoding.is_empty() {
+        move res.body
+    } else {
+        let .Ok(decoded) = try http.decode_content(encoding, res.body, hemium.transfer.LIMIT) else {
+            return .Err("Cannot download the file: invalid or oversized encoded body")
+        }
+        move decoded
+    }
+    if (try std.sys.Fs.write_atomic(dst_path, data)).is_err() { return .Err("Cannot save the downloaded file") }
+    .Ok(data.len())
 }
