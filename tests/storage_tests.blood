@@ -1,0 +1,214 @@
+namespace hemium.storage
+
+pub fn test_upload_body(ns: str, name: str, sha1: str, data: str, extra: str) -> str {
+  let qns: str = hemium.quote(ns)
+  let qn: str = hemium.quote(name)
+  let qs: str = hemium.quote(sha1)
+  let qd: str = hemium.quote(data)
+  if extra.is_empty() {
+    return "{\"namespace\":$qns,\"name\":$qn,\"sha1\":$qs,\"data\":$qd}"
+  }
+  "{\"namespace\":$qns,\"name\":$qn,\"sha1\":$qs,\"data\":$qd,$extra}"
+}
+
+test "sha1 hashing matches known vectors" {
+  assert sha1_hex("") == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+  assert sha1_hex("abc") == "a9993e364706816aba3e25717850c26c9cd0d89d"
+  assert sha1_hex("hello") == "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d"
+  assert is_valid_sha1("a9993e364706816aba3e25717850c26c9cd0d89d")
+  assert !is_valid_sha1("xyz")
+  assert !is_valid_sha1("a9993e364706816aba3e25717850c26c9cd0d89")
+}
+
+test "name validation rejects reserved and unsafe names" {
+  assert validate_storage_item_name("app.apk").is_empty()
+  assert validate_storage_item_name("a.filepart.apk").is_empty()
+  assert validate_storage_item_name("hello world.txt").is_empty()
+  assert !validate_storage_item_name("").is_empty()
+  assert !validate_storage_item_name(".hidden").is_empty()
+  assert !validate_storage_item_name("app.filepart").is_empty()
+  assert !validate_storage_item_name("APP.FILEPART").is_empty()
+  assert !validate_storage_item_name("../evil").is_empty()
+  assert !validate_storage_item_name("a/b").is_empty()
+  assert !validate_storage_item_name("a\\b").is_empty()
+  assert !validate_storage_item_name("a:b").is_empty()
+  assert validate_namespace("tenant-a").is_empty()
+  assert !validate_namespace(".bad").is_empty()
+}
+
+test "fresh storage supports first upload, read, list and delete" {
+  let state: Map<str,str> = Map.new<str,str>()
+  let params: Map<str,str> = Map.new<str,str>()
+  let sha: str = "a9993e364706816aba3e25717850c26c9cd0d89d"
+  let r: hemium.Reply = handle(mut state, "list", params, "")
+  assert r.status == 200
+  assert r.body == "[]"
+  r = handle(mut state, "add", params, test_upload_body("default", "app.apk", sha, "abc", ""))
+  assert r.status == 200
+  assert r.body.contains("\"success\":true")
+  assert r.body.contains("\"name\":\"app.apk\"")
+  assert r.body.contains("\"size\":3")
+  r = handle(mut state, "list", params, "")
+  assert r.status == 200
+  let arr: Vec<str> = hemium.array(r.body)
+  assert arr.len() == 1
+  assert r.body.contains("\"path\":\"app.apk\"")
+  assert r.body.contains("\"size\":3")
+  r = handle(mut state, "read", params, "{\"name\":\"app.apk\"}")
+  assert r.status == 200
+  assert hemium.text(r.body, "data") == "abc"
+  assert hemium.text(r.body, "sha1") == sha
+  r = handle(mut state, "content", params, "{\"name\":\"app.apk\"}")
+  assert r.status == 200
+  assert hemium.string(r.body) == "abc"
+  r = handle(mut state, "exists", params, "{\"name\":\"app.apk\"}")
+  assert r.body == "true"
+  r = handle(mut state, "delete", params, "{\"name\":\"app.apk\"}")
+  assert r.body == "true"
+  r = handle(mut state, "list", params, "")
+  assert r.body == "[]"
+  r = handle(mut state, "delete", params, "{\"name\":\"app.apk\"}")
+  assert r.body == "false"
+}
+
+test "namespaces isolate items and filter listings" {
+  let state: Map<str,str> = Map.new<str,str>()
+  let params: Map<str,str> = Map.new<str,str>()
+  let sha_abc: str = "a9993e364706816aba3e25717850c26c9cd0d89d"
+  let sha_hello: str = "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d"
+  let r: hemium.Reply = handle(mut state, "add", params, test_upload_body("default", "item.txt", sha_abc, "abc", ""))
+  assert r.status == 200
+  r = handle(mut state, "add", params, test_upload_body("tenant-a", "item.txt", sha_hello, "hello", ""))
+  assert r.status == 200
+  r = handle(mut state, "read", params, "{\"namespace\":\"tenant-a\",\"name\":\"item.txt\"}")
+  assert hemium.text(r.body, "data") == "hello"
+  r = handle(mut state, "read", params, "{\"name\":\"item.txt\"}")
+  assert hemium.text(r.body, "data") == "abc"
+  r = handle(mut state, "list", params, "{\"namespace\":\"tenant-a\"}")
+  let arr1: Vec<str> = hemium.array(r.body)
+  assert arr1.len() == 1
+  assert r.body.contains("tenant-a/item.txt")
+  r = handle(mut state, "list", params, "")
+  let arr2: Vec<str> = hemium.array(r.body)
+  assert arr2.len() == 2
+  r = handle(mut state, "namespaces", params, "")
+  assert r.body.contains("tenant-a")
+  assert r.body.contains("default")
+  r = handle(mut state, "delete", params, "{\"namespace\":\"tenant-a\",\"name\":\"item.txt\"}")
+  assert r.body == "true"
+  r = handle(mut state, "read", params, "{\"name\":\"item.txt\"}")
+  assert r.status == 200
+}
+
+test "invalid names, hashes and bodies are rejected without writing" {
+  let state: Map<str,str> = Map.new<str,str>()
+  let params: Map<str,str> = Map.new<str,str>()
+  let sha_abc: str = "a9993e364706816aba3e25717850c26c9cd0d89d"
+  let r: hemium.Reply = handle(mut state, "add", params, test_upload_body("default", "../evil", sha_abc, "abc", ""))
+  assert r.status == 400
+  assert r.body.contains("invalid argument")
+  r = handle(mut state, "add", params, test_upload_body("default", "ok.txt", "zzz", "abc", ""))
+  assert r.status == 400
+  r = handle(mut state, "add", params, test_upload_body("default", "ok.txt", "0000000000000000000000000000000000000000", "abc", ""))
+  assert r.status == 400
+  r = handle(mut state, "add", params, "[]")
+  assert r.status == 400
+  r = handle(mut state, "list", params, "")
+  assert r.body == "[]"
+  r = handle(mut state, "delete", params, "{\"name\":\"../evil\"}")
+  assert r.status == 200
+  assert r.body == "false"
+  r = handle(mut state, "read", params, "{\"name\":\"missing.txt\"}")
+  assert r.status != 200
+  assert r.body.contains("no such file")
+  r = handle(mut state, "bogusCommand", params, "{}")
+  assert r.status != 200
+  assert r.body.contains("unknown command")
+}
+
+test "reset respects preserveFiles and clears partial uploads" {
+  let state: Map<str,str> = Map.new<str,str>()
+  let params: Map<str,str> = Map.new<str,str>()
+  let sha_abc: str = "a9993e364706816aba3e25717850c26c9cd0d89d"
+  let r: hemium.Reply = handle(mut state, "add", params, test_upload_body("default", "keep.txt", sha_abc, "abc", ""))
+  assert r.status == 200
+  r = handle(mut state, "add", params, test_upload_body("default", "partial.bin", sha_abc, "", "\"begin\":true"))
+  assert r.status == 200
+  state.insert("storage.preserveFiles", "true")
+  r = handle(mut state, "reset", params, "{}")
+  assert r.body == "null"
+  r = handle(mut state, "list", params, "")
+  assert r.body.contains("keep.txt")
+  r = handle(mut state, "add", params, test_upload_body("default", "partial.bin", sha_abc, "abc", "\"finish\":true"))
+  assert r.status == 400
+  state.insert("storage.preserveFiles", "false")
+  r = handle(mut state, "reset", params, "{}")
+  r = handle(mut state, "list", params, "")
+  assert r.body == "[]"
+}
+
+test "concurrent upload for same name is rejected and retry succeeds" {
+  let state: Map<str,str> = Map.new<str,str>()
+  let params: Map<str,str> = Map.new<str,str>()
+  let sha_abc: str = "a9993e364706816aba3e25717850c26c9cd0d89d"
+  let sha_hello: str = "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d"
+  let r: hemium.Reply = handle(mut state, "add", params, test_upload_body("default", "concurrent.apk", sha_abc, "", "\"begin\":true"))
+  assert r.status == 200
+  assert r.body.contains("\"pending\":true")
+  r = handle(mut state, "add", params, test_upload_body("default", "CONCURRENT.apk", sha_abc, "abc", ""))
+  assert r.status == 400
+  assert r.body.contains("already in progress")
+  r = handle(mut state, "add", params, test_upload_body("default", "concurrent.apk", sha_abc, "a", "\"chunk\":true"))
+  assert r.status == 200
+  r = handle(mut state, "add", params, test_upload_body("default", "concurrent.apk", sha_abc, "bc", "\"finish\":true"))
+  assert r.status == 200
+  assert r.body.contains("\"success\":true")
+  r = handle(mut state, "list", params, "")
+  let arr1: Vec<str> = hemium.array(r.body)
+  assert arr1.len() == 1
+  r = handle(mut state, "content", params, "{\"name\":\"concurrent.apk\"}")
+  assert hemium.string(r.body) == "abc"
+  r = handle(mut state, "add", params, test_upload_body("default", "concurrent.apk", sha_hello, "hello", ""))
+  assert r.status == 200
+  r = handle(mut state, "list", params, "")
+  let arr2: Vec<str> = hemium.array(r.body)
+  assert arr2.len() == 1
+  r = handle(mut state, "content", params, "{\"name\":\"concurrent.apk\"}")
+  assert hemium.string(r.body) == "hello"
+}
+
+test "queued upload serializes behind an active upload" {
+  let state: Map<str,str> = Map.new<str,str>()
+  let params: Map<str,str> = Map.new<str,str>()
+  let sha_abc: str = "a9993e364706816aba3e25717850c26c9cd0d89d"
+  let sha_hello: str = "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d"
+  let r: hemium.Reply = handle(mut state, "add", params, test_upload_body("default", "queued.apk", sha_abc, "", "\"begin\":true"))
+  assert r.status == 200
+  r = handle(mut state, "add", params, test_upload_body("default", "queued.apk", sha_hello, "hello", "\"queue\":true"))
+  assert r.status == 200
+  assert r.body.contains("\"queued\":true")
+  r = handle(mut state, "list", params, "")
+  assert r.body == "[]"
+  r = handle(mut state, "add", params, test_upload_body("default", "queued.apk", sha_abc, "abc", "\"finish\":true"))
+  assert r.status == 200
+  r = handle(mut state, "content", params, "{\"name\":\"queued.apk\"}")
+  assert hemium.string(r.body) == "hello"
+  r = handle(mut state, "list", params, "")
+  let arr: Vec<str> = hemium.array(r.body)
+  assert arr.len() == 1
+}
+
+test "failed hash verification cleans partial upload and allows retry" {
+  let state: Map<str,str> = Map.new<str,str>()
+  let params: Map<str,str> = Map.new<str,str>()
+  let sha_abc: str = "a9993e364706816aba3e25717850c26c9cd0d89d"
+  let r: hemium.Reply = handle(mut state, "add", params, test_upload_body("default", "retry.apk", sha_abc, "", "\"begin\":true"))
+  assert r.status == 200
+  r = handle(mut state, "add", params, test_upload_body("default", "retry.apk", sha_abc, "wrong", "\"finish\":true"))
+  assert r.status == 400
+  assert r.body.contains("actual SHA1 hash value")
+  r = handle(mut state, "add", params, test_upload_body("default", "retry.apk", sha_abc, "abc", ""))
+  assert r.status == 200
+  r = handle(mut state, "content", params, "{\"name\":\"retry.apk\"}")
+  assert hemium.string(r.body) == "abc"
+}
