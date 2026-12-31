@@ -1,0 +1,60 @@
+// Fake driver unit equivalents of find-element and element-interaction.e2e.spec.ts.
+namespace hemium.elements
+
+priv fn fixture_state() -> Map<str,str> {
+    let state = Map.new<str,str>()
+    state.insert("source", hemium.fixture.XML.clone())
+    state.insert("context", "NATIVE_APP")
+    state
+}
+
+priv fn find_id(state: Map<str,str>, value: str) -> str {
+    let reply = find_cmd(state, Map.new(), "{\"using\":\"id\",\"value\":${hemium.quote(value)}}", false, false)
+    assert reply.status == 200
+    let id = hemium.text(reply.body, "element-6066-11e4-a52e-4f735466cecf")
+    assert id != ""
+    id
+}
+
+test "find returns stable handles and distinguishes singular and plural misses" {
+    let s = fixture_state()
+    let id = find_id(s, "input")
+    let hit = find_cmd(s, Map.new(), "{\"using\":\"xpath\",\"value\":\"//MockInputField[@id='input']\"}", false, false)
+    assert hit.body == element_json(id)
+    let missing = "{\"using\":\"id\",\"value\":\"absent\"}"
+    assert find_cmd(s, Map.new(), missing, false, false).status == 404
+    assert find_cmd(s, Map.new(), missing, true, false).body == "[]"
+    let items = find_cmd(s, Map.new(), "{\"using\":\"class name\",\"value\":\"MockListItem\"}", true, false)
+    assert hemium.array(items.body).len() == 3
+}
+
+test "click, type, read, clear, and query stale handles" {
+    let state = fixture_state()
+    let params = Map.new<str,str>()
+    let id = find_id(state, "input")
+    params.insert("elementId", id.clone())
+    assert handle(mut state, "click", params, "{}").status == 200
+    assert hemium.read(state, "focus") == id
+    let text = "Hi <&> β"
+    assert handle(mut state, "setValue", params, "{\"text\":${hemium.quote(text)}}").status == 200
+    assert hemium.string(handle(mut state, "getText", params, "{}").body) == text
+    assert handle(mut state, "clear", params, "{}").status == 200
+    assert handle(mut state, "getText", params, "{}").body == "\"\""
+    params.insert("elementId", "184467440737095516160")
+    assert handle(mut state, "getText", params, "{}").status == 404
+}
+
+test "disabled button, selected state and modal alert" {
+    let s = fixture_state()
+    let p = Map.new<str,str>()
+    p.insert("elementId", find_id(s, "Button1"))
+    assert handle(mut s, "elementEnabled", p, "{}").body == "false"
+    assert handle(mut s, "elementDisplayed", p, "{}").body == "false"
+    assert handle(mut s, "click", p, "{}").status == 400
+    p.insert("elementId", find_id(s, "Button2"))
+    assert handle(mut s, "elementSelected", p, "{}").body == "true"
+    p.insert("elementId", find_id(s, "AlertButton"))
+    assert handle(mut s, "click", p, "{}").status == 200
+    assert hemium.read(s, "alert") == "Fake Alert"
+    assert handle(mut s, "click", p, "{}").status == 500
+}
