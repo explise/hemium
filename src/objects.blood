@@ -1,0 +1,149 @@
+// JSON object helpers from packages/appium/lib/utils/object.ts and base-driver/lib/utils.ts.
+namespace hemium.objects
+
+priv fn useful(key: str) -> bool {
+    !key.is_empty() && key != "__proto__" && key != "constructor" && key != "prototype"
+}
+
+pub fn get_path(raw: str, path: str, fallback: str) -> str {
+    let current = raw.clone()
+    for segment in path.split(".") {
+        if !useful(segment) { return fallback.clone() }
+        let next = hemium.field(current, segment)
+        if next.is_empty() { return fallback.clone() }
+        current = move next
+    }
+    current
+}
+
+pub fn set_path(raw: str, path: str, value: str) -> str {
+    if hemium.kind(raw) != "object" || hemium.kind(value).is_empty() { return raw.clone() }
+    let parts = path.split(".")
+    if parts.len() > 64 { return raw.clone() }
+    let stack = Vec.new<str>()
+    let current = raw.clone()
+    for key in parts {
+        if !useful(key) { return raw.clone() }
+        stack.push(current.clone())
+        current = hemium.field(current, key)
+    }
+    let result = value.clone()
+    let i = stack.len()
+    while i > 0 {
+        i -= 1
+        let parent = hemium.obj(stack[i])
+        parent.insert(parts[i].clone(), move result)
+        result = hemium.pack(parent)
+    }
+    result
+}
+
+pub fn select(raw: str, names: Vec<str>, include: bool) -> str {
+    if hemium.kind(raw) != "object" { return raw.clone() }
+    let source = hemium.obj(raw)
+    let result = Map.new<str,str>()
+    for key in source.keys_view() {
+        if names.contains(key) == include { result.insert(key.clone(), hemium.read(source, key)) }
+    }
+    hemium.pack(result)
+}
+
+priv fn combine(left: str, right: str, defaults: bool, depth: u64) -> str {
+    if depth == 64 || hemium.kind(right) != "object" { return left.clone() }
+    let out = hemium.obj(left)
+    let source = hemium.obj(right)
+    for key in source.keys_view() {
+        if !useful(key) { continue }
+        let existing = hemium.read(out, key)
+        let incoming = hemium.read(source, key)
+        if hemium.kind(existing) == "object" && hemium.kind(incoming) == "object" {
+            out.insert(key.clone(), combine(existing, incoming, defaults, depth + 1))
+        } else if !defaults || existing.is_empty() {
+            out.insert(key.clone(), move incoming)
+        }
+    }
+    hemium.pack(out)
+}
+
+pub fn merge_plain_objects(target: str, sources: Vec<str>) -> str {
+    let result = target.clone()
+    for source in sources { result = combine(result, source, false, 0) }
+    result
+}
+
+pub fn defaults_deep(target: str, sources: Vec<str>) -> str {
+    let result = target.clone()
+    for source in sources { result = combine(result, source, true, 0) }
+    result
+}
+
+priv fn upper(c: u8) -> bool { c >= 65 && c <= 90 }
+priv fn digit(c: u8) -> bool { c >= 48 && c <= 57 }
+priv fn lowercase(c: u8) -> bool { c >= 97 && c <= 122 }
+
+pub fn capitalize(value: str) -> str {
+    if value.is_empty() || !lowercase(value.byte(0)) { return value.clone() }
+    let first = std.text.ascii_upper_str(value[0..1].clone())
+    "$first${value[1..value.len()]}"
+}
+
+pub fn kebab_case(value: str) -> str {
+    let result = std.bytes.Bytes.new()
+    let previous: u8 = 0
+    let split = false
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        let next: u8 = if i + 1 < value.len() { value.byte(i+1) } else { 0 }
+        if !upper(c) && !lowercase(c) && !digit(c) && c < 128 {
+            split = true
+            continue
+        }
+        let acronym = upper(previous) && upper(c) && lowercase(next)
+        if result.len() > 0 && (split || acronym || (lowercase(previous) && upper(c)) || (digit(c) != digit(previous))) {
+            result.push_byte(45)
+        }
+        result.push_byte(std.text.ascii_lower(c))
+        previous = c
+        split = false
+    }
+    result.to_str() ?? ""
+}
+
+pub fn camel_case(value: str) -> str {
+    let result = ""
+    for part in kebab_case(value).split("-") {
+        if result.is_empty() { result = part.clone() }
+        else { result.push(capitalize(part)) }
+    }
+    result
+}
+
+pub fn compact(raw: str) -> str {
+    let kept = Vec.new<str>()
+    for item in hemium.array(raw) {
+        if item == "false" || item == "null" || item == "\"\"" { continue }
+        if hemium.kind(item) == "number" && (std.num.parse_f64(item) ?? 0.0) == 0.0 { continue }
+        kept.push(item.clone())
+    }
+    hemium.list(kept)
+}
+
+pub fn difference(raw: str, excluded: str) -> str {
+    let remove = hemium.array(excluded)
+    let kept = Vec.new<str>()
+    for value in hemium.array(raw) {
+        if !remove.contains(value) { kept.push(value.clone()) }
+    }
+    hemium.list(kept)
+}
+
+pub fn zip(left: str, right: str) -> str {
+    let a = hemium.array(left)
+    let b = hemium.array(right)
+    let pairs = Vec.new<str>()
+    for i in 0..a.len() {
+        let second = b.get_cloned(i) ?? "null"
+        pairs.push("[${a[i]},$second]")
+    }
+    hemium.list(pairs)
+}

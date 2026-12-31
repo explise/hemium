@@ -1,0 +1,71 @@
+// Adapted from appium/test/unit/utils/object.spec.ts and base-driver/test/unit/utils.spec.ts.
+namespace hemium.objects
+
+test "objects normalize camel, snake and acronym boundaries" {
+    for name in ["fooBar", "Foo Bar", "foo_bar", "foo-bar"] {
+        assert kebab_case(name) == "foo-bar"
+        assert camel_case(name) == "fooBar"
+    }
+    assert kebab_case("someXMLParser") == "some-xml-parser"
+    assert kebab_case("getHTTPResponse") == "get-http-response"
+    assert kebab_case("XMLHttpRequest") == "xml-http-request"
+    assert camel_case("    ") == ""
+    assert capitalize("hello") == "Hello"
+    assert capitalize("") == ""
+}
+
+test "objects retrieve values, use defaults for missing data and preserve explicit null" {
+    let raw = "{\"a\":{\"b\":{\"c\":3}},\"empty\":null}"
+    assert get_path(raw, "a.b.c", "42") == "3"
+    assert get_path(raw, "a.b.c.d", "42") == "42"
+    assert get_path("null", "a", "true") == "true"
+    assert get_path(raw, "empty", "true") == "null"
+}
+
+test "objects assign nested properties and replace primitive intermediates" {
+    let expected = "{\"a\":{\"b\":{\"c\":1}}}"
+    assert set_path("{}", "a.b.c", "1") == expected
+    assert set_path("{\"a\":2}", "a.b.c", "1") == expected
+    for path in [".a", "a..b", "a.", "a.__proto__.b", "constructor.prototype.b"] {
+        assert set_path("{}", path, "1") == "{}"
+    }
+}
+
+test "objects merge nested maps without changing the originals" {
+    let target = "{\"a\":1,\"nested\":{\"x\":1,\"y\":2}}"
+    let source = "{\"b\":2,\"nested\":{\"y\":3,\"z\":4}}"
+    let result = merge_plain_objects(target, ["null", source.clone()])
+    assert get_path(result, "nested.x", "") == "1"
+    assert get_path(result, "nested.y", "") == "3"
+    assert get_path(result, "nested.z", "") == "4"
+    assert get_path(target, "nested.y", "") == "2"
+    assert get_path(result, "b", "") == "2"
+    let replacement = merge_plain_objects(target, ["{\"nested\":\"replaced\"}"])
+    assert hemium.text(replacement, "nested") == "replaced"
+}
+
+test "objects defaults fill missing values and retain earlier arrays and scalars" {
+    let source = "{\"x\":null,\"nested\":{\"a\":0},\"arr\":[1]}"
+    let result = defaults_deep(source, ["{\"x\":3,\"nested\":{\"a\":1,\"b\":2},\"arr\":[2]}", "{\"nested\":{\"b\":4,\"c\":5}}"])
+    assert get_path(result, "x", "") == "null"
+    assert get_path(result, "arr", "") == "[1]"
+    assert get_path(result, "nested.a", "") == "0"
+    assert get_path(result, "nested.b", "") == "2"
+    assert get_path(result, "nested.c", "") == "5"
+}
+
+test "objects pick and omit keys from plain objects" {
+    let raw = "{\"a\":1,\"b\":2,\"c\":3}"
+    assert select(raw, ["b", "c"], false) == "{\"a\":1}"
+    assert select(raw, ["b", "missing"], true) == "{\"b\":2}"
+    assert select(raw, [], false) == raw
+    assert select("null", ["b"], false) == "null"
+    assert select("\"text\"", ["b"], false) == "\"text\""
+}
+
+test "objects compact, difference and zip retain array order" {
+    assert compact("[0,1,\"\",\"x\",false,null,[],{}]") == "[1,\"x\",[],{}]"
+    assert difference("[1,2,3,2]", "[2,4]") == "[1,3]"
+    assert zip("[1,2]", "[\"a\",\"b\"]") == "[[1,\"a\"],[2,\"b\"]]"
+    assert zip("[1,2]", "[\"a\"]") == "[[1,\"a\"],[2,null]]"
+}
