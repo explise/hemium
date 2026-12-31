@@ -12,16 +12,17 @@ pub struct Config {
     pub unresolved_imports: str = "warn"
 }
 
-pub fn normalize_source_root(path: str) -> Result<str,str> {
+pub fn normalize_source_root(path: str, origin: str = "sourceRoot") -> Result<str,str> {
     let root = std.path.normalize_in(.Posix, path.replace("\\", "/"))
     if root.is_empty() || root == "." || root.starts_with("..") || root.starts_with("/") ||
        root.contains(":") || root.len() > 4096 {
-        return .Err("the source root must be a subdirectory of the package, got '$path'")
+        return .Err("$origin: the source root must be a subdirectory of the package, got '$path'")
     }
     .Ok(move root)
 }
 
-pub fn parse_config(raw: str, file: str = "config.json") -> Result<Config,str> {
+/// Validate the fields before the package loader resolves its source root.
+pub fn parse_config_options(raw: str, file: str = "config.json") -> Result<Config,str> {
     if raw.len() > 65536 || hemium.kind(raw) != "object" { return .Err("$file: expected a JSON object") }
     let config = Config {}
     let fields = hemium.obj(raw)
@@ -31,12 +32,8 @@ pub fn parse_config(raw: str, file: str = "config.json") -> Result<Config,str> {
         match key {
             "sourceRoot" | "tsconfig" => {
                 if hemium.kind(value) != "string" { return .Err("$file: '$key' must be a string") }
-                if key == "sourceRoot" {
-                    match normalize_source_root(s) {
-                        .Ok(root) => { config.source_root = move root },
-                        .Err(msg) => { return .Err("$file: $msg") },
-                    }
-                } else { config.tsconfig = move s }
+                if key == "sourceRoot" { config.source_root = move s }
+                else { config.tsconfig = move s }
             },
             "entryPointScopes" => {
                 let .Ok(scopes) = try std.json.decode<Vec<str>>(value) else {
@@ -58,6 +55,21 @@ pub fn parse_config(raw: str, file: str = "config.json") -> Result<Config,str> {
         }
     }
     .Ok(move config)
+}
+
+pub fn parse_config(raw: str, file: str = "config.json") -> Result<Config,str> {
+    match parse_config_options(raw, file) {
+        .Err(msg) => .Err(move msg),
+        .Ok(config) => {
+            match normalize_source_root(config.source_root, file) {
+                .Err(msg) => .Err(move msg),
+                .Ok(root) => {
+                    config.source_root = move root
+                    .Ok(move config)
+                },
+            }
+        },
+    }
 }
 
 pub struct Dependency {
@@ -122,7 +134,21 @@ pub fn parse_graph(raw: str, prefix: str = "lib/") -> Result<SourceGraph,str> {
         }
         graph.modules.push(move entry)
     }
-    if hemium.field(raw, "summary").is_empty() { return graph_from_modules(graph.modules, prefix) }
+    // A saved SourceGraph already contains its canonical cycle keys. Respect
+    // that snapshot even if its module list omits type-only dependencies.
+    if hemium.field(raw, "summary").is_empty() {
+        let keys = hemium.field(raw, "cycles")
+        if keys.is_empty() { return graph_from_modules(graph.modules, prefix) }
+        let .Ok(entries) = try std.json.decode<Vec<str>>(keys) else { return .Err("Expected a cycles array") }
+        if entries.len() > 65536 { return .Err("Too many cycles") }
+        for key in entries {
+            for member in key.split(" > ") {
+                if member.is_empty() || member.len() > 4096 { return .Err("Invalid cycle member") }
+            }
+        }
+        graph.cycles = move entries
+        return .Ok(move graph)
+    }
     let cycles = Set.new<str>()
     for violation in hemium.array(hemium.field(hemium.field(raw, "summary"), "violations")) {
         let names = Vec.new<str>()

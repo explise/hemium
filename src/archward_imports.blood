@@ -170,3 +170,21 @@ pub fn read_installed_exports(from_dir: str, name: str, manifests: Map<str,str>)
     }
     ""
 }
+
+/// Resolve only referenced scoped subpaths against the supplied manifest
+/// snapshot. Hoisted dependencies use the same ancestor search as direct ones.
+pub fn find_project_imports(modules: Vec<Module>, runtime_modules: Vec<Module>, config: Config,
+                            declared: DeclaredDependencies, package_dir: str, manifests: Map<str,str>) -> Vec<Finding> {
+    let installed = Map.new<str,str>()
+    let prefix = "${config.source_root}/"
+    for entry in modules {
+        if !entry.source.starts_with(prefix) { continue }
+        for dep in entry.dependencies {
+            let .Some(spec) = parse_scoped_specifier(dep.specifier, config.entry_point_scopes) else { continue }
+            if spec.subpath.is_empty() || installed.contains(spec.pkg) { continue }
+            let exports = read_installed_exports(package_dir, spec.pkg, manifests)
+            installed.insert(spec.pkg.clone(), move exports)
+        }
+    }
+    find_package_imports(modules, runtime_modules, config, declared, installed)
+}

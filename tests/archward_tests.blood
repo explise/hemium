@@ -98,3 +98,25 @@ test "archward graph handles self loops and rejects duplicate module definitions
     assert graph.cycles.len() == 1 && graph.cycles[0] == "lib/a.ts"
     assert graph_from_modules([entry.clone(), entry.clone()]).is_err()
 }
+
+test "archwardbridge validates config options separately from resolving the source directory" {
+    let raw = r#"{"sourceRoot":"./src/"}"#
+    let .Ok(input) = parse_config_options(raw) else { assert false; return }
+    let .Ok(resolved) = parse_config(raw) else { assert false; return }
+    assert input.source_root == "./src/" && resolved.source_root == "src"
+    let .Err(msg) = parse_config(r#"{"sourceRoot":"../elsewhere"}"#, "workspace/config.json") else {
+        assert false; return
+    }
+    assert msg.starts_with("workspace/config.json: the source root")
+}
+
+test "archwardbridge reads explicit source graph cycle keys even with partial module snapshots" {
+    let .Ok(graph) = parse_graph(r#"{"modules":[],"cycles":["c > d","a > b"]}"#) else { assert false; return }
+    let .Ok(runtime) = parse_graph(r#"{"modules":[{"source":"a","dependencies":[{"module":"./b","resolved":"b"}]},{"source":"b","dependencies":[{"module":"./a","resolved":"a"}]}],"cycles":["a > b"]}"#) else {
+        assert false; return
+    }
+    let result = classify_cycles(graph, runtime)
+    assert result.runtime == ["a > b"] && result.type_only == ["c > d"]
+    assert parse_graph(r#"{"modules":[],"cycles":42}"#).is_err()
+    assert parse_graph(r#"{"modules":[],"cycles":["x > "]}"#).is_err()
+}

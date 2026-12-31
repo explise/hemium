@@ -106,3 +106,14 @@ test "archward workspaces accept nested object patterns and reject unsupported r
     assert find_workspace_packages("/root", "{}", []).is_err()
     assert find_workspace_packages("/root", r#"{"workspaces":["packages/**"]}"#, []).is_err()
 }
+
+test "archwardbridge validates export envelopes and filters relations against the supplied IDs" {
+    let raw = r#"{"elements":{},"relations":{"r":{"source":{"model":"a"},"target":{"model":"b"}}}}"#
+    assert validate_model(raw).is_empty()
+    assert validate_model("{}").contains("unexpected `likec4 export json` format")
+    let ids = Set.new<str>()
+    let _ = ids.insert("a")
+    assert allowed_edges(raw, ids).is_empty()
+    let _ = ids.insert("b")
+    assert allowed_edges(raw, ids).contains("a -> b")
+}

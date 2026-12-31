@@ -130,17 +130,36 @@ pub fn build_ownership(components: Vec<Component>, edges: Vec<str>) -> Ownership
     model
 }
 
-/// Read the component metadata and relations from a LikeC4 JSON export.
-pub fn parse_model(raw: str) -> Result<Ownership,str> {
+/// Check the export envelope independently of interpreting component metadata.
+pub fn validate_model(raw: str) -> str {
     if raw.len() > 4194304 || hemium.kind(raw) != "object" ||
        hemium.kind(hemium.field(raw, "elements")) != "object" ||
        hemium.kind(hemium.field(raw, "relations")) != "object" {
-        return .Err("unexpected LikeC4 export format: expected 'elements' and 'relations' objects")
+        return "unexpected `likec4 export json` format: expected 'elements' and 'relations' objects"
     }
-    let elements = hemium.obj(hemium.field(raw, "elements"))
+    ""
+}
+
+pub fn allowed_edges(raw: str, component_ids: Set<str>) -> Set<str> {
     let relations = hemium.obj(hemium.field(raw, "relations"))
+    let edges = Set.new<str>()
+    for key in relations.keys_view() {
+        let relation = hemium.read(relations, key)
+        let source = hemium.text(hemium.field(relation, "source"), "model")
+        let target = hemium.text(hemium.field(relation, "target"), "model")
+        if component_ids.contains(source) && component_ids.contains(target) {
+            let _ = edges.insert("$source -> $target")
+        }
+    }
+    edges
+}
+
+/// Read the component metadata and relations from a LikeC4 JSON export.
+pub fn parse_model(raw: str) -> Result<Ownership,str> {
+    let problem = validate_model(raw)
+    if !problem.is_empty() { return .Err(move problem) }
+    let elements = hemium.obj(hemium.field(raw, "elements"))
     let components = Vec.new<Component>()
-    let edges = Vec.new<str>()
     let count: u64 = 0
     for key in elements.keys_view() {
         let item = hemium.read(elements, key)
@@ -158,13 +177,9 @@ pub fn parse_model(raw: str) -> Result<Ownership,str> {
         }
         components.push(Component { id: move id, paths: move paths, enforced: !tags.contains("unenforced") })
     }
-    for key in relations.keys_view() {
-        let relation = hemium.read(relations, key)
-        let source = hemium.text(hemium.field(relation, "source"), "model")
-        let target = hemium.text(hemium.field(relation, "target"), "model")
-        edges.push("$source -> $target")
-    }
-    .Ok(build_ownership(components, edges))
+    let model = build_ownership(components, [])
+    model.allowed_edges = allowed_edges(raw, model.component_ids)
+    .Ok(move model)
 }
 
 priv fn owner(file: str, model: Ownership, mut cache: Map<str,str>, mut ambiguous: Vec<str>) -> str {

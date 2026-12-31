@@ -125,3 +125,15 @@ test "archward installed exports search parent snapshots and respect nearer pack
     assert read_installed_exports(dir, "@scope/pkg", manifests).is_empty()
     assert read_installed_exports(dir, "../other", manifests).is_empty()
 }
+
+test "archwardbridge scoped imports follow the local manifest before a hoisted export" {
+    let config = Config { entry_point_scopes: ["@lib"] }
+    let .Ok(declared) = read_declared_dependencies(r#"{"dependencies":{"@lib/dep":"1"}}"#) else { assert false; return }
+    let modules: Vec<Module> = [Module { source: "lib/main.ts", dependencies: imports(["@lib/dep/api"]) }]
+    let files = Map.new<str,str>()
+    files.insert("/repo/node_modules/@lib/dep/package.json", r#"{"exports":{"./api":"./dist/api.js"}}"#)
+    assert find_project_imports(modules, modules, config, declared, "/repo/packages/me", files).is_empty()
+    files.insert("/repo/packages/me/node_modules/@lib/dep/package.json", r#"{"exports":{"./api":null}}"#)
+    let issues = find_project_imports(modules, modules, config, declared, "/repo/packages/me", files)
+    assert issues.len() == 1 && issues[0].key == "lib/main.ts -> @lib/dep/api"
+}

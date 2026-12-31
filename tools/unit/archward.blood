@@ -1,0 +1,233 @@
+// Invocation adapters for the pinned packages/archward/test/unit suites.
+namespace hemium.unit_api
+
+priv fn archward_strings(raw: str) -> Vec<str> { std.json.decode<Vec<str>>(raw) ?? [] }
+
+priv fn archward_keys(raw: str) -> Set<str> {
+    let keys = Set.new<str>()
+    for key in archward_strings(raw) { let _ = keys.insert(key.clone()) }
+    keys
+}
+
+priv fn archward_invalid(message: str) -> hemium.Reply {
+    hemium.err("invalid argument", message)
+}
+
+priv fn archward_modules(raw: str) -> Result<hemium.archward.SourceGraph,str> {
+    hemium.archward.parse_graph("{\"modules\":$raw,\"cycles\":[]}")
+}
+
+priv fn archward_boundaries(raw: str, ownership: hemium.archward.Ownership, context: str) -> hemium.Reply {
+    let .Ok(graph) = archward_modules(raw) else { return archward_invalid("Invalid modules") }
+    let model = ownership.clone()
+    model.allowed_edges = archward_keys(hemium.field(context, "allowed"))
+    match hemium.archward.find_boundaries(graph.modules, model, hemium.text(context, "prefix")) {
+        .Err(msg) => archward_invalid(msg),
+        .Ok(result) => {
+            let rows = Vec.new<str>()
+            for boundary in result.boundaries {
+                let row = Map.new<str,str>()
+                row.insert("from", hemium.quote(boundary.source))
+                row.insert("to", hemium.quote(boundary.target))
+                row.insert("fromComponent", hemium.quote(boundary.from_component))
+                row.insert("toComponent", hemium.quote(boundary.to_component))
+                rows.push(hemium.pack(row))
+            }
+            let unowned = std.json.encode(result.unowned_files)
+            let unused = std.json.encode(result.unused_edges)
+            hemium.ok("{\"boundaries\":${hemium.list(rows)},\"unownedFiles\":$unowned,\"unusedEdges\":$unused}")
+        },
+    }
+}
+
+priv fn archward_cycles(all: str, runtime: str, policy: str) -> hemium.Reply {
+    let .Ok(typed) = hemium.archward.parse_graph(all) else { return archward_invalid("Invalid graph") }
+    let .Ok(graph) = hemium.archward.parse_graph(runtime) else { return archward_invalid("Invalid runtime graph") }
+    let result = hemium.archward.classify_cycles(typed, graph, hemium.string(policy))
+    let actual = std.json.encode(result.runtime)
+    let erased = std.json.encode(result.type_only)
+    hemium.ok("{\"runtimeCycles\":$actual,\"typeOnlyCycles\":$erased}")
+}
+
+priv fn archward_declared(manifest: str) -> hemium.Reply {
+    match hemium.archward.read_declared_dependencies(manifest) {
+        .Err(msg) => archward_invalid(msg),
+        .Ok(deps) => {
+            let result = Map.new<str,str>()
+            result.insert("name", hemium.quote(deps.name))
+            result.insert("runtime", std.json.encode(deps.runtime.items()))
+            result.insert("dev", std.json.encode(deps.dev.items()))
+            result.insert("typed", std.json.encode(deps.typed.items()))
+            hemium.ok(hemium.pack(result))
+        },
+    }
+}
+
+priv fn archward_imports(raw: str, context: str, snapshot: str) -> hemium.Reply {
+    let .Ok(graph) = archward_modules(raw) else { return archward_invalid("Invalid modules") }
+    let .Ok(runtime) = archward_modules(hemium.field(context, "runtimeModules")) else {
+        return archward_invalid("Invalid runtime modules")
+    }
+    let deps = hemium.field(context, "declared")
+    let declared = hemium.archward.DeclaredDependencies {
+        name: hemium.text(deps, "name"),
+        runtime: archward_keys(hemium.field(deps, "runtime")),
+        dev: archward_keys(hemium.field(deps, "dev")),
+        typed: archward_keys(hemium.field(deps, "typed")),
+    }
+    let prefix = hemium.text(context, "prefix")
+    let config = hemium.archward.Config {
+        source_root: prefix.strip_suffix("/") ?? prefix.clone(),
+        entry_point_scopes: archward_strings(hemium.field(context, "entryPointScopes")),
+        undeclared_dependencies: hemium.text(context, "undeclaredDependencies"),
+    }
+    let root = hemium.text(context, "packageDir")
+    let files = hemium.obj(snapshot)
+    let manifests = Map.new<str,str>()
+    for key in files.keys_view() {
+        manifests.insert(std.path.join_in(.Posix, root, key), hemium.string(hemium.read(files, key)))
+    }
+    let issues = hemium.archward.find_project_imports(graph.modules, runtime.modules, config, declared, root, manifests)
+    let rows = Vec.new<str>()
+    for issue in issues {
+        rows.push("{\"key\":${hemium.quote(issue.key)},\"message\":${hemium.quote(issue.message)}}")
+    }
+    hemium.ok(hemium.list(rows))
+}
+
+priv fn archward_report(raw: str, options: str) -> hemium.Reply {
+    let counts = hemium.field(raw, "baselined")
+    let result = hemium.archward.CheckResult {
+        ok: hemium.field(raw, "ok") == "true",
+        warnings: archward_strings(hemium.field(raw, "warnings")),
+        baselined_boundaries: std.num.parse_u64(hemium.field(counts, "boundaries")) ?? 0,
+        baselined_runtime: std.num.parse_u64(hemium.field(counts, "runtimeCycles")) ?? 0,
+        baselined_type_only: std.num.parse_u64(hemium.field(counts, "typeOnlyCycles")) ?? 0,
+    }
+    for item in hemium.array(hemium.field(raw, "findings")) {
+        result.findings.push(hemium.archward.Finding {
+            rule: hemium.text(item, "rule"), status: hemium.text(item, "status"),
+            key: hemium.text(item, "key"), message: hemium.text(item, "message"),
+        })
+    }
+    hemium.ok(hemium.quote(hemium.archward.format_report(result, hemium.field(options, "verbose") == "true")))
+}
+
+priv fn archward_components(raw: str) -> Vec<hemium.archward.Component> {
+    let components = Vec.new<hemium.archward.Component>()
+    for item in hemium.array(raw) {
+        components.push(hemium.archward.Component {
+            id: hemium.text(item, "id"), title: hemium.text(item, "title"), paths: [hemium.text(item, "paths")],
+        })
+    }
+    components
+}
+
+priv fn archward_derive(files: str, root: str) -> hemium.Reply {
+    let components = hemium.archward.derive_components(archward_strings(files), hemium.string(root))
+    let rows = Vec.new<str>()
+    for item in components {
+        let row = Map.new<str,str>()
+        row.insert("id", hemium.quote(item.id))
+        row.insert("title", hemium.quote(item.title))
+        row.insert("paths", hemium.quote(item.paths.get(0) ?? ""))
+        rows.push(hemium.pack(row))
+    }
+    hemium.ok(hemium.list(rows))
+}
+
+priv fn archward_edges(imports: str, components: str) -> hemium.Reply {
+    let modules = Vec.new<hemium.archward.Module>()
+    for pair in hemium.array(imports) {
+        let files = archward_strings(pair)
+        if files.len() != 2 { return archward_invalid("Expected an import pair") }
+        let dep = hemium.archward.Dependency { specifier: files[1].clone(), resolved: files[1].clone() }
+        modules.push(hemium.archward.Module { source: files[0].clone(), dependencies: [move dep] })
+    }
+    hemium.ok(std.json.encode(hemium.archward.derive_edges(modules, archward_components(components))))
+}
+
+pub fn test_archward(name: str, args: Vec<str>) -> hemium.Reply {
+    let a = args.get(0) ?? "null"
+    let b = args.get(1) ?? ""
+    let c = args.get(2) ?? ""
+    match name {
+        "parseModel" => {
+            let problem = hemium.archward.validate_model(a)
+            if !problem.is_empty() { return archward_invalid(problem) }
+            hemium.ok(a)
+        },
+        "buildOwnership" | "ownersOf" | "findBoundaries" => {
+            let raw = if name == "findBoundaries" { b.clone() } else { a.clone() }
+            match hemium.archward.parse_model(raw) {
+                .Err(msg) => archward_invalid(msg),
+                .Ok(model) => {
+                    if name == "findBoundaries" { return archward_boundaries(a, model, c) }
+                    if name == "ownersOf" {
+                        return hemium.ok(std.json.encode(hemium.archward.owners_of(model.components, hemium.string(b))))
+                    }
+                    hemium.ok(std.json.encode(model.component_ids.items()))
+                },
+            }
+        },
+        "allowedEdges" => hemium.ok(std.json.encode(hemium.archward.allowed_edges(a, archward_keys(b)).items())),
+        "cycleKey" => hemium.ok(hemium.quote(hemium.archward.cycle_key(archward_strings(a)))),
+        "isRuntimeCycle" => hemium.ok(std.json.encode(hemium.archward.is_runtime_cycle(archward_strings(a), archward_keys(b)))),
+        "classifyCycles" => archward_cycles(a, b, c),
+        "findUnresolvedImports" => {
+            match archward_modules(a) {
+                .Err(msg) => archward_invalid(msg),
+                .Ok(graph) => hemium.ok(std.json.encode(hemium.archward.find_unresolved_imports(graph.modules))),
+            }
+        },
+        "isExportedSubpath" => hemium.ok(std.json.encode(hemium.archward.is_exported_subpath(a, hemium.string(b)))),
+        "parseScopedSpecifier" => {
+            let .Some(spec) = hemium.archward.parse_scoped_specifier(hemium.string(a), archward_strings(b)) else {
+                return hemium.ok("null")
+            }
+            let fields = Map.new<str,str>()
+            fields.insert("pkg", hemium.quote(spec.pkg))
+            if !spec.subpath.is_empty() { fields.insert("subpath", hemium.quote(spec.subpath)) }
+            hemium.ok(hemium.pack(fields))
+        },
+        "externalPackageName" => {
+            let value = hemium.archward.external_package_name(hemium.string(a))
+            if value.is_empty() { return hemium.ok("null") }
+            hemium.ok(hemium.quote(value))
+        },
+        "readDeclaredDependencies" => archward_declared(hemium.string(a)),
+        "findPackageImports" => archward_imports(a, b, c),
+        "diffAgainstBaseline" => {
+            let diff = hemium.archward.diff_against_baseline(archward_strings(a), archward_strings(b))
+            hemium.ok("{\"added\":${std.json.encode(diff.added)},\"stale\":${std.json.encode(diff.stale)}}")
+        },
+        "parseConfig" => {
+            match hemium.archward.parse_config_options(a, hemium.string(b)) {
+                .Ok(_) => hemium.ok(a),
+                .Err(msg) => archward_invalid(msg),
+            }
+        },
+        "normalizeSourceRoot" => {
+            match hemium.archward.normalize_source_root(hemium.string(a)) {
+                .Ok(root) => hemium.ok(hemium.quote(root)),
+                .Err(msg) => archward_invalid(msg),
+            }
+        },
+        "formatReport" => archward_report(a, b),
+        "deriveComponents" => archward_derive(a, b),
+        "deriveEdges" => archward_edges(a, b),
+        "renderModel" => {
+            let result = hemium.archward.render_model(hemium.string(a), archward_components(b), archward_strings(c))
+            hemium.ok("{\"model\":${hemium.quote(result.model)},\"spec\":${hemium.quote(result.spec)}}")
+        },
+        "findWorkspacePackages" => {
+            let files = hemium.obj(b)
+            let manifest = hemium.text(b, "package.json")
+            match hemium.archward.find_workspace_packages(hemium.string(a), manifest, files.keys_view().to_vec()) {
+                .Ok(packages) => hemium.ok(std.json.encode(packages)),
+                .Err(msg) => archward_invalid(msg),
+            }
+        },
+        _ => hemium.err("unknown command", name),
+    }
+}
