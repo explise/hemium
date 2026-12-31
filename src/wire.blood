@@ -79,6 +79,13 @@ pub fn array(raw: str) -> Vec<str> {
 
 pub fn list(values: Vec<str>) -> str { "[${std.text.join(values, ",")}]" }
 
+// A known route without a driver implementation is NotYetImplementedError
+// in Appium. Internal command lookup and unknown paths still return 404.
+pub fn missing_handler(cmd: str, registered: bool) -> Reply {
+    if registered { return err("unknown method", "Method has not yet been implemented") }
+    err("unknown command", cmd)
+}
+
 pub fn err(code: str, message: str) -> Reply {
     Reply {
         status: hemium.errors.status(code),

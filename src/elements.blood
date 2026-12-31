@@ -538,7 +538,7 @@ pub fn page_source_cmd(state: Map<str,str>) -> hemium.Reply {
   hemium.ok(hemium.quote(hemium.read(state, "source")))
 }
 
-pub fn handle(mut state: Map<str,str>, cmd: str, params: Map<str,str>, body: str) -> hemium.Reply {
+pub fn handle(mut state: Map<str,str>, cmd: str, params: Map<str,str>, body: str, registered: bool = false) -> hemium.Reply {
   if cmd == "findElement" { return find_cmd(mut state, params, body, false, false) }
   if cmd == "findElements" { return find_cmd(mut state, params, body, true, false) }
   if cmd == "findElementFromElement" { return find_cmd(mut state, params, body, false, true) }
@@ -565,5 +565,5 @@ pub fn handle(mut state: Map<str,str>, cmd: str, params: Map<str,str>, body: str
       cmd == "postAcceptAlert" || cmd == "postDismissAlert" {
     return hemium.fake.handle(mut state, cmd, params, body)
   }
-  return hemium.err("unknown command", cmd)
+  return hemium.missing_handler(cmd, registered)
 }

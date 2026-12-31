@@ -172,7 +172,7 @@ test "lifecycleport local BiDi advertisement and discovery agree on base path, l
             let advertised = field(reply.body, "capabilities")
             assert text(advertised, "webSocketUrl") == "ws://127.0.0.1:4444$base/bidi/$id"
             let res = server.dispatch("GET", "/session/$id/appium/capabilities", "{}", 1, 43)
-            assert res.body == advertised
+            assert obj(res.body).len() == 1 && field(res.body, "capabilities") == advertised
             let discovery = server.dispatch("GET", "/appium/sessions", "{}", 2, 44)
             let found = array(discovery.body)
             assert found.len() == 1 && field(found[0], "capabilities") == advertised
@@ -209,5 +209,22 @@ test "umbrella unsupported asynchronous scripts return 405 and never run a synch
         }
         let r = server.dispatch("POST", "$path/sync", r#"{"script":"fake: getThing","args":[]}"#, 3, 3)
         assert r.status == 200 && r.body == "null"
+    }
+}
+
+test "registered handlers distinguish unavailable Fake methods from unknown paths and invalid selectors" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options {})
+        let session = server.dispatch("POST", "/session", FAKE_SESSION, 0, 1)
+        let path = "/session/${text(session.body, "sessionId")}"
+        for tail in ["/cookie", "/element/one/property/name", "/appium/device/rotation"] {
+            let response = server.dispatch("GET", "$path$tail", "{}", 1, 2)
+            assert response.status == 405 && text(response.body, "error") == "unknown method"
+            assert text(response.body, "message") == "Method has not yet been implemented"
+        }
+        let missing = server.dispatch("GET", "$path/absent", "{}", 2, 3)
+        assert missing.status == 404 && text(missing.body, "error") == "unknown command"
+        let selector = server.dispatch("POST", "$path/element", r#"{"using":"findElement","value":"wrong"}"#, 3, 4)
+        assert selector.status == 404 && text(selector.body, "error") == "unknown command"
     }
 }

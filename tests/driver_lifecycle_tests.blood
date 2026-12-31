@@ -199,7 +199,7 @@ test "lifecycleport only selected settings reach the downstream update after dri
         assert text(applied, "choice") == "first" && text(applied, "filter") == "sheet"
         assert field(applied, "nested") == r#"{"value":1}"#
         let actual = server.dispatch("GET", "/session/$id/appium/capabilities", "{}", 1, 101)
-        assert actual.status == 200 && text(actual.body, "driverVersion") == "2.1"
+        assert actual.status == 200 && text(field(actual.body, "capabilities"), "driverVersion") == "2.1"
         assert http.ClientStubCtrl.request_count() == 2 && http.ClientStubCtrl.open_body_count() == 0
     }
 }

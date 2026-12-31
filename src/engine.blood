@@ -104,15 +104,18 @@ priv fn fake_command(mut state: Map<str,str>, hit: hemium.routes.Hit, body: str,
     }
     if cmd == "getPageSource" || cmd == "active" || cmd.starts_with("findElement") ||
         hit.params.contains("elementId") {
-        return hemium.elements.handle(mut state, cmd, hit.params, body)
+        return hemium.elements.handle(mut state, cmd, hit.params, body, true)
     }
-    hemium.fake.handle(mut state, cmd, hit.params, body)
+    hemium.fake.handle(mut state, cmd, hit.params, body, true)
 }
 
 priv fn session_command(mut s: Session, server: Server, hit: hemium.routes.Hit, method: str,
                         path: str, body: str) -> Reply needs { http.Client } {
     let cmd = hit.command.clone()
-    if cmd == "getAppiumSessionCapabilities" { return ok(read(s.state, "caps")) }
+    if cmd == "getAppiumSessionCapabilities" {
+        let caps = read(s.state, "caps")
+        return ok("{\"capabilities\":$caps}")
+    }
     let plugin = server.options.plugins.contains("fake")
     if cmd == "listCommands" || cmd == "listExtensions" {
         return ok(hemium.inspector.inspect(server, cmd == "listExtensions", s.remote.is_empty()))

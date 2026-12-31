@@ -66,7 +66,7 @@ priv fn execute_method(mut state: Map<str,str>, script: str, args_raw: str) -> h
     extension_command(mut state, cmd, "{}")
 }
 
-priv fn extension_command(mut state: Map<str,str>, cmd: str, body: str) -> hemium.Reply {
+priv fn extension_command(mut state: Map<str,str>, cmd: str, body: str, registered: bool = false) -> hemium.Reply {
     if cmd == "fakeAddition" || cmd == "doSomeMath" || cmd == "doSomeMath2" {
         let third = if cmd == "fakeAddition" { hemium.field(body, "num3") } else { "" }
         return addition(hemium.field(body, "num1"), hemium.field(body, "num2"), third)
@@ -106,7 +106,7 @@ priv fn extension_command(mut state: Map<str,str>, cmd: str, body: str) -> hemiu
         let running = hemium.read(state, "clockRunning") == "true"
         return hemium.ok("{\"running\":$running}")
     }
-    hemium.err("unknown command", cmd)
+    hemium.missing_handler(cmd, registered)
 }
 
 // FakeDriver.getWindowHandleWithPostProcessing is a direct driver entry point.

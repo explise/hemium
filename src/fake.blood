@@ -144,7 +144,7 @@ priv fn set_alert_text(mut state: Map<str,str>, text: str) -> hemium.Reply {
     hemium.ok("null")
 }
 
-pub fn handle(mut state: Map<str,str>, cmd: str, params: Map<str,str>, body: str) -> hemium.Reply {
+pub fn handle(mut state: Map<str,str>, cmd: str, params: Map<str,str>, body: str, registered: bool = false) -> hemium.Reply {
     if alert_blocks(cmd) && has_alert(state) {
         return hemium.err("unexpected alert open", "")
     }
@@ -313,5 +313,5 @@ pub fn handle(mut state: Map<str,str>, cmd: str, params: Map<str,str>, body: str
         return hemium.ok(hemium.list(vals))
     }
 
-    extension_command(mut state, cmd, body)
+    extension_command(mut state, cmd, body, registered)
 }
