@@ -1,0 +1,199 @@
+// Appium packages/base-driver/test/unit/basedriver/queue-cancellation.spec.ts
+namespace hemium.events
+
+priv fn queued_driver() -> Map<str,str> {
+  let state = Map.new<str,str>()
+  state.insert("sessionId", "test")
+  state.insert("calls", "0")
+  hemium.timeouts.set_new_command_timeout_ms(mut state, 0)
+  return state
+}
+
+priv fn counted_command(mut driver: Map<str,str>, cmd: str) -> hemium.Reply {
+  if cmd == "deleteSession" { return hemium.ok("null") }
+  let calls = (std.num.parse_u64(hemium.read(driver, "calls")) ?? 0) + 1
+  driver.insert("calls", std.text.show(calls))
+  return hemium.ok(std.text.show(calls))
+}
+
+test "queueport queued deletion rejects both waiting commands without invoking their handlers" {
+  let state = queued_driver()
+  let blocked = schedule_command(mut state, "blockedCommand", 1)
+  assert claim_command(mut state, blocked)
+  let deletion = schedule_command(mut state, "deleteSession", 2)
+  let first = schedule_command(mut state, "countedCommand", 3)
+  let second = schedule_command(mut state, "countedCommand", 4)
+  assert run_ready(mut state, deletion, 5, counted_command) is .None
+  assert run_ready(mut state, first, 6, counted_command) is .None
+  assert settle_command(mut state, blocked, hemium.ok("null"), 7)
+  assert run_ready(mut state, second, 8, counted_command) is .None
+  let deleted = run_ready(mut state, deletion, 9, counted_command) ?? hemium.err("unknown error", "")
+  assert deleted.status == 200
+  assert !hemium.timeouts.session_is_active(state)
+  for queued in [first.clone(), second.clone()] {
+    let rejected = run_ready(mut state, queued, 10, counted_command) ?? hemium.ok("null")
+    assert hemium.text(rejected.body, "error") == "invalid session id"
+    assert !claim_command(mut state, queued)
+  }
+  assert hemium.read(state, "calls") == "0"
+  assert !hemium.timeouts.has_running_commands(state)
+  let history = get_log_events(state, Vec.new<str>())
+  assert hemium.field(history, "quitSessionRequested") == "[2]"
+  assert hemium.field(history, "quitSessionFinished") == "[9]"
+  assert hemium.field(history, "commands") == r#"[{"cmd":"blockedCommand","startTime":1,"endTime":7},{"cmd":"deleteSession","startTime":2,"endTime":9}]"#
+  let fresh = schedule_command(mut state, "countedCommand", 11)
+  assert (run_ready(mut state, fresh, 12, counted_command) ?? hemium.ok("null")).body == "1"
+  assert (run_ready(mut state, fresh, 13, counted_command) ?? hemium.ok("null")).body == "1"
+  assert hemium.read(state, "calls") == "1"
+}
+
+test "queueport outside deletion rejects waiters immediately and permits running completion" {
+  let state = queued_driver()
+  let running = schedule_command(mut state, "blockedCommand", 1)
+  assert claim_command(mut state, running)
+  let waiting = schedule_command(mut state, "countedCommand", 2)
+  assert queue_delete_outside(mut state) == 1
+  let rejected = poll_command(state, waiting) ?? hemium.ok("null")
+  assert hemium.text(rejected.body, "message").contains("session was deleted")
+  assert poll_command(state, running) is .None
+  assert hemium.timeouts.active_command_count(state) == 1
+  assert settle_command(mut state, running, hemium.ok("null"), 4)
+  assert !settle_command(mut state, running, hemium.ok("false"), 5)
+  assert hemium.timeouts.command_deadline_ms(state) is .None
+  let fresh = schedule_command(mut state, "countedCommand", 6)
+  assert (run_ready(mut state, fresh, 7, counted_command) ?? hemium.ok("null")).body == "1"
+}
+
+test "queueport exempt status may finish early without starting the idle timer" {
+  let state = queued_driver()
+  hemium.timeouts.set_new_command_timeout_ms(mut state, 15)
+  hemium.timeouts.start_new_command_timeout(mut state, 50)
+  assert (hemium.timeouts.command_deadline_ms(state) ?? 0) == 65
+  let running = schedule_command(mut state, "blockedCommand", 51)
+  assert hemium.timeouts.command_deadline_ms(state) is .None
+  assert claim_command(mut state, running)
+  let waiting = schedule_command(mut state, "countedCommand", 52)
+  let status = schedule_command(mut state, "getStatus", 53)
+  assert queue_next_pending(state) == status.id
+  assert claim_command(mut state, status)
+  assert !claim_command(mut state, waiting)
+  assert hemium.timeouts.active_command_count(state) == 2
+  assert settle_command(mut state, status, hemium.ok("true"), 54)
+  assert hemium.timeouts.command_deadline_ms(state) is .None
+  assert settle_command(mut state, running, hemium.err("invalid argument", "driver failure"), 55)
+  let failed = poll_command(state, running) ?? hemium.ok("null")
+  assert failed.status == 400
+  assert queue_status(state, running.id) == "failed"
+  assert queue_error(state, running.id) == "driver failure"
+  assert (run_ready(mut state, waiting, 56, counted_command) ?? hemium.ok("null")).body == "1"
+  assert (hemium.timeouts.command_deadline_ms(state) ?? 0) == 71
+  let history = get_log_events(state, Vec.new<str>())
+  assert hemium.array(hemium.field(history, "commands")).len() == 2
+}
+
+test "queueport reset invalidates tickets and preserves independent driver activity" {
+  let state = queued_driver()
+  hemium.timeouts.begin_command(mut state)
+  let old = schedule_command(mut state, "blockedCommand", 1)
+  assert claim_command(mut state, old)
+  assert !queue_forget(mut state, old.id)
+  assert !queue_cancel_entry(mut state, old.id, "already running")
+  assert hemium.timeouts.active_command_count(state) == 2
+  queue_reset(mut state)
+  assert hemium.timeouts.active_command_count(state) == 1
+  let latest = schedule_command(mut state, "blockedCommand", 2)
+  assert latest.id > old.id
+  assert latest.generation > old.generation
+  assert claim_command(mut state, latest)
+  assert !settle_command(mut state, old, hemium.ok("true"), 3)
+  assert hemium.timeouts.active_command_count(state) == 2
+  assert settle_command(mut state, latest, hemium.ok("true"), 4)
+  assert queue_forget(mut state, latest.id)
+  assert !queue_forget(mut state, latest.id)
+  assert queue_len(state) == 0
+  assert schedule_command(mut state, "next", 5).id > latest.id
+}
+
+test "queueport disabled serialization and custom exemptions permit overlapping commands" {
+  let state = queued_driver()
+  state.insert("queueExemptCommands", r#"["heartbeat"]"#)
+  let a = schedule_command(mut state, "blockedCommand", 10)
+  let b = schedule_command(mut state, "getStatus", 11)
+  let c = schedule_command(mut state, "heartbeat", 12)
+  assert claim_command(mut state, a)
+  assert !claim_command(mut state, b)
+  assert claim_command(mut state, c)
+  assert settle_command(mut state, c, hemium.ok("null"), 13)
+  state.insert("commandsQueueEnabled", "false")
+  let d = schedule_command(mut state, "other", 14)
+  assert claim_command(mut state, d)
+  assert settle_command(mut state, d, hemium.ok("null"), 15)
+  assert settle_command(mut state, a, hemium.ok("null"), 16)
+  assert claim_command(mut state, b)
+  assert settle_command(mut state, b, hemium.ok("null"), 17)
+  assert !hemium.timeouts.has_running_commands(state)
+}
+
+test "queueport failed deletion leaves queued work runnable and shutdown rejects new work" {
+  let state = queued_driver()
+  let deletion = schedule_command(mut state, "deleteSession", 10)
+  let counted = schedule_command(mut state, "countedCommand", 11)
+  assert claim_command(mut state, deletion)
+  assert settle_command(mut state, deletion, hemium.err("unknown error", "failed"), 12)
+  assert hemium.timeouts.session_is_active(state)
+  assert (run_ready(mut state, counted, 13, counted_command) ?? hemium.ok("null")).body == "1"
+  state.insert("shutdownUnexpectedly", "true")
+  let interrupted = schedule_command(mut state, "countedCommand", 14)
+  let rejected = run_ready(mut state, interrupted, 15, counted_command) ?? hemium.ok("null")
+  assert hemium.text(rejected.body, "message") == "The driver was unexpectedly shut down!"
+  assert hemium.read(state, "calls") == "1"
+}
+
+test "queueport manual queue transitions are ordered and terminal states cannot be reopened" {
+  let state = queued_driver()
+  let first = queue_enqueue(mut state, "one")
+  let second = queue_enqueue(mut state, "two")
+  assert !queue_mark_running(mut state, second)
+  assert !queue_complete(mut state, second, "too early")
+  assert queue_mark_running(mut state, first)
+  assert !queue_mark_running(mut state, second)
+  assert !queue_cancel_entry(mut state, first, "too late")
+  assert queue_complete(mut state, first, "ok")
+  assert !queue_complete(mut state, first, "overwritten")
+  assert queue_result(state, first) == "ok"
+  assert queue_cancel_entry(mut state, second, "manual")
+  assert !queue_mark_running(mut state, second)
+  assert !queue_complete(mut state, second, "too late")
+  assert queue_error(state, second) == "manual"
+}
+
+test "queueport replacing a session releases stale command locks and rejects late completions" {
+  let state = queued_driver()
+  let stale = schedule_command(mut state, "long", 1)
+  assert claim_command(mut state, stale)
+  state.insert("sessionId", "replacement")
+  assert !settle_command(mut state, stale, hemium.ok("true"), 2)
+  let fresh = schedule_command(mut state, "new", 3)
+  assert claim_command(mut state, fresh)
+  assert fresh.generation > stale.generation
+  assert hemium.timeouts.active_command_count(state) == 1
+  assert settle_command(mut state, fresh, hemium.ok("true"), 4)
+  assert !hemium.timeouts.has_running_commands(state)
+}
+
+test "queueport unexpected shutdown ends all waits including running and exempt commands" {
+  let state = queued_driver()
+  let running = schedule_command(mut state, "long", 1)
+  let waiting = schedule_command(mut state, "waiting", 2)
+  let exempt = schedule_command(mut state, "getStatus", 3)
+  assert claim_command(mut state, running)
+  assert claim_command(mut state, exempt)
+  assert queue_unexpected_shutdown(mut state) == 3
+  assert !settle_command(mut state, running, hemium.ok("true"), 4)
+  assert !hemium.timeouts.has_running_commands(state)
+  assert hemium.timeouts.command_deadline_ms(state) is .None
+  for ticket in [running.clone(), waiting.clone(), exempt.clone()] {
+    let error = poll_command(state, ticket) ?? hemium.ok("null")
+    assert hemium.text(error.body, "message") == "The driver was unexpectedly shut down!"
+  }
+}

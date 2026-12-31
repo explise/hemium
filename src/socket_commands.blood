@@ -92,6 +92,7 @@ priv fn SocketState.command_result(mut ws: SocketState, mut server: Server, raw:
     let .Some(session) = server.sessions.remove(ws.session) else {
         return hemium.bidi.error_response(id, "invalid session id", "No such session")
     }
+    hemium.events.command_started(mut session.state, method, wall)
     let result = ""
     if method == "session.subscribe" || method == "session.unsubscribe" {
         ws.local.insert("userContexts", read(session.state, "userContexts"))
@@ -108,7 +109,7 @@ priv fn SocketState.command_result(mut ws: SocketState, mut server: Server, raw:
         result = hemium.bidi.dispatch(mut session.state, raw)
     }
     session.last = now
-    hemium.events.record(mut session.state, method, wall, wall)
+    hemium.events.command_finished(mut session.state, method, wall, wall, text(result, "type") == "success")
     server.sessions.insert(ws.session.clone(), move session)
     result
 }

@@ -1,0 +1,51 @@
+// Driver timing and event semantics, exercised via both protocol transports.
+namespace hemium
+
+test "command_history reports session startup and registered methods without raw execute source" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options { plugins: ["fake"] })
+        let payload = r#"{"capabilities":{"alwaysMatch":{"platformName":"Fake","appium:automationName":"Fake"}}}"#
+        let created = server.dispatch("POST", "/session", payload, 0, 100)
+        let id = text(created.body, "sessionId")
+        let path = "/session/$id"
+        let fake = r#"{"script":"fake: addition","args":[{"num1":1,"num2":2}]}"#
+        let plugin = r#"{"script":"fake: plugMeIn","args":[{"socket":"A"}]}"#
+        let bad = r#"{"script":"missingMethodWithPrivateContents","args":[]}"#
+        assert server.dispatch("POST", "$path/execute/sync", fake, 1, 101).status == 200
+        assert server.dispatch("POST", "$path/execute/sync", plugin, 2, 102).status == 200
+        assert server.dispatch("POST", "$path/execute/sync", bad, 3, 103).status != 200
+        let ws = SocketState { session: id.clone() }
+        ws.bidi_command(mut server, r#"{"id":1,"method":"appium:fake.getPluginThing","params":{}}"#, 4)
+        let reply = server.dispatch("POST", "$path/appium/events", "{}", 5, 105)
+        assert reply.status == 200 && !reply.body.contains("missingMethodWithPrivateContents")
+        assert field(reply.body, "newSessionRequested") == "[100]"
+        assert field(reply.body, "newSessionStarted") == "[100]"
+        let commands = array(field(reply.body, "commands"))
+        assert commands.len() == 4
+        assert text(commands[0], "cmd") == "createSession"
+        assert text(commands[1], "cmd") == "fakeAddition" && field(commands[1], "startTime") == "101"
+        assert text(commands[2], "cmd") == "plugMeIn" && field(commands[2], "endTime") == "102"
+        assert text(commands[3], "cmd") == "appium:fake.getPluginThing"
+    }
+}
+
+test "command_history custom event filtering and idle timers survive a failed command" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(http.ClientStubConfig {}) } {
+        let server = Server.new(Options {})
+        let payload = r#"{"capabilities":{"alwaysMatch":{"platformName":"Fake","appium:automationName":"Fake","appium:newCommandTimeout":2}}}"#
+        let result = server.dispatch("POST", "/session", payload, 0, 200)
+        let id = text(result.body, "sessionId")
+        let path = "/session/$id"
+        let event = r#"{"vendor":"custom","event":"visible"}"#
+        assert server.dispatch("POST", "$path/appium/log_event", event, 2, 202).status == 200
+        let filter = r#"{"type":["custom:visible"]}"#
+        let filtered = server.dispatch("POST", "$path/appium/events", filter, 3, 203)
+        assert filtered.body == r#"{"custom:visible":[202]}"#
+        let missing = server.dispatch("GET", "$path/element/missing/text", "{}", 17, 217)
+        assert missing.status == 404
+        server.expire(2016)
+        assert server.sessions.contains(id)
+        server.expire(2017)
+        assert !server.sessions.contains(id)
+    }
+}

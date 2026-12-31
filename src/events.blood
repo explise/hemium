@@ -1,3 +1,4 @@
+// Appium packages/base-driver/lib/basedriver/{driver,commands/event,commands/log,ipc}.ts
 namespace hemium.events
 
 priv fn parse_u64_or_zero(s: str) -> u64 {
@@ -11,43 +12,105 @@ priv fn read_or(state: Map<str,str>, key: str, fallback: str) -> str {
   return value
 }
 
-priv fn is_digits(s: str) -> bool {
-  if s.is_empty() { return false }
-  for i in 0..s.len() {
-    let b = s.byte(i)
-    if b < 48 { return false }
-    if b > 57 { return false }
-  }
-  return true
-}
-
 priv fn millis_value(raw: str) -> str {
-  if raw == "" { return "0" }
-  if is_digits(raw) { return raw.clone() }
-  return hemium.quote(raw)
+  return std.text.show(parse_u64_or_zero(raw))
 }
 
-priv fn ensure_events(mut state: Map<str,str>) {
-  if state.contains("events") { return }
-  state.insert("events", "{\"commands\":[]}")
+priv const EMPTY_HISTORY: str = "{\"commands\":[]}"
+
+priv fn history_limit(state: Map<str,str>, key: str, ceiling: u64) -> u64 {
+  let value = std.num.parse_u64(hemium.read(state, key)) ?? ceiling
+  return std.num.min(value, ceiling)
 }
 
-priv fn append_event_raw(mut state: Map<str,str>, event: str, raw_value: str) {
-  ensure_events(mut state)
-  let history_raw = read_or(state, "events", "{\"commands\":[]}")
-  let existing = hemium.field(history_raw, event)
-  let arr = if existing == "" { Vec.new<str>() } else { hemium.array(existing) }
-  arr.push(raw_value.clone())
-  let new_arr = hemium.list(arr)
-  let obj = hemium.obj(history_raw)
-  obj.insert(event.clone(), move new_arr)
-  let packed = hemium.pack(obj)
-  state.insert("events", move packed)
+// Arrival order is independent of wall clock adjustments. Store small key
+// indexes, never a second copy of a potentially long event name.
+priv fn save_history(mut state: Map<str,str>, history: str, timings: str, order: Vec<u64>) {
+  state.insert("events", history.clone())
+  state.insert("commandTimings", timings.clone())
+  state.insert("eventHistoryOrder", std.json.encode(order))
+}
+
+priv fn append_event_raw(mut state: Map<str,str>, event: str, raw_value: str, timing: str = "") {
+  let max_bytes = history_limit(state, "eventHistoryMaxBytes", 1048576)
+  let max_entries = history_limit(state, "eventHistoryMaxEntries", 1000)
+  if max_entries == 0 || event.len() > max_bytes { return }
+  let header: u64 = if event == "commands" { 0 } else { hemium.quote(event).len() + 4 }
+  // A single oversize entry should not evict all previously useful history.
+  if EMPTY_HISTORY.len() + 2 + header + raw_value.len() + timing.len() > max_bytes { return }
+  let history = hemium.obj(read_or(state, "events", EMPTY_HISTORY))
+  let values = hemium.array(hemium.read(history, event))
+  values.push(raw_value.clone())
+  history.insert(event.clone(), hemium.list(values))
+  let keys = history.keys()
+  let order = std.json.decode<Vec<u64>>(hemium.read(state, "eventHistoryOrder")) ?? []
+  for i in 0..keys.len() {
+    if keys[i] == event { order.push(i); break }
+  }
+  let timings = hemium.array(hemium.read(state, "commandTimings"))
+  if timing != "" { timings.push(timing.clone()) }
+  let raw_history = hemium.pack(history)
+  let raw_timings = hemium.list(timings)
+  if order.len() <= max_entries && raw_history.len() + raw_timings.len() <= max_bytes {
+    save_history(mut state, raw_history, raw_timings, order)
+    return
+  }
+
+  // Select a contiguous suffix once, even if a large entry displaces many.
+  // Charge the commands and commandTimings entries together.
+  let groups = Vec.new<Vec<str>>()
+  let keep = Vec.new<u64>()
+  for key in keys {
+    groups.push(hemium.array(hemium.read(history, key)))
+    keep.push(0)
+  }
+  let bytes = EMPTY_HISTORY.len() + 2
+  let start = order.len()
+  while start > 0 && order.len() - start < max_entries {
+    let k = order[start - 1]
+    if k >= keys.len() || keep[k] >= groups[k].len() { break }
+    let retained = keep[k]
+    let additional = groups[k][groups[k].len() - retained - 1].len()
+    if retained > 0 { additional += 1 }
+    if keys[k] == "commands" {
+      if retained >= timings.len() { break }
+      additional += timings[timings.len() - retained - 1].len()
+      if retained > 0 { additional += 1 }
+    } else if retained == 0 {
+      additional += hemium.quote(keys[k]).len() + 4
+    }
+    if bytes + additional > max_bytes { break }
+    bytes += additional
+    keep[k] += 1
+    start -= 1
+  }
+  let selected = Map.new<str,str>()
+  let mapped = Vec.new<u64>()
+  let command_count: u64 = 0
+  for i in 0..keys.len() {
+    mapped.push(selected.len())
+    if keys[i] == "commands" { command_count = keep[i] }
+    else if keep[i] == 0 { continue }
+    let end = groups[i].len()
+    selected.insert(keys[i].clone(), hemium.list(groups[i].slice(end - keep[i], end)))
+  }
+  let remaining = Vec.new<u64>()
+  for j in start..order.len() { remaining.push(mapped[order[j]]) }
+  let aligned = timings.slice(timings.len() - command_count, timings.len())
+  save_history(mut state, hemium.pack(selected), hemium.list(aligned), remaining)
+}
+
+pub fn try_log_event(mut state: Map<str,str>, event: str) -> hemium.Reply {
+  if event == "commands" {
+    return hemium.err("invalid argument", "Cannot log commands directly")
+  }
+  let stamp = millis_value(hemium.read(state, "now"))
+  append_event_raw(mut state, event, stamp)
+  return hemium.ok("null")
 }
 
 pub fn log_event(mut state: Map<str,str>, event: str) {
-  let stamp = millis_value(hemium.read(state, "now"))
-  append_event_raw(mut state, event, stamp)
+  let _ = try_log_event(mut state, event)
 }
 
 pub fn log_custom_event(mut state: Map<str,str>, vendor: str, event: str) {
@@ -56,25 +119,46 @@ pub fn log_custom_event(mut state: Map<str,str>, vendor: str, event: str) {
 }
 
 pub fn record(mut state: Map<str,str>, cmd: str, start_ms: u64, end_ms: u64) {
+  if cmd.len() > history_limit(state, "eventHistoryMaxBytes", 1048576) { return }
   let duration: u64 = if end_ms >= start_ms { end_ms - start_ms } else { 0 }
   let entry = "{\"cmd\":${hemium.quote(cmd)},\"start\":${std.text.show(start_ms)},\"end\":${std.text.show(end_ms)},\"duration\":${std.text.show(duration)}}"
-  let raw_timings = read_or(state, "commandTimings", "[]")
-  let timings = hemium.array(raw_timings)
-  timings.push(entry.clone())
-  let packed = hemium.list(timings)
-  state.insert("commandTimings", move packed)
-  append_event_raw(mut state, "commands", entry)
+  let timing = "{\"cmd\":${hemium.quote(cmd)},\"startTime\":${start_ms},\"endTime\":${end_ms}}"
+  append_event_raw(mut state, "commands", timing, entry)
+}
+
+/// Capture the request time before waiting for the driver's command lock.
+pub fn command_started(mut state: Map<str,str>, cmd: str, start_ms: u64) {
+  state.insert("now", std.text.show(start_ms))
+  if cmd == "createSession" { log_event(mut state, "newSessionRequested") }
+  if cmd == "deleteSession" { log_event(mut state, "quitSessionRequested") }
+}
+
+pub fn command_finished(mut state: Map<str,str>, cmd: str, start_ms: u64, end_ms: u64, success: bool) {
+  state.insert("now", std.text.show(end_ms))
+  if !success { return }
+  record(mut state, cmd, start_ms, end_ms)
+  if cmd == "createSession" { log_event(mut state, "newSessionStarted") }
+  if cmd == "deleteSession" { log_event(mut state, "quitSessionFinished") }
+}
+
+pub fn clarify_command_name(cmd: str, script: str, execute_method_map: str) -> str {
+  if cmd != "execute" || script.trim().is_empty() { return cmd.clone() }
+  let mapped = hemium.field(hemium.field(execute_method_map, script), "command")
+  if hemium.kind(mapped) == "string" { return hemium.string(mapped) }
+  return script.clone()
 }
 
 pub fn get_log_events(state: Map<str,str>, filters: Vec<str>) -> str {
   let raw = read_or(state, "events", "{\"commands\":[]}")
   if filters.len() == 0 { return raw }
   let result: Map<str,str> = Map.new()
-  for i in 0..filters.len() {
-    let f = filters[i]
-    let val = hemium.field(raw, f)
-    if val != "" {
-      result.insert(f.clone(), move val)
+  let history = hemium.obj(raw)
+  for key in history.keys_view() {
+    for requested in filters {
+      if requested == key {
+        result.insert(key.clone(), hemium.read(history, key))
+        break
+      }
     }
   }
   return hemium.pack(result)
@@ -93,7 +177,7 @@ priv fn event_filter_list(params: Map<str,str>, body: str) -> Vec<str> {
         let ik = hemium.kind(item)
         if ik == "string" {
           let s = hemium.string(item)
-          if s != "" { filters.push(move s) }
+          filters.push(move s)
         } else {
           if item != "" { filters.push(item.clone()) }
         }
@@ -154,28 +238,31 @@ pub fn get_log_types(state: Map<str,str>) -> hemium.Reply {
 
 priv fn descriptions_json(state: Map<str,str>) -> str {
   let desc_raw = hemium.read(state, "logDescriptions")
-  if desc_raw != "" {
-    return hemium.pack(hemium.obj(desc_raw))
-  }
   let names = supported_log_types(state)
   if names.len() == 0 { return "{}" }
   let out: Map<str,str> = Map.new()
   for i in 0..names.len() {
     let name = names[i]
-    out.insert(name.clone(), hemium.quote(""))
+    let description = hemium.field(desc_raw, name)
+    if description != "" { out.insert(name.clone(), move description) }
   }
   return hemium.pack(out)
 }
 
-pub fn get_log(state: Map<str,str>, log_type: str) -> hemium.Reply {
-  let raw_types = hemium.read(state, "logTypes")
-  let raw_log = hemium.field(raw_types, log_type)
-  if raw_log != "" {
-    return hemium.ok(raw_log)
+pub fn get_log_with(state: Map<str,str>, log_type: str,
+                    getter: (Map<str,str>, str) -> hemium.Reply) -> hemium.Reply {
+  if hemium.obj(hemium.read(state, "logTypes")).contains(log_type) {
+    return getter(state, log_type).clone()
   }
   let descriptions = descriptions_json(state)
   let message = "Unsupported log type '${log_type}'. Supported types: ${descriptions}"
   return hemium.err("invalid argument", message)
+}
+
+pub fn get_log(state: Map<str,str>, log_type: str) -> hemium.Reply {
+  return get_log_with(state, log_type) { driver, name =>
+    hemium.ok(hemium.field(hemium.read(driver, "logTypes"), name))
+  }
 }
 
 priv fn pick_text(params: Map<str,str>, body: str, key: str) -> str {
@@ -404,215 +491,42 @@ pub fn ipc_next_message(mut state: Map<str,str>, topic: str, subscriber: str) ->
   return hemium.ok(raw)
 }
 
-priv fn make_entry(id: u64, cmd: str, status: str, result: str, error: str) -> str {
-  return "{\"id\":${std.text.show(id)},\"cmd\":${hemium.quote(cmd)},\"status\":${hemium.quote(status)},\"result\":${hemium.quote(result)},\"error\":${hemium.quote(error)}}"
+/// Structured-clone arrays can contain cycles. Blood represents these as a
+/// table of arrays with explicit references, so no recursive pointers or VM
+/// objects need to cross the IPC boundary. Ordinary payloads remain plain JSON.
+@derive(std.Json)
+pub struct IpcArrayItem {
+  pub value: str = ""
+  pub array_ref: Option<u64> = .None
 }
 
-priv fn entry_id(entry: str) -> u64 {
-  return parse_u64_or_zero(hemium.field(entry, "id"))
+@derive(std.Json)
+pub struct IpcArrayGraph {
+  pub root: u64 = 0
+  pub arrays: Vec<Vec<IpcArrayItem>> = []
 }
 
-priv fn entry_cmd(entry: str) -> str {
-  return hemium.text(entry, "cmd")
-}
-
-priv fn entry_status(entry: str) -> str {
-  return hemium.text(entry, "status")
-}
-
-priv fn entry_result(entry: str) -> str {
-  return hemium.text(entry, "result")
-}
-
-priv fn entry_error(entry: str) -> str {
-  return hemium.text(entry, "error")
-}
-
-priv fn queue_raw(state: Map<str,str>) -> str {
-  return read_or(state, "queueEntries", "[]")
-}
-
-pub fn queue_len(state: Map<str,str>) -> u64 {
-  return hemium.array(queue_raw(state)).len()
-}
-
-priv fn queue_has_active_delete(state: Map<str,str>) -> bool {
-  let entries = hemium.array(queue_raw(state))
-  for i in 0..entries.len() {
-    let e = entries[i]
-    let st = entry_status(e)
-    if st == "pending" {
-      if entry_cmd(e) == "deleteSession" { return true }
-    }
-    if st == "running" {
-      if entry_cmd(e) == "deleteSession" { return true }
-    }
-  }
-  return false
-}
-
-pub fn queue_enqueue(mut state: Map<str,str>, cmd: str) -> u64 {
-  let entries_raw = queue_raw(state)
-  let entries = hemium.array(entries_raw)
-  let id: u64 = entries.len() + 1
-  let active_delete = queue_has_active_delete(state)
-  let status: str = if cmd == "deleteSession" { "pending" } else { if active_delete { "cancelled" } else { "pending" } }
-  let error: str = if status == "cancelled" { "invalid session id" } else { "" }
-  let entry = make_entry(id, cmd, status, "", error)
-  entries.push(move entry)
-  let packed = hemium.list(entries)
-  state.insert("queueEntries", move packed)
-  return id
-}
-
-pub fn queue_next_pending(state: Map<str,str>) -> u64 {
-  let entries = hemium.array(queue_raw(state))
-  for i in 0..entries.len() {
-    let e = entries[i]
-    if entry_status(e) == "pending" {
-      return entry_id(e)
-    }
-  }
-  return 0
-}
-
-priv fn queue_update(mut state: Map<str,str>, id: u64, status: str, result: str, error: str) -> bool {
-  let entries = hemium.array(queue_raw(state))
-  let out: Vec<str> = Vec.new<str>()
-  let changed: bool = false
-  for i in 0..entries.len() {
-    let e = entries[i]
-    let eid = entry_id(e)
-    if eid == id {
-      let cmd = entry_cmd(e)
-      let new_entry = make_entry(eid, cmd, status, result, error)
-      out.push(move new_entry)
-      changed = true
-    } else {
-      out.push(e.clone())
-    }
-  }
-  if changed {
-    let packed = hemium.list(out)
-    state.insert("queueEntries", move packed)
-  }
-  return changed
-}
-
-pub fn queue_mark_running(mut state: Map<str,str>, id: u64) -> bool {
-  return queue_update(mut state, id, "running", "", "")
-}
-
-pub fn queue_complete(mut state: Map<str,str>, id: u64, result: str) -> bool {
-  return queue_update(mut state, id, "done", result, "")
-}
-
-pub fn queue_cancel_entry(mut state: Map<str,str>, id: u64, reason: str) -> bool {
-  return queue_update(mut state, id, "cancelled", "", reason)
-}
-
-pub fn queue_status(state: Map<str,str>, id: u64) -> str {
-  let entries = hemium.array(queue_raw(state))
-  for i in 0..entries.len() {
-    let e = entries[i]
-    if entry_id(e) == id { return entry_status(e) }
-  }
-  return ""
-}
-
-pub fn queue_error(state: Map<str,str>, id: u64) -> str {
-  let entries = hemium.array(queue_raw(state))
-  for i in 0..entries.len() {
-    let e = entries[i]
-    if entry_id(e) == id { return entry_error(e) }
-  }
-  return ""
-}
-
-pub fn queue_result(state: Map<str,str>, id: u64) -> str {
-  let entries = hemium.array(queue_raw(state))
-  for i in 0..entries.len() {
-    let e = entries[i]
-    if entry_id(e) == id { return entry_result(e) }
-  }
-  return ""
-}
-
-pub fn queue_cmd(state: Map<str,str>, id: u64) -> str {
-  let entries = hemium.array(queue_raw(state))
-  for i in 0..entries.len() {
-    let e = entries[i]
-    if entry_id(e) == id { return entry_cmd(e) }
-  }
-  return ""
-}
-
-pub fn queue_cancel_waiting(mut state: Map<str,str>, reason: str) -> u64 {
-  let entries = hemium.array(queue_raw(state))
-  let out: Vec<str> = Vec.new<str>()
-  let count: u64 = 0
-  for i in 0..entries.len() {
-    let e = entries[i]
-    if entry_status(e) == "pending" {
-      let eid = entry_id(e)
-      let cmd = entry_cmd(e)
-      let cancelled = make_entry(eid, cmd, "cancelled", "", reason)
-      out.push(move cancelled)
-      count += 1
-    } else {
-      out.push(e.clone())
-    }
-  }
-  let packed = hemium.list(out)
-  state.insert("queueEntries", move packed)
-  return count
-}
-
-pub fn queue_delete_outside(mut state: Map<str,str>) -> u64 {
-  return queue_cancel_waiting(mut state, "session was deleted")
-}
-
-pub fn queue_cancel_behind_delete(mut state: Map<str,str>) -> u64 {
-  let entries = hemium.array(queue_raw(state))
-  let delete_id: u64 = 0
-  for i in 0..entries.len() {
-    let e = entries[i]
-    let st = entry_status(e)
-    if st == "pending" {
-      if entry_cmd(e) == "deleteSession" {
-        let id = entry_id(e)
-        if delete_id == 0 { delete_id = id }
-      }
-    }
-    if st == "running" {
-      if entry_cmd(e) == "deleteSession" {
-        let id = entry_id(e)
-        if delete_id == 0 { delete_id = id }
+priv fn valid_graph(graph: IpcArrayGraph) -> bool {
+  if graph.root >= graph.arrays.len() { return false }
+  for items in graph.arrays {
+    for item in items {
+      if item.array_ref is .Some(target) {
+        if target >= graph.arrays.len() || !item.value.is_empty() { return false }
+      } else if hemium.kind(item.value).is_empty() {
+        return false
       }
     }
   }
-  if delete_id == 0 { return 0 }
-  let out: Vec<str> = Vec.new<str>()
-  let count: u64 = 0
-  for i in 0..entries.len() {
-    let e = entries[i]
-    let eid = entry_id(e)
-    if entry_status(e) == "pending" {
-      if eid > delete_id {
-        let cmd = entry_cmd(e)
-        let cancelled = make_entry(eid, cmd, "cancelled", "", "invalid session id")
-        out.push(move cancelled)
-        count += 1
-      } else {
-        out.push(e.clone())
-      }
-    } else {
-      out.push(e.clone())
-    }
-  }
-  if count > 0 {
-    let packed = hemium.list(out)
-    state.insert("queueEntries", move packed)
-  }
-  return count
+  return true
+}
+
+pub fn ipc_publish_array(mut state: Map<str,str>, topic: str, publisher: str, graph: IpcArrayGraph) -> hemium.Reply {
+  if !valid_graph(graph) { return hemium.err("invalid argument", "Invalid IPC array reference or value") }
+  return ipc_publish(mut state, topic, publisher, std.json.encode(graph))
+}
+
+pub fn ipc_decode_array(data: str) -> Option<IpcArrayGraph> {
+  let graph = std.json.decode<IpcArrayGraph>(data) ?? IpcArrayGraph {}
+  if !valid_graph(graph) { return .None }
+  return .Some(move graph)
 }

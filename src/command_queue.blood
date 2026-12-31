@@ -1,0 +1,330 @@
+// Appium packages/base-driver/lib/basedriver/driver.ts executeCommand and deleteSession
+namespace hemium.events
+
+/// Tickets can cross a worker boundary. Executable callbacks never enter session state.
+pub struct CommandTicket {
+  pub id: u64
+  pub generation: u64
+  pub session_id: str
+}
+
+@derive(std.Json)
+priv struct QueueEntry {
+  id: u64
+  cmd: str
+  status: str = "pending"
+  result: str = ""
+  error: str = ""
+  http_status: u64 = 200
+  exempt: bool = false
+  managed: bool = false
+  start_ms: u64 = 0
+  session_id: str = ""
+}
+
+priv fn entries_of(state: Map<str,str>) -> Vec<QueueEntry> {
+  return std.json.decode<Vec<QueueEntry>>(hemium.read(state, "queueEntries")) ?? []
+}
+
+priv fn save_entries(mut state: Map<str,str>, entries: Vec<QueueEntry>) {
+  state.insert("queueEntries", std.json.encode(entries))
+}
+
+priv fn counter(state: Map<str,str>, key: str) -> u64 {
+  return std.num.parse_u64(hemium.read(state, key)) ?? 0
+}
+
+priv fn index_for(entries: Vec<QueueEntry>, id: u64) -> Option<u64> {
+  for i in 0..entries.len() {
+    if entries[i].id == id { return .Some(i) }
+  }
+  return .None
+}
+
+priv fn lookup_entry(state: Map<str,str>, id: u64) -> Option<QueueEntry> {
+  let entries = entries_of(state)
+  let .Some(i) = index_for(entries, id) else { return .None }
+  return .Some(entries[i].clone())
+}
+
+pub fn queue_len(state: Map<str,str>) -> u64 { entries_of(state).len() }
+
+pub fn queue_status(state: Map<str,str>, id: u64) -> str {
+  let .Some(entry) = lookup_entry(state, id) else { return "" }
+  return entry.status.clone()
+}
+
+pub fn queue_error(state: Map<str,str>, id: u64) -> str {
+  let .Some(entry) = lookup_entry(state, id) else { return "" }
+  return entry.error.clone()
+}
+
+pub fn queue_result(state: Map<str,str>, id: u64) -> str {
+  let .Some(entry) = lookup_entry(state, id) else { return "" }
+  return entry.result.clone()
+}
+
+pub fn queue_cmd(state: Map<str,str>, id: u64) -> str {
+  let .Some(entry) = lookup_entry(state, id) else { return "" }
+  return entry.cmd.clone()
+}
+
+priv fn first_delete(entries: Vec<QueueEntry>) -> u64 {
+  for entry in entries {
+    if entry.cmd == "deleteSession" && (entry.status == "pending" || entry.status == "running") {
+      return entry.id
+    }
+  }
+  return 0
+}
+
+priv fn bypasses_queue(state: Map<str,str>, cmd: str) -> bool {
+  if !hemium.timeouts.commands_queue_enabled(state) { return true }
+  if !state.contains("queueExemptCommands") { return cmd == "getStatus" }
+  let names = std.json.decode<Vec<str>>(hemium.read(state, "queueExemptCommands")) ?? []
+  return names.contains(cmd)
+}
+
+priv fn enqueue(mut state: Map<str,str>, cmd: str, managed: bool, start_ms: u64) -> CommandTicket {
+  let entries = entries_of(state)
+  let id = counter(state, "queueLastId") + 1
+  let session_id = hemium.read(state, "sessionId")
+  let entry = QueueEntry {
+    id: id, cmd: cmd.clone(), managed: managed, start_ms: start_ms,
+    session_id: session_id.clone(), exempt: bypasses_queue(state, cmd)
+  }
+  // The original, manual queue API reserves a deletion barrier on enqueue.
+  // Scheduled commands wait for the actual delete handler to succeed.
+  if !managed && !entry.exempt && cmd != "deleteSession" && first_delete(entries) != 0 {
+    entry.status = "cancelled"
+    entry.error = "invalid session id"
+  }
+  if managed && hemium.timeouts.shutdown_unexpectedly(state) {
+    entry.status = "cancelled"
+    entry.error = "The driver was unexpectedly shut down!"
+  }
+  entries.push(move entry)
+  save_entries(mut state, entries)
+  state.insert("queueLastId", std.text.show(id))
+  return CommandTicket {
+    id: id, generation: counter(state, "queueGeneration"), session_id: move session_id
+  }
+}
+
+pub fn queue_enqueue(mut state: Map<str,str>, cmd: str) -> u64 {
+  return enqueue(mut state, cmd, false, 0).id
+}
+
+priv fn serial_head(entries: Vec<QueueEntry>) -> u64 {
+  let head: u64 = 0
+  for entry in entries {
+    if entry.exempt { continue }
+    if entry.status == "running" { return 0 }
+    if entry.status == "pending" && head == 0 { head = entry.id }
+  }
+  return head
+}
+
+pub fn queue_next_pending(state: Map<str,str>) -> u64 {
+  let entries = entries_of(state)
+  let head = serial_head(entries)
+  for entry in entries {
+    if entry.status == "pending" && (entry.exempt || entry.id == head) { return entry.id }
+  }
+  return 0
+}
+
+priv fn runnable(entries: Vec<QueueEntry>, i: u64) -> bool {
+  return entries[i].status == "pending" && (entries[i].exempt || entries[i].id == serial_head(entries))
+}
+
+pub fn queue_mark_running(mut state: Map<str,str>, id: u64) -> bool {
+  let entries = entries_of(state)
+  let .Some(i) = index_for(entries, id) else { return false }
+  if entries[i].managed || !runnable(entries, i) { return false }
+  entries[i].status = "running"
+  save_entries(mut state, entries)
+  return true
+}
+
+priv fn cancel_after(mut entries: Vec<QueueEntry>, after_id: u64, reason: str) -> u64 {
+  let count: u64 = 0
+  for i in 0..entries.len() {
+    if entries[i].status != "pending" || entries[i].id <= after_id || entries[i].exempt { continue }
+    entries[i].status = "cancelled"
+    entries[i].error = reason.clone()
+    count += 1
+  }
+  return count
+}
+
+pub fn queue_complete(mut state: Map<str,str>, id: u64, result: str) -> bool {
+  let entries = entries_of(state)
+  let .Some(i) = index_for(entries, id) else { return false }
+  if entries[i].managed || (entries[i].status != "running" && !runnable(entries, i)) { return false }
+  entries[i].status = "done"
+  entries[i].result = result.clone()
+  if entries[i].cmd == "deleteSession" {
+    let _ = cancel_after(mut entries, id, "invalid session id")
+  }
+  save_entries(mut state, entries)
+  return true
+}
+
+pub fn queue_cancel_entry(mut state: Map<str,str>, id: u64, reason: str) -> bool {
+  let entries = entries_of(state)
+  let .Some(i) = index_for(entries, id) else { return false }
+  if entries[i].status != "pending" { return false }
+  entries[i].status = "cancelled"
+  entries[i].error = reason.clone()
+  save_entries(mut state, entries)
+  return true
+}
+
+pub fn queue_cancel_waiting(mut state: Map<str,str>, reason: str) -> u64 {
+  let entries = entries_of(state)
+  let count = cancel_after(mut entries, 0, reason)
+  if count > 0 { save_entries(mut state, entries) }
+  return count
+}
+
+pub fn queue_delete_outside(mut state: Map<str,str>) -> u64 {
+  hemium.timeouts.clear_new_command_timeout(mut state)
+  let _ = state.remove("sessionId")
+  return queue_cancel_waiting(mut state, "session was deleted")
+}
+
+/// A driver shutdown interrupts in-flight work too. Late completions cannot
+/// overwrite the rejection or restart the idle timeout after the shutdown.
+pub fn queue_unexpected_shutdown(mut state: Map<str,str>) -> u64 {
+  let entries = entries_of(state)
+  let interrupted: u64 = 0
+  for i in 0..entries.len() {
+    if entries[i].status != "running" && entries[i].status != "pending" { continue }
+    if entries[i].status == "running" && entries[i].managed {
+      let _ = hemium.timeouts.decrement_active_command_count(mut state)
+    }
+    entries[i].status = "cancelled"
+    entries[i].error = "The driver was unexpectedly shut down!"
+    interrupted += 1
+  }
+  save_entries(mut state, entries)
+  hemium.timeouts.clear_new_command_timeout(mut state)
+  let _ = state.remove("sessionId")
+  return interrupted
+}
+
+pub fn queue_cancel_behind_delete(mut state: Map<str,str>) -> u64 {
+  let entries = entries_of(state)
+  let id = first_delete(entries)
+  if id == 0 { return 0 }
+  let count = cancel_after(mut entries, id, "invalid session id")
+  if count > 0 { save_entries(mut state, entries) }
+  return count
+}
+
+/// Reset a reused driver without releasing activity held by unrelated handlers.
+pub fn queue_reset(mut state: Map<str,str>) {
+  let entries = entries_of(state)
+  for entry in entries {
+    if entry.managed && entry.status == "running" {
+      let _ = hemium.timeouts.decrement_active_command_count(mut state)
+    }
+  }
+  let generation = counter(state, "queueGeneration") + 1
+  state.insert("queueGeneration", std.text.show(generation))
+  let _ = state.remove("queueEntries")
+}
+
+pub fn queue_forget(mut state: Map<str,str>, id: u64) -> bool {
+  let entries = entries_of(state)
+  let .Some(i) = index_for(entries, id) else { return false }
+  if entries[i].status == "pending" || entries[i].status == "running" { return false }
+  let _ = entries.try_remove(i)
+  save_entries(mut state, entries)
+  return true
+}
+
+pub fn schedule_command(mut state: Map<str,str>, cmd: str, start_ms: u64) -> CommandTicket {
+  let current = hemium.read(state, "sessionId")
+  let previous = hemium.read(state, "queueSessionId")
+  if !current.is_empty() && !previous.is_empty() && current != previous {
+    queue_reset(mut state)
+  }
+  if !current.is_empty() { state.insert("queueSessionId", move current) }
+  command_started(mut state, cmd, start_ms)
+  hemium.timeouts.clear_new_command_timeout(mut state)
+  return enqueue(mut state, cmd, true, start_ms)
+}
+
+priv fn ticket_index(state: Map<str,str>, entries: Vec<QueueEntry>, ticket: CommandTicket) -> Option<u64> {
+  if ticket.generation != counter(state, "queueGeneration") { return .None }
+  let .Some(i) = index_for(entries, ticket.id) else { return .None }
+  if !entries[i].managed || entries[i].session_id != ticket.session_id { return .None }
+  let active = hemium.read(state, "sessionId")
+  if !active.is_empty() && !ticket.session_id.is_empty() && active != ticket.session_id { return .None }
+  return .Some(i)
+}
+
+/// Acquire before releasing the session lock to run an asynchronous command.
+pub fn claim_command(mut state: Map<str,str>, ticket: CommandTicket) -> bool {
+  let entries = entries_of(state)
+  let .Some(i) = ticket_index(state, entries, ticket) else { return false }
+  if !runnable(entries, i) || hemium.timeouts.shutdown_unexpectedly(state) { return false }
+  entries[i].status = "running"
+  save_entries(mut state, entries)
+  hemium.timeouts.begin_command(mut state)
+  return true
+}
+
+/// Complete exactly once. Timings include queue wait, idle deadlines start at completion.
+pub fn settle_command(mut state: Map<str,str>, ticket: CommandTicket, reply: hemium.Reply, end_ms: u64) -> bool {
+  let entries = entries_of(state)
+  let .Some(i) = ticket_index(state, entries, ticket) else { return false }
+  if entries[i].status != "running" { return false }
+  let cmd = entries[i].cmd.clone()
+  let success = reply.status >= 200 && reply.status < 300
+  entries[i].status = if success { "done" } else { "failed" }
+  entries[i].http_status = reply.status
+  entries[i].result = reply.body.clone()
+  if !success { entries[i].error = hemium.text(reply.body, "message") }
+  if success && cmd == "deleteSession" {
+    let _ = cancel_after(mut entries, 0, "session was deleted")
+    let _ = state.remove("sessionId")
+  }
+  save_entries(mut state, entries)
+  hemium.timeouts.finish_command(mut state, end_ms, cmd != "deleteSession")
+  command_finished(mut state, cmd, entries[i].start_ms, end_ms, success)
+  return true
+}
+
+priv fn stale_command() -> hemium.Reply {
+  return hemium.err("invalid session id", "The session was deleted before this command could run")
+}
+
+pub fn poll_command(state: Map<str,str>, ticket: CommandTicket) -> Option<hemium.Reply> {
+  let entries = entries_of(state)
+  let .Some(i) = ticket_index(state, entries, ticket) else { return .Some(stale_command()) }
+  if entries[i].status == "cancelled" {
+    let message = entries[i].error.clone()
+    if message == "session was deleted" || message == "invalid session id" { return .Some(stale_command()) }
+    return .Some(hemium.err("invalid session id", message))
+  }
+  if entries[i].status == "done" || entries[i].status == "failed" {
+    return .Some(hemium.Reply { status: entries[i].http_status, body: entries[i].result.clone() })
+  }
+  if hemium.timeouts.shutdown_unexpectedly(state) {
+    return .Some(hemium.err("invalid session id", "The driver was unexpectedly shut down!"))
+  }
+  return .None
+}
+
+/// A blocked command yields None so the caller can resume it when the lock is free.
+pub fn run_ready(mut state: Map<str,str>, ticket: CommandTicket, end_ms: u64,
+                 handler: (mut Map<str,str>, str) -> hemium.Reply) -> Option<hemium.Reply> {
+  if !claim_command(mut state, ticket) { return poll_command(state, ticket) }
+  let cmd = queue_cmd(state, ticket.id)
+  let reply = handler(mut state, cmd).clone()
+  if !settle_command(mut state, ticket, reply, end_ms) { return .Some(stale_command()) }
+  return .Some(move reply)
+}

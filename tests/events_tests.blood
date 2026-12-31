@@ -273,3 +273,152 @@ test "queue cancel entry and pending ordering" {
   assert queue_result(state, b) == "ok"
   assert queue_next_pending(state) == 0
 }
+
+// Appium packages/base-driver/test/unit/basedriver/commands/{event,log}.spec.ts
+test "queueport lifecycle records the upstream command shape only after success" {
+  let state = Map.new<str,str>()
+  command_started(mut state, "createSession", 20)
+  assert get_log_events(state, Vec.new<str>()) == r#"{"commands":[],"newSessionRequested":[20]}"#
+  command_finished(mut state, "createSession", 20, 30, true)
+  command_started(mut state, "deleteSession", 31)
+  command_finished(mut state, "deleteSession", 31, 32, false)
+  command_started(mut state, "deleteSession", 34)
+  command_finished(mut state, "deleteSession", 34, 36, true)
+  let history = get_log_events(state, Vec.new<str>())
+  assert hemium.field(history, "commands") == r#"[{"cmd":"createSession","startTime":20,"endTime":30},{"cmd":"deleteSession","startTime":34,"endTime":36}]"#
+  assert hemium.field(history, "newSessionStarted") == "[30]"
+  assert hemium.field(history, "quitSessionRequested") == "[31,34]"
+  assert hemium.field(history, "quitSessionFinished") == "[36]"
+  let invalid = try_log_event(mut state, "commands")
+  assert hemium.text(invalid.body, "message") == "Cannot log commands directly"
+  assert get_log_events(state, Vec.new<str>()) == history
+}
+
+test "queueport filter selects exact history keys once in registration order" {
+  let state = Map.new<str,str>()
+  let params = Map.new<str,str>()
+  state.insert("now", "00012")
+  log_event(mut state, "appiumEvent")
+  log_custom_event(mut state, "myorg", "myevent")
+  let selected = handle(mut state, "getLogEvents", params, r#"{"type":["myorg:myevent","appiumEvent","appiumEvent"]}"#)
+  assert selected.body == r#"{"appiumEvent":[12],"myorg:myevent":[12]}"#
+  assert handle(mut state, "getLogEvents", params, r#"{"type":"appium"}"#).body == "{}"
+  assert handle(mut state, "getLogEvents", params, r#"{"type":[""]}"#).body == "{}"
+  let all = get_log_events(state, Vec.new<str>())
+  assert handle(mut state, "getLogEvents", params, r#"{"type":[]}"#).body == all
+  assert handle(mut state, "getLogEvents", params, r#"{"type":""}"#).body == all
+}
+
+test "queueport getLog dispatches only the requested getter with driver state" {
+  let state = Map.new<str,str>()
+  state.insert("sessionId", "mine")
+  state.insert("logTypes", r#"{"one":null,"two":null}"#)
+  state.insert("logDescriptions", r#"{"two":"Seconds logs","old":"retired","one":"First logs"}"#)
+  let calls = Vec.new<str>()
+  let valid = get_log_with(state, "one") { driver, name =>
+    calls.push(name.clone())
+    hemium.ok(hemium.quote(hemium.read(driver, "sessionId")))
+  }
+  assert valid.body == "\"mine\""
+  let invalid = get_log_with(state, "toString") { driver, name =>
+    calls.push(name.clone())
+    hemium.ok("null")
+  }
+  assert calls.len() == 1 && calls[0] == "one"
+  assert invalid.status == 400
+  assert hemium.text(invalid.body, "message") == r#"Unsupported log type 'toString'. Supported types: {"one":"First logs","two":"Seconds logs"}"#
+}
+
+test "queueport execute history names follow extension command mappings" {
+  let methods = r#"{"mobile: tap":{"command":"mobileTap"},"bad":{"command":5}}"#
+  assert clarify_command_name("execute", "mobile: tap", methods) == "mobileTap"
+  assert clarify_command_name("execute", "bad", methods) == "bad"
+  assert clarify_command_name("execute", "custom", methods) == "custom"
+  assert clarify_command_name("execute", "  ", methods) == "execute"
+  assert clarify_command_name("click", "mobile: tap", methods) == "click"
+}
+
+test "queueport bounded event history evicts by arrival and keeps command timings aligned" {
+  let state = Map.new<str,str>()
+  state.insert("eventHistoryMaxEntries", "3")
+  record(mut state, "old", 80, 90)
+  state.insert("now", "50")
+  log_event(mut state, "oldCustom")
+  log_event(mut state, "recent")
+  record(mut state, "new", 2, 3)
+  state.insert("now", "4")
+  log_event(mut state, "recent")
+  let history = get_log_events(state, Vec.new<str>())
+  assert history == r#"{"commands":[{"cmd":"new","startTime":2,"endTime":3}],"recent":[50,4]}"#
+  let timings = hemium.array(hemium.read(state, "commandTimings"))
+  assert timings.len() == 1 && hemium.text(timings[0], "cmd") == "new"
+  log_event(mut state, "last")
+  log_event(mut state, "last")
+  assert hemium.read(state, "commandTimings") == "[]"
+  assert get_log_events(state, Vec.new<str>()) == r#"{"commands":[],"recent":[4],"last":[4,4]}"#
+}
+
+test "queueport bounded event history counts encoded bytes and ignores oversize names" {
+  let state = Map.new<str,str>()
+  state.insert("eventHistoryMaxBytes", "116")
+  record(mut state, "first", 1, 2)
+  record(mut state, "next", 2, 3)
+  let history = get_log_events(state, Vec.new<str>())
+  let timings = hemium.read(state, "commandTimings")
+  assert history.len() + timings.len() <= 116
+  assert history == r#"{"commands":[{"cmd":"next","startTime":2,"endTime":3}]}"#
+  assert hemium.array(timings).len() == 1
+  let oversized = "long-command-name"
+  for i in 0..4 { oversized = "${oversized}${oversized}" }
+  record(mut state, oversized, 3, 4)
+  log_custom_event(mut state, "vendor", oversized)
+  assert get_log_events(state, Vec.new<str>()) == history
+  assert hemium.read(state, "commandTimings") == timings
+  log_event(mut state, "quoted \" event")
+  let after = get_log_events(state, Vec.new<str>())
+  assert after.len() + hemium.read(state, "commandTimings").len() <= 116
+  assert hemium.field(after, "commands") == "[]"
+  assert hemium.read(state, "commandTimings") == "[]"
+  assert hemium.field(after, "quoted \" event") == "[0]"
+}
+
+// Appium packages/base-driver/test/unit/basedriver/ipc.spec.ts
+test "queueport circular array IPC preserves root identity and isolates subscriber copies" {
+  let state = Map.new<str,str>()
+  let payload = IpcArrayGraph {
+    arrays: [[IpcArrayItem { value: "1" }, IpcArrayItem { array_ref: .Some(0) }]]
+  }
+  assert ipc_subscribe(mut state, "foo", "bar").status == 200
+  assert ipc_subscribe(mut state, "foo", "qux").status == 200
+  assert ipc_publish_array(mut state, "foo", "baz", payload).status == 200
+  let first = ipc_next_message(mut state, "foo", "bar")
+  let graph = ipc_decode_array(hemium.field(first.body, "data")) ?? IpcArrayGraph {}
+  assert graph.arrays.len() == 1
+  assert graph.arrays[graph.root][0].value == "1"
+  assert (graph.arrays[graph.root][1].array_ref ?? 9) == graph.root
+  graph.arrays[0][0].value = "2"
+  assert payload.arrays[0][0].value == "1"
+  payload.arrays[0][0].value = "3"
+  let second = ipc_next_message(mut state, "foo", "qux")
+  assert second.body == first.body
+  let clone = ipc_decode_array(hemium.field(second.body, "data")) ?? IpcArrayGraph {}
+  assert clone.arrays[0][0].value == "1"
+  payload.arrays[0][1].array_ref = .Some(1)
+  assert ipc_publish_array(mut state, "foo", "baz", payload).status == 400
+  assert ipc_get_message(state, "foo").body == first.body
+}
+
+test "queueport rejected IPC payloads leave latest message and listener queues untouched" {
+  let state = Map.new<str,str>()
+  state.insert("ipcMaxObjSize", "20")
+  state.insert("now", "00013")
+  assert ipc_subscribe(mut state, "a/b", "subscriber").status == 200
+  assert ipc_publish(mut state, "a/b", "publisher", r#"{"x":2}"#).status == 200
+  let last = ipc_get_message(state, "a/b")
+  assert hemium.field(last.body, "timestampMs") == "13"
+  assert ipc_publish(mut state, "a/b", "publisher", "{").status != 200
+  assert ipc_publish(mut state, "a/b", "publisher", r#""too much data to publish""#).status != 200
+  assert ipc_next_message(mut state, "a/b", "subscriber").body == last.body
+  assert ipc_next_message(mut state, "a/b", "subscriber").body == "null"
+  assert ipc_get_message(state, "a/b").body == last.body
+}

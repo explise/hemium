@@ -42,7 +42,7 @@ priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
     if server.options.plugins.contains("fake") { session.state.insert("fakePlugin", "true") }
     session.state.insert("fakePluginArgs", server.options.fake_plugin_args.clone())
     session.state.insert("cliArgs", server.options.fake_driver_args.clone())
-    session.state.insert("now", "$wall")
+    hemium.events.command_started(mut session.state, "createSession", wall)
     let initialized = hemium.timeouts.init(mut session.state, caps)
     if initialized.status != 200 { return initialized }
     if driver == "fake" {
@@ -79,7 +79,7 @@ priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
     server.session_sequence += 1
     session.creation_order = server.session_sequence
     let effective = read(session.state, "caps")
-    hemium.events.log_event(mut session.state, "newSessionStarted")
+    hemium.events.command_finished(mut session.state, "createSession", wall, wall + (session.last - now), true)
     server.sessions.insert(id.clone(), move session)
     ok("{\"sessionId\":${quote(id)},\"capabilities\":$effective}")
 }
@@ -231,16 +231,30 @@ pub fn Server.dispatch(mut server: Server, method: str, path: str, body: str, no
     if hit.command == "getAppiumSessions" { return server.discover() }
     let id = read(hit.params, "sessionId")
     let .Some(s) = server.sessions.remove(id) else { return err("invalid session id", "") }
-    s.state.insert("now", "$wall")
+    let operation = hit.command.clone()
+    if hit.command == "execute" {
+        // Store registered names only. An anonymous script can contain user data.
+        let script = text(body, "script")
+        if server.options.plugins.contains("fake") {
+            if hemium.plugins.base_lookup_execute(server.fake_plugin.base, script) is .Some(entry) {
+                operation = entry.command.clone()
+            }
+        }
+        if s.remote.is_empty() && operation == "execute" && !field(hemium.inspector.EXECUTE, script).is_empty() {
+            operation = hemium.events.clarify_command_name("execute", script, hemium.inspector.EXECUTE)
+        }
+    }
+    hemium.events.command_started(mut s.state, operation, wall)
+    hemium.timeouts.begin_command(mut s.state)
     let target = if s.remote.is_empty() || query.is_empty() { path.clone() } else { "$path?$query" }
     let reply = session_command(mut s, server, hit, method, target, body)
-    if hit.command != "deleteSession" {
-        let finish = std.sys.Clock.now() / 1000000
-        s.last = finish
-        let elapsed = if finish >= now { finish - now } else { 0 }
-        hemium.events.record(mut s.state, hit.command, wall, wall + elapsed)
-        server.sessions.insert(id.clone(), move s)
-    }
+    let finish = std.sys.Clock.now() / 1000000
+    let elapsed = if finish >= now { finish - now } else { 0 }
+    let keep = hit.command != "deleteSession"
+    s.last = now + elapsed
+    hemium.timeouts.finish_command(mut s.state, s.last, keep)
+    hemium.events.command_finished(mut s.state, operation, wall, wall + elapsed, reply.status == 200)
+    if keep { server.sessions.insert(id.clone(), move s) }
     reply
 }
 
