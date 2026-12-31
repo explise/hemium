@@ -65,9 +65,144 @@ test "support wraps legacy and W3C elements and handles Unicode text" {
   assert base64_encode([97, 98, 99]) == "YWJj"
 }
 
-test "support only considers path descendants after normalization" {
+test "support compares normalized paths on directory boundaries" {
   assert is_sub_path("/tmp/foo/", "/tmp/foo/bar")
   assert !is_sub_path("/tmp/foo", "/tmp/foobar")
   assert !is_sub_path("/tmp/foo", "/tmp/foo/../out")
   assert is_same_destination("/tmp/a/b/..", "/tmp/a/")
+}
+
+// The utility matrix follows packages/support/test/unit/util.spec.ts.
+test "utilport escapes spaces independently without disturbing ordinary paths" {
+  assert escape_space("appium") == "appium"
+  assert escape_space("/Applications/ Xcode 6.1.1.app/Contents/Developer") == "/Applications/\\ Xcode\\ 6.1.1.app/Contents/Developer"
+  assert escape_space("appium   space") == "appium\\ \\ \\ space"
+  assert escape_space("a\tb") == "a\tb"
+}
+
+test "utilport escapes regex metacharacters and optional quote characters" {
+  assert escape_regexp("a+b*c?.(x)[y]{z}|^$$\\") == "a\\+b\\*c\\?\\.\\(x\\)\\[y\\]\\{z\\}\\|\\^\\$$\\\\"
+  assert escape_special_chars_basic("/\\\n\r\t\"") == "\\/\\\\\\n\\r\\t\\\""
+  assert escape_special_chars("it's", "'") == "it\\'s"
+  assert escape_special_chars("βγ", "β") == "\\βγ"
+}
+
+test "utilport truncation counts UTF-16 units and preserves whole Unicode scalars" {
+  assert truncate_string_default("short") == "short"
+  assert truncate_string_default("abcdefghijklmnopqrstuvwxyz0123456789") == "abcdefghijklmnopqrstuvwxyz012…"
+  assert truncate_string("abcdefghijklmnopqrstuvwxyz", 10) == "abcdefghi…"
+  assert truncate_string_with("abcdefghijklmnopqrstuvwxyz", 10, "..") == "abcdefgh.."
+  assert truncate_string("hello world", 0) == "…"
+  assert truncate_string("ab😀cd", 4) == "ab…"
+  assert truncate_string("ab😀cd", 5) == "ab😀…"
+  assert truncate_string("ab😀cd", 6) == "ab😀cd"
+  assert truncate_string_with("abcdef", 4, "🎁") == "ab🎁"
+  assert truncate_string_with("😀😀", 1, "") == ""
+  assert truncate_string_with("abc", 1, "...") == "..."
+}
+
+test "utilport JSON deep equality ignores key order but preserves type and array order" {
+  let left = r#"{"a":[1,{"b":"c"}],"other":true}"#
+  assert is_equal(left, r#"{"other":true,"a":[1.0,{"b":"\u0063"}]}"#)
+  assert !is_equal(left, r#"{"a":[1,{"b":"d"}],"other":true}"#)
+  assert !is_equal(left, r#"{"other":true,"a":[{"b":"c"},1]}"#)
+  assert !is_equal("null", "{}") && !is_equal("false", "0")
+  assert !is_equal("[1]", "[1,2]") && !is_equal("0", "-0")
+  assert is_equal("[null, false, 12]", "[null,false,1.2e1]")
+  assert is_equal("NaN", "NaN") && !is_equal("x", "y")
+}
+
+test "utilport plain objects and empty JSON values distinguish strings from containers" {
+  for raw in ["{}", r#"{"x":1}"#, r#"{"constructor":"ordinary data"}"#] { assert is_plain_object(raw) }
+  for raw in ["[]", "null", "false", "4", "\"{}\"", "invalid"] { assert !is_plain_object(raw) }
+  for raw in ["", "null", "false", "0", "{}", "[]", "\"\""] { assert is_empty_value(raw) }
+  for raw in ["\"x\"", "\" \"", "[1]", r#"{"a":null}"#] { assert !is_empty_value(raw) }
+}
+
+test "utilport filterObject preserves explicit nulls and passes the unmodified source to predicates" {
+  let obj = hemium.obj(r#"{"a":"a","b":"b","c":null,"d":"a","e":""}"#)
+  obj.insert("absent", "")
+  assert hemium.pack(filter_object_drop_empty(obj)) == r#"{"a":"a","b":"b","c":null,"d":"a","e":""}"#
+  assert hemium.pack(filter_object_by_value(obj, "\"a\"")) == r#"{"a":"a","d":"a"}"#
+  assert hemium.pack(filter_object_by_prefix(obj, "\"b")) == r#"{"b":"b"}"#
+  let filtered = filter_object_where(obj) { value, original =>
+    value == hemium.read(original, "a") || value == "null"
+  }
+  assert hemium.pack(filtered) == r#"{"a":"a","c":null,"d":"a"}"#
+  assert obj.len() == 6 && obj.contains("absent")
+}
+
+test "utilport unwrapElement prioritizes a present W3C id even when it is zero, null or empty" {
+  for raw in ["4", "null", r#"{"RANDOM":4}"#] { assert unwrap_element(raw) == raw }
+  assert unwrap_element(r#"{"ELEMENT":4}"#) == "4"
+  let key = w3c_element_id()
+  for id in ["5", "0", "null", "false"] {
+    assert unwrap_element("{\"$key\":$id,\"ELEMENT\":7}") == id
+  }
+  assert unwrap_element("{\"$key\":\"\",\"ELEMENT\":\"legacy\"}") == ""
+  let numeric = wrap_element_value("123")
+  assert hemium.field(numeric, "ELEMENT") == "123" && hemium.field(numeric, key) == "123"
+  assert hemium.text(wrap_element("123"), "ELEMENT") == "123"
+}
+
+test "utilport size conversion accepts decimal prefixes and reports invalid input" {
+  assert to_readable_size_string("0") == "0 B"
+  assert to_readable_size_string("2060") == "2.01 KB"
+  assert to_readable_size_string(" +2060.8 bytes") == "2.01 KB"
+  assert to_readable_size_string_from_u64(3 * MIB + 10 * KIB) == "3.01 MB"
+  assert to_readable_size_string_from_u64(5 * GIB) == "5.00 GB"
+  for raw in ["asdasd", "-5", "", "+ 2", "18446744073709551616"] {
+    assert to_readable_size_string_checked(raw).error()?.contains("Cannot convert")
+  }
+}
+
+test "utilport subpath accepts the normalized root itself and rejects siblings and escapes" {
+  for candidate in ["/root", "/root/some", "/root/some/other/../../.", "/root/some/", "/root/..some"] {
+    assert is_sub_path("/root", candidate)
+  }
+  for candidate in ["/root/some//../..", "/root-backup/some", "/rootly", "/root/../tmp"] {
+    assert !is_sub_path("/root", candidate)
+  }
+  assert is_sub_path_checked("/root", "some/..").error()?.contains("absolute")
+  assert is_sub_path_checked("relative", "/root").is_err()
+  assert is_sub_path_checked("C:\\Root", "c:\\ROOT\\child", .Windows).value()?
+  assert !is_sub_path_checked("C:\\Root", "D:\\Root\\child", .Windows).value()?
+}
+
+test "utilport version operators include prerelease precedence and reject invalid operands" {
+  let beta = "2.0.0-beta.1"
+  for op in [">", ">=", "!="] { assert compare_versions(beta, op, "1.9.9") }
+  for op in ["<", "<=", "!="] { assert compare_versions(beta, op, "2.0.0") }
+  for op in ["=", "==", ">=", "<="] { assert compare_versions(beta, op, beta) }
+  for op in [">", "<", "!="] { assert !compare_versions(beta, op, beta) }
+  assert compare_versions(beta, ">", "1.9.9-beta.1")
+  assert !compare_versions(beta, "<", "1.9.9")
+  assert compare_versions("2.0.0-beta.10", ">", "2.0.0-beta.2")
+  assert compare_versions("2.0.0-alpha.1", "<", beta)
+  assert compare_versions_checked("undefined", "<", "11.0").is_err()
+  assert compare_versions_checked("11.0", "==", "null").is_err()
+  assert compare_versions_checked("12.0", "abc", "10").error()?.contains("not supported")
+  assert !compare_versions("12.0", "abc", "10")
+}
+
+test "utilport quoting preserves apostrophes, history punctuation and empty arguments as data" {
+  assert quote_one("O'Brien!") == r#"'O'"'"'Brien!'"#
+  assert quote(["plain", "O'Brien!", ""]) == r#"plain 'O'"'"'Brien!' ''"#
+  assert quote(["a", "b", "c d"]) == "a b 'c d'"
+  assert quote(["a", "b", "it's a \"neat thing\""]) == r#"a b "it's a \"neat thing\"""#
+  assert quote(["$$", "`", "'"]) == "\\$$ \\` \"'\""
+  assert quote_one("'!") == r#"''"'"'!'"#
+  assert quote_one("a\\'!b") == r#"'a\'"'"'!b'"#
+  assert quote_one("a'$$b") == "\"a'\\$$b\""
+  assert quote([]).is_empty()
+  assert quote(["a\nb"]) == "'a\nb'"
+}
+
+test "utilport pluralization and uniqueness preserve count and encounter order" {
+  assert pluralize("word", 2) == "words"
+  assert pluralize("word", 2, true) == "2 words"
+  assert pluralize("word", 1, true) == "1 word"
+  assert pluralize("city", 2) == "cities" && pluralize("box", 0) == "boxes"
+  assert hemium.list(uniq(["1", "2", "1", "3", "2"])) == "[1,2,3]"
+  assert uniq([]).is_empty()
 }

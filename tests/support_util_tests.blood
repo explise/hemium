@@ -1,0 +1,206 @@
+// Adapted from packages/support/test/unit/util.spec.ts.
+namespace hemium.support
+
+test "utilport hasValue distinguishes null, missing and NaN from false and empty values" {
+    assert !has_value(.None) && !has_value(.Some("NaN"))
+    assert has_value(.Some("")) && has_value(.Some("0"))
+    for missing in ["", "null", "NaN", "undefined"] { assert !has_json_value(missing) }
+    for present in ["0", "false", "true", "{}", "[]", "\"\"", "\"null\"", "\"NaN\""] {
+        assert has_json_value(present)
+    }
+}
+
+test "utilport hasContent only accepts nonempty strings including whitespace" {
+    assert !has_content(.None) && !has_content(.Some(""))
+    assert has_content(.Some("string"))
+    for raw in ["", "NaN", "null", "false", "true", "0", "[]", "{}", "\"\""] {
+        assert !has_json_content(raw)
+    }
+    for text in ["string", " ", "0", "false", "NaN"] { assert has_json_content(hemium.quote(text)) }
+}
+
+test "utilport safeJsonParse preserves arrays, scalars and invalid input" {
+    for raw in [r#"{"a":"a","b":"b"}"#, r#"["a","b"]"#, "[1]", "[true]", r#"["null"]"#, r#"["{}"]"#,
+                "null", "42", "true", "str", "not a JSON value", "{", r#"{"toString":"1"}"#] {
+        assert safe_json_parse(raw) == raw
+    }
+    assert safe_json_parse("  42  ") == "42"
+    assert safe_json_parse(" [ 1, 2 ] ") == "[1,2]"
+}
+
+test "utilport jsonStringify indents by two and converts native bytes to readable text" {
+    let obj = r#"{"k1":"v1","k2":"v2","k3":"v3"}"#
+    assert json_stringify(obj) == "{\n  \"k1\": \"v1\",\n  \"k2\": \"v2\",\n  \"k3\": \"v3\"\n}"
+    let buffer = json_buffer("hi how are you today")
+    assert json_stringify("{\"k3\":$buffer}").contains("hi how are you today")
+    let bytes: Vec<u8> = [65,255,66]
+    assert hemium.string(json_buffer(bytes)) == "A�B"
+}
+
+test "utilport replacers receive readable buffers, nested values and decimal array indices" {
+    let buffer = json_buffer("hi how are you today")
+    let raw = "{\"k1\":\"v1\",\"k2\":\"v2\",\"k3\":$buffer,\"k4\":{\"k5\":\"v5\"},\"k6\":[\"v6\",true]}"
+    let upper = json_stringify_with(raw, 2) { _key, value =>
+        if hemium.kind(value) == "string" { hemium.quote(std.text.ascii_upper_str(hemium.string(value))) }
+        else { value.clone() }
+    }
+    assert hemium.text(upper, "k1") == "V1" && hemium.text(upper, "k2") == "V2"
+    assert hemium.text(upper, "k3") == "HI HOW ARE YOU TODAY"
+    assert hemium.text(hemium.field(upper, "k4"), "k5") == "V5"
+    assert hemium.string(hemium.array(hemium.field(upper, "k6"))[0]) == "V6"
+    let selected = json_stringify_with(r#"{"a":1,"b":[1,2,3]}"#, 0) { key, value =>
+        if key == "a" || key == "1" { "" } else { value.clone() }
+    }
+    assert selected == r#"{"b":[1,null,3]}"#
+}
+
+test "utilport truncation coerces non-strings and preserves negative zero" {
+    assert truncate_value("").is_empty() && truncate_value("null").is_empty()
+    assert truncate_value("123456", 5) == "1234…"
+    assert truncate_value(r#"{"a":1}"#, 8) == "[object…"
+    assert truncate_value("-0") == "-0"
+    assert truncate_value(r#"["a",null,"b"]"#) == "a,,b"
+    assert truncate_value(hemium.quote("😀123"), 3) == "😀…"
+}
+
+test "utilport data argument formatting keeps numbers, booleans, null and undefined distinct" {
+    assert quote_values(["\"a\"", "1", "true", "false"]) == "a 1 true false"
+    assert quote_values(["\"a\"", "1", "null", ""]) == "a 1 null undefined"
+    assert quote_values(["\"a\"", "\"\""]) == "a ''"
+}
+
+test "utilport same destination follows links and requires all filesystem targets to exist" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.write_text("/tmp/a", "identical")?
+        std.sys.write_text("/tmp/b", "identical")?
+        assert same_file(["/tmp/a", "/tmp/../tmp/a"])
+        assert same_file(["/tmp", "/tmp/."])
+        assert !same_file(["/tmp/a", "/tmp/b"])
+        assert !same_file(["/tmp/a", "/tmp/missing"])
+        assert !same_file(["/gone", "/gone"])
+        std.sys.Fs.link_os(std.path.OsPath.from_str("/tmp/a"), std.path.OsPath.from_str("/tmp/hard"))?
+        std.sys.Fs.symlink("/tmp/a", "/tmp/link")?
+        assert same_file(["/tmp/a", "/tmp/hard", "/tmp/link", "/tmp/a"])
+        assert !same_file(["/tmp/a", "/tmp/hard", "/tmp/b"])
+    }
+}
+
+test "utilport same file identity requires the same device and nonzero file number" {
+    let a = std.sys.Stat { kind: .File, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 23, dev: 1 }
+    let b = a.clone()
+    assert same_identity(a, b)
+    b.dev = 2
+    assert !same_identity(a, b)
+    b.dev = 1
+    b.inode_hi = 1
+    assert !same_identity(a, b)
+    a.inode = 0
+    assert !same_identity(a, a)
+}
+
+test "utilport memoization uses the first argument and caches only successful results" {
+    let cache = Memo.new()
+    defer cache.close()
+    let calls: u64 = 0
+    let first = cache.by_first(["1", "2"]) { args =>
+        calls += 1
+        .Ok(std.text.join(args, "+"))
+    }?
+    let second = cache.by_first(["1", "999"]) { args =>
+        calls += 1
+        .Ok(std.text.join(args, "+"))
+    }?
+    assert first.value()? == "1+2" && second.value()? == "1+2"
+    assert calls == 1
+    let failure = cache.get_or_load("retry") { .Err("boom") }?
+    assert failure.error()? == "boom" && cache.lookup("retry").is_none()
+    let recovered = cache.get_or_load("retry") { .Ok("") }?
+    let repeated = cache.get_or_load("retry") { .Err("unexpected retry") }?
+    assert recovered.value()?.is_empty() && repeated.value()?.is_empty()
+}
+
+test "utilport explicit memo keys can include context and group equivalent arguments" {
+    let cache = Memo.new()
+    defer cache.close()
+    let calls: u64 = 0
+    let values: Vec<u64> = [2, 4, 3, 5]
+    for n in values {
+        let parity = n % 2
+        let key = "ctx-$parity"
+        let loaded = cache.get_or_load(key) {
+            calls += 1
+            .Ok("ctx:$n")
+        }?
+        if parity == 0 { assert loaded.value()? == "ctx:2" }
+        else { assert loaded.value()? == "ctx:3" }
+    }
+    assert calls == 2
+    assert cache.lookup("another-0").is_none()
+}
+
+test "utilport cache invalidation isolates a newer load from a late rejection" {
+    let cache = Memo.new()
+    defer cache.close()
+    let other = cache.share()
+    defer other.close()
+    let early = cache.get_or_load("key") {
+        other.invalidate("key")
+        let later = other.get_or_load("key") { .Ok("42") } ?? .Err("cancelled")
+        assert later.is_ok()
+        .Err("late")
+    }?
+    assert early.error()? == "late"
+    assert (cache.lookup("key") ?? "") == "42"
+    cache.invalidate("key")
+    assert other.lookup("key").is_none()
+}
+
+priv fn competing_load(cache: Memo, answer: str) -> str {
+    let local = cache.share()
+    defer local.close()
+    let result = local.get_or_load("shared") { .Ok(answer.clone()) } ?? .Err("cancelled")
+    result.unwrap_or("")
+}
+
+test "utilport two scheduled callers observe one cached result for the same key" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let cache = Memo.new()
+        defer cache.close()
+        let (left, right) = scope {
+            let a = fork { competing_load(cache, "left") }
+            let b = fork { competing_load(cache, "right") }
+            (std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b))
+        }
+        assert left == right && (left == "left" || left == "right")
+        assert (cache.lookup("shared") ?? "") == left
+    }
+}
+
+test "utilport invalidation also prevents an old success from overwriting a fresh entry" {
+    let cache = Memo.new()
+    defer cache.close()
+    let old = cache.get_or_load("key") {
+        cache.invalidate("key")
+        let new_value = cache.get_or_load("key") { .Ok("new") } ?? .Err("cancelled")
+        assert new_value.is_ok()
+        .Ok("old")
+    }?
+    assert old.value()? == "old"
+    assert (cache.lookup("key") ?? "") == "new"
+}
+
+test "utilport a failed load retries each time and never leaves an empty success entry" {
+    let cache = Memo.new()
+    defer cache.close()
+    let calls: u64 = 0
+    for attempt in 1..=2 {
+        let failed = cache.get_or_load("k") {
+            calls += 1
+            .Err("failed $calls")
+        }?
+        assert failed.error()? == "failed $attempt"
+        assert cache.lookup("k").is_none()
+    }
+    assert calls == 2
+}

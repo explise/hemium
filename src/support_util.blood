@@ -1,0 +1,175 @@
+// JSON, filesystem and memoization helpers from packages/support/lib/util.ts.
+namespace hemium.support
+
+/// Wire values are JSON fragments. Missing fields use the empty fragment,
+/// which is separate from the two quotation marks encoding an empty string.
+pub fn has_json_value(raw: str) -> bool {
+    let kind = hemium.kind(raw)
+    !kind.is_empty() && kind != "null"
+}
+
+pub fn has_json_content(raw: str) -> bool {
+    !hemium.string(raw).is_empty()
+}
+
+priv fn display_value(raw: str, nullish_empty: bool) -> str {
+    let kind = hemium.kind(raw)
+    if kind == "string" { return hemium.string(raw) }
+    if kind == "object" { return "[object Object]" }
+    if kind == "array" {
+        let entries = Vec.new<str>()
+        for value in hemium.array(raw) { entries.push(display_value(value, true)) }
+        return std.text.join(entries, ",")
+    }
+    if nullish_empty && (kind == "null" || raw.is_empty()) { return "" }
+    if raw.is_empty() { return "undefined" }
+    raw.trim()
+}
+
+pub fn truncate_value(raw: str, max_length: u64 = 30, omission: str = "…") -> str {
+    truncate_string_with(display_value(raw, true), max_length, omission)
+}
+
+pub fn quote_values(values: Vec<str>) -> str {
+    let args = Vec.new<str>()
+    for item in values { args.push(display_value(item, false)) }
+    quote(args)
+}
+
+/// Convert the bytes of a native buffer before passing it to a JSON
+/// replacer. A plain object with fields named "type" and "data" stays intact.
+pub fn json_buffer(bytes: [u8]) -> str {
+    hemium.quote(std.text.from_utf8_lossy(bytes))
+}
+
+priv fn replace_json(key: str, value: str, replace: (str, str) -> str, depth: u64) -> str {
+    if depth > std.json.MAX_DEPTH { return "" }
+    let changed = replace(key, value)
+    let kind = hemium.kind(changed)
+    if kind.is_empty() { return "" }
+    if kind == "object" {
+        let source = hemium.obj(changed)
+        let output = Map.new<str,str>()
+        for name in source.keys_view() {
+            let raw = replace_json(name, hemium.read(source, name), replace, depth + 1)
+            if !raw.is_empty() { output.insert(name.clone(), move raw) }
+        }
+        return hemium.pack(output)
+    }
+    if kind == "array" {
+        let source = hemium.array(changed)
+        let output = Vec.new<str>()
+        for i in 0..source.len() {
+            let raw = replace_json("$i", source[i], replace, depth + 1)
+            if raw.is_empty() { output.push("null") }
+            else { output.push(move raw) }
+        }
+        return hemium.list(output)
+    }
+    changed
+}
+
+/// Replacers receive (key, JSON value), starting at the empty root key.
+/// Returning "" omits an object field or becomes null at an array index.
+pub fn json_stringify_with(raw: str, indent: u64, replace: (str, str) -> str) -> str {
+    if hemium.kind(raw).is_empty() { return raw.clone() }
+    let text = replace_json("", raw, replace, 0)
+    if text.is_empty() || indent == 0 { return text }
+    let options = std.json.PrettyOptions { indent: std.num.min(indent, 10) }
+    std.json.format_pretty_with(text, options) ?? text.clone()
+}
+
+priv fn same_identity(first: std.sys.Stat, other: std.sys.Stat) -> bool {
+    let .Some(id) = first.file_id() else { return false }
+    let .Some(next) = other.file_id() else { return false }
+    id == next
+}
+
+/// Appium's filesystem-backed isSameDestination. Missing targets never
+/// match, and distinct paths require a known device and file identity.
+pub fn same_file(paths: Vec<str>) -> bool needs { std.sys.Fs } {
+    if paths.len() < 2 || paths[0].is_empty() { return false }
+    let .Ok(first) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(paths[0])) else { return false }
+    for i in 1..paths.len() {
+        if paths[i] == paths[0] { continue }
+        let .Ok(other) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(paths[i])) else { return false }
+        if !same_identity(first, other) { return false }
+    }
+    true
+}
+
+priv struct MemoEntry {
+    generation: u64 = 0
+    value: Option<str> = .None
+}
+
+/// A per-owner cache for native operations returning text or JSON. Concurrent
+/// callers share a single computation and only successful values persist.
+pub struct Memo {
+    priv entries: std.sync.Shared<std.sync.Mutex<Map<str,MemoEntry>>>
+    priv pending: std.sync.SingleFlight<str,str,str>
+}
+
+pub fn Memo.new() -> Memo {
+    Memo {
+        entries: std.sync.Shared.new_mutex(Map.new<str,MemoEntry>()),
+        pending: std.sync.SingleFlight.new<str,str,str>(),
+    }
+}
+
+pub fn Memo.share(memo: Memo) -> Memo {
+    Memo { entries: memo.entries.share(), pending: memo.pending.share() }
+}
+
+pub fn Memo.close(move memo: Memo) {
+    let Memo { entries, pending } = move memo
+    std.sync.Shared.release_mutex(move entries)
+    std.sync.SingleFlight.release(move pending)
+}
+
+priv fn Memo.current(memo: Memo, key: str) -> MemoEntry {
+    memo.entries.with_mutex() { mut items => items.get(key) ?? MemoEntry {} }
+}
+
+pub fn Memo.lookup(memo: Memo, key: str) -> Option<str> {
+    memo.current(key).value
+}
+
+/// A late completion for the old generation must not affect a newer value.
+pub fn Memo.invalidate(memo: Memo, key: str) {
+    memo.entries.with_mutex() { mut items =>
+        let previous = items.get(key) ?? MemoEntry {}
+        items.insert(key.clone(), MemoEntry { generation: previous.generation + 1 })
+    }
+}
+
+priv fn Memo.load(memo: Memo, key: str, generation: u64, work: () -> Result<str,str>) -> Result<str,str> {
+    let current = memo.current(key)
+    if current.generation == generation && current.value is .Some(hit) { return .Ok(move hit) }
+    let result = work()
+    if result is .Ok(text) {
+        memo.entries.with_mutex() { mut items =>
+            let entry = items.get(key) ?? MemoEntry {}
+            if entry.generation == generation {
+                items.insert(key.clone(), MemoEntry { generation, value: .Some(text.clone()) })
+            }
+        }
+    }
+    result
+}
+
+/// For a custom resolver, pass the computed key directly. The callback runs
+/// outside the cache mutex so unrelated keys can proceed independently.
+pub fn Memo.get_or_load(memo: Memo, key: str, work: () -> Result<str,str>) -> Result<str,str>
+    fails { std.tasks.Cancelled } {
+    let entry = memo.current(key)
+    if entry.value is .Some(hit) { return .Ok(move hit) }
+    let generation = entry.generation
+    memo.pending.run_cloned("$generation:$key") { memo.load(key, generation, work) }?
+}
+
+pub fn Memo.by_first(memo: Memo, args: Vec<str>, work: Vec<str> -> Result<str,str>) -> Result<str,str>
+    fails { std.tasks.Cancelled } {
+    let key = if args.is_empty() { "" } else { hemium.quote(args[0]) }
+    memo.get_or_load(key) { work(args) }?
+}

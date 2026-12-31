@@ -146,24 +146,10 @@ pub fn has_content(val: Option<str>) -> bool {
 }
 
 pub fn escape_space(text: str) -> str {
-  let out = std.bytes.Bytes.with_capacity(text.len() + 8)
-  let i: u64 = 0
-  while i < text.len() {
-    let b = text.byte(i)
-    if b == 32 {
-      out.push_byte(92)
-      out.push_byte(32)
-    } else {
-      out.push_byte(b)
-    }
-    i += 1
-  }
-  return out.to_str() ?? text.clone()
+  text.replace(" ", "\\ ")
 }
 
 pub fn escape_special_chars(text: str, quote_escape: str) -> str {
-  let has_quote: bool = quote_escape.len() > 0
-  let qb: u8 = if has_quote { quote_escape.byte(0) } else { 0 }
   let out = std.bytes.Bytes.with_capacity(text.len() + 8)
   let i: u64 = 0
   while i < text.len() {
@@ -192,15 +178,14 @@ pub fn escape_special_chars(text: str, quote_escape: str) -> str {
     } else if b == 34 {
       out.push_byte(92)
       out.push_byte(34)
-    } else if has_quote && b == qb {
-      out.push_byte(92)
-      out.push_byte(b)
     } else {
       out.push_byte(b)
     }
     i += 1
   }
-  return out.to_str() ?? text.clone()
+  let escaped = out.to_str() ?? text.clone()
+  if quote_escape.is_empty() { return escaped }
+  escaped.replace(quote_escape, "\\$quote_escape")
 }
 
 pub fn escape_special_chars_basic(text: str) -> str {
@@ -222,36 +207,24 @@ pub fn escape_regexp(value: str) -> str {
   return out.to_str() ?? value.clone()
 }
 
+/// Appium budgets UTF-16 code units, including the omission. Never cut a surrogate pair.
 pub fn truncate_string_with(value: str, max_length: u64, omission: str) -> str {
-  if max_length == 0 {
-    return omission.clone()
+  if max_length == 0 { return omission.clone() }
+  if value.len() <= max_length { return value.clone() }
+  let suffix = std.utf16.utf8_to_utf16(omission).len()
+  let capacity: u64 = if suffix < max_length { max_length - suffix } else { 0 }
+  // Stop at the first excess scalar instead of transcoding a potentially large log.
+  let units: u64 = 0
+  let offset: u64 = 0
+  let cut: u64 = 0
+  while offset < value.len() {
+    let scalar = std.text.decode_char(value, offset)
+    units += if scalar.len == 4 { 2 } else { 1 }
+    if units > max_length { return "${value[0..cut]}$omission" }
+    offset += scalar.len
+    if units <= capacity { cut = offset }
   }
-  let count: u64 = utf8_char_count(value)
-  if count <= max_length {
-    return value.clone()
-  }
-  let omission_count: u64 = utf8_char_count(omission)
-  if max_length <= omission_count {
-    return omission.clone()
-  }
-  let content_length: u64 = max_length - omission_count
-  let out = std.bytes.Bytes.with_capacity(value.len())
-  let i: u64 = 0
-  let chars: u64 = 0
-  while i < value.len() {
-    let b = value.byte(i)
-    let continuation: bool = b >= 128 && b < 192
-    if !continuation {
-      if chars >= content_length {
-        break
-      }
-      chars += 1
-    }
-    out.push_byte(b)
-    i += 1
-  }
-  let prefix = out.to_str() ?? ""
-  return "${prefix}${omission}"
+  value.clone()
 }
 
 pub fn truncate_string(value: str, max_length: u64) -> str {
@@ -304,58 +277,67 @@ pub fn is_plain_object(raw: str) -> bool {
   return hemium.kind(raw) == "object"
 }
 
-pub fn is_equal(left: str, right: str) -> bool {
-  if left == right {
-    return true
+priv fn equal_nodes(a: std.json.DocNode, b: std.json.DocNode) -> bool {
+  match a.kind() {
+    .Null => b.is_null(),
+    .Bool => b.is_bool() && a.as_bool() == b.as_bool(),
+    .Str => b.is_str() && a.as_str() == b.as_str(),
+    .Number => {
+      if !b.is_number() { return false }
+      let .Some(x) = a.as_f64() else { return a.encode() == b.encode() }
+      let .Some(y) = b.as_f64() else { return false }
+      // Node's deep strict comparison distinguishes positive and negative zero.
+      x.to_bits() == y.to_bits()
+    },
+    .Array => {
+      if !b.is_array() || a.len() != b.len() { return false }
+      for i in 0..a.len() {
+        let .Some(x) = a.at(i) else { return false }
+        let .Some(y) = b.at(i) else { return false }
+        if !equal_nodes(x, y) { return false }
+      }
+      true
+    },
+    .Object => {
+      if !b.is_object() || a.len() != b.len() { return false }
+      let fields = a.fields()
+      loop {
+        let .Some(field) = fields.next(a) else { break }
+        let .Some(other) = b.get(field.key_str()) else { return false }
+        if !equal_nodes(field.value, other) { return false }
+      }
+      true
+    },
   }
-  let l = std.json.format_pretty(left) ?? left.clone()
-  let r = std.json.format_pretty(right) ?? right.clone()
-  return l == r
 }
 
-pub fn filter_object_drop_empty(obj: Map<str,str>) -> Map<str,str> {
+pub fn is_equal(left: str, right: str) -> bool {
+  if left == right { return true }
+  let .Ok(a) = try std.json.Doc.parse(left) else { return false }
+  let .Ok(b) = try std.json.Doc.parse(right) else { return false }
+  equal_nodes(a.root(), b.root())
+}
+
+pub fn filter_object_where(obj: Map<str,str>, keep: (str, Map<str,str>) -> bool) -> Map<str,str> {
   let out = Map.new<str,str>()
-  let keys = obj.keys_view()
-  let i: u64 = 0
-  while i < keys.len() {
-    let key = keys[i].clone()
-    let val = obj.get(key.clone()) ?? ""
-    if val.len() > 0 {
-      out.insert(move key, move val)
-    }
-    i += 1
+  for key in obj.keys_view() {
+    let value = hemium.read(obj, key)
+    if keep(value, obj) { out.insert(key.clone(), move value) }
   }
-  return out
+  out
+}
+
+// In a map of JSON fragments an absent value is "", distinct from null and the JSON string "".
+pub fn filter_object_drop_empty(obj: Map<str,str>) -> Map<str,str> {
+  filter_object_where(obj) { value, _source => !value.is_empty() }
 }
 
 pub fn filter_object_by_value(obj: Map<str,str>, wanted: str) -> Map<str,str> {
-  let out = Map.new<str,str>()
-  let keys = obj.keys_view()
-  let i: u64 = 0
-  while i < keys.len() {
-    let key = keys[i].clone()
-    let val = obj.get(key.clone()) ?? ""
-    if val == wanted {
-      out.insert(move key, move val)
-    }
-    i += 1
-  }
-  return out
+  filter_object_where(obj) { value, _source => value == wanted }
 }
 
 pub fn filter_object_by_prefix(obj: Map<str,str>, prefix: str) -> Map<str,str> {
-  let out = Map.new<str,str>()
-  let keys = obj.keys_view()
-  let i: u64 = 0
-  while i < keys.len() {
-    let key = keys[i].clone()
-    let val = obj.get(key.clone()) ?? ""
-    if val.starts_with(prefix) {
-      out.insert(move key, move val)
-    }
-    i += 1
-  }
-  return out
+  filter_object_where(obj) { value, _source => value.starts_with(prefix) }
 }
 
 pub fn format_binary_size(bytes: u64, unit: u64, suffix: str) -> str {
@@ -381,32 +363,41 @@ pub fn to_readable_size_string_from_u64(bytes: u64) -> str {
   return "${bytes} B"
 }
 
-pub fn to_readable_size_string(bytes: str) -> str {
-  let parsed = parse_leading_u64(bytes)
-  let .Some(n) = parsed else {
-    return "Cannot convert '${bytes}' to a readable size format"
+pub fn to_readable_size_string_checked(bytes: str) -> Result<str,str> {
+  let input = bytes.trim()
+  let magnitude = if input.starts_with("+") || input.starts_with("-") {
+    input[1..input.len()].clone()
+  } else { input.clone() }
+  if !magnitude.is_empty() && std.text.is_ascii_digit(magnitude.byte(0)) {
+    if parse_leading_u64(magnitude) is .Some(n) {
+      if !input.starts_with("-") || n == 0 { return .Ok(to_readable_size_string_from_u64(n)) }
+    }
   }
-  return to_readable_size_string_from_u64(n)
+  .Err("Cannot convert '${bytes}' to a readable size format")
+}
+
+pub fn to_readable_size_string(bytes: str) -> str {
+  match to_readable_size_string_checked(bytes) {
+    .Ok(value) => value,
+    .Err(message) => message,
+  }
+}
+
+pub fn is_sub_path_checked(parent: str, child: str, flavor: std.path.PathFlavor = .Posix) -> Result<bool,str> {
+  for path in [parent.clone(), child.clone()] {
+    if !std.path.is_abs_in(flavor, path) { return .Err("'$path' is expected to be an absolute path") }
+  }
+  let root = std.path.normalize_in(flavor, parent)
+  let candidate = std.path.normalize_in(flavor, child)
+  let same = if flavor is .Windows { std.text.eq_ignore_ascii_case(root, candidate) } else { root == candidate }
+  .Ok(same || std.path.is_under_in(flavor, candidate, root))
 }
 
 pub fn is_sub_path(parent: str, child: str) -> bool {
-  if parent.len() == 0 || child.len() == 0 {
-    return false
-  }
-  if !parent.starts_with("/") || !child.starts_with("/") {
-    return false
-  }
-  let p = strip_trailing_slash(std.path.normalize(parent))
-  let c = strip_trailing_slash(std.path.normalize(child))
-  if p == c {
-    return false
-  }
-  if p == "/" {
-    return c.len() > 1
-  }
-  return c.starts_with("${p}/")
+  is_sub_path_checked(parent, child).unwrap_or(false)
 }
 
+/// Lexical comparison for callers without filesystem access. See same_file for inode checks.
 pub fn is_same_destination(path1: str, path2: str) -> bool {
   let a = strip_trailing_slash(std.path.normalize(path1))
   let b = strip_trailing_slash(std.path.normalize(path2))
@@ -465,14 +456,17 @@ priv fn compare_prerelease(left: str, right: str) -> i64 {
 }
 
 pub fn compare_versions(ver1: str, operator: str, ver2: str) -> bool {
-  let v1 = coerce_version(ver1)
-  let v2 = coerce_version(ver2)
-  let .Some(a) = v1 else {
-    return false
+  compare_versions_checked(ver1, operator, ver2).unwrap_or(false)
+}
+
+pub fn compare_versions_checked(ver1: str, operator: str, ver2: str) -> Result<bool,str> {
+  match operator {
+    "==" | "!=" | ">" | "<" | ">=" | "<=" | "=" => {},
+    _ => return .Err("The '$operator' comparison operator is not supported"),
   }
-  let .Some(b) = v2 else {
-    return false
-  }
+  let .Some(a) = coerce_version(ver1) else { return .Err("'$ver1' cannot be coerced to a valid version number") }
+  let .Some(b) = coerce_version(ver2) else { return .Err("'$ver2' cannot be coerced to a valid version number") }
+
   let cmp: i64 = if a.major < b.major {
     -1
   } else if a.major > b.major {
@@ -488,25 +482,14 @@ pub fn compare_versions(ver1: str, operator: str, ver2: str) -> bool {
   } else {
     compare_prerelease(a.prerelease, b.prerelease)
   }
-  if operator == "==" || operator == "=" {
-    return cmp == 0
-  }
-  if operator == "!=" {
-    return cmp != 0
-  }
-  if operator == ">" {
-    return cmp > 0
-  }
-  if operator == "<" {
-    return cmp < 0
-  }
-  if operator == ">=" {
-    return cmp >= 0
-  }
-  if operator == "<=" {
-    return cmp <= 0
-  }
-  return false
+  .Ok(match operator {
+    "==" | "=" => cmp == 0,
+    "!=" => cmp != 0,
+    ">" => cmp > 0,
+    "<" => cmp < 0,
+    ">=" => cmp >= 0,
+    _ => cmp <= 0,
+  })
 }
 
 pub fn plural_form(word: str) -> str {
@@ -527,7 +510,7 @@ pub fn plural_form(word: str) -> str {
   return "${word}s"
 }
 
-pub fn pluralize(word: str, count: i64, inclusive: bool) -> str {
+pub fn pluralize(word: str, count: i64, inclusive: bool = false) -> str {
   let result = if count == 1 { word.clone() } else { plural_form(word) }
   if inclusive {
     return "${count} ${result}"
@@ -535,52 +518,31 @@ pub fn pluralize(word: str, count: i64, inclusive: bool) -> str {
   return result
 }
 
+/// Format one POSIX argument as data. The function never invokes a shell.
 pub fn quote_one(arg: str) -> str {
-  if arg.len() == 0 {
-    return "''"
+  if arg.is_empty() { return "''" }
+  if arg.contains("'") {
+    if arg.contains("!") {
+      return std.os.shell_quote(arg).replace("'\\''", "'\"'\"'")
+    }
+    let inner = arg.replace("\\", "\\\\").replace("\"", "\\\"").replace("$$", "\\$$").replace("`", "\\`")
+    return "\"$inner\""
   }
-  let safe: bool = true
-  let i: u64 = 0
-  while i < arg.len() {
+  if arg == "$$" || arg == "`" { return "\\$arg" }
+  for i in 0..arg.len() {
     let b = arg.byte(i)
-    let is_safe: bool = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45 || b == 46 || b == 47 || b == 58 || b == 64 || b == 43 || b == 44
-    if !is_safe {
-      safe = false
-      break
+    if std.text.is_ascii_alnum(b) || b == 95 || b == 45 || b == 46 || b == 47 || b == 58 || b == 64 || b == 43 || b == 44 {
+      continue
     }
-    i += 1
+    return std.os.shell_quote(arg)
   }
-  if safe {
-    return arg.clone()
-  }
-  let out = std.bytes.Bytes.with_capacity(arg.len() + 8)
-  out.push_byte(39)
-  let j: u64 = 0
-  while j < arg.len() {
-    let b = arg.byte(j)
-    if b == 39 {
-      out.push_byte(39)
-      out.push_byte(92)
-      out.push_byte(39)
-      out.push_byte(39)
-    } else {
-      out.push_byte(b)
-    }
-    j += 1
-  }
-  out.push_byte(39)
-  return out.to_str() ?? "''"
+  arg.clone()
 }
 
 pub fn quote(args: Vec<str>) -> str {
   let parts = Vec.new<str>()
-  let i: u64 = 0
-  while i < args.len() {
-    let quoted = quote_one(args[i].clone())
-    parts.push(move quoted)
-    i += 1
-  }
-  return std.text.join(parts, " ")
+  for arg in args { parts.push(quote_one(arg)) }
+  std.text.join(parts, " ")
 }
 
 pub fn hex_encode(data: Vec<u8>) -> str {
@@ -592,37 +554,39 @@ pub fn base64_encode(data: Vec<u8>) -> str {
 }
 
 pub fn unwrap_element(raw: str) -> str {
-  let k = hemium.kind(raw)
-  if k == "object" {
-    let w3c = hemium.text(raw, w3c_element_id())
-    if w3c.len() > 0 {
-      return w3c
+  let kind = hemium.kind(raw)
+  if kind == "object" {
+    for key in [w3c_element_id(), "ELEMENT"] {
+      let id = hemium.field(raw, key)
+      if id.is_empty() { continue }
+      if hemium.kind(id) == "string" { return hemium.string(id) }
+      return id
     }
-    let legacy = hemium.text(raw, "ELEMENT")
-    if legacy.len() > 0 {
-      return legacy
-    }
-    return raw.clone()
   }
-  if k == "string" {
-    return hemium.string(raw)
-  }
-  return raw.clone()
+  if kind == "string" { return hemium.string(raw) }
+  raw.clone()
+}
+
+pub fn wrap_element_value(raw_id: str) -> str {
+  let id = if hemium.kind(raw_id).is_empty() { hemium.quote(raw_id) } else { raw_id.clone() }
+  let out = Map.new<str,str>()
+  out.insert("ELEMENT", id.clone())
+  out.insert(w3c_element_id(), move id)
+  hemium.pack(out)
 }
 
 pub fn wrap_element(element_id: str) -> str {
-  let out = Map.new<str,str>()
-  out.insert("ELEMENT", hemium.quote(element_id))
-  out.insert(w3c_element_id(), hemium.quote(element_id))
-  return hemium.pack(out)
+  wrap_element_value(hemium.quote(element_id))
 }
 
+/// Pass non-JSON text through, otherwise return one compact JSON value.
 pub fn safe_json_parse(raw: str) -> str {
-  return std.json.format_pretty(raw) ?? raw.clone()
+  let .Ok(doc) = try std.json.Doc.parse(raw) else { return raw.clone() }
+  doc.encode()
 }
 
 pub fn json_stringify(raw: str) -> str {
-  return std.json.format_pretty(raw) ?? raw.clone()
+  std.json.format_pretty(raw) ?? raw.clone()
 }
 
 pub fn is_uint32_raw(raw: str) -> bool {
