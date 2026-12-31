@@ -1,0 +1,44 @@
+// Port of support/test/unit/{index,internal/layering}.spec.ts.
+// Blood checks namespace visibility at compile time. Exercise each namespace
+// as an outside consumer, then test the pinned upstream architecture graph.
+namespace hemium.support_tests
+
+test "support_api exposes system, temporary directory and utility operations to consumers" {
+    assert hemium.system.is_linux("Linux")
+    let el = hemium.support.wrap_element("demo")
+    assert hemium.support.unwrap_element(el) == "demo"
+    provide { std.sys.MemFs } {
+        let dir = hemium.system.open_temp_dir("", "/tmp")?
+        defer dir.close()?
+        assert hemium.system.temp_path(dir, "example", ".xml")? == "${dir.path()}/example.xml"
+    }
+}
+
+test "support_api resolves each relative import and requires the public internal index" {
+    let files = hemium.obj(SUPPORT_GRAPH)
+    assert files.len() == 37
+    let modules = Vec.new<hemium.archward.Module>()
+    let type_only: u64 = 0
+    for name in files.keys_view() {
+        let from_inside = name.starts_with("internal/")
+        let deps = Vec.new<hemium.archward.Dependency>()
+        for raw in hemium.array(hemium.read(files, name)) {
+            let target = hemium.string(raw)
+            let erased = target.starts_with("?")
+            if erased { target = target[1..target.len()].clone(); type_only += 1 }
+            assert files.contains(target)
+            if from_inside {
+                assert target.starts_with("internal/") && target != "internal/index.ts"
+            } else if target.starts_with("internal/") {
+                assert target == "internal/index.ts"
+            }
+            if !erased {
+                deps.push(hemium.archward.Dependency { specifier: target.clone(), resolved: target.clone() })
+            }
+        }
+        modules.push(hemium.archward.Module { source: name.clone(), dependencies: move deps })
+    }
+    assert type_only > 0
+    let .Ok(graph) = hemium.archward.graph_from_modules(modules, "") else { assert false; return }
+    assert graph.cycles.is_empty()
+}

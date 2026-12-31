@@ -45,7 +45,8 @@ map('base-driver', 'protocol/routes-w3c protocol/routes', 'routes');
 map('base-driver', 'wd-proxy/proxy wd-proxy/url', 'proxy backend');
 map('base-plugin', 'plugin', 'plugins');
 map('execute-driver-plugin', 'plugin', 'plugins');
-map('fake-driver', 'driver', 'fake fake_commands elements selectors contexts');
+map('execute-driver-plugin', 'host child-env execute-child', 'execute');
+map('fake-driver', 'driver', 'fake fake_commands elements selectors contexts fixture');
 map('fake-driver', 'command-timeout', 'sessions plugins');
 map('fake-plugin', 'plugin command-timeout', 'plugins engine');
 map('http-server', 'express/middleware express/reject-foreign-host host-upgrade', 'middleware');
@@ -76,6 +77,9 @@ map('appium', 'utils/env utils/env-resolution bootstrap/node-helpers', 'environm
 map('appium', 'utils/package-json utils/read-package utils/manifest-lock extension/import-paths extension/package-changed cli/setup-command', 'packages');
 map('appium', 'utils/npm utils/npm-registry', 'registry');
 map('support', 'internal/base64-encode-stream', 'base64_stream');
+map('support', 'index internal/layering', 'support_api');
+map('support', 'internal/http-upload', 'transfer');
+map('base-driver', 'basedriver/download-auth', 'transfer');
 map('support', 'logger/logger-force logger/logger-normal logger/logger-test', 'logging');
 map('support', 'console', 'console');
 map('support', 'system node tempdir', 'system');
@@ -114,8 +118,9 @@ for (const [key, targets] of related) {
 const lines = [
   '# Upstream unit-test inventory', '',
   'Appium 4.2.0 has ' + keys.size + ' TypeScript unit-test files under `packages/*/test/unit`. ' +
-  related.size + ' have related Hemium tests. The remaining ' + (keys.size - related.size) +
-  ' are marked **Open**.', '',
+  related.size + ' have related Hemium tests. ' +
+  (keys.size - related.size === 1 ? 'One suite is marked **Open**.' :
+    (keys.size - related.size) + ' suites are marked **Open**.'), '',
   'A link identifies the closest Blood tests for a behavior in the upstream suite. ' +
   'It makes no claim about complete case coverage or passing the original TypeScript suite. ' +
   'One Blood test can exercise several cases, and several upstream files can share the same Blood test.', '',

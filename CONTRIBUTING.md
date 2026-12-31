@@ -25,6 +25,7 @@ Use a trusted, clean Appium checkout at `2d6de5e09b2faf968e8ff7f733388845f205b5c
 node tools/routes.mjs /path/to/appium --check
 node tools/options.mjs /path/to/appium --check
 node tools/inventory.mjs /path/to/appium --check
+node --experimental-vm-modules tools/support-graph.mjs /path/to/appium --check
 ```
 
 Omit `--check` to regenerate the files after reviewing the upstream changes. When updating the revision, update the source links and attribution in the same change.

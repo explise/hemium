@@ -1,0 +1,45 @@
+// Generated from Appium 4.2.0 by tools/support-graph.mjs (Apache-2.0).
+// Each key is a source file. A leading ? marks an erased type-only edge.
+namespace hemium.support_tests
+
+priv const SUPPORT_GRAPH: str = """
+{
+  "console.ts": ["internal/index.ts"],
+  "doctor.ts": [],
+  "fs.ts": ["internal/index.ts","logger.ts","system.ts","timing.ts"],
+  "index.ts": ["console.ts","doctor.ts","fs.ts","logging.ts","net.ts","node.ts","plist.ts","system.ts","tempdir.ts","timing.ts","util.ts","zip.ts"],
+  "internal/base64-encode-stream.ts": [],
+  "internal/fs-like.ts": [],
+  "internal/http-upload.ts": ["internal/plain-object.ts"],
+  "internal/index.ts": ["internal/http-upload.ts","internal/base64-encode-stream.ts","internal/zip-archive.ts","?internal/fs-like.ts","internal/move-operation.ts","internal/lock-file.ts","internal/plain-object.ts","internal/platform.ts","internal/plist-values.ts","internal/pluralize.ts","internal/sizeof.ts","internal/sub-path.ts","internal/terminal.ts","internal/units.ts","internal/walker.ts","internal/write-queue.ts","internal/yauzl-helpers.ts","internal/zip-extractor.ts","internal/zip-entry-sink.ts","internal/zip-entry-writer.ts","internal/zip-stream-parser.ts"],
+  "internal/lock-file.ts": ["internal/platform.ts"],
+  "internal/move-operation.ts": ["?internal/fs-like.ts","internal/sub-path.ts"],
+  "internal/plain-object.ts": [],
+  "internal/platform.ts": [],
+  "internal/plist-values.ts": [],
+  "internal/pluralize.ts": [],
+  "internal/sizeof.ts": [],
+  "internal/sub-path.ts": [],
+  "internal/symlink-target.ts": ["internal/platform.ts"],
+  "internal/terminal.ts": [],
+  "internal/units.ts": [],
+  "internal/walker.ts": [],
+  "internal/write-queue.ts": [],
+  "internal/yauzl-helpers.ts": [],
+  "internal/zip-archive.ts": ["internal/platform.ts","internal/symlink-target.ts","internal/walker.ts"],
+  "internal/zip-entry-sink.ts": ["internal/units.ts","?internal/write-queue.ts","?internal/zip-entry-writer.ts"],
+  "internal/zip-entry-writer.ts": ["?internal/fs-like.ts","internal/platform.ts","internal/sub-path.ts"],
+  "internal/zip-extractor.ts": ["?internal/fs-like.ts","internal/write-queue.ts","internal/yauzl-helpers.ts","internal/zip-entry-sink.ts","internal/zip-entry-writer.ts"],
+  "internal/zip-stream-parser.ts": ["internal/units.ts","internal/write-queue.ts","internal/zip-entry-sink.ts","internal/zip-entry-writer.ts"],
+  "logger.ts": ["logging.ts"],
+  "logging.ts": [],
+  "net.ts": ["fs.ts","internal/index.ts","logger.ts","timing.ts","util.ts"],
+  "node.ts": ["internal/index.ts"],
+  "plist.ts": ["fs.ts","internal/index.ts","logger.ts","util.ts"],
+  "system.ts": ["internal/index.ts"],
+  "tempdir.ts": ["fs.ts","logger.ts","util.ts"],
+  "timing.ts": [],
+  "util.ts": ["fs.ts","internal/index.ts"],
+  "zip.ts": ["fs.ts","internal/index.ts","logger.ts","timing.ts","util.ts"]
+}
+"""
