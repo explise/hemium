@@ -15,6 +15,10 @@ pub fn resolve_manifest_path(appium_home: str) -> str {
     join_path(appium_home, MANIFEST_RELATIVE_PATH)
 }
 
+pub fn default_appium_home(user_home: str) -> str {
+    join_path(user_home, ".appium")
+}
+
 /// Lock identity follows symlinks for existing homes and never depends on
 /// APPIUM_TMP_DIR or on write access to the extension directory.
 pub fn resolve_manifest_lockfile_path(appium_home: str, user_home: str) -> str needs { std.sys.Fs } {
@@ -167,7 +171,7 @@ pub fn resolve_appium_home(cwd: str, user_home: str, appium_home: str = "") -> R
     if !appium_home.is_empty() { return .Ok(join_path(cwd, appium_home)) }
     if find_appium_dependency_package(cwd) is .Some(root) { return .Ok(move root) }
     if !std.path.is_abs_in(flavor, user_home) { return .Err("User home must be an absolute path") }
-    .Ok(join_path(user_home, ".appium"))
+    .Ok(default_appium_home(user_home))
 }
 
 /// Check the Node runtime of an external extension, independently of Hemium.

@@ -49,6 +49,16 @@ pub fn Timer.start_at(now_ns: u64) -> Timer {
   }
 }
 
+/// Decode a high-resolution clock snapshot. A decimal string carries the
+/// bigint without rounding through a JSON number. Null means not started.
+pub fn Timer.from_hrtime(raw: str) -> Result<Timer,str> {
+  if raw == "null" { return .Ok(Timer.new()) }
+  if (try std.json.decode<str>(raw)) is .Ok(text) {
+    if parse_u64_strict(text) is .Some(ns) { return .Ok(Timer.start_at(ns)) }
+  }
+  .Err("Unable to get duration. Start time '$raw' cannot be parsed")
+}
+
 pub fn Timer.is_started(item: Timer) -> bool {
   return item.started
 }

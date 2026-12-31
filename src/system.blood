@@ -7,6 +7,10 @@ pub fn is_mac(os_type: str) -> bool { os_type == "Darwin" }
 // Appium groups non-Windows, non-Darwin hosts under Linux.
 pub fn is_linux(os_type: str) -> bool { !is_windows(os_type) && !is_mac(os_type) }
 
+pub fn is_linux_from(os_type: () -> str) -> bool {
+    !is_windows(os_type()) && !is_mac(os_type())
+}
+
 pub fn is_os_win64(process_arch: str, has_wow64: bool) -> bool {
     process_arch == "x64" || has_wow64
 }
@@ -14,10 +18,17 @@ pub fn is_os_win64(process_arch: str, has_wow64: bool) -> bool {
 /// Supply process.arch and the presence of PROCESSOR_ARCHITEW6432 on Windows,
 /// or the machine name reported by uname -m on Unix.
 pub fn arch(os_type: str, machine: str, has_wow64: bool = false) -> str {
-    if is_windows(os_type) {
-        return if is_os_win64(machine, has_wow64) { "64" } else { "32" }
+    arch_from({ => os_type.clone() }, { => machine.clone() }, { => is_os_win64(machine, has_wow64) })
+}
+
+/// Read only the architecture information available on the selected OS.
+/// Providers can supply cached snapshots or fresh data from an embedding host.
+pub fn arch_from(os_type: () -> str, machine: () -> str, win64: () -> bool) -> str {
+    if is_linux_from(os_type) || is_mac(os_type()) {
+        return if machine().trim() == "i686" { "32" } else { "64" }
     }
-    if machine.trim() == "i686" { "32" } else { "64" }
+    if is_windows(os_type()) && !win64() { return "32" }
+    "64"
 }
 
 priv fn string_bytes(value: str) -> u64 {
@@ -85,4 +96,91 @@ pub fn open_temp_file(dir: std.r#test.TempDir, prefix: str = "f-", suffix: str =
     let path = temp_path(dir, prefix, suffix)?
     if path == dir.path() { fail std.sys.io(.Invalid, path) }
     std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600)?
+}
+
+// Object snapshots for embeddings that retain more than JSON tree semantics.
+// Properties point into the same table, including shared or circular values.
+@derive(std.Json)
+pub struct ObjectProperty {
+    pub name: str
+    pub target: u64
+    pub symbol: bool = false
+    pub enumerable: bool = true
+}
+
+@derive(std.Json)
+pub struct ObjectNode {
+    pub kind: str
+    pub text: str = ""
+    pub bytes: Vec<u8> = []
+    pub properties: Vec<ObjectProperty> = []
+}
+
+priv fn array_index(name: str) -> bool {
+    let .Some(n) = hemium.support.parse_u64_strict(name) else { return false }
+    n < 4294967295 && "$n" == name
+}
+
+/// The table contains one node for each distinct object. Primitive values
+/// still count once per edge. Only present indexed slots contribute to arrays.
+pub fn object_graph_size(nodes: Vec<ObjectNode>, root: u64 = 0) -> u64 {
+    let seen = Set.new<u64>()
+    let pending: Vec<u64> = [root]
+    let bytes: u64 = 0
+    while !pending.is_empty() {
+        let index = pending.pop() ?? 0
+        if index >= nodes.len() { continue }
+        match nodes[index].kind {
+            "string" | "symbol" => { bytes += string_bytes(nodes[index].text) },
+            "boolean" => { bytes += 4 },
+            "number" => { bytes += 8 },
+            "buffer" => {
+                if seen.insert(index) { bytes += nodes[index].bytes.len() }
+            },
+            "object" | "array" => {
+                if !seen.insert(index) { continue }
+                let array = nodes[index].kind == "array"
+                for prop in nodes[index].properties {
+                    if array {
+                        if prop.symbol || !array_index(prop.name) { continue }
+                    } else {
+                        if !prop.symbol && !prop.enumerable { continue }
+                        bytes += string_bytes(prop.name)
+                    }
+                    pending.push(prop.target)
+                }
+            },
+            _ => {},
+        }
+    }
+    bytes
+}
+
+/// Return handles in child-first order for the embedding's freeze primitive.
+/// Visit non-enumerable own names too, skipping symbols and repeated handles.
+pub fn deep_freeze_order(nodes: Vec<ObjectNode>, root: u64 = 0) -> Vec<u64> {
+    let order = Vec.new<u64>()
+    let seen = Set.new<u64>()
+    let pending: Vec<(u64,bool)> = [(root, false)]
+    while !pending.is_empty() {
+        let (index, complete) = pending.pop() ?? (0u64, false)
+        if complete { order.push(index); continue }
+        if index >= nodes.len() || !seen.insert(index) { continue }
+        let kind = nodes[index].kind.clone()
+        if kind != "object" && kind != "array" && kind != "buffer" { continue }
+        pending.push((index, true))
+        for prop in nodes[index].properties {
+            if !prop.symbol { pending.push((prop.target, false)) }
+        }
+    }
+    order
+}
+
+/// Host object handles must be unique for the lifetime of the supplied table.
+/// Release a handle by removing its key when the host collects the object.
+pub fn get_object_id(mut ids: Map<str,str>, handle: str) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    if (try ids.get(handle)) is .Ok(id) { return move id }
+    let id = std.Uuid.v4()?.text()
+    ids.insert(handle.clone(), id.clone())
+    id
 }

@@ -85,3 +85,78 @@ test "bootstrap temporary affixes must stay within their private directory" {
         assert temp_path(dir, "myfile")?.ends_with("/myfile")
     }
 }
+
+test "bootstrap timing snapshots preserve exact bigint nanoseconds and reject plain numbers" {
+    let empty = hemium.support.Timer.from_hrtime("null").value()?
+    assert !empty.is_started()
+    assert empty.duration_at(12).error()?.contains("not started")
+    let started = hemium.support.Timer.from_hrtime("\"9007199254740993\"").value()?
+    assert started.duration_at(9007199254740995).value()?.as_nanoseconds() == 2
+    for invalid in ["12345", "true", "\"\"", "\"-1\"", "\"18446744073709551616\""] {
+        assert hemium.support.Timer.from_hrtime(invalid).error()?.contains("cannot be parsed")
+    }
+}
+
+test "bootstrap architecture reads only the relevant injected machine provider" {
+    let types: u64 = 0
+    assert arch_from({ => types += 1; "Darwin" }, { => "x86_64" }, { => assert false; false }) == "64"
+    assert types == 3
+    types = 0
+    assert arch_from({ => types += 1; "Linux" }, { => "i686" }, { => assert false; false }) == "32"
+    assert types == 2
+    assert arch_from({ => "Windows_NT" }, { => assert false; "" }, { => false }) == "32"
+}
+
+test "bootstrap object graph counts aliases once, keys per property and primitives per reference" {
+    let graph: Vec<ObjectNode> = [
+        ObjectNode { kind: "object", properties: [
+            ObjectProperty { name: "a", target: 1 },
+            ObjectProperty { name: "b", target: 2 },
+            ObjectProperty { name: "self", target: 0 },
+            ObjectProperty { name: "hidden", target: 3, enumerable: false },
+            ObjectProperty { name: "🎁", target: 3, symbol: true, enumerable: false },
+        ] },
+        ObjectNode { kind: "array", properties: [
+            ObjectProperty { name: "0", target: 2 },
+            ObjectProperty { name: "2", target: 3 },
+            ObjectProperty { name: "9", target: 3 },
+            ObjectProperty { name: "03", target: 3 },
+            ObjectProperty { name: "reduce", target: 4 },
+            ObjectProperty { name: "2", target: 3, symbol: true },
+        ] },
+        ObjectNode { kind: "buffer", bytes: [1, 2, 3] },
+        ObjectNode { kind: "number" },
+        ObjectNode { kind: "symbol", text: "🎁é" },
+    ]
+    assert object_graph_size(graph) == 43
+    assert object_graph_size(graph, 1) == 19
+    assert object_graph_size(graph, 4) == 6
+}
+
+test "bootstrap freeze traversal follows named properties once and handles cycles" {
+    let graph: Vec<ObjectNode> = [
+        ObjectNode { kind: "object", properties: [
+            ObjectProperty { name: "child", target: 1, enumerable: false },
+            ObjectProperty { name: "ignore", target: 2, symbol: true },
+            ObjectProperty { name: "self", target: 0 },
+        ] },
+        ObjectNode { kind: "array", properties: [ObjectProperty { name: "0", target: 0 }] },
+        ObjectNode { kind: "object" },
+        ObjectNode { kind: "boolean" },
+    ]
+    let order = deep_freeze_order(graph)
+    assert order.len() == 2 && order[0] == 1 && order[1] == 0
+    assert deep_freeze_order(graph, 3).is_empty()
+}
+
+test "bootstrap stable object identifiers use the embedding's identity table" {
+    provide { std.sys.Random.Fixed } {
+        let ids = Map.new<str,str>()
+        let first = get_object_id(mut ids, "one")?
+        assert first.len() == 36 && first.byte(14) == '4'
+        assert get_object_id(mut ids, "one")? == first
+        assert ids.len() == 1
+        let _ = get_object_id(mut ids, "two")?
+        assert ids.len() == 2
+    }
+}
