@@ -1,5 +1,6 @@
 import {mock} from 'node:test';
-import {setTimeout as delay} from 'node:timers/promises';
+import {registerHooks} from 'node:module';
+import {setImmediate as nextTurn, setTimeout as delay} from 'node:timers/promises';
 import {isDeepStrictEqual} from 'node:util';
 import {loadSuite} from '../suites.mjs';
 
@@ -33,15 +34,38 @@ function recorded(fn) {
 
 // Blood records absolute deadlines. Advance the timestamp and Node's timer
 // callbacks together, including the Promise jobs triggered by each callback.
+let polling = {now: () => performance.now(), delay};
 export function useFakeTimers({toFake = ['setTimeout']} = {}) {
-  const apis = [...new Set(['Date', ...toFake.filter(api => !api.startsWith('clear'))])];
-  mock.timers.enable({apis, now: Date.now()});
+  const apis = [...new Set(['Date', ...toFake.filter(api => api !== 'performance' && !api.startsWith('clear'))])];
+  const previous = polling;
+  const scheduled = new Set();
+  mock.timers.enable({apis, now: toFake.includes('Date') ? 0 : Date.now()});
+  if (toFake.includes('performance')) {
+    // Node's timer mock does not virtualize performance.now(). Use its
+    // Date clock for both ends of the driver's monotonic time intervals.
+    polling = {
+      now: () => Date.now(),
+      delay(ms) {
+        const timer = {at: Date.now() + ms};
+        scheduled.add(timer);
+        return new Promise(resolve => setTimeout(() => {
+          scheduled.delete(timer);
+          resolve();
+        }, ms));
+      },
+    };
+  }
   return {
     async tickAsync(ms) {
-      mock.timers.tick(ms);
-      await new Promise(resolve => setImmediate(resolve));
+      const end = Date.now() + ms;
+      if (polling !== previous) await nextTurn();
+      do {
+        const due = Math.min(end, ...Array.from(scheduled, timer => timer.at));
+        mock.timers.tick(due - Date.now());
+        await nextTurn();
+      } while (Date.now() < end);
     },
-    restore() { mock.timers.reset(); },
+    restore() { polling = previous; mock.timers.reset(); },
   };
 }
 
@@ -79,13 +103,13 @@ export function timeoutDriver(invoke) {
     parseTimeoutArgument(value) { return invoke('parseTimeoutArgument', value); }
     async getTimeouts() { return invoke('getTimeouts', this.state); }
     async implicitWaitForCondition(condition) {
-      const start = performance.now();
+      const start = polling.now();
       for (;;) {
         const value = await condition();
-        const elapsed = Math.floor(performance.now() - start);
+        const elapsed = Math.floor(polling.now() - start);
         const result = invoke('pollImplicitWait', this.state, elapsed, Boolean(value));
         if (result === true) return value;
-        await delay(result.retryInMs);
+        await polling.delay(result.retryInMs);
       }
     }
     async timeouts(type, ms, script, pageLoad, implicit, command) {
@@ -115,7 +139,7 @@ export function timeoutDriver(invoke) {
   return BaseDriver;
 }
 
-function deviceSettings(invoke) {
+function deviceSettings(invoke, measure) {
   return class DeviceSettings {
     constructor(defaults, listener) {
       this.values = invoke('newSettings', defaults);
@@ -123,11 +147,41 @@ function deviceSettings(invoke) {
     }
     getSettings() { return this.values; }
     async update(updates) {
-      const result = invoke('updateSettings', this.values, updates);
+      const sizes = measure ? [measure(invoke('updateSettings', this.values, updates, null))] : [];
+      const result = invoke('updateSettings', this.values, updates, ...sizes);
       for (const [name, value, previous] of result.calls) await this.listener?.(name, value, previous);
       this.values = result.settings;
     }
   };
+}
+
+const suite = 'hemium:unit-timeouts';
+
+// Support the original TestContext.mock.module call without requiring
+// --experimental-test-module-mocks or installing Appium. Only this test's
+// query-qualified import can load the class linked to its mocked support.
+function settingsMock(t, link) {
+  let hooks;
+  t.mock.module = (name, {namedExports}) => {
+    if (name !== '@appium/support' || hooks) throw new Error('Unexpected settings mock: ' + name);
+    link(namedExports);
+    const prefix = suite + '/device-settings?';
+    hooks = registerHooks({
+      resolve(specifier, context, next) {
+        if (context.parentURL === suite && /^\.\.\/\.\.\/\.\.\/lib\/basedriver\/device-settings\.js\?t=\d+$/.test(specifier)) {
+          return {shortCircuit: true, url: prefix + specifier.split('?')[1]};
+        }
+        if (context.parentURL?.startsWith(prefix) && specifier === suite) return {shortCircuit: true, url: suite};
+        return next(specifier, context);
+      },
+      load(url, context, next) {
+        if (!url.startsWith(prefix)) return next(url, context);
+        return {shortCircuit: true, format: 'module',
+          source: `import {loadSettings} from '${suite}'; export const DeviceSettings = loadSettings();`};
+      },
+    });
+  };
+  t.after(() => { hooks?.deregister(); delete t.mock.module; });
 }
 
 export default async function register({pinned, invoke, errors}) {
@@ -136,18 +190,19 @@ export default async function register({pinned, invoke, errors}) {
   const settings = await pinned('base-driver/test/unit/basedriver/device-settings.spec.ts',
     '9c2715a875e56841123855741a015db4c038f2fc637188764432c886ff1ec3a4');
 
-  // The two fake-clock polling cases use explicit time in native tests.
-  // The settings size case requires replacing the @appium/support module.
-  const run = await loadSuite('hemium:unit-timeouts', `
+  const run = await loadSuite(suite, `
 ${timeout(1, 3)}
-export default function register({BaseDriver, DeviceSettings, createSandbox, errors}) {
+export let loadSettings;
+export default function register({BaseDriver, DeviceSettings, createSandbox, errors, support,
+    settingsMock, bindSettings, MAX_SETTINGS_SIZE}) {
   const sinon = {createSandbox};
-  ${timeout(10, 246)}
-  ${timeout(259, 264)}
-  ${timeout(276, 378)}
-  ${settings(12, 71)}
-  ${settings(102, 176)}
+  ${timeout(10, 378)}
+  ${settings(10, 72)}
+  beforeEach(t => settingsMock(t, mock => { loadSettings = () => bindSettings(mock.node.getObjectSize); }));
+  ${settings(73, 176)}
 }
 `);
-  run({BaseDriver: timeoutDriver(invoke), DeviceSettings: deviceSettings(invoke), createSandbox, errors});
+  run({BaseDriver: timeoutDriver(invoke), DeviceSettings: deviceSettings(invoke), createSandbox, errors,
+    support: {node: {getObjectSize: invoke.bind(null, 'getObjectSize')}},
+    settingsMock, bindSettings: deviceSettings.bind(null, invoke), MAX_SETTINGS_SIZE: invoke('maxSettingsSize')});
 }

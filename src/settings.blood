@@ -45,6 +45,13 @@ pub fn DeviceSettings.count_changed(device: DeviceSettings, updates: str) -> u64
 /// property is .None, distinct from the explicit JSON value "null".
 pub fn DeviceSettings.update_with(mut device: DeviceSettings, raw: str,
         listener: (str, str, Option<str>) -> () fails E) -> hemium.Reply fails E {
+    device.update_measured(raw, hemium.system.get_object_size, listener)?
+}
+
+/// A host with its own object representation may supply its size function.
+/// Validate the merged settings before invoking any per-property listener.
+pub fn DeviceSettings.update_measured(mut device: DeviceSettings, raw: str, measure: str -> u64,
+        listener: (str, str, Option<str>) -> () fails E) -> hemium.Reply fails E {
     if hemium.kind(raw) != "object" {
         let shown = if raw.is_empty() { "undefined" } else { raw }
         return hemium.err("invalid argument", "Settings update should be called with valid JSON. Got $shown instead")
@@ -56,7 +63,7 @@ pub fn DeviceSettings.update_with(mut device: DeviceSettings, raw: str,
     let merged = device.values.clone()
     for key in updates.keys_view() { merged.insert(key.clone(), hemium.read(updates, key)) }
     let packed = hemium.pack(merged)
-    if hemium.system.get_object_size(packed) >= device.limit_bytes {
+    if measure(packed) >= device.limit_bytes {
         let limit = hemium.support.to_readable_size_string_from_u64(device.limit_bytes)
         return hemium.err("invalid argument", "New settings cannot be applied, because the overall object size exceeds the allowed limit of $limit")
     }

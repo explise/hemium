@@ -28,13 +28,20 @@ priv fn timeouts_apply(snapshot: str, children: str, body: str) -> hemium.Reply 
     hemium.ok(hemium.list(states))
 }
 
-priv fn timeouts_update_settings(snapshot: str, updates: str) -> hemium.Reply {
+priv fn timeouts_update_settings(snapshot: str, updates: str, measurement: str) -> hemium.Reply {
     let device = hemium.settings.DeviceSettings.new(snapshot)
     let calls = Vec.new<str>()
-    let result = device.update_with(updates, { key, next, previous =>
+    let candidate = ""
+    let result = device.update_measured(updates, { merged =>
+        // null asks which object to measure. The host replays the update
+        // against the original state with the size from its injected module.
+        if measurement == "null" { candidate = merged.clone() }
+        std.num.parse_u64(measurement) ?? hemium.system.get_object_size(merged)
+    }, { key, next, previous =>
         let tail = if previous is .Some(old) { ",$old" } else { "" }
         calls.push("[${hemium.quote(key)},$next$tail]")
     })
+    if !candidate.is_empty() { return hemium.ok(candidate) }
     if result.status != 200 { return result }
     hemium.ok("{\"settings\":${device.get_settings()},\"calls\":${hemium.list(calls)}}")
 }
@@ -66,7 +73,9 @@ pub fn test_timeouts(name: str, args: Vec<str>) -> hemium.Reply {
             wait.poll(mut state, elapsed, { => condition }).condition_reply(elapsed)
         },
         "newSettings" => hemium.ok(hemium.settings.DeviceSettings.new(a).get_settings()),
-        "updateSettings" => timeouts_update_settings(a, b),
+        "maxSettingsSize" => hemium.ok(std.json.encode(hemium.settings.MAX_SETTINGS_SIZE)),
+        "getObjectSize" => hemium.ok(std.json.encode(hemium.system.get_object_size(a))),
+        "updateSettings" => timeouts_update_settings(a, b, args.get(2) ?? ""),
         _ => hemium.err("unknown command", name),
     }
 }

@@ -49,6 +49,25 @@ test "baseport no restart when a shutdown signal wins, normal failure still rest
     }
 }
 
+// packages/base-driver/test/unit/basedriver/command-timeout.spec.ts. The
+// driver queue and a separate wrapper address the same session activity.
+test "baseport an overlapping queued command cannot rearm an external handler's timer" {
+    let state = local_driver()
+    hemium.timeouts.begin_command(mut state)
+    let ticket = hemium.events.schedule_command(mut state, "getStatus", 10)
+    assert hemium.events.claim_command(mut state, ticket)
+    assert hemium.timeouts.active_command_count(state) == 2
+    assert hemium.events.settle_command(mut state, ticket, hemium.ok("{}"), 12)
+    assert hemium.timeouts.active_command_count(state) == 1
+    hemium.timeouts.start_new_command_timeout(mut state, 13)
+    assert hemium.timeouts.command_deadline_ms(state).is_none()
+    assert idle_timeout_reason(state, 2000).is_none()
+    hemium.timeouts.finish_command(mut state, 2000, true)
+    assert !hemium.timeouts.has_running_commands(state)
+    assert idle_timeout_reason(state, 2049).is_none()
+    assert idle_timeout_reason(state, 2050).is_some()
+}
+
 test "baseport missing commands bypass the queue and respect existing activity" {
     let state = local_driver()
     let missing = missing_driver_command(mut state, "absent", 1)

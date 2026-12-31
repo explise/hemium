@@ -1,5 +1,8 @@
 // Pinned Appium assertions against the compiled Blood protocol and inspector.
-import assert from 'node:assert/strict';
+import {mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {after, snapshot} from 'node:test';
 import {loadSuite} from '../suites.mjs';
 
 export default async function register({pinned, invoke, packages}) {
@@ -23,14 +26,17 @@ export default async function register({pinned, invoke, packages}) {
   const METHOD_MAP = expand(catalog.full);
   const W3C_ROUTES = expand(catalog.w3c);
 
-  // The combined runner has a single Node snapshot path. Compare the two
-  // pinned JSON expectations separately without registering snapshot tests.
+  // Node uses one snapshot file per test runner. Both pinned files export
+  // distinct test names, so combine their original bytes in a private file.
   const expectedRoutes = await pinned('base-driver/test/unit/protocol/routes.spec.ts.snapshot',
     'a1f820752e184023243f6a5fe0bc35b0537f0de4dacb55fa4521c48558d44cf4');
   const expectedBidi = await pinned('base-driver/test/unit/protocol/bidi-commands.spec.ts.snapshot',
     'a4400833bfe7cedcd59a34596c4e79bbf1a7677e970ad68fa7ded2fe96d39f90');
-  assert.deepStrictEqual(METHOD_MAP, JSON.parse(expectedRoutes(2, 1009)));
-  assert.deepStrictEqual(catalog.BIDI_COMMANDS, JSON.parse(expectedBidi(2, 748)));
+  const dir = mkdtempSync(join(tmpdir(), 'hemium-protocol-'));
+  const path = join(dir, 'protocol.snapshot');
+  after(() => rmSync(dir, {recursive: true, force: true}));
+  writeFileSync(path, expectedRoutes(1) + '\n' + expectedBidi(1), {flag: 'wx', mode: 0o600});
+  snapshot.setResolveSnapshotPath(() => path);
 
   const run = await loadSuite('hemium:unit-routes', `
 import assert from 'node:assert/strict';
@@ -66,11 +72,9 @@ export default function register(invoke, METHOD_MAP, W3C_ROUTES, {
 
   ${session(10, 30)}
   ${routes(9, 13)}
-  ${routes(18, 18)}
-  ${routes(27, 69)}
+  ${routes(18, 69)}
   ${w3c(16, 89)}
-  ${bidi(10, 10)}
-  ${bidi(19, 42)}
+  ${bidi(10, 42)}
   ${inspector(9, 239)}
 }
 `);

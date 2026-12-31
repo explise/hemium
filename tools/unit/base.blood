@@ -49,6 +49,18 @@ pub fn test_base(name: str, args: Vec<str>) -> hemium.Reply {
             hemium.driver_lifecycle.configure_driver(mut state, b)
             hemium.ok(events_snapshot(state))
         },
+        // Each ESM copy receives the live driver state, including changes
+        // made by intervening HTTP or BiDi commands while its callback ran.
+        "beginCommand" => {
+            let state = events_state(a)
+            hemium.timeouts.begin_command(mut state)
+            hemium.ok(events_snapshot(state))
+        },
+        "finishCommand" => {
+            let state = events_state(a)
+            hemium.timeouts.finish_command(mut state, std.num.parse_u64(b) ?? 0, c == "true")
+            hemium.ok(events_snapshot(state))
+        },
         "missingCommand" => {
             let state = events_state(a)
             let error = hemium.driver_lifecycle.missing_driver_command(mut state, hemium.string(b), std.num.parse_u64(c) ?? 0)
