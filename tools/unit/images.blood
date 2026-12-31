@@ -68,7 +68,8 @@ priv fn images_handle(raw: str, cmd: str, params: str, body: str) -> hemium.Repl
     state.insert("height", hemium.field(bounds, "height"))
   }
   let native = hemium.image_driver_container(state, id)
-  if !native.is_empty() && (cmd.ends_with("FromElement") || cmd == "click") {
+  let refresh = cmd == "click" && hemium.images.needs_refresh(hemium.read(state, "settings"))
+  if !native.is_empty() && (cmd.ends_with("FromElement") || refresh) {
     let rect = hemium.field(params, "rect")
     if hemium.kind(rect) != "object" { return hemium.err("unknown method", "Driver does not support getElementRect") }
     state.insert("imageNativeRect:$native", move rect)
