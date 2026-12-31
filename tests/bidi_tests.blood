@@ -1,0 +1,154 @@
+// Adapted from base-driver/test/unit/basedriver/commands/bidi*.spec.ts.
+namespace hemium.bidi
+
+priv fn call(mut state: Map<str,str>, method: str, params: str) -> str {
+  dispatch(mut state, "{\"id\":1,\"method\":\"$method\",\"params\":$params}")
+}
+
+priv fn subscribe(mut state: Map<str,str>, params: str) -> str {
+  let response = call(mut state, "session.subscribe", params)
+  hemium.text(hemium.field(response, "result"), "subscription")
+}
+
+priv fn unsub(mut state: Map<str,str>, params: str) -> str {
+  let response = call(mut state, "session.unsubscribe", params)
+  hemium.text(response, "type")
+}
+
+priv fn names(n: u64) -> str {
+  let values = Vec.new<str>()
+  for i in 0..n { values.push("\"n$i\"") }
+  hemium.list(values)
+}
+
+test "bidi rejects invalid envelopes and preserves zero as a command ID" {
+  let state = Map.new<str,str>()
+  for raw in ["{", "null", "[]", "{}", "{\"id\":1,\"params\":{}}",
+       "{\"id\":2,\"method\":\"session.status\"}", "{\"id\":-1,\"method\":\"session.status\",\"params\":{}}",
+       "{\"id\":1.1,\"method\":\"session.status\",\"params\":{}}"] {
+    assert hemium.text(dispatch(mut state, raw), "error") == "invalid argument"
+  }
+  let reply = dispatch(mut state, "{\"id\":0,\"method\":\"session.status\",\"params\":{}}")
+  assert hemium.field(reply, "id") == "0"
+  assert hemium.field(hemium.field(reply, "result"), "ready") == "true"
+  assert hemium.text(call(mut state, "missing.method", "{}"), "error") == "unknown command"
+}
+
+test "bidi preserves status supplied by the driver" {
+  let s = Map.new<str,str>()
+  s.insert("ready", "false")
+  s.insert("message", "Busy")
+  let result = hemium.field(call(mut s, "session.status", "{}"), "result")
+  assert hemium.field(result, "ready") == "false"
+  assert hemium.text(result, "message") == "Busy"
+}
+
+test "bidi id unsubscribe removes only the selected overlapping subscription" {
+  let s = Map.new<str,str>()
+  let a = subscribe(mut s, "{\"events\":[\"one\"]}")
+  let b = subscribe(mut s, "{\"events\":[\"one\"]}")
+  assert !a.is_empty() && a != b
+  assert matching_subscriptions(s, "one", "", "").len() == 2
+  assert unsub(mut s, "{\"subscriptions\":[\"$a\"]}") == "success"
+  assert matching_subscriptions(s, "one", "", "").len() == 1
+  assert unsub(mut s, "{\"subscriptions\":[\"$b\"]}") == "success"
+  assert !matches_event(s, "one", "", "")
+}
+
+test "bidi validates every ID and rejects mixed requests before removing anything" {
+  let s = Map.new<str,str>()
+  let a = subscribe(mut s, "{\"events\":[\"appium:clock.currentTime\"]}")
+  assert unsub(mut s, "{\"subscriptions\":[\"$a\",\"missing\"]}") == "error"
+  assert unsub(mut s, "{\"subscriptions\":[\"$a\"],\"events\":[]}") == "error"
+  assert unsub(mut s, "{\"subscriptions\":[\"$a\"],\"contexts\":[]}") == "error"
+  assert matches_event(s, "appium:clock.currentTime", "", "")
+  assert !matches_event(s, "appium:clock.currentTimeExtra", "", "")
+}
+
+test "bidi rejects malformed subscription IDs without mutating state" {
+  let s = Map.new<str,str>()
+  for value in ["null", "42", "[]", "[1]", "[\"\"]", "[false]", "{}", "\"sub\""] {
+    assert unsub(mut s, "{\"subscriptions\":$value}") == "error"
+  }
+  assert !s.contains("subs")
+}
+
+test "bidi legacy unsubscribe removes global scope and retains scoped event subscriptions" {
+  let s = Map.new<str,str>()
+  let _ = subscribe(mut s, "{\"events\":[\"one\"]}")
+  let _ = subscribe(mut s, "{\"events\":[\"one\",\"two\"],\"contexts\":[\"a\",\"a\",\"b\"]}")
+  assert unsub(mut s, "{\"events\":[\"missing\",\"one\"]}") == "success"
+  assert !matches_event(s, "one", "", "")
+  assert matches_event(s, "one", "a", "")
+  assert unsub(mut s, "{\"events\":[\"one\"],\"contexts\":[\"a\"]}") == "success"
+  assert !matches_event(s, "one", "a", "")
+  assert matches_event(s, "one", "b", "")
+  assert matches_event(s, "two", "a", "")
+  assert unsub(mut s, "{\"events\":[\"missing\"]}") == "success"
+}
+
+test "bidi event dictionaries handle names inherited from JavaScript object prototypes" {
+  let s = Map.new<str,str>()
+  let _ = subscribe(mut s, "{\"events\":[\"constructor\",\"toString\",\"__proto__\"]}")
+  for name in ["constructor", "toString", "__proto__"] { assert matches_event(s, name, "", "") }
+}
+
+test "bidi unsupported user contexts cannot broaden an existing subscription" {
+  let s = Map.new<str,str>()
+  let _ = subscribe(mut s, "{\"events\":[\"one\"],\"contexts\":[\"a\"]}")
+  let bad = call(mut s, "session.subscribe", "{\"events\":[\"one\"],\"userContexts\":[\"default\"]}")
+  assert hemium.text(bad, "error") == "unsupported operation"
+  let both = call(mut s, "session.subscribe", "{\"events\":[\"one\"],\"userContexts\":[\"u\"],\"contexts\":[\"b\"]}")
+  assert hemium.text(both, "error") == "invalid argument"
+  assert !matches_event(s, "one", "b", "u")
+  assert matches_event(s, "one", "a", "")
+}
+
+test "bidi accepts exactly 1000 combinations and deduplicates repeated event names" {
+  let s = Map.new<str,str>()
+  let opts = "{\"events\":[\"a\",\"b\",\"a\"],\"contexts\":${names(500)}}"
+  assert !subscribe(mut s, opts).is_empty()
+  assert subscribe(mut s, "{\"events\":[\"other\"]}").is_empty()
+  assert unsub(mut s, "{\"events\":[\"a\"],\"contexts\":[\"n1\"]}") == "success"
+  assert !subscribe(mut s, "{\"events\":[\"other\"]}").is_empty()
+}
+
+test "bidi oversized lists and products fail before any command is saved" {
+  let s = Map.new<str,str>()
+  assert subscribe(mut s, "{\"events\":${names(1001)}}").is_empty()
+  assert subscribe(mut s, "{\"events\":${names(11)},\"contexts\":${names(100)}}").is_empty()
+  let long = ""
+  for _ in 0..257 { long = "$long." }
+  assert subscribe(mut s, "{\"events\":[\"$long\"]}").is_empty()
+  assert !s.contains("subs")
+}
+
+test "bidi reuses only emptied subscriptions when all one hundred slots are taken" {
+  let s = Map.new<str,str>()
+  let first = subscribe(mut s, "{\"events\":[\"one\"]}")
+  for _ in 1..100 { assert !subscribe(mut s, "{\"events\":[\"two\"]}").is_empty() }
+  assert subscribe(mut s, "{\"events\":[\"full\"]}").is_empty()
+  assert unsub(mut s, "{\"events\":[\"one\"]}") == "success"
+  assert !subscribe(mut s, "{\"events\":[\"next\"]}").is_empty()
+  assert unsub(mut s, "{\"subscriptions\":[\"$first\"]}") == "error"
+  assert matches_event(s, "next", "", "")
+}
+
+test "bidi routes vendor events locally and shares declared standard events" {
+  assert classify_event_route("appium:clock.currentTime", []) == "local"
+  assert classify_event_route("log.entryAdded", ["log.entryAdded"]) == "both"
+  assert classify_event_route("network.beforeRequestSent", []) == "upstream"
+}
+
+test "bidi fake commands share element data with the HTTP driver" {
+  let s = Map.new<str,str>()
+  let reply = call(mut s, "appium:fake.setFakeThing", "{\"thing\":{\"value\":123}}")
+  assert hemium.text(reply, "type") == "success"
+  assert hemium.fake.handle(mut s, "getFakeThing", Map.new(), "{}").body == "{\"value\":123}"
+  let sum = call(mut s, "appium:fake.doSomeMath", "{\"num1\":2,\"num2\":3}")
+  assert (std.num.parse_f64(hemium.field(sum, "result")) ?? 0.0) == 5.0
+  assert hemium.text(call(mut s, "appium:fake.doSomeMath", "{}"), "error") == "invalid argument"
+  s.insert("fakePlugin", "true")
+  let product = call(mut s, "appium:fake.doSomeMath2", "{\"num1\":2,\"num2\":3}")
+  assert (std.num.parse_f64(hemium.field(product, "result")) ?? 0.0) == 6.0
+}

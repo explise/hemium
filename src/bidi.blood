@@ -1,0 +1,665 @@
+// Command handling and event scopes from Appium base-driver and fake-driver.
+namespace hemium.bidi
+
+pub fn dispatch(mut state: Map<str,str>, raw: str) -> str {
+  let topKind: str = hemium.kind(raw)
+  if topKind != "object" {
+    return error_response("0", "invalid argument", "Could not parse BiDi command")
+  }
+  let idRaw: str = hemium.field(raw, "id")
+  let .Some(n) = hemium.support.parse_u64_strict(idRaw) else {
+    return error_response("null", "invalid argument", "Expected a non-negative integer id")
+  }
+  if n > 9007199254740991 { return error_response("null", "invalid argument", "BiDi id out of range") }
+  let id: str = idRaw
+  let method: str = hemium.text(raw, "method")
+  if method.len() == 0 {
+    return error_response(id, "invalid argument", "Missing method for BiDi operation")
+  }
+  let paramsRaw: str = hemium.field(raw, "params")
+  if paramsRaw.len() == 0 {
+    return error_response(id, "invalid argument", "Missing params for BiDi operation")
+  }
+  if hemium.kind(paramsRaw) != "object" {
+    return error_response(id, "invalid argument", "params must be an object")
+  }
+  let params: Map<str,str> = hemium.obj(paramsRaw)
+  dispatch_command(mut state, id, method, params)
+}
+
+pub fn matches_event(state: Map<str,str>, event_name: str, context: str, user_context: str) -> bool {
+  matching_subscriptions(state, event_name, context, user_context).len() > 0
+}
+
+pub fn event_matches(state: Map<str,str>, event_name: str, context: str, user_context: str) -> bool {
+  matches_event(state, event_name, context, user_context)
+}
+
+pub fn matching_subscriptions(state: Map<str,str>, event_name: str, context: str, user_context: str) -> Vec<str> {
+  let out: Vec<str> = Vec.new<str>()
+  let subs: Map<str,str> = hemium.obj(hemium.read(state, "subs"))
+  let ids: [str] = subs.keys_view()
+  for i in 0..ids.len() {
+    let sid: str = ids[i].clone()
+    let subRaw: str = subs.lookup(sid.clone()) ?? ""
+    let evMap: Map<str,str> = hemium.obj(subRaw)
+    let keys: [str] = evMap.keys_view()
+    let matched: bool = false
+    for j in 0..keys.len() {
+      let subscribed: str = keys[j].clone()
+      if !matched && event_name_matches(subscribed.clone(), event_name.clone()) {
+        let scopeRaw: str = evMap.lookup(subscribed.clone()) ?? "[]"
+        let scopes: Vec<str> = hemium.array(scopeRaw)
+        for k in 0..scopes.len() {
+          if !matched {
+            let sc: str = hemium.string(scopes[k].clone())
+            if sc.len() == 0 {
+              matched = true
+            } else if context.len() > 0 && sc == "ctx:$context" {
+              matched = true
+            } else if user_context.len() > 0 && sc == "uc:$user_context" {
+              matched = true
+            }
+          }
+        }
+      }
+    }
+    if matched {
+      out.push(sid.clone())
+    }
+  }
+  out
+}
+
+pub fn classify_event_route(name: str, declared: Vec<str>) -> str {
+  let moduleName: str = module_of(name.clone())
+  let matches: bool = name.starts_with("appium:") || declared_matches(declared, name.clone())
+  if !matches {
+    return "upstream"
+  }
+  if is_w3c_module(moduleName) {
+    return "both"
+  }
+  "local"
+}
+
+pub fn parse_u64_plain(s: str) -> u64 {
+  std.num.parse_u64(s) ?? 0
+}
+
+pub fn user_contexts(state: Map<str,str>) -> Vec<str> {
+  let out: Vec<str> = Vec.new<str>()
+  let raw: str = hemium.read(state, "userContexts")
+  if raw.len() == 0 {
+    out.push("default")
+    return out
+  }
+  let arr: Vec<str> = hemium.array(raw)
+  for i in 0..arr.len() {
+    let id: str = hemium.string(arr[i].clone())
+    if id.len() > 0 && !out.contains(id.clone()) {
+      out.push(id.clone())
+    }
+  }
+  if out.len() == 0 {
+    out.push("default")
+  }
+  out
+}
+
+priv fn dispatch_command(mut state: Map<str,str>, id: str, method: str, params: Map<str,str>) -> str {
+  if method == "session.status" {
+    return handle_status(state, id, params)
+  }
+  if method == "session.subscribe" {
+    return handle_subscribe(mut state, id, params)
+  }
+  if method == "session.unsubscribe" {
+    return handle_unsubscribe(mut state, id, params)
+  }
+  if method == "browser.createUserContext" {
+    return handle_create_user_context(mut state, id, params)
+  }
+  if method == "browser.getUserContexts" {
+    return handle_get_user_contexts(state, id, params)
+  }
+  if method == "browser.removeUserContext" {
+    return handle_remove_user_context(mut state, id, params)
+  }
+  if method == "browsingContext.getTree" {
+    return handle_get_tree(state, id, params)
+  }
+  if method == "browsingContext.create" {
+    return handle_create_context(mut state, id, params)
+  }
+  if method == "browsingContext.close" {
+    return handle_close_context(state, id, params)
+  }
+  if method == "browsingContext.activate" {
+    return handle_close_context(state, id, params)
+  }
+  if method == "browsingContext.navigate" {
+    return handle_navigate(mut state, id, params)
+  }
+  if method == "browsingContext.reload" {
+    return handle_reload(mut state, id, params)
+  }
+  if method == "browsingContext.setViewport" {
+    return handle_set_viewport(state, id, params)
+  }
+  if method.starts_with("appium:fake.") {
+    return fake_command(mut state, id, method[12..method.len()], params)
+  }
+  error_response(id, "unknown command", method)
+}
+
+priv fn handle_status(state: Map<str,str>, id: str, params: Map<str,str>) -> str {
+  let msg: str = hemium.read(state, "message")
+  if msg.len() == 0 {
+    msg = "Appium is ready to accept commands"
+  }
+  let readyJson: str = if hemium.read(state, "ready") == "false" { "false" } else { "true" }
+  success_response(id, "{\"ready\":${readyJson},\"message\":${hemium.quote(msg)}}")
+}
+
+priv fn handle_subscribe(mut state: Map<str,str>, id: str, params: Map<str,str>) -> str {
+  let eventsRaw: str = pval(params, "events")
+  let errE: str = check_string_list(eventsRaw.clone(), "events", true)
+  if errE.len() > 0 {
+    return error_response(id, "invalid argument", errE)
+  }
+  let hasContexts: bool = params.contains("contexts")
+  let hasUserContexts: bool = params.contains("userContexts")
+  if hasContexts && hasUserContexts {
+    return error_response(id, "invalid argument", "contexts and userContexts are mutually exclusive")
+  }
+  let tokens: Vec<str> = Vec.new<str>()
+  if hasUserContexts {
+    let ucRaw: str = pval(params, "userContexts")
+    let errU: str = check_string_list(ucRaw.clone(), "userContexts", true)
+    if errU.len() > 0 {
+      return error_response(id, "invalid argument", errU)
+    }
+    return error_response(id, "unsupported operation", "This driver does not support subscriptions scoped to userContexts")
+  } else {
+    let contextsRaw: str = if hasContexts && pval(params, "contexts") != "null" { pval(params, "contexts") } else { "[\"\"]" }
+    let errC: str = check_string_list(contextsRaw.clone(), "contexts", false)
+    if errC.len() > 0 {
+      return error_response(id, "invalid argument", errC)
+    }
+    let contexts: Vec<str> = unique_plain(contextsRaw.clone())
+    tokens = context_tokens(contexts)
+  }
+  let events: Vec<str> = unique_plain(eventsRaw.clone())
+  let subs: Map<str,str> = hemium.obj(hemium.read(state, "subs"))
+  let perEvent: u64 = if tokens.len() == 0 { 1 } else { tokens.len() }
+  let combos: u64 = events.len() * perEvent
+  let existing: u64 = count_entries(subs)
+  if existing + combos > 1000 {
+    return error_response(id, "invalid argument", "The subscriptions cannot cover more than 1000 combinations of an event and a context, unsubscribe from some of them first")
+  }
+  if subs.len() >= 100 {
+    let released: bool = release_oldest_empty(mut subs)
+    if !released {
+      return error_response(id, "invalid argument", "Cannot create more than 100 subscriptions, unsubscribe from some of them first")
+    }
+  }
+  let seq: u64 = next_seq(mut state, "subSeq")
+  let subId: str = "sub-$seq"
+  while subs.contains(subId.clone()) {
+    let again: u64 = next_seq(mut state, "subSeq")
+    subId = "sub-$again"
+  }
+  let scopeRaw: str = quote_list(tokens.clone())
+  let evMap: Map<str,str> = Map.new()
+  for i in 0..events.len() {
+    evMap.insert(events[i].clone(), scopeRaw.clone())
+  }
+  subs.insert(subId.clone(), hemium.pack(evMap))
+  state.insert("subs", hemium.pack(subs))
+  success_response(id, "{\"subscription\":${hemium.quote(subId)}}")
+}
+
+priv fn handle_unsubscribe(mut state: Map<str,str>, id: str, params: Map<str,str>) -> str {
+  let subs: Map<str,str> = hemium.obj(hemium.read(state, "subs"))
+  if params.contains("subscriptions") {
+    if params.contains("events") || params.contains("contexts") {
+      return error_response(id, "invalid argument", "subscriptions cannot be combined with events or contexts")
+    }
+    let subsRaw: str = pval(params, "subscriptions")
+    let errS: str = check_string_list(subsRaw.clone(), "subscriptions", true)
+    if errS.len() > 0 {
+      return error_response(id, "invalid argument", errS)
+    }
+    let ids: Vec<str> = unique_plain(subsRaw.clone())
+    for i in 0..ids.len() {
+      if !subs.contains(ids[i].clone()) {
+        return error_response(id, "invalid argument", "Unknown subscription id: ${ids[i]}")
+      }
+    }
+    for i in 0..ids.len() {
+      let gone: Option<str> = subs.remove(ids[i].clone())
+    }
+    state.insert("subs", hemium.pack(subs))
+    return success_response(id, "{}")
+  }
+  let eventsRaw: str = pval(params, "events")
+  let errE: str = check_string_list(eventsRaw.clone(), "events", true)
+  if errE.len() > 0 {
+    return error_response(id, "invalid argument", errE)
+  }
+  let contextsRaw: str = if params.contains("contexts") { pval(params, "contexts") } else { "[\"\"]" }
+  let errC: str = check_string_list(contextsRaw.clone(), "contexts", false)
+  if errC.len() > 0 {
+    return error_response(id, "invalid argument", errC)
+  }
+  let events: Vec<str> = unique_plain(eventsRaw.clone())
+  let contexts: Vec<str> = unique_plain(contextsRaw.clone())
+  let removeTokens: Vec<str> = context_tokens(contexts)
+  let ids: Vec<str> = subs.keys()
+  for i in 0..ids.len() {
+    let sid: str = ids[i].clone()
+    let subRaw: str = subs.lookup(sid.clone()) ?? ""
+    let evMap: Map<str,str> = hemium.obj(subRaw)
+    let eventKeys: Vec<str> = evMap.keys()
+    for j in 0..eventKeys.len() {
+      let ev: str = eventKeys[j].clone()
+      if contains_plain(events, ev.clone()) {
+        let scopeRaw: str = evMap.lookup(ev.clone()) ?? "[]"
+        let scopes: Vec<str> = hemium.array(scopeRaw)
+        let kept: Vec<str> = Vec.new<str>()
+        for k in 0..scopes.len() {
+          let sc: str = hemium.string(scopes[k].clone())
+          if !contains_plain(removeTokens, sc.clone()) {
+            kept.push(sc.clone())
+          }
+        }
+        if kept.len() == 0 {
+          let removedEvent: Option<str> = evMap.remove(ev.clone())
+        } else {
+          evMap.insert(ev.clone(), quote_list(kept))
+        }
+      }
+    }
+    subs.insert(sid.clone(), hemium.pack(evMap))
+  }
+  state.insert("subs", hemium.pack(subs))
+  success_response(id, "{}")
+}
+
+priv fn handle_create_user_context(mut state: Map<str,str>, id: str, params: Map<str,str>) -> str {
+  let ids: Vec<str> = user_contexts(state)
+  if ids.len() >= 128 { return error_response(id, "invalid argument", "Too many user contexts") }
+  let seq: u64 = next_seq(mut state, "userContextSeq")
+  let uc: str = "user-context-$seq"
+  while contains_plain(ids, uc.clone()) {
+    let again: u64 = next_seq(mut state, "userContextSeq")
+    uc = "user-context-$again"
+  }
+  ids.push(uc.clone())
+  state.insert("userContexts", quote_list(ids))
+  success_response(id, "{\"userContext\":${hemium.quote(uc)}}")
+}
+
+priv fn handle_get_user_contexts(state: Map<str,str>, id: str, params: Map<str,str>) -> str {
+  let ids: Vec<str> = user_contexts(state)
+  let out: Vec<str> = Vec.new<str>()
+  for i in 0..ids.len() {
+    out.push("{\"userContext\":${hemium.quote(ids[i].clone())}}")
+  }
+  success_response(id, "{\"userContexts\":${hemium.list(out)}}")
+}
+
+priv fn handle_remove_user_context(mut state: Map<str,str>, id: str, params: Map<str,str>) -> str {
+  let uc: str = param_string(params, "userContext")
+  if uc.len() == 0 {
+    return error_response(id, "invalid argument", "userContext must be a non-empty string")
+  }
+  if uc == "default" {
+    return error_response(id, "invalid argument", "The default user context cannot be removed")
+  }
+  let ids: Vec<str> = user_contexts(state)
+  if !contains_plain(ids, uc.clone()) {
+    return error_response(id, "invalid argument", "Unknown user context: $uc")
+  }
+  let remaining: Vec<str> = Vec.new<str>()
+  for i in 0..ids.len() {
+    let current: str = ids[i].clone()
+    if current != uc {
+      remaining.push(current.clone())
+    }
+  }
+  state.insert("userContexts", quote_list(remaining))
+  success_response(id, "{}")
+}
+
+priv fn handle_get_tree(state: Map<str,str>, id: str, params: Map<str,str>) -> str {
+  let cid: str = current_context_id(state)
+  let url: str = current_url(state)
+  let uc: str = current_user_context(state)
+  let raw: str = "{\"context\":${hemium.quote(cid)},\"url\":${hemium.quote(url)},\"children\":[],\"parent\":null,\"userContext\":${hemium.quote(uc)}}"
+  let contexts: Vec<str> = Vec.new<str>()
+  contexts.push(raw.clone())
+  success_response(id, "{\"contexts\":${hemium.list(contexts)}}")
+}
+
+priv fn handle_create_context(mut state: Map<str,str>, id: str, params: Map<str,str>) -> str {
+  let typeRaw: str = pval(params, "type")
+  if typeRaw.len() > 0 {
+    if hemium.kind(typeRaw) != "string" {
+      return error_response(id, "invalid argument", "type must be a string")
+    }
+    let typ: str = hemium.string(typeRaw)
+    if typ != "tab" && typ != "window" {
+      return error_response(id, "invalid argument", "type must be either tab or window")
+    }
+  }
+  let uc: str = current_user_context(state)
+  if params.contains("userContext") {
+    let givenUc: str = param_string(params, "userContext")
+    if givenUc.len() == 0 {
+      return error_response(id, "invalid argument", "userContext must be a non-empty string")
+    }
+    let known: Vec<str> = user_contexts(state)
+    if !contains_plain(known, givenUc.clone()) {
+      return error_response(id, "invalid argument", "Unknown user context: $givenUc")
+    }
+    uc = givenUc
+  }
+  let seq: u64 = next_seq(mut state, "contextSeq")
+  let cid: str = "context-$seq"
+  state.insert("contextId", cid.clone())
+  state.insert("url", "about:blank")
+  state.insert("userContext", uc.clone())
+  success_response(id, "{\"context\":${hemium.quote(cid)}}")
+}
+
+priv fn handle_close_context(state: Map<str,str>, id: str, params: Map<str,str>) -> str {
+  let ctx: str = param_string(params, "context")
+  if ctx.len() == 0 {
+    return error_response(id, "invalid argument", "context must be a non-empty string")
+  }
+  success_response(id, "{}")
+}
+
+priv fn handle_navigate(mut state: Map<str,str>, id: str, params: Map<str,str>) -> str {
+  let ctx: str = param_string(params, "context")
+  if ctx.len() == 0 {
+    return error_response(id, "invalid argument", "context must be a non-empty string")
+  }
+  let url: str = param_string(params, "url")
+  if url.len() == 0 {
+    return error_response(id, "invalid argument", "url must be a non-empty string")
+  }
+  let seq: u64 = next_seq(mut state, "navSeq")
+  let nav: str = "nav-$seq"
+  state.insert("contextId", ctx.clone())
+  state.insert("url", url.clone())
+  state.insert("navigation", nav.clone())
+  success_response(id, "{\"navigation\":${hemium.quote(nav)},\"url\":${hemium.quote(url)}}")
+}
+
+priv fn handle_reload(mut state: Map<str,str>, id: str, params: Map<str,str>) -> str {
+  let ctx: str = param_string(params, "context")
+  if ctx.len() == 0 {
+    return error_response(id, "invalid argument", "context must be a non-empty string")
+  }
+  let url: str = current_url(state)
+  let seq: u64 = next_seq(mut state, "navSeq")
+  let nav: str = "nav-$seq"
+  state.insert("contextId", ctx.clone())
+  state.insert("url", url.clone())
+  state.insert("navigation", nav.clone())
+  success_response(id, "{\"navigation\":${hemium.quote(nav)},\"url\":${hemium.quote(url)}}")
+}
+
+priv fn handle_set_viewport(state: Map<str,str>, id: str, params: Map<str,str>) -> str {
+  if params.contains("context") {
+    let ctx: str = param_string(params, "context")
+    if ctx.len() == 0 {
+      return error_response(id, "invalid argument", "context must be a non-empty string")
+    }
+  }
+  success_response(id, "{}")
+}
+
+priv fn fake_command(mut state: Map<str,str>, id: str, command: str, params: Map<str,str>) -> str {
+  let plugin = hemium.read(state, "fakePlugin") == "true"
+  if command == "getFakeThing" && plugin { return success_response(id, "\"PLUGIN_FAKE_THING\"") }
+  if command == "getPluginThing" && plugin {
+    let value = hemium.read(state, "pluginThing")
+    return success_response(id, if value.is_empty() { "null" } else { value.clone() })
+  }
+  if command == "setFakeThing" || (command == "setPluginThing" && plugin) {
+    if !params.contains("thing") { return error_response(id, "invalid argument", "Missing thing") }
+    let key = if command == "setFakeThing" { "fakeThing" } else { "pluginThing" }
+    state.insert(key.clone(), hemium.read(params, "thing"))
+    return success_response(id, "null")
+  }
+  if command == "doSomeMath" || command == "doSomeMath2" {
+    let .Ok(a) = try std.num.parse_f64(hemium.read(params, "num1")) else {
+      return error_response(id, "invalid argument", "Expected numeric num1")
+    }
+    let .Ok(b) = try std.num.parse_f64(hemium.read(params, "num2")) else {
+      return error_response(id, "invalid argument", "Expected numeric num2")
+    }
+    let n = if !plugin { a + b } else if command == "doSomeMath2" { a * b } else { a * b + a + b }
+    if !n.is_finite() { return error_response(id, "invalid argument", "Result out of range") }
+    let encoded = std.json.encode(n)
+    if plugin && command == "doSomeMath2" { state.insert("lastPluginMath", encoded.clone()) }
+    return success_response(id, encoded)
+  }
+  if command == "getFakeThing" {
+    let result = hemium.fake.handle(mut state, command, Map.new(), "{}")
+    return success_response(id, result.body)
+  }
+  error_response(id, "unknown command", "Unknown fake BiDi command")
+}
+
+priv fn next_seq(mut state: Map<str,str>, key: str) -> u64 {
+  let n: u64 = parse_u64_plain(hemium.read(state, key.clone())) + 1
+  state.insert(key.clone(), "$n")
+  n
+}
+
+priv fn count_entries(subs: Map<str,str>) -> u64 {
+  let total: u64 = 0
+  let ids: [str] = subs.keys_view()
+  for i in 0..ids.len() {
+    let id: str = ids[i].clone()
+    let subRaw: str = subs.lookup(id.clone()) ?? ""
+    let evMap: Map<str,str> = hemium.obj(subRaw)
+    let eventKeys: [str] = evMap.keys_view()
+    for j in 0..eventKeys.len() {
+      let ev: str = eventKeys[j].clone()
+      let scopeRaw: str = evMap.lookup(ev.clone()) ?? "[]"
+      let scopes: Vec<str> = hemium.array(scopeRaw)
+      if scopes.len() == 0 {
+        total += 1
+      } else {
+        total += scopes.len()
+      }
+    }
+  }
+  total
+}
+
+priv fn release_oldest_empty(mut subs: Map<str,str>) -> bool {
+  let ids: [str] = subs.keys_view()
+  let target: str = ""
+  for i in 0..ids.len() {
+    let id: str = ids[i].clone()
+    if target.len() == 0 {
+      let subRaw: str = subs.lookup(id.clone()) ?? ""
+      let evMap: Map<str,str> = hemium.obj(subRaw)
+      if evMap.len() == 0 {
+        target = id.clone()
+      }
+    }
+  }
+  if target.len() == 0 {
+    return false
+  }
+  let gone: Option<str> = subs.remove(target.clone())
+  true
+}
+
+priv fn context_tokens(contexts: Vec<str>) -> Vec<str> {
+  let out: Vec<str> = Vec.new<str>()
+  for i in 0..contexts.len() {
+    let c: str = contexts[i].clone()
+    if c.len() == 0 {
+      out.push("")
+    } else {
+      out.push("ctx:$c")
+    }
+  }
+  out
+}
+
+priv fn check_string_list(raw: str, name: str, require_nonempty: bool) -> str {
+  let kind: str = hemium.kind(raw)
+  if kind != "array" {
+    if require_nonempty {
+      return "$name must be a non-empty array of non-empty strings"
+    }
+    return "$name must be an array of strings"
+  }
+  let items: Vec<str> = hemium.array(raw)
+  if items.len() > 1000 {
+    return "$name must not have more than 1000 items"
+  }
+  if require_nonempty && items.len() == 0 {
+    return "$name must be a non-empty array of non-empty strings"
+  }
+  for i in 0..items.len() {
+    let item: str = items[i].clone()
+    if hemium.kind(item.clone()) != "string" {
+      if require_nonempty {
+        return "$name must be a non-empty array of non-empty strings"
+      }
+      return "$name must be an array of strings"
+    }
+    let s: str = hemium.string(item.clone())
+    if require_nonempty && s.len() == 0 {
+      return "$name must be a non-empty array of non-empty strings"
+    }
+    if hemium.support.utf8_char_count(s) > 256 {
+      return "The items of $name must not be longer than 256 characters"
+    }
+  }
+  ""
+}
+
+priv fn unique_plain(raw: str) -> Vec<str> {
+  let items: Vec<str> = hemium.array(raw)
+  let out: Vec<str> = Vec.new<str>()
+  for i in 0..items.len() {
+    let s: str = hemium.string(items[i].clone())
+    if !out.contains(s.clone()) {
+      out.push(s.clone())
+    }
+  }
+  out
+}
+
+priv fn quote_list(values: Vec<str>) -> str {
+  let out: Vec<str> = Vec.new<str>()
+  for i in 0..values.len() {
+    let v: str = values[i].clone()
+    out.push(hemium.quote(v))
+  }
+  hemium.list(out)
+}
+
+priv fn contains_plain(values: Vec<str>, needle: str) -> bool {
+  for i in 0..values.len() {
+    let v: str = values[i].clone()
+    if v == needle {
+      return true
+    }
+  }
+  false
+}
+
+priv fn event_name_matches(subscribed: str, event_name: str) -> bool {
+  if subscribed == event_name {
+    return true
+  }
+  if !subscribed.contains(".") && event_name.starts_with("${subscribed}.") {
+    return true
+  }
+  false
+}
+
+priv fn module_of(name: str) -> str {
+  let parts: Vec<str> = name.split(".")
+  if parts.len() > 0 {
+    return parts[0].clone()
+  }
+  name.clone()
+}
+
+priv fn declared_matches(declared: Vec<str>, name: str) -> bool {
+  for i in 0..declared.len() {
+    let ev: str = declared[i].clone()
+    if ev == name {
+      return true
+    }
+    if !name.contains(".") && module_of(ev.clone()) == name {
+      return true
+    }
+  }
+  false
+}
+
+priv fn is_w3c_module(moduleName: str) -> bool {
+  if moduleName == "browser" || moduleName == "bluetooth" || moduleName == "browsingContext" || moduleName == "emulation" || moduleName == "input" || moduleName == "log" || moduleName == "network" || moduleName == "permissions" || moduleName == "script" || moduleName == "session" || moduleName == "speculation" || moduleName == "storage" || moduleName == "userAgentClientHints" || moduleName == "webExtension" {
+    return true
+  }
+  false
+}
+
+priv fn current_context_id(state: Map<str,str>) -> str {
+  let cid: str = hemium.read(state, "contextId")
+  if cid.len() == 0 {
+    return "main"
+  }
+  cid
+}
+
+priv fn current_url(state: Map<str,str>) -> str {
+  let url: str = hemium.read(state, "url")
+  if url.len() == 0 {
+    return "about:blank"
+  }
+  url
+}
+
+priv fn current_user_context(state: Map<str,str>) -> str {
+  let uc: str = hemium.read(state, "userContext")
+  if uc.len() == 0 {
+    return "default"
+  }
+  uc
+}
+
+priv fn pval(params: Map<str,str>, key: str) -> str {
+  params.lookup(key.clone()) ?? ""
+}
+
+priv fn param_string(params: Map<str,str>, key: str) -> str {
+  let raw: str = pval(params, key.clone())
+  if hemium.kind(raw.clone()) == "string" {
+    return hemium.string(raw)
+  }
+  ""
+}
+
+pub fn success_response(id: str, result: str) -> str {
+  "{\"id\":${id},\"type\":\"success\",\"result\":${result}}"
+}
+
+pub fn error_response(id: str, code: str, message: str) -> str {
+  "{\"id\":${id},\"type\":\"error\",\"error\":${hemium.quote(code)},\"message\":${hemium.quote(message)},\"stacktrace\":\"\"}"
+}
