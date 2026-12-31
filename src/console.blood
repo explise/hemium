@@ -1,6 +1,13 @@
 // Adapted from packages/support/lib/console.ts and lib/internal/terminal.ts.
 namespace hemium.console
 
+/// A host can apply this decision to an optional terminal handle. Leave
+/// non-terminal streams and handles without a blocking switch untouched.
+pub fn blocking_mode(blocking: bool, is_tty: bool, has_set_blocking: bool) -> Option<bool> {
+  if is_tty && has_set_blocking { return .Some(blocking) }
+  .None
+}
+
 priv fn end_of_escape(text: str, start: u64) -> u64 {
   let i = start + 2
   if i >= text.len() { return start }

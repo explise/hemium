@@ -22,6 +22,7 @@ priv fn run(raw: str) -> hemium.Reply needs { std.sys.Random } {
     if group == "xml" { return test_xml(name, args) }
     if group == "timeouts" { return test_timeouts(name, args) }
     if group == "proxy" { return test_proxy(name, args) }
+    if group == "logger" { return test_logger(name, args) }
     if group == "manifest" { return test_manifest(name, args) }
     let a = args.get(0) ?? "null"
     let b = args.get(1) ?? "{}"

@@ -101,3 +101,10 @@ test "logging console routes messages and keeps JSON on stdout even in quiet mod
     assert (std.sys.Stdio.Capture.stdout_text() ?? "") == "{\n  \"a\": 1\n}\n"
   }
 }
+
+test "loggerbridge applies blocking mode only to configurable terminal handles" {
+  assert blocking_mode(true, true, true) == .Some(true)
+  assert blocking_mode(false, true, true) == .Some(false)
+  assert blocking_mode(true, false, true).is_none()
+  assert blocking_mode(true, true, false).is_none()
+}

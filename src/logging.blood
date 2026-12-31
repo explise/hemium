@@ -54,6 +54,7 @@ pub fn startup_line(level: str, format: str, message: str) -> str {
   message.clone()
 }
 
+@derive(std.Json)
 pub struct Style {
   pub fg: str = ""
   pub bg: str = ""
@@ -132,10 +133,28 @@ pub fn ansi_beep() -> str {
   return "\x07"
 }
 
+/// Validate caller-provided styles before building the SGR sequence.
+pub fn checked_ansi_color(styles: Vec<str>) -> Result<str,str> {
+  for style in styles {
+    if ansi_code(style).is_empty() { return .Err("Unknown color or style name: $style") }
+  }
+  .Ok(ansi_color(styles))
+}
+
+/// JSON arguments are copied into owned strings, including a missing value.
+pub fn unleak_string(raw: str) -> str {
+  hemium.support.display_value(raw, false)
+}
+
 pub fn style_settings(st: Style) -> Vec<str> {
   let out: Vec<str> = Vec.new()
   if st.fg.len() > 0 { out.push(st.fg.clone()) }
-  if st.bg.len() > 0 { out.push(st.bg.clone()) }
+  if st.bg.starts_with("bg") {
+    out.push(st.bg.clone())
+  } else if !st.bg.is_empty() && st.bg.byte(0) < 128 {
+    let first = std.text.ascii_upper_str(st.bg[0..1].clone())
+    out.push("bg$first${st.bg[1..st.bg.len()]}")
+  }
   if st.bold { out.push("bold") }
   if st.underline { out.push("underline") }
   if st.inverse { out.push("inverse") }
@@ -224,6 +243,7 @@ pub fn format_line(level: str, prefix: str, msg: str, colors: bool) -> str {
   return "${d} ${msg}\n"
 }
 
+@derive(std.Json)
 pub struct LogRecord {
   pub id: u64 = 0
   pub timestamp: u64 = 0
@@ -263,17 +283,25 @@ pub fn split_log_lines(message: str) -> Vec<str> {
   return lines
 }
 
-pub fn format_record(record: LogRecord, colors: bool, heading: str) -> str {
-  let lines = split_log_lines(record.message)
-  let h = if heading.len() > 0 {
-    if colors { render_style(heading, heading_style()) } else { heading.clone() }
-  } else { "" }
-  let out: str = ""
-  for line in lines {
-    if !h.is_empty() { out.push("$h ") }
-    out.push(format_line(record.level, record.prefix, line, colors))
+// The low-level logger formats each write individually, including spaces
+// and the terminating newline. Reset styling between successive writes.
+priv fn render_record(record: LogRecord, colors: bool, heading: str, display: str, style: Style) -> str {
+  let reset = if colors { ansi_color(["reset"]) } else { "" }
+  let lead = ""
+  if !heading.is_empty() {
+    lead.push(if colors { render_style(heading, heading_style()) } else { heading.clone() })
+    lead.push(" $reset")
   }
-  return out
+  lead.push(if colors { render_style(display, style) } else { display.clone() })
+  if !record.prefix.is_empty() { lead.push(" $reset") }
+  lead.push(if colors { render_style(record.prefix, prefix_style()) } else { record.prefix.clone() })
+  let out = ""
+  for line in split_log_lines(record.message) { out.push("$lead $line\n$reset") }
+  out
+}
+
+pub fn format_record(record: LogRecord, colors: bool, heading: str) -> str {
+  render_record(record, colors, heading, level_display(record.level), level_style(record.level))
 }
 
 priv fn copy_record(record: LogRecord) -> LogRecord {
@@ -299,6 +327,7 @@ pub fn default_secure_replacer() -> str {
   return "**SECURE**"
 }
 
+@derive(std.Json)
 pub struct PreprocessRule {
   pub pattern: str = ""
   pub replacer: str = "**SECURE**"
@@ -308,11 +337,13 @@ pub struct PreprocessRule {
   pub issue: str = ""
 }
 
+@derive(std.Json)
 pub struct RuleSet {
   pub rules: Vec<PreprocessRule>
   pub issues: Vec<str>
 }
 
+@derive(std.Json)
 pub struct MaskResult {
   pub issues: Vec<str>
   pub texts: Vec<str>
@@ -1043,6 +1074,15 @@ pub fn parse_webhook_uri(uri: str) -> WebhookUri {
   }
 }
 
+@derive(std.Json)
+pub struct LogLevel {
+  pub name: str
+  pub severity: i64
+  pub style: Style = Style {}
+  pub display: str
+}
+
+@derive(std.Json)
 pub struct LogSink {
   // The empty format selects the lower-level @appium/logger display.
   pub format: str = ""
@@ -1051,6 +1091,9 @@ pub struct LogSink {
   pub level: str = "info"
   pub stderr_level: str = "error"
   pub colors: bool = false
+  pub auto_color: bool = true
+  pub stream_tty: bool = false
+  pub error_stream_tty: bool = false
   pub heading: str = ""
   pub paused: bool = false
   pub stream_name: str = "stderr"
@@ -1059,6 +1102,7 @@ pub struct LogSink {
   pub history: Vec<LogRecord>
   pub buffer: Vec<LogRecord>
   pub rules: Vec<PreprocessRule>
+  pub custom_levels: Vec<LogLevel> = []
   pub next_id: u64 = 0
   pub last_error: str = ""
 }
@@ -1097,6 +1141,7 @@ pub fn init(args: Map<str,str>) -> LogSink {
   sink.show_timestamp = truthy(hemium.read(args, "logTimestamp"))
   let wants_color = format == "text" || (format.is_empty() && truthy(hemium.read(args, "logColor")))
   sink.colors = wants_color && !truthy(hemium.read(args, "logNoColors"))
+  sink.auto_color = false
   let heading = hemium.read(args, "logHeading")
   if heading.len() > 0 { sink.heading = heading }
   let max_size = hemium.read(args, "maxRecordSize")
@@ -1125,30 +1170,63 @@ pub fn pause_sink(mut sink: LogSink) {
 }
 
 pub fn enable_color_sink(mut sink: LogSink) {
+  sink.auto_color = false
   sink.colors = sink.format.is_empty() || sink.format == "text"
 }
 
 pub fn disable_color_sink(mut sink: LogSink) {
+  sink.auto_color = false
   sink.colors = false
 }
 
+pub fn add_level(mut sink: LogSink, name: str, severity: i64, style: Style = Style {}, display: Option<str> = .None) {
+  let item = LogLevel { name: name.clone(), severity, style: style.clone(), display: display.clone() ?? name.clone() }
+  for i in 0..sink.custom_levels.len() {
+    if sink.custom_levels[i].name == name {
+      sink.custom_levels[i] = move item
+      return
+    }
+  }
+  sink.custom_levels.push(move item)
+}
+
+priv fn sink_rank(sink: LogSink, level: str) -> Option<i64> {
+  for item in sink.custom_levels {
+    if item.name == level { return .Some(item.severity) }
+  }
+  if !is_valid_level(level) { return .None }
+  .Some(level_rank(level))
+}
+
 pub fn set_level_sink(mut sink: LogSink, level: str) {
-  if is_valid_level(level) { sink.level = level.clone() }
+  if sink_rank(sink, level).is_some() { sink.level = level.clone() }
+}
+
+priv fn uses_error_stream(sink: LogSink, level: str) -> bool {
+  let .Some(severity) = sink_rank(sink, level) else { return false }
+  let .Some(threshold) = sink_rank(sink, sink.stderr_level) else { return false }
+  severity >= threshold
 }
 
 pub fn sink_route(sink: LogSink, level: str) -> str {
-  if !is_valid_level(level) { return "" }
-  let route = route_stream(level, sink.stderr_level)
-  if route == "errorStream" { return sink.error_stream_name.clone() }
+  if sink_rank(sink, level).is_none() { return "" }
+  if uses_error_stream(sink, level) { return sink.error_stream_name.clone() }
   return sink.stream_name.clone()
 }
 
 pub fn sink_accepts(sink: LogSink, level: str) -> bool {
-  if !is_valid_level(level) || level == "silent" { return false }
+  if level == "silent" || sink.level == "silent" { return false }
   let standard = sink.level == "debug" || sink.level == "info" || sink.level == "warn" || sink.level == "error"
-  let severity = if !sink.format.is_empty() && standard { transport_level(level) } else { level.clone() }
-  if !should_log(severity, sink.level) { return false }
-  return sink_route(sink, level).len() > 0
+  let mapped = if !sink.format.is_empty() && standard && is_valid_level(level) { transport_level(level) } else { level.clone() }
+  let .Some(severity) = sink_rank(sink, mapped) else { return false }
+  let .Some(threshold) = sink_rank(sink, sink.level) else { return false }
+  severity >= threshold && !sink_route(sink, level).is_empty()
+}
+
+pub fn format_stream(sink: LogSink, is_tty: Option<bool>, message: str, style: Style = Style {}) -> Option<str> {
+  let .Some(tty) = is_tty else { return .None }
+  if sink.colors || (sink.auto_color && tty) { return .Some(render_style(message, style)) }
+  .Some(message.clone())
 }
 
 pub fn load_sink_rules(mut sink: LogSink, raw: str) -> Vec<str> {
@@ -1179,7 +1257,16 @@ pub fn update_context(mut sink: LogSink, raw: str, replace: bool = false) {
 priv fn format_sink_record(sink: LogSink, record: LogRecord) -> str {
   let stamp = if sink.show_timestamp { format_timestamp(record.timestamp) } else { "" }
   if sink.format.is_empty() {
-    let original = format_record(record, sink.colors, sink.heading)
+    let tty = if uses_error_stream(sink, record.level) { sink.error_stream_tty } else { sink.stream_tty }
+    let color = sink.colors || (sink.auto_color && tty)
+    let original = ""
+    for item in sink.custom_levels {
+      if item.name == record.level {
+        original = render_record(record, color, sink.heading, item.display, item.style)
+        break
+      }
+    }
+    if original.is_empty() { original = format_record(record, color, sink.heading) }
     if stamp.is_empty() { return original }
     return "$stamp - $original"
   }
@@ -1202,8 +1289,99 @@ priv fn format_sink_record(sink: LogSink, record: LogRecord) -> str {
   "$line\n"
 }
 
+/// One argument from a logger call. Ordinary inputs are JSON fragments.
+/// An error carries its original stack without mutating the source error.
+@derive(std.Json)
+pub struct LogArgument {
+  pub value: str = ""
+  pub sensitive: bool = false
+  pub stack: str = ""
+}
+
+// Apply the string and JSON substitutions supported by the logger. Keep
+// unknown directives and unmatched placeholders intact.
+priv fn substitute_arguments(values: Vec<str>) -> str {
+  if values.is_empty() { return "" }
+  let format = unleak_string(values[0])
+  if values.len() == 1 { return format }
+  let next: u64 = 1
+  let out = ""
+  let start: u64 = 0
+  let pos: u64 = 0
+  if hemium.kind(values[0]) == "string" {
+    while pos + 1 < format.len() && next < values.len() {
+      if format.byte(pos) != 37 { pos += 1; continue }
+      let code = format.byte(pos + 1)
+      if code != 37 && code != 115 && code != 106 { pos += 1; continue }
+      out.push(format[start..pos])
+      if code == 37 {
+        out.push("%")
+      } else {
+        if code == 106 && !values[next].is_empty() {
+          out.push(hemium.support.safe_json_parse(values[next]))
+        } else {
+          out.push(unleak_string(values[next]))
+        }
+        next += 1
+      }
+      pos += 2
+      start = pos
+    }
+  }
+  out.push(format[start..format.len()])
+  for i in next..values.len() { out.push(" ${unleak_string(values[i])}") }
+  out
+}
+
+pub fn format_log_arguments(sink: LogSink, args: Vec<LogArgument>) -> str {
+  let sensitive = hemium.field(sink.context, "isSensitive") == "true"
+  let values = Vec.new<str>()
+  let stack = ""
+  for arg in args {
+    if arg.sensitive && sensitive {
+      values.push(hemium.quote(default_secure_replacer()))
+    } else if !arg.stack.is_empty() {
+      stack = arg.stack.clone()
+    } else {
+      values.push(arg.value.clone())
+    }
+  }
+  if !stack.is_empty() { let _ = try values.insert(0, hemium.quote("$stack\n")) }
+  substitute_arguments(values)
+}
+
+pub fn record_events(record: LogRecord) -> Vec<str> {
+  let names: Vec<str> = ["log", "log.${record.level}"]
+  if !record.prefix.is_empty() { names.push(record.prefix.clone()) }
+  names
+}
+
+pub fn log_sink_arguments(mut sink: LogSink, level: str, prefix_raw: str, args: Vec<LogArgument>, timestamp: u64) -> str {
+  let prefix = match prefix_raw {
+    "" | "null" | "false" | "0" => "",
+    _ => unleak_string(prefix_raw),
+  }
+  let msg = format_log_arguments(sink, args)
+  log_sink_emit(mut sink, level, prefix, msg, timestamp)
+}
+
+pub fn emit_record(mut sink: LogSink, record: LogRecord) -> str {
+  if sink.paused {
+    sink.buffer.push(copy_record(record))
+    return ""
+  }
+  if !sink_accepts(sink, record.level) { return "" }
+  format_sink_record(sink, record)
+}
+
+pub fn resize_history(mut sink: LogSink, size: u64) {
+  sink.max_record_size = size
+  let total = sink.history.len()
+  if total > size { sink.history = sink.history.slice(total - size, total) }
+}
+
 pub fn log_sink_emit(mut sink: LogSink, level: str, prefix: str, msg: str, timestamp: u64) -> str {
-  if !is_valid_level(level) {
+  if sink_rank(sink, level).is_none() {
     sink.last_error = "Undefined log level: \"${level}\""
     return ""
   }
@@ -1218,34 +1396,39 @@ pub fn log_sink_emit(mut sink: LogSink, level: str, prefix: str, msg: str, times
     message: preprocess(msg, sink.rules)
     context: sink.context.clone()
   }
-  let output = if !sink.paused && sink_accepts(sink, level) {
-    format_sink_record(sink, rec)
-  } else {
-    ""
-  }
-  if sink.paused { sink.buffer.push(copy_record(rec)) }
+  let output = emit_record(mut sink, rec)
   if sink.max_record_size == 0 {
     sink.history.clear()
     return output
   }
   sink.history.push(move rec)
-  if sink.history.len() > sink.max_record_size {
-    let start = sink.history.len() - sink.max_record_size
-    let total = sink.history.len()
-    let kept = sink.history.slice(start, total)
-    sink.history = kept
-  }
+  let limit = sink.max_record_size
+  if sink.history.len() > limit { resize_history(mut sink, limit) }
   return output
 }
 
-pub fn resume_sink(mut sink: LogSink) -> str {
-  if !sink.paused { return "" }
+@derive(std.Json)
+pub struct LogWrite {
+  pub stream: str
+  pub text: str
+}
+
+pub fn resume_writes(mut sink: LogSink) -> Vec<LogWrite> {
+  if !sink.paused { return [] }
   sink.paused = false
   let pending = std.mem.replace(mut sink.buffer, Vec.new())
-  let out = ""
+  let writes = Vec.new<LogWrite>()
   for record in pending {
-    if sink_accepts(sink, record.level) { out.push(format_sink_record(sink, record)) }
+    if sink_accepts(sink, record.level) {
+      writes.push(LogWrite { stream: sink_route(sink, record.level), text: format_sink_record(sink, record) })
+    }
   }
+  writes
+}
+
+pub fn resume_sink(mut sink: LogSink) -> str {
+  let out = ""
+  for write in resume_writes(mut sink) { out.push(write.text) }
   out
 }
 

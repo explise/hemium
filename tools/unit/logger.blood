@@ -1,0 +1,113 @@
+// A JS stream and EventEmitter stay on the Node side. Blood owns the logger
+// state, event selection, severity routing, filtering and formatted output.
+namespace hemium.unit_api
+
+@derive(std.Json)
+priv struct LoggerCall {
+    sink: hemium.logging.LogSink
+    events: Vec<str> = []
+    writes: Vec<hemium.logging.LogWrite> = []
+    issues: Vec<str> = []
+}
+
+priv fn logger_action(name: str, args: Vec<str>) -> hemium.Reply {
+    let .Ok(sink) = try std.json.decode<hemium.logging.LogSink>(args.get(0) ?? "") else {
+        return hemium.err("invalid argument", "Invalid logger state")
+    }
+    let a = args.get(1) ?? "null"
+    let b = args.get(2) ?? "null"
+    let c = args.get(3) ?? "null"
+    let d = args.get(4) ?? "null"
+    let result = LoggerCall { sink: move sink }
+    match name {
+        "log" => {
+            let level = hemium.string(a)
+            let .Ok(values) = try std.json.decode<Vec<hemium.logging.LogArgument>>(c) else {
+                return hemium.err("invalid argument", "Invalid log arguments")
+            }
+            let text = hemium.logging.log_sink_arguments(mut result.sink, level, b, values, std.num.parse_u64(d) ?? 0)
+            if !result.sink.last_error.is_empty() { return hemium.err("invalid argument", result.sink.last_error) }
+            let count = result.sink.history.len()
+            if count > 0 { result.events = hemium.logging.record_events(result.sink.history[count - 1]) }
+            if !text.is_empty() {
+                result.writes.push(hemium.logging.LogWrite {
+                    stream: hemium.logging.sink_route(result.sink, level), text: move text,
+                })
+            }
+        },
+        "emitLog" => {
+            let .Ok(record) = try std.json.decode<hemium.logging.LogRecord>(a) else {
+                return hemium.err("invalid argument", "Invalid log record")
+            }
+            let text = hemium.logging.emit_record(mut result.sink, record)
+            if !text.is_empty() {
+                result.writes.push(hemium.logging.LogWrite {
+                    stream: hemium.logging.sink_route(result.sink, record.level), text: move text,
+                })
+            }
+        },
+        "format" => {
+            let tty = std.json.decode<Option<bool>>(a) ?? .None
+            let .Ok(style) = try std.json.decode<hemium.logging.Style>(c) else {
+                return hemium.err("invalid argument", "Invalid log style")
+            }
+            return hemium.ok(std.json.encode(hemium.logging.format_stream(result.sink, tty, hemium.string(b), style)))
+        },
+        "addLevel" => {
+            let .Ok(style) = try std.json.decode<hemium.logging.Style>(c) else {
+                return hemium.err("invalid argument", "Invalid log style")
+            }
+            let display = std.json.decode<Option<str>>(d) ?? .None
+            hemium.logging.add_level(mut result.sink, hemium.string(a), std.num.parse_i64(b) ?? 0, style, display)
+        },
+        "enableColor" => hemium.logging.enable_color_sink(mut result.sink),
+        "disableColor" => hemium.logging.disable_color_sink(mut result.sink),
+        "pause" => hemium.logging.pause_sink(mut result.sink),
+        "resume" => { result.writes = hemium.logging.resume_writes(mut result.sink) },
+        "maxRecordSize" => hemium.logging.resize_history(mut result.sink, std.num.parse_u64(a) ?? 0),
+        "updateAsyncStorage" => hemium.logging.update_context(mut result.sink, a, b == "true"),
+        "loadSecureValuesPreprocessingRules" => {
+            result.issues = hemium.logging.load_sink_rules(mut result.sink, a)
+        },
+        _ => return hemium.err("unknown command", name),
+    }
+    hemium.ok(std.json.encode(result))
+}
+
+pub fn test_logger(name: str, args: Vec<str>) -> hemium.Reply {
+    let a = args.get(0) ?? ""
+    let b = args.get(1) ?? ""
+    match name {
+        "ansiColor" => {
+            let styles = std.json.decode<Vec<str>>(a) ?? []
+            match hemium.logging.checked_ansi_color(styles) {
+                .Ok(text) => hemium.ok(hemium.quote(text)),
+                .Err(message) => hemium.err("invalid argument", message),
+            }
+        },
+        "ansiBeep" => hemium.ok(hemium.quote(hemium.logging.ansi_beep())),
+        "setBlocking" => {
+            let mode = hemium.console.blocking_mode(a == "true", b == "true", (args.get(2) ?? "") == "true")
+            hemium.ok(std.json.encode(mode))
+        },
+        "isPlainObject" => hemium.ok(std.json.encode(hemium.support.is_plain_object(a))),
+        "escapeRegExp" => hemium.ok(hemium.quote(hemium.support.escape_regexp(hemium.string(a)))),
+        "unleakString" => hemium.ok(hemium.quote(hemium.logging.unleak_string(a))),
+        "loadRules" => hemium.ok(std.json.encode(hemium.logging.load_rules(a))),
+        "preprocess" => {
+            let .Ok(rules) = try std.json.decode<Vec<hemium.logging.PreprocessRule>>(a) else {
+                return hemium.err("invalid argument", "Invalid filter state")
+            }
+            hemium.ok(hemium.quote(hemium.logging.preprocess(hemium.string(b), rules)))
+        },
+        "maskSecureValues" => {
+            let texts = std.json.decode<Vec<str>>(b) ?? []
+            hemium.ok(std.json.encode(hemium.logging.mask_secure_values(a, texts)))
+        },
+        "newLog" => hemium.ok(std.json.encode(hemium.logging.new_log_sink())),
+        "log" | "emitLog" | "format" | "addLevel" | "enableColor" | "disableColor"
+            | "pause" | "resume" | "maxRecordSize" | "updateAsyncStorage"
+            | "loadSecureValuesPreprocessingRules" => logger_action(name, args),
+        _ => hemium.err("unknown command", name),
+    }
+}

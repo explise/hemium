@@ -396,3 +396,68 @@ test "logging legacy webhook host and port fallbacks" {
   assert fallback.connection_host() == "127.0.0.1"
   assert fallback.port == "9003"
 }
+
+test "loggerbridge checked colors retain the invalid style and normalize background names" {
+  let .Err(msg) = checked_ansi_color(["red", "not-a-style"]) else { assert false; return }
+  assert msg == "Unknown color or style name: not-a-style"
+  assert render_style("hi", Style { bg: "blue" }) == "\x1b[44mhi\x1b[0m"
+  assert unleak_string("") == "undefined"
+  assert unleak_string("null") == "null"
+  assert unleak_string("[1,null,{},[2,3]]") == "1,,[object Object],2,3"
+}
+
+test "loggerbridge level overrides, terminal styling and custom routing are local to one sink" {
+  let sink = new_log_sink()
+  sink.stream_name = "normal"
+  sink.stream_tty = true
+  sink.error_stream_name = "critical"
+  add_level(mut sink, "fatal", 6000, Style { fg: "red" }, .Some("FATAL"))
+  assert sink_route(sink, "fatal") == "critical"
+  assert log_sink_emit(mut sink, "fatal", "test", "message", 1) == "FATAL test message\n"
+  assert log_sink_emit(mut sink, "info", "", "color", 2).contains("\x1b[32minfo")
+  disable_color_sink(mut sink)
+  assert log_sink_emit(mut sink, "info", "", "plain", 3) == "info plain\n"
+  assert format_stream(sink, .None, "plain").is_none()
+  add_level(mut sink, "fatal", 1500)
+  assert !sink_accepts(sink, "fatal")
+  assert sink_route(sink, "fatal") == "normal"
+  assert sink_route(new_log_sink(), "fatal").is_empty()
+  let restored = std.json.decode<LogSink>(std.json.encode(sink))?
+  assert restored.history.len() == 3 && restored.custom_levels.len() == 1
+}
+
+test "loggerbridge JSON and string arguments are formatted after sensitive values are replaced" {
+  let sink = new_log_sink()
+  let args: Vec<LogArgument> = [
+    LogArgument { value: hemium.quote("%% %s = %j") },
+    LogArgument { value: hemium.quote("x"), sensitive: true },
+    LogArgument { value: r#"{"foo":{"bar":"baz"}}"# },
+  ]
+  assert format_log_arguments(sink, args) == r#"% x = {"foo":{"bar":"baz"}}"#
+  update_context(mut sink, r#"{"isSensitive":true}"#, true)
+  assert format_log_arguments(sink, args) == r#"% **SECURE** = {"foo":{"bar":"baz"}}"#
+  let err = LogArgument { stack: "Error: original" }
+  assert format_log_arguments(sink, [err]) == "Error: original\n"
+  let entry = new_record(0, 4, "verbose", "test", "msg")
+  assert record_events(entry) == ["log", "log.verbose", "test"].to_vec()
+  assert emit_record(mut sink, entry).is_empty()
+  assert sink.history.is_empty()
+}
+
+test "loggerbridge resume preserves each pending record's stream and an immediate resize keeps the newest" {
+  let sink = new_log_sink()
+  sink.stream_name = "out"
+  sink.error_stream_name = "err"
+  pause_sink(mut sink)
+  let message = LogArgument { value: hemium.quote("hello") }
+  assert log_sink_arguments(mut sink, "info", "false", [message.clone()], 1).is_empty()
+  assert log_sink_arguments(mut sink, "error", hemium.quote("tag"), [message], 2).is_empty()
+  resize_history(mut sink, 1)
+  assert sink.history.len() == 1 && sink.history[0].level == "error"
+  let writes = resume_writes(mut sink)
+  assert writes.len() == 2
+  assert writes[0].stream == "out" && writes[0].text == "info hello\n"
+  assert writes[1].stream == "err" && writes[1].text == "ERR! tag hello\n"
+  assert sink.buffer.is_empty()
+  assert resume_writes(mut sink).is_empty()
+}
