@@ -93,11 +93,14 @@ priv fn packages_status(state: hemium.npm_plan.Project, files: str, command: hem
     let reply = Map.new<str,str>()
     let writes = Map.new<str,str>()
     let root = std.path.join(state.cwd, "package.json")
+    let journal = state.journal_path()
+    if !state.journal.is_empty() && hemium.text(files, journal) != state.journal {
+        writes.insert(journal.clone(), hemium.quote(state.journal))
+    }
     if state.package_json is .Some(pkg) {
         if hemium.text(files, root) != pkg { writes.insert(root.clone(), hemium.quote(pkg)) }
     }
-    let journal = state.journal_path()
-    if hemium.text(files, journal) != state.journal { writes.insert(move journal, packages_nullable(state.journal)) }
+    if state.journal.is_empty() && !hemium.text(files, journal).is_empty() { writes.insert(move journal, "null") }
     if state.is_locked() {
         reply.insert("argv", std.json.encode(command.argv))
         reply.insert("lock", hemium.quote(command.lock_path))
@@ -204,7 +207,29 @@ priv fn packages_npm(input: str) -> hemium.Reply {
 
 pub fn test_packages(name: str, args: Vec<str>) -> hemium.Reply {
     let a = args.get(0) ?? "null"
+    let b = args.get(1) ?? "null"
+    let c = args.get(2) ?? "null"
     match name {
+        "npmExecutable" => match hemium.npm_plan.npm_executable(hemium.string(a), hemium.string(b)) {
+            .Ok(file) => hemium.ok(hemium.quote(file)),
+            .Err(message) => hemium.err("unknown error", message),
+        },
+        "replacement" => {
+            let mode: Option<u64> = try std.num.parse_u64(c)
+            let suffix = hemium.string(args.get(3) ?? "null")
+            match hemium.npm_plan.replacement(hemium.string(a), hemium.string(b), mode, suffix) {
+                .Ok(plan) => hemium.ok(std.json.encode(plan)),
+                .Err(message) => hemium.err("invalid argument", message),
+            }
+        },
+        "resolveFrom" => {
+            let files = Set.new<str>()
+            for value in hemium.array(c) { files.insert(hemium.string(value)) }
+            match hemium.packages.resolve_member(hemium.string(a), hemium.string(b), files) {
+                .Ok(file) => hemium.ok(hemium.quote(file)),
+                .Err(message) => hemium.err("unknown error", message),
+            }
+        },
         "hashProbe" => {
             if hemium.kind(a) != "string" { return hemium.err("invalid argument", "Expected appiumHome to be a string") }
             let probe = hemium.packages.hash_probe(hemium.string(a))

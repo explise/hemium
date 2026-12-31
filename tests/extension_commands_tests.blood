@@ -1,6 +1,15 @@
 // Offline extension command checks that do not depend on Node's module loader.
 namespace hemium.extension_commands
 
+test "commandport unbuffered script plans preserve argument and stream boundaries" {
+    let .Ok(plan) = script_plan("/module", "scripts/check.js", ["one two", "-q"], ["pipe"]) else { assert false; return }
+    assert plan.cwd == "/module" && plan.argv.len() == 3 && plan.argv[1] == "one two"
+    assert std.text.join(plan.stdio, ",") == "pipe,inherit,inherit"
+    assert script_plan("/module", "../outside.js", []).is_err()
+    assert script_plan("/module", "--help", []).is_err()
+    assert script_plan("/module", "check.js", [], ["invalid"]).is_err()
+}
+
 test "commandport installed names use manifest precedence and restrict mutation by source" {
     let entries = hemium.obj(r#"{"a":{"pkgName":"same","installType":"npm"},"same":{"pkgName":"other","installType":"dev"}}"#)
     let .Ok(target) = select("driver", entries, "uninstall", "same") else { assert false; return }

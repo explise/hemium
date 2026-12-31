@@ -1,6 +1,18 @@
 // packages/appium/test/unit/utils/{npm,npm-registry}.spec.ts, with recorded command outputs.
 namespace hemium.npm_plan
 
+test "npmport sibling replacements preserve existing modes and follow resolved targets" {
+    let .Ok(plan) = replacement("/project/package.json", "/shared/pkg.json", .Some(0o100640), "snapshot-1")
+        else { assert false; return }
+    assert plan.target == "/shared/pkg.json" && plan.temporary == "/shared/pkg.json.snapshot-1.tmp"
+    assert plan.mode == 0o600 && (plan.restore ?? 0) == 0o640
+    let .Ok(fresh) = replacement("/project/new.json", "", .None, "2") else { assert false; return }
+    assert fresh.restore.is_none() && fresh.temporary == "/project/new.json.2.tmp"
+    assert replacement("/project/file", "", .None, "../outside").is_err()
+    assert (npm_executable("win32", "").err() ?? "").contains("npm.cmd on PATH")
+    assert (npm_executable("linux", "/bin/npm").ok() ?? "") == "/bin/npm"
+}
+
 priv fn package_spec() -> hemium.registry.InstallSpec {
     hemium.registry.InstallSpec { name: "pkg", version: "^1", spec: "pkg@^1", argument: "pkg@^1", source: "npm" }
 }

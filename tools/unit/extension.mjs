@@ -1,5 +1,5 @@
 // The original command assertions drive native selection, compatibility, path
-// and update decisions. Every external operation ends at a node:test mock.
+// and update decisions. The sole child is the pinned stdin test fixture.
 import {resolve} from 'node:path';
 import {loadSuite} from '../suites.mjs';
 import {createSandbox} from './timeouts.mjs';
@@ -7,12 +7,19 @@ import {createSandbox} from './timeouts.mjs';
 export default async function register({pinned, invoke, packages}) {
   const spec = await pinned('appium/test/unit/extension/extension-command.spec.ts',
     '0f622f2086e7f7e8fe084f8e5fca17864491a66ec103349dbc85d5455e1229ac');
+  const driver = await pinned('fake-driver/package.json',
+    '5ebcc1b4a9e5a9fa49a0d2fa8a5a0441c4906add1c61b2776d2bcf520685a3c4');
+  const stdin = await pinned('fake-driver/lib/scripts/fake-stdin.ts',
+    '682c329658bb5b7c2844b84cd8ec0d31370aa096ee591f2905a6200e1e5fa5cc');
   const run = await loadSuite('hemium:unit-extension', `
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import {describe, it, beforeEach, afterEach} from 'node:test';
+import {describe, it, beforeEach, afterEach, before, after} from 'node:test';
+import {mkdir, mkdtemp, rm, writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {spawn} from 'node:child_process';
 
-export default function register(native, createSandbox, appiumPackageRoot) {
+export default function register(native, createSandbox, appiumPackageRoot, metadata, stdin) {
   const unavailable = () => { throw new Error('External operations must be mocked'); };
   const npm = {getPackageInfo: unavailable, uninstallPackage: unavailable};
   const fs = {exists: unavailable, readFile: unavailable, symlink: unavailable};
@@ -88,6 +95,29 @@ export default function register(native, createSandbox, appiumPackageRoot) {
   }
 
   ${spec(36, 39)}
+  ${spec(41, 42)}
+    let FAKE_DRIVER_DIR;
+    const FAKE_STDIN_SCRIPT = JSON.parse(metadata).appium.scripts['fake-stdin'];
+    before(async () => {
+      FAKE_DRIVER_DIR = await mkdtemp(path.join(tmpdir(), 'hemium-stdin-'));
+      const entry = path.join(FAKE_DRIVER_DIR, FAKE_STDIN_SCRIPT);
+      assert.equal(entry, path.join(FAKE_DRIVER_DIR, 'build/lib/scripts/fake-stdin.js'));
+      await mkdir(path.dirname(entry), {recursive: true});
+      await writeFile(path.join(FAKE_DRIVER_DIR, 'package.json'), metadata);
+      // This particular .ts fixture is already valid ESM, with no transforms.
+      await writeFile(entry, stdin);
+      ec = new ExtensionCommand('driver');
+      ec._runUnbuffered = (...args) => {
+        const {cwd, argv, stdio} = native('scriptPlan', ...args);
+        assert.equal(cwd, FAKE_DRIVER_DIR);
+        assert.deepStrictEqual(argv, [FAKE_STDIN_SCRIPT]);
+        return spawn(process.execPath, argv, {cwd, stdio, env: {}, timeout: 5000});
+      };
+    });
+    after(async () => {
+      if (FAKE_DRIVER_DIR) await rm(FAKE_DRIVER_DIR, {recursive: true, force: true});
+    });
+  ${spec(62, 94)}
   ${spec(96, 163)}
         installedExtensions = {};
         config = {
@@ -138,5 +168,5 @@ export default function register(native, createSandbox, appiumPackageRoot) {
   ${spec(506, 764)}
 }
 `);
-  run(invoke, createSandbox, resolve(packages, 'appium'));
+  run(invoke, createSandbox, resolve(packages, 'appium'), driver(1, 88), stdin(1, 9));
 }

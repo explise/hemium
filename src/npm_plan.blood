@@ -2,6 +2,36 @@
 // This module does not invoke a process or access the host environment.
 namespace hemium.npm_plan
 
+@derive(std.Json)
+pub struct Replacement {
+    pub target: str
+    pub temporary: str
+    pub mode: u64
+    pub restore: Option<u64>
+}
+
+/// Replace a manifest through a private sibling of the resolved file. The
+/// caller supplies the result of realpath/stat and a unique file suffix.
+pub fn replacement(path: str, resolved: str, mode: Option<u64>, suffix: str) -> Result<Replacement,str> {
+    let target = if resolved.is_empty() { path.clone() } else { resolved.clone() }
+    if !std.path.is_abs(target) || (std.path.file_name(target) ?? "").is_empty() ||
+        !hemium.registry.valid_package_name(suffix) || suffix.contains("/") {
+        return .Err("Invalid replacement path")
+    }
+    let restore: Option<u64> = .None
+    if mode is .Some(bits) { restore = .Some(bits & 511) }
+    .Ok(Replacement {
+        target: target.clone(), temporary: "$target.$suffix.tmp",
+        mode: 384, restore: move restore,
+    })
+}
+
+pub fn npm_executable(platform: str, resolved: str) -> Result<str,str> {
+    if !resolved.is_empty() { return .Ok(resolved.clone()) }
+    let file = if platform == "win32" { "npm.cmd" } else { "npm" }
+    .Err("Cannot find $file on PATH. Install npm and ensure its directory is on PATH.")
+}
+
 pub struct Output {
     pub stdout: str = ""
     pub stderr: str = ""

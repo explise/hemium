@@ -66,6 +66,31 @@ pub fn scripts(kind: str, name: str, record: str, root: str) -> Result<Map<str,s
 }
 
 @derive(std.Json)
+pub struct ScriptPlan {
+    pub cwd: str
+    pub argv: Vec<str>
+    pub stdio: Vec<str>
+}
+
+/// Describe the Node arguments and stream bindings for an extension script.
+/// The caller owns process creation. Paths must stay under the extension root.
+pub fn script_plan(root: str, script: str, args: Vec<str>, streams: Vec<str> = []) -> Result<ScriptPlan,str> {
+    if !std.path.is_abs(root) || script.starts_with("-") || below(root, script).is_err() {
+        return .Err("Invalid extension script path")
+    }
+    let stdio: Vec<str> = ["inherit", "inherit", "inherit"]
+    if streams.len() > stdio.len() { return .Err("Unexpected stream binding") }
+    for i in 0..streams.len() {
+        let mode = streams[i]
+        if mode != "inherit" && mode != "pipe" && mode != "ignore" { return .Err("Invalid stream mode") }
+        stdio[i] = mode.clone()
+    }
+    let argv: Vec<str> = [script.clone()]
+    for arg in args { argv.push(arg.clone()) }
+    .Ok(ScriptPlan { cwd: root.clone(), argv: move argv, stdio: move stdio })
+}
+
+@derive(std.Json)
 pub struct ScriptList {
     pub names: Vec<str> = []
     // _run without a script logs the names and returns an empty output object.

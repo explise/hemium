@@ -336,3 +336,127 @@ pub fn search_root(manifest: str, root: str, packages: Map<str,str>) -> Result<S
         project_drivers: move project_drivers, project_plugins: move project_plugins,
     })
 }
+
+// One handle per APPIUM_HOME. A host awaiting a duplicate start shares the
+// existing operation. Reads and writes can overlap because a read may flush.
+@derive(std.Json)
+pub struct Handle {
+    pub home: str
+    pub path: str = ""
+    pub reading: bool = false
+    pub writing: bool = false
+    pub configs: Vec<str> = []
+}
+
+pub fn Handle.attach(mut handle: Handle, kind: str) -> Result<(),str> {
+    if kind != "driver" && kind != "plugin" { return .Err("Invalid extension type") }
+    if handle.configs.contains(kind) {
+        let class_name = if kind == "driver" { "DriverConfig" } else { "PluginConfig" }
+        return .Err("Manifest with APPIUM_HOME ${handle.home} already has a $class_name")
+    }
+    handle.configs.push(kind.clone())
+    .Ok(())
+}
+
+pub fn Handle.start(mut handle: Handle, write: bool) -> bool {
+    if write {
+        if handle.writing { return false }
+        handle.writing = true
+    } else {
+        if handle.reading { return false }
+        handle.reading = true
+    }
+    true
+}
+
+pub fn Handle.finish(mut handle: Handle, write: bool) {
+    if write { handle.writing = false } else { handle.reading = false }
+}
+
+pub fn Handle.resolve(mut handle: Handle, path: str) -> Result<(),str> {
+    if !hemium.support.is_sub_path(handle.home, path) || std.path.normalize(handle.home) == std.path.normalize(path) {
+        return .Err("Mismatch between location of APPIUM_HOME and manifest file. APPIUM_HOME: ${handle.home}, manifest file: $path")
+    }
+    handle.path = path.clone()
+    .Ok(())
+}
+
+pub fn Handle.directory(handle: Handle) -> str { std.path.parent(handle.path) ?? "" }
+
+pub fn Handle.io_error(handle: Handle, operation: str, message: str) -> str {
+    if operation == "mkdir" {
+        return "Appium could not create the directory for the manifest file: ${handle.directory()}. Original error: $message"
+    }
+    if operation == "write" {
+        return "Appium could not write to manifest at ${handle.path} using APPIUM_HOME ${handle.home}. Please ensure it is writable. Original error: $message"
+    }
+    "Appium had trouble loading the extension installation cache file (${handle.path}). It may be invalid YAML. Specific error: $message"
+}
+
+pub struct ReadPlan {
+    pub data: str
+    pub migrate: bool = false
+    pub reset: bool = false
+    pub warning: str = ""
+}
+
+/// A malformed YAML file is an error. A well-formed but invalid cache can
+/// be rebuilt. The migration callback may choose to retain an older revision.
+pub fn Handle.read_plan(handle: Handle, source: Option<str>) -> Result<ReadPlan,str> {
+    let .Some(contents) = source else { return .Ok(ReadPlan { data: initial_data(), reset: true }) }
+    let raw = if hemium.kind(contents).is_empty() { hemium.yml.to_json(contents) } else { contents.clone() }
+    if raw.is_empty() { return .Err(handle.io_error("read", "Invalid YAML")) }
+    let problems = envelope_errors(raw)
+    if !problems.is_empty() {
+        return .Ok(ReadPlan {
+            data: initial_data(), reset: true,
+            warning: "Appium had trouble validating the extension installation cache file (${handle.path}); it will be reset. Specific error(s): ${describe_validation_errors(problems)}",
+        })
+    }
+    let revision = std.num.parse_f64(hemium.field(raw, "schemaRev")) ?? 0.0
+    .Ok(ReadPlan { data: move raw, migrate: revision < hemium.extensions.current_schema_rev().to_f64() })
+}
+
+@derive(std.Json)
+pub struct Refresh {
+    pub compare: bool
+    pub sync: bool
+    pub write: bool
+}
+
+/// Distinguish a changed project dependency hash from an actual change to
+/// extension metadata. Only the latter requires a new manifest write.
+pub fn refresh(reset: bool, migrated: bool, local: bool, changed: bool, synced: bool) -> Refresh {
+    let rewrite = reset || migrated
+    Refresh { compare: !rewrite && local, sync: rewrite || (local && changed), write: rewrite || synced }
+}
+
+@derive(std.Json)
+pub struct Probe {
+    pub root: str
+    pub directory: str
+    pub scopes: Vec<str> = []
+    pub files: Vec<str> = []
+}
+
+/// Enumerate only top-level package members and direct scoped members.
+pub fn package_probe(home: str, entries: Vec<str>, scoped: Map<str,Vec<str>>) -> Probe {
+    let dir = std.path.join(home, "node_modules")
+    let plan = Probe { root: std.path.join(home, "package.json"), directory: dir.clone() }
+    for entry in entries {
+        if entry.starts_with("@") {
+            if !hemium.registry.valid_package_name("$entry/member") { continue }
+            let path = std.path.join(dir, entry)
+            plan.scopes.push(path.clone())
+            let members = scoped.get(path) ?? []
+            for member in members {
+                if hemium.registry.valid_package_name("$entry/$member") {
+                    plan.files.push(std.path.join(path, "$member/package.json"))
+                }
+            }
+        } else if hemium.registry.valid_package_name(entry) {
+            plan.files.push(std.path.join(dir, "$entry/package.json"))
+        }
+    }
+    plan
+}

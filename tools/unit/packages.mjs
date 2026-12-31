@@ -3,11 +3,33 @@
 import {loadSuite} from '../suites.mjs';
 import {createSandbox} from './timeouts.mjs';
 
+// Both the package-change assertions and the manifest loader use the same
+// directory, hash options and write decision returned by the native code.
+export async function probeDependencyChange(invoke, {MockAppiumSupport, MockPackageChanged}, home) {
+  let probe;
+  try { probe = invoke('hashProbe', home); }
+  catch (error) {
+    if (error.error === 'invalid argument') throw new TypeError(error.message);
+    throw error;
+  }
+  try { await MockAppiumSupport.fs.mkdirp(probe.directory); }
+  catch (error) { return invoke('packageDidChange', home, {mkdirError: error.message}); }
+  const result = await MockPackageChanged.isPackageChanged(probe.options).catch(() => ({}));
+  const plan = invoke('packageDidChange', home, result);
+  if (plan.writeHash) {
+    try { await result.writeHash(); }
+    catch (error) { return invoke('packageDidChange', home, {...result, writeError: error.message}); }
+  }
+  return plan.changed;
+}
+
 export default async function register({pinned, invoke}) {
   const constants = await pinned('appium/lib/constants.ts',
     '485168a02d372e8e2d799350b6cf3d9c7cd298f21b8e94434142a786cef29686');
   const metadata = await pinned('appium/package.json',
     '902458593b904f42ee2491a49628e977ae8b52e4921b100229884ae62cf14f43');
+  const lock = await pinned('../package-lock.json',
+    'feb8d09a887e1766a4e87a6cf65c13d7a53f7ff6935efdf545291d2068693034');
   const packageJson = await pinned('appium/test/unit/utils/package-json.spec.ts',
     '31f77545d9fd1d060d61fd7fc2a2fadba0c2e453f0af9bd2eedec410d4307ce6');
   const read = await pinned('appium/test/unit/utils/read-package.spec.ts',
@@ -33,6 +55,11 @@ ${npm(12, 15)}
 // The original tests construct their own package trees. Paths below index only this map.
 const files = new Map();
 const directories = new Set();
+const modes = new Map();
+const links = new Map();
+const locks = new Map();
+const resolve = file => links.get(file) ?? file;
+const snapshot = () => Object.fromEntries([...files, ...Array.from(links, ([file, target]) => [file, files.get(target)])]);
 const mkdir = async dir => { directories.add(dir); };
 let serial = 0;
 const tempDir = {async openDir() {
@@ -40,17 +67,38 @@ const tempDir = {async openDir() {
   await mkdir(dir);
   return dir;
 }};
-const writeFile = async (file, data) => { files.set(file, data); };
+const writeFile = async (file, data, options) => {
+  const target = resolve(file);
+  if (files.has(target) && options?.flag === 'wx') throw new Error('File already exists');
+  files.set(target, data);
+  modes.set(target, modes.get(target) ?? options?.mode ?? 0o644);
+};
 const fs = {
   writeFile, mkdir, mkdirp: mkdir,
-  async realpath(dir) { return path.resolve(dir); },
-  async exists(file) { return files.has(file) || directories.has(file); },
-  async readFile(file) {
+  async realpath(dir) { return path.resolve(resolve(dir)); },
+  async exists(file) { return files.has(resolve(file)) || directories.has(file); },
+  async which() { throw new Error('Executable lookup requires a mock'); },
+  async stat(file) { return {mode: modes.get(resolve(file))}; },
+  async chmod(file, mode) { modes.set(resolve(file), mode); },
+  async symlink(target, file) { links.set(file, target); },
+  async lstat(file) { return {isSymbolicLink: () => links.has(file)}; },
+  async readdir(dir) {
+    return [...files.keys(), ...directories, ...links.keys()]
+      .filter(entry => path.dirname(entry) === dir).map(entry => path.basename(entry));
+  },
+  async rename(file, target) {
     if (!files.has(file)) throw new Error('Missing fixture ' + file);
-    return files.get(file);
+    files.set(target, files.get(file));
+    modes.set(target, modes.get(file));
+    files.delete(file);
+    modes.delete(file);
+  },
+  async readFile(file) {
+    if (!files.has(resolve(file))) throw new Error('Missing fixture ' + file);
+    return files.get(resolve(file));
   },
   async rimraf(dir) {
-    for (const entries of [files, directories]) {
+    for (const entries of [files, directories, modes, links]) {
       for (const file of entries.keys()) {
         if (file === dir || file.startsWith(dir + path.sep)) entries.delete(file);
       }
@@ -60,7 +108,7 @@ const fs = {
 const log = {warn: console.warn};
 ${npm(985, 996)}
 
-export default function register(invoke, metadata, createSandbox) {
+export default function register(invoke, metadata, createSandbox, inventory, probeDependencyChange) {
   const npmPackage = invoke('readPackage', metadata);
   const readPackage = async ({cwd}) => invoke('readPackage', files.get(path.join(cwd, 'package.json')));
   ${packageJson(6, 12)}
@@ -78,49 +126,62 @@ export default function register(invoke, metadata, createSandbox) {
     });
     beforeEach(() => {
       ${changed(28, 29)}
-      packageDidChange = async home => {
-        let probe;
-        try { probe = invoke('hashProbe', home); }
-        catch (error) {
-          if (error.error === 'invalid argument') throw new TypeError(error.message);
-          throw error;
-        }
-        try { await MockAppiumSupport.fs.mkdirp(probe.directory); }
-        catch (error) { return invoke('packageDidChange', home, {mkdirError: error.message}); }
-        const result = await MockPackageChanged.isPackageChanged(probe.options).catch(() => ({}));
-        const plan = invoke('packageDidChange', home, result);
-        if (plan.writeHash) {
-          try { await result.writeHash(); }
-          catch (error) { return invoke('packageDidChange', home, {...result, writeError: error.message}); }
-        }
-        return plan.changed;
-      };
+      packageDidChange = home => probeDependencyChange(invoke, mocks, home);
     });
   ${changed(51, 128)}
 
+  // Use the pinned workspace's lockfile layout as the installed module snapshot.
+  const resolveFrom = async (cwd, id) => invoke('resolveFrom', cwd, id, inventory);
+  const replace = async (file, data) => {
+    const target = await fs.realpath(file);
+    const {mode} = await fs.stat(target);
+    const plan = invoke('replacement', file, target, mode, String(++serial));
+    try {
+      await fs.writeFile(plan.temporary, data, {mode: plan.mode, flag: 'wx'});
+      if (plan.restore != null) await fs.chmod(plan.temporary, plan.restore);
+      await fs.rename(plan.temporary, plan.target);
+    } catch (error) {
+      await fs.rimraf(plan.temporary);
+      throw error;
+    }
+  };
+  const system = {isWindows: () => process.platform === 'win32'};
   // Every command, policy change, lock path and receipt comes from the native plan.
   // Feed each original t.mock.method callback's result back into the next step.
   class NPM {
-    async exec() { throw new Error('Only mocked commands are supported'); }
+    async exec() {
+      if (!fs.which.mock) throw new Error('Only mocked commands are supported');
+      try { await fs.which(this.executable); }
+      catch (cause) {
+        try { invoke('npmExecutable', this.platform, null); }
+        catch (error) { throw Object.assign(error, {cause}); }
+      }
+      throw new Error('External execution is disabled');
+    }
     async replay(method, cwd, spec, options) {
       const captures = [];
-      const before = Object.fromEntries(files);
+      let before = snapshot();
       const step = cleanupError => invoke('npm', {
-        method, cwd, spec, options, before, captures, cleanupError, files: Object.fromEntries(files),
+        method, cwd, spec, options, before, captures, cleanupError, files: snapshot(),
       });
       let lock, failure;
       try {
         for (;;) {
           let next = step();
-          if (next.lock) {
-            if (lock && next.lock !== lock) throw new Error('Lock path changed');
+          if (next.lock && next.lock !== lock) {
+            if (lock) throw new Error('Lock path changed');
+            while (locks.has(next.lock)) await locks.get(next.lock).promise;
             lock = next.lock;
+            locks.set(lock, Promise.withResolvers());
             files.set(lock, '');
+            // Replan against the snapshot after the preceding writer released its lock.
+            before = snapshot();
+            continue;
           }
           try {
             for (const [file, value] of Object.entries(next.files ?? {})) {
               if (value === null) await fs.rimraf(file);
-              else await fs.writeFile(file, value);
+              else await replace(file, value);
             }
           } catch (err) {
             if (next.argv) throw err;
@@ -144,7 +205,11 @@ export default function register(invoke, metadata, createSandbox) {
         if (err.w3cStatus && failure?.message === err.message) throw failure;
         throw err;
       } finally {
-        if (lock) files.delete(lock);
+        if (lock) {
+          files.delete(lock);
+          locks.get(lock).resolve();
+          locks.delete(lock);
+        }
       }
     }
     resolveVersion(cwd, spec) { return this.replay('version', cwd, spec); }
@@ -156,10 +221,18 @@ export default function register(invoke, metadata, createSandbox) {
     uninstallPackage(cwd, pkg) { return this.replay('uninstall', cwd, pkg); }
   }
   ${npm(17, 17)}
-  ${npm(30, 349)}
-  ${npm(399, 527)}
-  ${npm(641, 793)}
-  ${npm(808, 983)}
+    // The shim failure assertion uses a Windows host with a mocked which().
+    function registerShim(platform, NPM) {
+      const system = {isWindows: () => platform === 'win32'};
+      ${npm(18, 28)}
+    }
+    registerShim('win32', class extends NPM {
+      platform = 'win32';
+      executable = 'npm.cmd';
+    });
+  ${npm(30, 795)}
+    const appiumRoot = '/repo/packages/appium';
+  ${npm(797, 983)}
 
   {
     // Reuse the original package documents, excluding the tarball and HTTP transport.
@@ -210,5 +283,7 @@ export default function register(invoke, metadata, createSandbox) {
   }
 }
 `);
-  run(invoke, metadata(1, 99), createSandbox);
+  const inventory = Object.keys(JSON.parse(lock(1, 15367)).packages)
+    .filter(dir => dir.includes('node_modules/')).map(dir => '/repo/' + dir + '/package.json');
+  run(invoke, metadata(1, 99), createSandbox, inventory, probeDependencyChange);
 }

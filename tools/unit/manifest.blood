@@ -42,14 +42,20 @@ priv fn manifest_problems(issues: Vec<hemium.manifest.Problem>) -> str {
     hemium.list(result)
 }
 
-priv fn manifest_config(method: str, kind: str, record: str, name: str, known: str) -> hemium.Reply {
+priv fn manifest_config(method: str, kind: str, record: str, name: str, known: str, document: str) -> hemium.Reply {
     let schema = hemium.schema.Schema {}
     let seen = Set.new<str>()
     for key in hemium.array(known) { seen.insert(hemium.string(key)) }
+    let files = Map.new<str,str>()
+    if document != "null" {
+        let root = hemium.text(record, "installPath")
+        let path = std.path.normalize(std.path.join(root, hemium.text(record, "schema")))
+        files.insert(path, document.clone())
+    }
     let issues = match method {
         "getConfigProblems" => hemium.extensions.config_entry_problems(kind, record, mut seen),
-        "getSchemaProblems" => hemium.extensions.schema_entry_problems(mut schema, kind, name, record, Map.new()),
-        "getProblems" => hemium.extensions.entry_problems(kind, name, record, mut seen, mut schema, Map.new()),
+        "getSchemaProblems" => hemium.extensions.schema_entry_problems(mut schema, kind, name, record, files),
+        "getProblems" => hemium.extensions.entry_problems(kind, name, record, mut seen, mut schema, files),
         _ => return hemium.err("unknown command", method),
     }
     let keys = hemium.extensions.json_string_array(seen.items())
@@ -63,12 +69,109 @@ priv fn manifest_change(result: Result<hemium.manifest.SyncResult,str>) -> hemiu
     }
 }
 
+priv fn manifest_handle(op: str, a: str, b: str, c: str) -> hemium.Reply {
+    let .Ok(handle) = try std.json.decode<hemium.manifest.Handle>(a) else { return hemium.err("unknown error", "Invalid manifest state") }
+    if op == "start" {
+        let first = handle.start(b == "true")
+        return hemium.ok("{\"handle\":${std.json.encode(handle)},\"first\":$first}")
+    }
+    if op == "finish" { handle.finish(b == "true") }
+    if op == "attach" {
+        if handle.attach(hemium.string(b)) is .Err(message) { return hemium.err("unknown error", message) }
+    }
+    if op == "path" {
+        if handle.resolve(hemium.string(b)) is .Err(message) { return hemium.err("unknown error", message) }
+    }
+    if op == "directory" { return hemium.ok(hemium.quote(handle.directory())) }
+    if op == "ioError" { return hemium.err("unknown error", handle.io_error(hemium.string(b), hemium.string(c))) }
+    if op == "read" {
+        let contents: Option<str> = try std.json.decode<str>(b)
+        return match handle.read_plan(contents) {
+            .Ok(plan) => hemium.ok("{\"data\":${plan.data},\"warning\":${hemium.quote(plan.warning)},\"reset\":${plan.reset},\"migrate\":${plan.migrate}}"),
+            .Err(message) => hemium.err("unknown error", message),
+        }
+    }
+    hemium.ok(std.json.encode(handle))
+}
+
+priv fn manifest_cache(op: str, raw: str, arg: str, data: str) -> hemium.Reply {
+    let .Ok(cache) = try std.json.decode<hemium.extension_config.ListCache>(raw)
+        else { return hemium.err("unknown error", "Invalid provider cache") }
+    if op == "replace" { cache.replace(arg == "true") }
+    if op == "complete" { cache.complete(std.num.parse_u64(arg) ?? 0, data) }
+    if op == "request" {
+        let action = cache.request()
+        let result = if cache.data.is_empty() { "{}" } else { cache.data.clone() }
+        return hemium.ok("{\"cache\":${std.json.encode(cache)},\"action\":${hemium.quote(action)},\"result\":$result}")
+    }
+    hemium.ok(std.json.encode(cache))
+}
+
+priv fn manifest_schema(kind: str, name: str, document: str, previous: str) -> hemium.Reply {
+    let schema = hemium.schema.Schema {}
+    if previous != "null" {
+        if schema.register_extension(kind, name, previous) is .Err(reason) { return hemium.err("unknown error", reason) }
+    }
+    if schema.register_extension(kind, name, document) is .Err(reason) { return hemium.err("unknown error", reason) }
+    hemium.ok(document)
+}
+
+priv fn manifest_driver(section: str, caps: str, error: str, exported: str) -> hemium.Reply {
+    let data = hemium.obj(hemium.manifest.initial_data())
+    data.insert("drivers", section.clone())
+    hemium.extensions.find_matching_driver(hemium.pack(data), hemium.text(caps, "automationName"), hemium.text(caps, "platformName"),
+        hemium.string(error), exported != "false")
+}
+
 pub fn test_manifest(name: str, args: Vec<str>) -> hemium.Reply {
     let a = args.get(0) ?? "null"
     let b = args.get(1) ?? "null"
     let c = args.get(2) ?? "null"
     let d = args.get(3) ?? "null"
     match name {
+        "handle" => hemium.ok(std.json.encode(hemium.manifest.Handle { home: hemium.string(a) })),
+        "start" | "finish" | "attach" | "path" | "directory" | "ioError" | "read" => manifest_handle(name, a, b, c),
+        "refresh" => hemium.ok(std.json.encode(hemium.manifest.refresh(hemium.field(a, "reset") == "true",
+            hemium.field(a, "migrated") == "true", hemium.field(a, "local") == "true",
+            hemium.field(a, "changed") == "true", hemium.field(a, "synced") == "true"))),
+        "scan" => {
+            let entries = std.json.decode<Vec<str>>(b) ?? []
+            let scopes = std.json.decode<Map<str,Vec<str>>>(c) ?? Map.new()
+            hemium.ok(std.json.encode(hemium.manifest.package_probe(hemium.string(a), entries, scopes)))
+        },
+        "sync" => {
+            let packages = std.json.decode<Map<str,str>>(c) ?? Map.new()
+            manifest_change(.Ok(hemium.manifest.sync_installed(a, hemium.string(b), packages, d == "true")))
+        },
+        "cache" => hemium.ok(std.json.encode(hemium.extension_config.ListCache {})),
+        "replace" | "request" | "complete" => manifest_cache(name, a, b, c),
+        "needsInfo" => hemium.ok(std.json.encode(hemium.extension_config.needs_update_info(a))),
+        "listItem" => hemium.ok(hemium.extension_config.list_item(a, hemium.string(b), hemium.string(c), d)),
+        "configWarnings" => {
+            let list: Option<str> = if d == "null" { .None } else { .Some(d.clone()) }
+            hemium.ok(std.json.encode(hemium.extension_config.warnings(hemium.string(a), hemium.string(b), c, list)))
+        },
+        "summary" => hemium.ok(std.json.encode(hemium.extension_config.validate(hemium.string(a), hemium.string(b), hemium.obj(c)))),
+        "findDriver" => manifest_driver(a, b, c, d),
+        "installPath" => hemium.ok(hemium.quote(hemium.extension_config.install_path(hemium.string(a), b))),
+        "module" => {
+            let token: Option<u64> = try std.num.parse_u64(d)
+            match hemium.extension_config.import_plan(hemium.string(a), b, hemium.string(c), token) {
+                .Ok(plan) => hemium.ok(std.json.encode(plan)),
+                .Err(reason) => hemium.err("unknown error", reason),
+            }
+        },
+        "schemaMember" => match hemium.extension_config.schema_member(hemium.string(a), b) {
+            .Ok(member) => hemium.ok(hemium.quote(member)),
+            .Err(reason) => hemium.err("invalid argument", reason),
+        },
+        "schemaUrl" => {
+            let file = hemium.string(a)
+            let dir = std.path.parent(file) ?? ""
+            hemium.ok(hemium.quote(hemium.packages.import_url(dir, std.path.file_name(file) ?? "", .None)))
+        },
+        "registerSchema" => manifest_schema(hemium.string(a), hemium.string(b), c, d),
+        "isStandardCap" => hemium.ok(std.json.encode(hemium.caps.is_standard_cap(hemium.string(a)))),
         "appiumVersion" => hemium.ok(hemium.quote(hemium.UPSTREAM_VERSION)),
         "initialData" => hemium.ok(hemium.manifest.initial_data()),
         "validateManifestEnvelope" => manifest_envelope(a),
@@ -87,8 +190,7 @@ pub fn test_manifest(name: str, args: Vec<str>) -> hemium.Reply {
         },
         "migrate" => hemium.ok(hemium.extensions.migrate_manifest_meta(a)),
         "resolveEsmEntryPoint" => hemium.ok(hemium.quote(hemium.packages.resolve_esm_entry_point(a))),
-        "getConfigProblems" | "getSchemaProblems" | "getProblems" => manifest_config(name, hemium.string(a), b, hemium.string(c), d),
-        "getWarnings" => hemium.ok(hemium.extensions.json_string_array(hemium.extensions.extension_warnings(a))),
+        "getConfigProblems" | "getSchemaProblems" | "getProblems" => manifest_config(name, hemium.string(a), b, hemium.string(c), d, args.get(4) ?? "null"),
         "extensionDesc" => hemium.ok(hemium.quote(hemium.extensions.describe_extension(hemium.string(a), hemium.string(b), c))),
         _ => hemium.err("unknown command", name),
     }

@@ -1,0 +1,92 @@
+namespace hemium.extension_config
+
+test "extconfig manifest handles reject duplicate associations and share concurrent IO" {
+    let handle = hemium.manifest.Handle { home: "/repo" }
+    assert handle.attach("driver").is_ok()
+    assert handle.attach("plugin").is_ok()
+    assert handle.attach("driver").is_err()
+    assert handle.resolve("/else/extensions.yaml").is_err()
+    assert handle.resolve("/repo/extensions.yaml").is_ok() && handle.directory() == "/repo"
+    assert handle.start(false) && !handle.start(false)
+    assert handle.start(true) && !handle.start(true)
+    handle.finish(false)
+    assert handle.start(false) && !handle.start(true)
+    assert handle.io_error("mkdir", "denied").contains("/repo")
+}
+
+test "extconfig manifest cache distinguishes malformed YAML and invalid envelopes" {
+    let handle = hemium.manifest.Handle { home: "/repo", path: "/repo/extensions.yaml" }
+    assert handle.read_plan(.Some("{")).is_err()
+    let .Ok(reset) = handle.read_plan(.Some("drivers: 1\nplugins: {}\n")) else { assert false; return }
+    assert reset.reset && !reset.warning.is_empty() && reset.data == hemium.manifest.initial_data()
+    let .Ok(missing) = handle.read_plan(.None) else { assert false; return }
+    assert missing.reset && missing.warning.is_empty()
+    let .Ok(data) = handle.read_plan(.Some("drivers: {}\nplugins: {}\nschemaRev: 3")) else { assert false; return }
+    assert data.migrate && !data.reset
+    let unchanged = hemium.manifest.refresh(false, false, true, true, false)
+    assert unchanged.compare && unchanged.sync && !unchanged.write
+    let fresh = hemium.manifest.refresh(true, false, true, false, false)
+    assert !fresh.compare && fresh.sync && fresh.write
+}
+
+test "extconfig project scans exclude hidden dependencies and malformed scopes" {
+    let scoped = Map.new<str,Vec<str>>()
+    scoped.insert("/repo/node_modules/@org", [".skip", "yes", "bad/pkg"])
+    let scan = hemium.manifest.package_probe("/repo", ["@org", "normal", ".hidden", "../bad"], scoped)
+    assert scan.scopes.len() == 1 && scan.files.len() == 2
+    assert scan.files[0] == "/repo/node_modules/@org/yes/package.json"
+    assert scan.files[1] == "/repo/node_modules/normal/package.json"
+}
+
+test "extconfig late list completions cannot replace the current provider and failures permit retries" {
+    let cache = ListCache {}
+    assert cache.request() == "empty"
+    cache.replace(true)
+    assert cache.request() == "load" && cache.request() == "pending"
+    cache.replace(true)
+    assert cache.request() == "load"
+    cache.complete(2, "{}")
+    cache.complete(1, r#"{"stale":true}"#)
+    assert cache.request() == "cached" && cache.data == "{}"
+    cache.replace(true)
+    assert cache.request() == "load"
+    cache.complete(3, "")
+    assert cache.request() == "load"
+}
+
+test "extconfig incompatible peer diagnostics distinguish available upgrades" {
+    let record = r#"{"installType":"npm","installSpec":"abc","pkgName":"abc","appiumVersion":"^1","version":"1.0.0"}"#
+    let plain = warnings("driver", "demo", record, .None)
+    assert plain.len() == 1 && plain[0].contains("Please install a compatible version")
+    let item = list_item(record, "2.0.0", "1.1.0")
+    let offered = warnings("driver", "demo", record, .Some("{\"demo\":$item}"))
+    assert offered.len() == 1 && offered[0].contains("v1.1.0 or newer")
+    assert warnings("driver", "demo", record, .Some("{}")).is_empty()
+    let entries = hemium.obj(r#"{"one":{"errors":[{"err":"bad","val":0}],"warnings":["warning"]}}"#)
+    let summary = validate("driver", "/repo/extensions.yaml", entries)
+    assert summary.invalid.len() == 1 && summary.errors.len() == 3 && summary.warnings.is_empty()
+}
+
+test "extconfig only recommends safe updates and respects an incompatible server range" {
+    let record = r#"{"installType":"npm","pkgName":"demo","version":"1.0.0"}"#
+    let major = list_item(record, "2.0.0", "1.0.0")
+    assert hemium.field(major, "updateVersion") == "null" && hemium.text(major, "unsafeUpdateVersion") == "2.0.0"
+    let notices = warnings("plugin", "demo", record, .Some("{\"demo\":$major}"))
+    assert notices.len() == 2 && notices[1].contains("Please ask the developer")
+    let incompatible = list_item(record, "2.0.0", "1.0.0", r#"{"peerDependencies":{"appium":"^999.0.0"}}"#)
+    assert hemium.field(incompatible, "upToDate") == "true"
+    let dev = list_item(r#"{"installType":"dev"}"#, "3.1.2", "3.1.2")
+    assert hemium.field(dev, "updateVersion").is_empty() && hemium.field(dev, "installed") == "true"
+}
+
+test "extconfig module plans expose URL-safe entry points and a reload cache decision" {
+    let record = r#"{"mainClass":"Foo","pkgName":"demo","schema":"schema.js"}"#
+    let package = r#"{"type":"module","exports":{".":{"default":"./entry.js"}}}"#
+    let root = install_path("/repo#100%", record)
+    let .Ok(plan) = import_plan(root, record, package, .Some(10)) else { assert false; return }
+    assert plan.url == "file:///repo%23100%25/node_modules/demo/entry.js?reload=10"
+    assert plan.symbol == "Foo" && plan.evict
+    assert import_plan(root, record, r#"{"main":"../other.js"}"#, .None).is_err()
+    assert (schema_member("driver", record).ok() ?? "") == "demo/schema.js"
+    assert schema_member("plugin", "{}").is_err()
+}

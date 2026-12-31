@@ -77,6 +77,32 @@ pub fn dependency_path(cwd: str, name: str) -> str needs { std.sys.Fs } {
     find_ancestor_file(cwd, "node_modules/$name/package.json")
 }
 
+/// Resolve an explicit package member against a supplied node_modules
+/// inventory. Keep nested installs ahead of their hoisted counterparts.
+pub fn resolve_member(cwd: str, member: str, files: Set<str>) -> Result<str,str> {
+    let parts = member.split("/")
+    let count: u64 = if member.starts_with("@") { 2 } else { 1 }
+    if parts.len() <= count || !std.path.is_abs(cwd) || member.contains("\\") {
+        return .Err("Invalid module request")
+    }
+    let name = if count == 2 { "${parts[0]}/${parts[1]}" } else { parts[0].clone() }
+    if !hemium.registry.valid_package_name(name) { return .Err("Invalid package name") }
+    for part in parts {
+        if part == "." || part == ".." || part.is_empty() { return .Err("Invalid module request") }
+    }
+    let dir = std.path.normalize(cwd)
+    loop {
+        if (std.path.file_name(dir) ?? "") != "node_modules" {
+            let candidate = std.path.join(dir, "node_modules/$member")
+            if files.contains(candidate) { return .Ok(candidate) }
+        }
+        let parent = std.path.parent(dir) ?? ""
+        if parent == dir || parent.is_empty() { break }
+        dir = move parent
+    }
+    .Err("Cannot find module '$member' from '$cwd'")
+}
+
 priv fn dependencies_json(pkg: str, field: str) -> str {
     let deps = hemium.obj(hemium.field(pkg, field))
     let entries = Map.new<str,str>()

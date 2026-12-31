@@ -2,6 +2,19 @@
 // extension/{package-changed,import-paths,extension-config}.spec.ts and cli/setup-command.spec.ts.
 namespace hemium.packages
 
+test "pkgport resolves explicit members against nested and hoisted package inventories" {
+    let files = Set.new<str>()
+    files.insert("/workspace/node_modules/pkg/package.json")
+    files.insert("/workspace/node_modules/@scope/dep/lib/main.js")
+    files.insert("/workspace/lib/node_modules/pkg/package.json")
+    let nested = resolve_member("/workspace/lib/src", "pkg/package.json", files)
+    assert (nested.ok() ?? "") == "/workspace/lib/node_modules/pkg/package.json"
+    let hoisted = resolve_member("/workspace/lib/src", "@scope/dep/lib/main.js", files)
+    assert (hoisted.ok() ?? "") == "/workspace/node_modules/@scope/dep/lib/main.js"
+    assert resolve_member("/workspace/lib", "pkg/../pkg/package.json", files).is_err()
+    assert resolve_member("/workspace", "other/package.json", files).is_err()
+}
+
 test "pkgport reads normalized or raw package data and finds the closest package root" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/repo/lib/subdir")?

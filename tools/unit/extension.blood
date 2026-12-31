@@ -26,6 +26,14 @@ pub fn test_extension(name: str, args: Vec<str>) -> hemium.Reply {
     let c = args.get(2) ?? "null"
     let d = args.get(3) ?? "null"
     match name {
+        "scriptPlan" => {
+            let argv = std.json.decode<Vec<str>>(c) ?? []
+            let streams = std.json.decode<Vec<str>>(hemium.field(d, "stdio")) ?? []
+            match hemium.extension_commands.script_plan(hemium.string(a), hemium.string(b), argv, streams) {
+                .Ok(plan) => hemium.ok(std.json.encode(plan)),
+                .Err(message) => hemium.err("invalid argument", message),
+            }
+        },
         "select" => match hemium.extension_commands.select(hemium.string(a), hemium.obj(b), hemium.string(c), hemium.string(d)) {
             .Ok(selection) => hemium.ok(std.json.encode(selection)),
             .Err(message) => hemium.err("invalid argument", message),

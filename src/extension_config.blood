@@ -1,0 +1,197 @@
+// Caller-supplied snapshots for Appium lib/extension/extension-config.ts.
+namespace hemium.extension_config
+
+/// A new provider invalidates both a completed list and any in-flight
+/// request. Only the request that started the current load may publish it.
+@derive(std.Json)
+pub struct ListCache {
+    pub generation: u64 = 0
+    pub provider: bool = false
+    pub pending: bool = false
+    pub data: str = ""
+}
+
+pub fn ListCache.replace(mut cache: ListCache, enabled: bool) {
+    cache.generation += 1
+    cache.provider = enabled
+    cache.pending = false
+    cache.data = ""
+}
+
+pub fn ListCache.request(mut cache: ListCache) -> str {
+    if !cache.provider { return "empty" }
+    if !cache.data.is_empty() { return "cached" }
+    if cache.pending { return "pending" }
+    cache.pending = true
+    "load"
+}
+
+pub fn ListCache.complete(mut cache: ListCache, generation: u64, data: str) {
+    if generation != cache.generation || !cache.pending { return }
+    cache.pending = false
+    if hemium.kind(data) == "object" { cache.data = data.clone() }
+}
+
+pub fn needs_update_info(record: str) -> bool {
+    if hemium.kind(record) != "object" { return false }
+    let value = hemium.field(record, "appiumVersion")
+    hemium.kind(value) != "string" || !hemium.extensions.appium_compatible(hemium.string(value), hemium.UPSTREAM_VERSION)
+}
+
+priv fn optional_version(value: str) -> str {
+    if value.is_empty() { "null" } else { hemium.quote(value) }
+}
+
+/// The latest tag can point at a breaking release. Only an eligible safe
+/// update belongs in the version recommendation printed by warnings().
+pub fn list_item(record: str, latest: str, safe: str, metadata: str = "{}") -> str {
+    let item = hemium.obj(record)
+    item.insert("installed", "true")
+    if hemium.text(record, "installType") != "npm" { return hemium.pack(item) }
+    let current = hemium.text(record, "version")
+    let releases = hemium.registry.Releases { latest: latest.clone(), by_major: Map.new(), manifests: Map.new() }
+    if hemium.support.coerce_version(safe) is .Some(version) { releases.by_major.insert(version.major, safe.clone()) }
+    if !latest.is_empty() { releases.manifests.insert(latest.clone(), metadata.clone()) }
+    match hemium.registry.check_updates(releases, current, hemium.UPSTREAM_VERSION) {
+        .Ok(update) => {
+            item.insert("updateVersion", optional_version(update.safe_update))
+            item.insert("unsafeUpdateVersion", optional_version(update.unsafe_update))
+            item.insert("upToDate", std.json.encode(update.safe_update.is_empty() && update.unsafe_update.is_empty()))
+        },
+        .Err(reason) => { item.insert("updateError", hemium.quote(reason)) },
+    }
+    hemium.pack(item)
+}
+
+priv fn title(kind: str) -> str { if kind == "plugin" { "Plugin" } else { "Driver" } }
+priv fn plural(word: str, count: u64) -> str { if count == 1 { word.clone() } else { "${word}s" } }
+
+pub fn warnings(kind: str, name: str, record: str, list: Option<str>) -> Vec<str> {
+    let result = Vec.new<str>()
+    if hemium.kind(record) != "object" { return result }
+    let fields = Vec.new<str>()
+    if hemium.kind(hemium.field(record, "installSpec")) != "string" { fields.push("\"installSpec\"") }
+    let sources: Vec<str> = ["npm", "dev", "local", "git", "github"]
+    if !sources.contains(hemium.text(record, "installType")) { fields.push("\"installType\"") }
+    let pkg = hemium.text(record, "pkgName")
+    let label = "${title(kind)} \"$name\" (package `$pkg`)"
+    if !fields.is_empty() {
+        let count = fields.len()
+        let field = plural("field", count)
+        let names = std.text.join(fields, ", ")
+        let explanation = "this may cause upgrades done via the `appium` CLI tool to fail."
+        let fix = "Please reinstall with `appium $kind uninstall $name` and `appium $kind install $name` to attempt a fix."
+        result.push("$label has $count invalid or missing $field ($names) in `extensions.yaml`; $explanation $fix")
+    }
+    if !needs_update_info(record) { return result }
+    let info = hemium.field(list ?? "{}", name)
+    let update = hemium.text(info, "updateVersion")
+    let available = hemium.field(info, "upToDate") != "true" && !update.is_empty()
+    let version = hemium.UPSTREAM_VERSION
+    let prefix = "$label may be incompatible with the current version of Appium (v$version) due to"
+    let peer = hemium.field(record, "appiumVersion")
+    if hemium.kind(peer) == "string" {
+        if list.is_some() && hemium.field(info, "installed") != "true" { return result }
+        let fix = if available { "Try to upgrade `$pkg` to v$update or newer." }
+            else { "Please install a compatible version of the $kind." }
+        result.push("$prefix its peer dependency on Appium ${hemium.string(peer)}. $fix")
+    } else {
+        let fix = if available { "A newer version of `$pkg` is available; please attempt to upgrade \"$name\" to v$update or newer." }
+            else { "Please ask the developer of `$pkg` to add a peer dependency on `^appium@$version`." }
+        result.push("$prefix an invalid or missing peer dependency on Appium. $fix")
+    }
+    result
+}
+
+@derive(std.Json)
+pub struct Summary {
+    pub invalid: Vec<str> = []
+    pub errors: Vec<str> = []
+    pub warnings: Vec<str> = []
+}
+
+/// Keep validation separate from rendering. A caller can report diagnostics
+/// once through a CLI console or a server logger.
+pub fn validate(kind: str, manifest: str, entries: Map<str,str>) -> Summary {
+    let result = Summary {}
+    let count = entries.len()
+    let errors = Vec.new<str>()
+    let warnings = Vec.new<str>()
+    for name in entries.keys_view() {
+        let info = hemium.read(entries, name)
+        let problems = hemium.array(hemium.field(info, "errors"))
+        let notes = hemium.array(hemium.field(info, "warnings"))
+        if !problems.is_empty() {
+            result.invalid.push(name.clone())
+            let word = plural("error", problems.len())
+            errors.push("$kind \"$name\" had $word and will not be available:")
+            for issue in problems {
+                let reason = hemium.text(issue, "err")
+                let raw = hemium.field(issue, "val")
+                let value = if raw.is_empty() { "undefined" } else { raw.clone() }
+                errors.push("  - $reason (Actual value: $value)")
+            }
+        }
+        if !notes.is_empty() {
+            let word = plural("potential problem", notes.len())
+            warnings.push("${title(kind)} \"$name\" has ${notes.len()} $word: ")
+            for note in notes {
+                let text = if hemium.kind(note) == "string" { hemium.string(note) } else { hemium.text(note, "err") }
+                warnings.push("  - $text")
+            }
+        }
+    }
+    let suffix = "while validating ${kind}s found in manifest $manifest"
+    if !errors.is_empty() {
+        let label = plural("error", count)
+        result.errors.push("Appium encountered $count $label $suffix")
+        for error in errors { result.errors.push(error.clone()) }
+    } else if !warnings.is_empty() {
+        let label = plural("warning", count)
+        result.warnings.push("Appium encountered $count $label $suffix")
+        for warning in warnings { result.warnings.push(warning.clone()) }
+    }
+    result
+}
+
+pub fn install_path(home: str, record: str) -> str {
+    let path = hemium.text(record, "installPath")
+    if !path.is_empty() { return path }
+    let pkg = hemium.text(record, "pkgName")
+    if !hemium.registry.valid_package_name(pkg) { return "" }
+    std.path.join(home, "node_modules/$pkg")
+}
+
+@derive(std.Json)
+pub struct ModuleRequest {
+    pub path: str
+    pub url: str
+    pub symbol: str
+    pub evict: bool
+}
+
+/// Resolve the import in Blood, leaving module loading to a caller that has
+/// opted in. A reload requires both a fresh ESM URL and CJS cache eviction.
+pub fn import_plan(root: str, record: str, package: str, reload: Option<u64>) -> Result<ModuleRequest,str> {
+    if hemium.kind(package) != "object" { return .Err("Could not read the extension manifest at $root/package.json") }
+    let target = hemium.packages.entry_point(package)
+    let path = std.path.normalize(std.path.join(root, target))
+    let symbol = hemium.text(record, "mainClass")
+    if symbol.is_empty() || !std.path.is_abs(root) || std.path.is_abs(target) || !hemium.support.is_sub_path(root, path) {
+        return .Err("Invalid extension entry point in '$root/package.json'")
+    }
+    let url = hemium.packages.import_url(root, target, reload)
+    .Ok(ModuleRequest { path: move path, url: move url, symbol: move symbol, evict: reload.is_some() })
+}
+
+pub fn schema_member(kind: str, record: str) -> Result<str,str> {
+    let declared = hemium.field(record, "schema")
+    let name = hemium.text(record, "pkgName")
+    if declared.is_empty() || declared == "null" || declared == "\"\"" {
+        return .Err("No `schema` property found in config for $kind $name -- why is this function being called?")
+    }
+    let issues = hemium.extensions.schema_problems(record)
+    if !issues.is_empty() { return .Err(hemium.extensions.describe_errors(issues)) }
+    if hemium.kind(declared) == "object" { return .Ok("") }
+    .Ok(std.path.normalize(std.path.join(name, hemium.string(declared))))
+}
