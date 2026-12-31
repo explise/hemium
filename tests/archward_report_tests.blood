@@ -1,0 +1,78 @@
+// Appium packages/archward/test/unit/{baseline,report}.spec.ts and test/e2e/self.e2e.spec.ts.
+namespace hemium.archward
+
+test "archward baseline differences are sorted sets of new and stale keys" {
+    let diff = diff_against_baseline(["a","a","b"], ["b","c","c"])
+    assert diff.added.len() == 1 && diff.added[0] == "a"
+    assert diff.stale.len() == 1 && diff.stale[0] == "c"
+    let sorted = diff_against_baseline(["z","y"], ["x","w"])
+    assert std.text.join(sorted.added, ",") == "y,z" && std.text.join(sorted.stale, ",") == "w,x"
+}
+
+test "archward report prefixes warnings and summarizes tolerated boundaries and cycle counts" {
+    let result = CheckResult { warnings: ["unused"], baselined_boundaries: 1, baselined_runtime: 2, baselined_type_only: 3 }
+    assert format_report(result) == "warning: unused\nArchitecture OK (baselined: 1 boundary imports, 2 runtime cycles, 3 type-only cycles)."
+}
+
+test "archward report truncates new and stale entries separately and verbose lists all" {
+    let result = CheckResult { ok: false }
+    for status in ["new", "stale"] {
+        for i in 0..8 {
+            result.findings.push(Finding { rule: "boundary", status: status.clone(), key: "a$i -> b$i", message: "a$i -> b$i" })
+        }
+    }
+    let brief = format_report(result)
+    assert brief.contains("and 3 more NEW") && brief.contains("and 3 more STALE")
+    assert !brief.contains("a7 -> b7") && brief.contains("-> Remove the import")
+    let full = format_report(result, true)
+    assert !full.contains("more") && full.contains("NEW    a7 -> b7") && full.contains("STALE  a7 -> b7")
+}
+
+test "archward baselined violations retain reasons and become stale when fixed" {
+    let .Ok(previous) = read_baseline("""
+        {"boundaries":[{"from":"lib/a/x.ts","to":"lib/c/z.ts","reason":"legacy"}],
+        "cycles":{"typeOnly":[{"cycle":["z","a"],"reason":"mixed"}]}}
+        """) else { assert false; return }
+    let graph = SourceGraph { modules: [
+        Module { source: "lib/a/x.ts", dependencies: [Dependency { specifier: "./c", resolved: "lib/c/z.ts" }] },
+    ], cycles: ["a > z"] }
+    let model = build_ownership([
+        Component { id: "a", paths: ["lib/a/**"] }, Component { id: "c", paths: ["lib/c/**"] },
+    ], [])
+    let .Ok(analysis) = analyze(Config {}, model, graph, graph, DeclaredDependencies {}, Map.new()) else {
+        assert false; return
+    }
+    let failed = check_package(Config {}, analysis, Baseline {})
+    assert !failed.ok && failed.findings[0].rule == "boundary"
+    assert failed.findings[0].message.contains("component 'a' may not depend on 'c'")
+    let raw = update_baseline(analysis, previous)
+    let .Ok(updated) = read_baseline(raw) else { assert false; return }
+    assert hemium.read(updated.reasons, "lib/a/x.ts -> lib/c/z.ts") == "legacy"
+    assert hemium.read(updated.reasons, "a > z") == "mixed"
+    let tolerated = check_package(Config {}, analysis, updated)
+    assert tolerated.ok && tolerated.baselined_boundaries == 1 && tolerated.baselined_runtime == 1
+    let stale = check_package(Config {}, Analysis {}, updated)
+    let text = format_report(stale)
+    assert !stale.ok && text.contains("STALE  lib/a/x.ts -> lib/c/z.ts")
+    assert text.contains("--update-baseline") && !text.contains("-> Remove the import")
+    assert read_baseline("{").is_err() && read_baseline("").is_ok()
+}
+
+test "archward unresolved imports and unused edges can be strict and cannot be baselined" {
+    let graph = SourceGraph { modules: [
+        Module { source: "lib/x.ts", dependencies: [Dependency { specifier: "./missing.js", unresolved: true }] },
+    ] }
+    let model = build_ownership([
+        Component { id: "a", paths: ["lib/x.ts"] }, Component { id: "c", paths: ["lib/c/**"] },
+    ], ["a -> c"])
+    let .Ok(analysis) = analyze(Config {}, model, graph, graph, DeclaredDependencies {}, Map.new()) else {
+        assert false; return
+    }
+    let warned = check_package(Config {}, analysis, Baseline {})
+    assert warned.ok && warned.warnings.len() == 2
+    let .Ok(baseline) = read_baseline(update_baseline(analysis, Baseline {})) else { assert false; return }
+    let strict = check_package(Config { unused_edges: "error", unresolved_imports: "error" }, analysis, baseline)
+    assert !strict.ok && strict.warnings.is_empty() && strict.findings.len() == 2
+    assert strict.findings[0].rule == "unused-edge" && strict.findings[0].key == "a -> c"
+    assert strict.findings[1].rule == "unresolved-import" && strict.findings[1].key == "lib/x.ts -> ./missing.js"
+}

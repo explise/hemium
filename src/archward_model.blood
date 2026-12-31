@@ -1,0 +1,258 @@
+// Appium packages/archward/lib/{analysis/model,analysis/boundaries,workspaces}.ts.
+namespace hemium.archward
+
+pub struct Component {
+    pub id: str
+    pub title: str = ""
+    pub paths: Vec<str>
+    pub enforced: bool = true
+}
+
+pub struct Ownership {
+    pub components: Vec<Component> = []
+    pub component_ids: Set<str> = Set.new()
+    pub allowed_edges: Set<str> = Set.new()
+}
+
+pub struct Boundary {
+    pub source: str
+    pub target: str
+    pub from_component: str
+    pub to_component: str
+}
+
+pub fn Boundary.key(b: Boundary) -> str { "${b.source} -> ${b.target}" }
+
+pub struct Boundaries {
+    pub unowned_files: Vec<str> = []
+    pub boundaries: Vec<Boundary> = []
+    pub unused_edges: Vec<str> = []
+}
+
+priv fn next_char(s: str, i: u64) -> u64 {
+    let end = i + 1
+    while end < s.len() && !s.is_char_boundary(end) { end += 1 }
+    end
+}
+
+// Greedy within one segment. Backtracking only revisits the most recent star.
+priv fn match_segment(pattern: str, value: str) -> bool {
+    let p: u64 = 0
+    let v: u64 = 0
+    let star = std.u64.MAX
+    let restart: u64 = 0
+    while v < value.len() {
+        if p < pattern.len() && pattern.byte(p) == 42 {
+            p += 1
+            star = p
+            restart = v
+            continue
+        }
+        if p < pattern.len() {
+            let wildcard = pattern.byte(p) == 63
+            if pattern.byte(p) == 92 && p + 1 < pattern.len() { p += 1 }
+            let end = next_char(pattern, p)
+            let next = next_char(value, v)
+            if wildcard || pattern[p..end] == value[v..next] {
+                p = end
+                v = next
+                continue
+            }
+        }
+        if star == std.u64.MAX { return false }
+        p = star
+        restart = next_char(value, restart)
+        v = restart
+    }
+    while p < pattern.len() && pattern.byte(p) == 42 { p += 1 }
+    p == pattern.len()
+}
+
+// A whole ** segment matches zero or more directories. Never recurse on caller input.
+priv fn matches_path(pattern: str, path: str, workspace: bool = false) -> bool {
+    if pattern.len() > 4096 || path.len() > 4096 { return false }
+    if !pattern.contains("*") && !pattern.contains("?") && !pattern.contains("\\") { return pattern == path }
+    let patterns = pattern.split("/")
+    let parts = path.split("/")
+    let p: u64 = 0
+    let v: u64 = 0
+    let star = std.u64.MAX
+    let restart: u64 = 0
+    while v < parts.len() {
+        if p < patterns.len() && patterns[p] == "**" {
+            p += 1
+            star = p
+            restart = v
+            continue
+        }
+        if p < patterns.len() && match_segment(patterns[p], parts[v]) {
+            if workspace && patterns[p].contains("*") &&
+               (parts[v] == "node_modules" || (parts[v].starts_with(".") && !patterns[p].starts_with("."))) {
+                return false
+            }
+            p += 1
+            v += 1
+            continue
+        }
+        if star == std.u64.MAX { return false }
+        restart += 1
+        p = star
+        v = restart
+    }
+    while p < patterns.len() && patterns[p] == "**" { p += 1 }
+    p == patterns.len()
+}
+
+pub fn owners_of(components: Vec<Component>, file: str) -> Vec<str> {
+    let owners = Vec.new<str>()
+    for component in components {
+        for pattern in component.paths {
+            if matches_path(pattern, file) {
+                owners.push(component.id.clone())
+                break
+            }
+        }
+    }
+    owners
+}
+
+pub fn build_ownership(components: Vec<Component>, edges: Vec<str>) -> Ownership {
+    let model = Ownership { components: components.clone() }
+    for c in components {
+        if c.enforced { let _ = model.component_ids.insert(c.id.clone()) }
+    }
+    for key in edges {
+        let .Ok(pair) = try key.split_once(" -> ") else { continue }
+        if model.component_ids.contains(pair.before) && model.component_ids.contains(pair.after) {
+            let _ = model.allowed_edges.insert(key.clone())
+        }
+    }
+    model
+}
+
+/// Read the component metadata and relations from a LikeC4 JSON export.
+pub fn parse_model(raw: str) -> Result<Ownership,str> {
+    if raw.len() > 4194304 || hemium.kind(raw) != "object" ||
+       hemium.kind(hemium.field(raw, "elements")) != "object" ||
+       hemium.kind(hemium.field(raw, "relations")) != "object" {
+        return .Err("unexpected LikeC4 export format: expected 'elements' and 'relations' objects")
+    }
+    let elements = hemium.obj(hemium.field(raw, "elements"))
+    let relations = hemium.obj(hemium.field(raw, "relations"))
+    let components = Vec.new<Component>()
+    let edges = Vec.new<str>()
+    let count: u64 = 0
+    for key in elements.keys_view() {
+        let item = hemium.read(elements, key)
+        if hemium.text(item, "kind") != "component" { continue }
+        let metadata = hemium.field(hemium.field(item, "metadata"), "paths")
+        if metadata.is_empty() || metadata == "null" { continue }
+        let paths: Vec<str> = if hemium.kind(metadata) == "string" { [hemium.string(metadata)] }
+                    else { std.json.decode<Vec<str>>(metadata) ?? [] }
+        let tags = std.json.decode<Vec<str>>(hemium.field(item, "tags")) ?? []
+        let id = hemium.text(item, "id")
+        count += paths.len()
+        if count > 4096 || id.is_empty() || paths.is_empty() { return .Err("Invalid component metadata") }
+        for path in paths {
+            if path.len() > 4096 { return .Err("Component path exceeds the limit") }
+        }
+        components.push(Component { id: move id, paths: move paths, enforced: !tags.contains("unenforced") })
+    }
+    for key in relations.keys_view() {
+        let relation = hemium.read(relations, key)
+        let source = hemium.text(hemium.field(relation, "source"), "model")
+        let target = hemium.text(hemium.field(relation, "target"), "model")
+        edges.push("$source -> $target")
+    }
+    .Ok(build_ownership(components, edges))
+}
+
+priv fn owner(file: str, model: Ownership, mut cache: Map<str,str>, mut ambiguous: Vec<str>) -> str {
+    if cache.contains(file) { return hemium.read(cache, file) }
+    let owners = owners_of(model.components, file)
+    if owners.len() > 1 { ambiguous.push("$file (${std.text.join(owners, ", ")})") }
+    let first = owners.get(0) ?? ""
+    cache.insert(file.clone(), first.clone())
+    first
+}
+
+pub fn find_boundaries(modules: Vec<Module>, model: Ownership, prefix: str = "lib/") -> Result<Boundaries,str> {
+    let result = Boundaries {}
+    let cache = Map.new<str,str>()
+    let ambiguous = Vec.new<str>()
+    let unowned = Set.new<str>()
+    let used = Set.new<str>()
+    let violations = Map.new<str,Boundary>()
+    for entry in modules {
+        if !entry.source.starts_with(prefix) { continue }
+        let a = owner(entry.source, model, mut cache, mut ambiguous)
+        if a.is_empty() { let _ = unowned.insert(entry.source.clone()) }
+        for dep in entry.dependencies {
+            if !dep.resolved.starts_with(prefix) { continue }
+            let b = owner(dep.resolved, model, mut cache, mut ambiguous)
+            if a == b || !model.component_ids.contains(a) || !model.component_ids.contains(b) { continue }
+            let edge = "$a -> $b"
+            let _ = used.insert(edge.clone())
+            if !model.allowed_edges.contains(edge) {
+                let boundary = Boundary { source: entry.source.clone(), target: dep.resolved.clone(),
+                                          from_component: a.clone(), to_component: b.clone() }
+                let key = boundary.key()
+                violations.insert(move key, move boundary)
+            }
+        }
+    }
+    if !ambiguous.is_empty() {
+        ambiguous.sort()
+        let files = ambiguous.slice(0, std.num.min(ambiguous.len(), 10))
+        return .Err("Each file must belong to exactly one component, but these match several:\n  ${std.text.join(files, "\n  ")}")
+    }
+    let keys = violations.keys_view().to_vec()
+    keys.sort()
+    for key in keys {
+        if violations.remove(key) is .Some(boundary) { result.boundaries.push(move boundary) }
+    }
+    result.unowned_files = unowned.items()
+    result.unowned_files.sort()
+    for edge in model.allowed_edges.items_view() {
+        if !used.contains(edge) { result.unused_edges.push(edge.clone()) }
+    }
+    result.unused_edges.sort()
+    .Ok(move result)
+}
+
+/// files is a list of repository-relative file names supplied by the caller.
+pub fn find_workspace_packages(root: str, manifest: str, files: Vec<str>) -> Result<Vec<str>,str> {
+    if manifest.len() > 1048576 || files.len() > 65536 || hemium.kind(manifest) != "object" {
+        return .Err("Invalid workspace manifest or file list")
+    }
+    let workspaces = hemium.field(manifest, "workspaces")
+    let raw = if hemium.kind(workspaces) == "object" { hemium.field(workspaces, "packages") } else { workspaces.clone() }
+    let patterns = std.json.decode<Vec<str>>(raw) ?? []
+    if patterns.is_empty() { return .Err("$root/package.json declares no workspaces") }
+    if patterns.len() > 512 { return .Err("Too many workspace patterns") }
+    let includes = Vec.new<str>()
+    let excludes = Vec.new<str>()
+    for pattern in patterns {
+        if pattern.starts_with("!") { excludes.push(pattern[1..pattern.len()].clone()); continue }
+        if pattern.contains("**") { return .Err("Unsupported workspace pattern: only '*' wildcards are supported") }
+        includes.push(std.path.normalize_in(.Posix, pattern))
+    }
+    let packages = Set.new<str>()
+    for file in files {
+        if !file.ends_with(".c4") || !hemium.archive.safe_path(file) { continue }
+        let .Ok(pair) = try file.rsplit_once("/architecture/") else { continue }
+        if pair.after.contains("/") { continue }
+        let selected = false
+        for pattern in includes {
+            if matches_path(pattern, pair.before, true) { selected = true; break }
+        }
+        if !selected { continue }
+        for pattern in excludes {
+            if matches_path(pattern, pair.before, true) { selected = false; break }
+        }
+        if selected { let _ = packages.insert(std.path.join_in(.Posix, root, pair.before)) }
+    }
+    let paths = packages.items()
+    paths.sort()
+    .Ok(move paths)
+}

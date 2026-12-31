@@ -1,0 +1,127 @@
+// Appium packages/archward/test/unit/analysis/{exports,package-imports}.spec.ts.
+namespace hemium.archward
+
+test "archward exports allow entries and patterns but block null, missing and root-only subpaths" {
+    let exports_field = """
+        {".":"./index.js","./oxlint":{"types":"./oxlint.d.ts","import":"./oxlint.js"},
+         "./features/*":"./src/features/*.js","./features/internal/*":null,"./hidden":null}
+        """
+    assert is_exported_subpath(exports_field, "./oxlint")
+    assert is_exported_subpath(exports_field, "./features/a")
+    for subpath in ["./lib/fs.js", "./hidden", "./features/internal/x", "./features/"] {
+        assert !is_exported_subpath(exports_field, subpath)
+    }
+    for raw in ["", "null", "[]", r#""./index.js""#, r#"{"import":"./index.js","default":"./index.cjs"}"#] {
+        assert !is_exported_subpath(raw, "./oxlint")
+    }
+}
+
+test "archward exports select the most specific pattern independent of declaration order" {
+    let path = "./features/private.js"
+    assert !is_exported_subpath(r#"{"./features/*":"yes","./features/*.js":null}"#, path)
+    assert !is_exported_subpath(r#"{"./features/*.js":null,"./features/*":"yes"}"#, path)
+    assert is_exported_subpath(r#"{"./features/*":null,"./features/*.js":"yes"}"#, path)
+    assert !is_exported_subpath(r#"{"./features/private.js":null,"./features/*.js":"yes"}"#, path)
+}
+
+test "archward scopes distinguish package roots from deep specifiers" {
+    let .Some(root) = parse_scoped_specifier("@appium/support", ["@appium"]) else { assert false; return }
+    assert root.pkg == "@appium/support" && root.subpath.is_empty()
+    let .Some(deep) = parse_scoped_specifier("@appium/support/lib/fs.js", ["@appium"]) else { assert false; return }
+    assert deep.pkg == "@appium/support" && deep.subpath == "./lib/fs.js"
+    assert parse_scoped_specifier("@other/x", ["@appium"]).is_none()
+    assert parse_scoped_specifier("@appium/support", []).is_none()
+}
+
+test "archward extracts package names except builtins, relative paths, aliases and URIs" {
+    assert external_package_name("lodash") == "lodash"
+    assert external_package_name("lodash/fp.js") == "lodash"
+    assert external_package_name("@appium/support/lib/fs.js") == "@appium/support"
+    for ignored in ["./a.js", "../a.js", "/abs.js", "#internal", "node:fs", "fs", "fs/promises", "data:text/js,1"] {
+        assert external_package_name(ignored).is_empty()
+    }
+}
+
+test "archward dependency groups include peers, optional packages and scoped DefinitelyTyped aliases" {
+    let .Ok(d) = read_declared_dependencies("""
+        {"name":"me","dependencies":{"a":"1"},"peerDependencies":{"peer":"1"},"optionalDependencies":{"opt":"1"},
+        "devDependencies":{"@types/json-schema":"1","@types/babel__core":"1","@types/foo_bar__baz":"1","b":"1"}}
+        """) else { assert false; return }
+    assert d.name == "me" && d.runtime.len() == 3
+    assert d.runtime.contains("peer") && d.runtime.contains("a") && d.runtime.contains("opt")
+    assert d.dev.len() == 4 && d.dev.contains("b") && d.dev.contains("@types/foo_bar__baz")
+    assert d.typed.len() == 3 && d.typed.contains("json-schema")
+    assert d.typed.contains("@babel/core") && d.typed.contains("@foo_bar/baz")
+}
+
+priv fn import_keys(deps: Vec<Dependency>, erased: bool = false, policy: str = "error",
+                    source: str = "lib/a.ts", installed: str = "{}") -> Vec<str> {
+    let modules: Vec<Module> = [Module { source: source.clone(), dependencies: deps.clone() }]
+    let runtime = if erased { Vec.new<Module>() } else { modules.clone() }
+    let config = Config { undeclared_dependencies: policy.clone(), entry_point_scopes: ["@scope"] }
+    let .Ok(declared) = read_declared_dependencies("""
+        {"name":"me","dependencies":{"dep":"1","@scope/dep":"1"},"devDependencies":{"dev-only":"1","@types/typed":"1"}}
+        """) else { return ["unexpected parse failure"] }
+    let result = Vec.new<str>()
+    for finding in find_package_imports(modules, runtime, config, declared, hemium.obj(installed)) {
+        result.push(finding.key.clone())
+    }
+    result
+}
+
+priv fn imports(names: Vec<str>) -> Vec<Dependency> {
+    let deps = Vec.new<Dependency>()
+    for name in names { deps.push(Dependency { specifier: name.clone(), unresolved: true }) }
+    deps
+}
+
+test "archward package imports exempt declarations, self imports, builtins and local aliases" {
+    let deps = imports(["dep","dep/sub.js","node:fs","path","me","./x.js"])
+    deps.push(Dependency { specifier: "@/x", resolved: "lib/x.ts" })
+    deps.push(Dependency { specifier: "@shared/models", resolved: "types/models.ts" })
+    assert import_keys(deps).is_empty()
+}
+
+test "archward checks node_modules, linked workspaces and unresolved package imports" {
+    let keys = import_keys([
+        Dependency { specifier: "a", resolved: "node_modules/a/index.js" },
+        Dependency { specifier: "b", resolved: "../../node_modules/b/index.js" },
+        Dependency { specifier: "c", resolved: "../c/build/lib/index.js" },
+        Dependency { specifier: "d", unresolved: true },
+    ])
+    assert std.text.join(keys, ",") == "lib/a.ts -> a,lib/a.ts -> b,lib/a.ts -> c,lib/a.ts -> d"
+}
+
+test "archward checks undeclared packages in scope or globally and ignores other source roots" {
+    let deps = imports(["lodash", "@scope/x"])
+    assert std.text.join(import_keys(deps), ",") == "lib/a.ts -> @scope/x,lib/a.ts -> lodash"
+    assert std.text.join(import_keys(deps, false, "ignore"), ",") == "lib/a.ts -> @scope/x"
+    assert import_keys(deps, false, "error", "../other/a.ts").is_empty()
+}
+
+test "archward type-only imports accept devDependencies and type declarations at the package root" {
+    assert import_keys(imports(["dev-only"]), true).is_empty()
+    assert import_keys(imports(["dev-only"]))[0] == "lib/a.ts -> dev-only"
+    assert import_keys(imports(["typed"]), true).is_empty()
+    assert import_keys(imports(["typed", "typed/chunk"]), true)[0] == "lib/a.ts -> typed"
+    assert import_keys(imports(["typed"]))[0] == "lib/a.ts -> typed"
+}
+
+test "archward deep imports of a declared package must use a public entry point" {
+    let deps = imports(["@scope/dep/lib/x.js"])
+    assert import_keys(deps)[0] == "lib/a.ts -> @scope/dep/lib/x.js"
+    let installed = r#"{"@scope/dep":{"./lib/*":"./dist/*"}}"#
+    assert import_keys(deps, false, "error", "lib/a.ts", installed).is_empty()
+}
+
+test "archward installed exports search parent snapshots and respect nearer package shadowing" {
+    let manifests = Map.new<str,str>()
+    manifests.insert("/repo/node_modules/@scope/pkg/package.json", r#"{"exports":{"./api":"./api.js"}}"#)
+    let dir = "/repo/packages/a"
+    let hoisted = read_installed_exports(dir, "@scope/pkg", manifests)
+    assert is_exported_subpath(hoisted, "./api")
+    assert read_installed_exports(dir, "missing", manifests).is_empty()
+    manifests.insert("/repo/packages/a/node_modules/@scope/pkg/package.json", "{}")
+    assert read_installed_exports(dir, "@scope/pkg", manifests).is_empty()
+    assert read_installed_exports(dir, "../other", manifests).is_empty()
+}

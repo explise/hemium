@@ -1,0 +1,100 @@
+// Appium packages/archward/test/unit/{config,analysis/graph,analysis/cycles}.spec.ts.
+namespace hemium.archward
+
+test "archward config accepts known options and applies defaults" {
+    let .Ok(defaults) = parse_config("{}") else { assert false; return }
+    assert defaults.source_root == "lib" && defaults.tsconfig == "tsconfig.json"
+    assert defaults.type_only_cycles == "error" && defaults.undeclared_dependencies == "ignore"
+    assert defaults.unused_edges == "warn" && defaults.unresolved_imports == "warn"
+    let .Ok(c) = parse_config("""
+        {"sourceRoot":"src","tsconfig":"t.json","entryPointScopes":["@a"],"typeOnlyCycles":"ignore",
+         "undeclaredDependencies":"error","unusedEdges":"error","unresolvedImports":"warn"}
+        """) else { assert false; return }
+    assert c.source_root == "src" && c.tsconfig == "t.json" && c.entry_point_scopes[0] == "@a"
+    assert c.type_only_cycles == "ignore" && c.undeclared_dependencies == "error"
+    assert c.unused_edges == "error" && c.unresolved_imports == "warn"
+}
+
+test "archward config rejects unknown options and incorrect value types or policies" {
+    for raw in [r#"{"sourceroot":"src"}"#, r#"{"sourceRoot":1}"#, r#"{"entryPointScopes":"@a"}"#,
+                r#"{"entryPointScopes":[42]}"#, r#"{"typeOnlyCycles":"warn"}"#,
+                r#"{"undeclaredDependencies":true}"#, r#"{"unusedEdges":"ignore"}"#,
+                r#"{"unresolvedImports":true}"#, "[]", "null", "{"] {
+        let .Err(msg) = parse_config(raw) else { assert false; return }
+        assert msg.starts_with("config.json: ")
+    }
+}
+
+test "archward source roots normalize separators and reject escapes" {
+    for input in ["src", "./src", "src/", "./src/", "src\\", "a/../src"] {
+        let .Ok(root) = normalize_source_root(input) else { assert false; return }
+        assert root == "src"
+    }
+    let .Ok(nested) = normalize_source_root(".\\packages\\x") else { assert false; return }
+    assert nested == "packages/x"
+    for path in [".", "..", "../src", "/abs", "", "src/../..", "C:\\lib"] {
+        assert normalize_source_root(path).is_err()
+    }
+}
+
+test "archward graph lists only unresolved relative imports once, in sorted order" {
+    let .Ok(graph) = parse_graph("""
+        {"modules":[{"source":"lib/b.ts","dependencies":[{"module":"./missing.js","couldNotResolve":true}]},
+        {"source":"lib/a.ts","dependencies":[{"module":"./missing.js","couldNotResolve":true},
+        {"module":"./missing.js","couldNotResolve":true},{"module":"not-installed","couldNotResolve":true},
+        {"module":"./fine.js","resolved":"lib/fine.ts"}]}]}
+        """) else { assert false; return }
+    let keys = find_unresolved_imports(graph.modules)
+    assert keys.len() == 2
+    assert keys[0] == "lib/a.ts -> ./missing.js" && keys[1] == "lib/b.ts -> ./missing.js"
+    assert parse_graph("{}").is_err()
+    assert parse_graph(r#"{"modules":[{"source":"x","dependencies":[{}]}]}"#).is_err()
+}
+
+test "archward canonical cycles preserve direction and classification checks the closing edge" {
+    assert cycle_key(["b","c","a"]) == cycle_key(["a","b","c"])
+    assert cycle_key(["a","c","b"]) != cycle_key(["a","b","c"])
+    assert cycle_key(["a","b"]) != cycle_key(["a","b","c"])
+    let edges = Set.new<str>()
+    for edge in ["a -> b", "b -> a", "b -> c"] { let _ = edges.insert(edge.clone()) }
+    assert is_runtime_cycle(["a","b"], edges)
+    assert !is_runtime_cycle(["a","b","c"], edges)
+}
+
+test "archward graph deduplicates rotations and separates or ignores type-only cycles" {
+    let .Ok(runtime) = parse_graph("""
+        {"modules":[{"source":"a","dependencies":[{"module":"./b","resolved":"b"}]},
+        {"source":"b","dependencies":[{"module":"./a","resolved":"a"}]}],
+        "summary":{"violations":[{"cycle":[{"name":"a"},{"name":"b"}]},{"cycle":[{"name":"b"},{"name":"a"}]}]}}
+        """) else { assert false; return }
+    let all = SourceGraph { cycles: ["c > d","a > b"] }
+    let result = classify_cycles(all, runtime)
+    assert result.runtime.len() == 1 && result.runtime[0] == "a > b"
+    assert result.type_only.len() == 1 && result.type_only[0] == "c > d"
+    let ignored = classify_cycles(all, runtime, "ignore")
+    assert ignored.type_only.is_empty() && ignored.runtime[0] == "a > b"
+}
+
+test "archward discovers cycles in resolved graphs without traversing external modules or unresolved edges" {
+    let .Ok(all) = parse_graph("""
+        {"modules":[
+          {"source":"lib/b.ts","dependencies":[{"module":"./a","resolved":"lib/a.ts"},{"module":"./c","resolved":"lib/c.ts"}]},
+          {"source":"lib/a.ts","dependencies":[{"module":"./b","resolved":"lib/b.ts"},{"module":"./b","resolved":"lib/b.ts"}]},
+          {"source":"lib/c.ts","dependencies":[{"module":"./a","resolved":"lib/a.ts"},{"module":"x","resolved":"outside/x.ts"},
+            {"module":"./c","resolved":"lib/c.ts","couldNotResolve":true}]},
+          {"source":"outside/x.ts","dependencies":[{"module":"./c","resolved":"lib/c.ts"}]}]}
+        """) else { assert false; return }
+    let .Ok(runtime) = graph_from_modules(all.modules.slice(0, 2)) else { assert false; return }
+    let result = classify_cycles(all, runtime)
+    assert result.runtime.len() == 1 && result.runtime[0] == "lib/a.ts > lib/b.ts"
+    assert result.type_only.len() == 1 && result.type_only[0] == "lib/a.ts > lib/b.ts > lib/c.ts"
+    let .Ok(acyclic) = graph_from_modules(all.modules, "outside/") else { assert false; return }
+    assert acyclic.cycles.is_empty()
+}
+
+test "archward graph handles self loops and rejects duplicate module definitions" {
+    let entry = Module { source: "lib/a.ts", dependencies: [Dependency { specifier: "./a", resolved: "lib/a.ts" }] }
+    let .Ok(graph) = graph_from_modules([entry.clone()]) else { assert false; return }
+    assert graph.cycles.len() == 1 && graph.cycles[0] == "lib/a.ts"
+    assert graph_from_modules([entry.clone(), entry.clone()]).is_err()
+}

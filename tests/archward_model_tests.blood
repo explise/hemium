@@ -1,0 +1,108 @@
+// Appium packages/archward/test/unit/{analysis/model,analysis/boundaries,workspaces}.spec.ts.
+namespace hemium.archward
+
+test "archward model parses enforced and documented owners and filters declared edges" {
+    let .Ok(model) = parse_model("""
+        {"elements":{
+          "a.x":{"id":"a.x","kind":"component","metadata":{"paths":["lib/x/**"]}},
+          "a.y":{"id":"a.y","kind":"component","metadata":{"paths":"lib/y.ts"}},
+          "a.t":{"id":"a.t","kind":"component","tags":["unenforced"],"metadata":{"paths":"types/**"}},
+          "a":{"id":"a","kind":"container"}},
+        "relations":{"r1":{"source":{"model":"a.x"},"target":{"model":"a.y"}},
+                     "r2":{"source":{"model":"a.x"},"target":{"model":"a.t"}},
+                     "r3":{"source":{"model":"a.x"},"target":{"model":"ext"}}}}
+        """) else { assert false; return }
+    assert model.component_ids.len() == 2 && model.component_ids.contains("a.x") && model.component_ids.contains("a.y")
+    assert owners_of(model.components, "lib/x/f.ts")[0] == "a.x"
+    assert owners_of(model.components, "lib/y.ts")[0] == "a.y"
+    assert owners_of(model.components, "types/i.ts")[0] == "a.t"
+    assert owners_of(model.components, "other/i.ts").is_empty()
+    assert model.allowed_edges.len() == 1 && model.allowed_edges.contains("a.x -> a.y")
+    assert parse_model("{}").is_err() && parse_model("null").is_err()
+}
+
+test "archward path globs match zero or more directories and one Unicode scalar" {
+    let components: Vec<Component> = [
+        Component { id: "a.i", paths: ["lib/**/index.ts"] },
+        Component { id: "a.q", paths: ["lib/q?.ts"] },
+    ]
+    assert owners_of(components, "lib/index.ts")[0] == "a.i"
+    assert owners_of(components, "lib/a/b/index.ts")[0] == "a.i"
+    assert owners_of(components, "lib/q1.ts")[0] == "a.q"
+    assert owners_of(components, "lib/qβ.ts")[0] == "a.q"
+    assert owners_of(components, "lib/q.ts").is_empty()
+    assert owners_of(components, "lib/qab.ts").is_empty()
+}
+
+priv fn sample_model(enforce_c: bool = true) -> Ownership {
+    build_ownership([
+        Component { id: "a", paths: ["lib/a/**"] },
+        Component { id: "b", paths: ["lib/b/**"] },
+        Component { id: "c", paths: ["lib/c/**"], enforced: enforce_c },
+    ], ["a -> b"])
+}
+
+priv fn relative_dep(target: str) -> Dependency {
+    Dependency { specifier: "./$target", resolved: target.clone() }
+}
+
+test "archward boundaries deduplicate disallowed imports and track use of allowed edges" {
+    let .Ok(result) = find_boundaries([
+        Module { source: "lib/a/x.ts", dependencies: [
+            relative_dep("lib/b/y.ts"), relative_dep("lib/c/z.ts"), relative_dep("lib/c/z.ts")] },
+        Module { source: "lib/b/y.ts" },
+    ], sample_model()) else { assert false; return }
+    assert result.boundaries.len() == 1 && result.unused_edges.is_empty()
+    assert result.boundaries[0].key() == "lib/a/x.ts -> lib/c/z.ts"
+    assert result.boundaries[0].from_component == "a" && result.boundaries[0].to_component == "c"
+}
+
+test "archward boundaries report unowned files and unused edges while filtering external and internal imports" {
+    let .Ok(result) = find_boundaries([
+        Module { source: "../other/x.ts", dependencies: [relative_dep("lib/b/y.ts")] },
+        Module { source: "lib/stray.ts" },
+        Module { source: "lib/a/x.ts", dependencies: [relative_dep("lib/a/w.ts")] },
+    ], sample_model()) else { assert false; return }
+    assert result.boundaries.is_empty()
+    assert result.unowned_files.len() == 1 && result.unowned_files[0] == "lib/stray.ts"
+    assert result.unused_edges.len() == 1 && result.unused_edges[0] == "a -> b"
+}
+
+test "archward boundaries skip unenforced owners in both directions" {
+    let .Ok(result) = find_boundaries([
+        Module { source: "lib/c/z.ts", dependencies: [relative_dep("lib/a/x.ts")] },
+        Module { source: "lib/a/x.ts", dependencies: [relative_dep("lib/c/z.ts")] },
+    ], sample_model(false)) else { assert false; return }
+    assert result.unowned_files.is_empty() && result.boundaries.is_empty()
+}
+
+test "archward boundaries reject ambiguous source and target ownership" {
+    let model = build_ownership([
+        Component { id: "a", paths: ["lib/a/**"] },
+        Component { id: "all", paths: ["lib/**"] },
+    ], [])
+    let .Err(msg) = find_boundaries([Module { source: "lib/a/x.ts", dependencies: [relative_dep("lib/a/y.ts")] }],
+                                   model) else { assert false; return }
+    assert msg.contains("exactly one component") && msg.contains("lib/a/x.ts (a, all)")
+    assert msg.contains("lib/a/y.ts (a, all)")
+}
+
+test "archward workspace discovery limits matches to modeled packages with exclusions" {
+    let raw = r#"{"workspaces":["packages/*","!packages/skip"]}"#
+    let .Ok(paths) = find_workspace_packages("/root", raw, [
+        "packages/a/architecture/model.c4", "packages/a/architecture/spec.c4", "packages/b/package.json",
+        "packages/skip/architecture/model.c4", "other/architecture/model.c4",
+        "packages/node_modules/architecture/model.c4", "packages/x/architecture/nested/test.c4",
+    ]) else { assert false; return }
+    assert paths.len() == 1 && paths[0] == "/root/packages/a"
+}
+
+test "archward workspaces accept nested object patterns and reject unsupported roots" {
+    let raw = r#"{"workspaces":{"packages":["apps/*/web"]}}"#
+    let .Ok(paths) = find_workspace_packages("/root", raw, ["apps/x/web/architecture/model.c4"]) else {
+        assert false; return
+    }
+    assert paths.len() == 1 && paths[0] == "/root/apps/x/web"
+    assert find_workspace_packages("/root", "{}", []).is_err()
+    assert find_workspace_packages("/root", r#"{"workspaces":["packages/**"]}"#, []).is_err()
+}

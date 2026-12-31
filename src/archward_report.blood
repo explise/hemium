@@ -1,0 +1,228 @@
+// Appium packages/archward/lib/{analysis/index,baseline,check,report}.ts.
+namespace hemium.archward
+
+pub struct Analysis {
+    pub ownership: Boundaries = Boundaries {}
+    pub cycles: Cycles = Cycles {}
+    pub package_imports: Vec<Finding> = []
+    pub unresolved_imports: Vec<str> = []
+}
+
+pub fn analyze(config: Config, model: Ownership, all: SourceGraph, runtime: SourceGraph,
+               declared: DeclaredDependencies, installed: Map<str,str>) -> Result<Analysis,str> {
+    let prefix = "${config.source_root}/"
+    match find_boundaries(all.modules, model, prefix) {
+        .Err(msg) => .Err(move msg),
+        .Ok(ownership) => .Ok(Analysis {
+            ownership: move ownership,
+            cycles: classify_cycles(all, runtime, config.type_only_cycles),
+            package_imports: find_package_imports(all.modules, runtime.modules, config, declared, installed),
+            unresolved_imports: find_unresolved_imports(all.modules, prefix),
+        }),
+    }
+}
+
+pub struct Baseline {
+    pub boundaries: Vec<str> = []
+    pub cycles: Cycles = Cycles {}
+    pub reasons: Map<str,str> = Map.new()
+}
+
+pub struct Diff {
+    pub added: Vec<str> = []
+    pub stale: Vec<str> = []
+}
+
+pub fn diff_against_baseline(current: Vec<str>, baseline: Vec<str>) -> Diff {
+    let actual = Set.new<str>()
+    let expected = Set.new<str>()
+    for key in current { let _ = actual.insert(key.clone()) }
+    for key in baseline { let _ = expected.insert(key.clone()) }
+    let result = Diff {}
+    for key in actual.items_view() {
+        if !expected.contains(key) { result.added.push(key.clone()) }
+    }
+    for key in expected.items_view() {
+        if !actual.contains(key) { result.stale.push(key.clone()) }
+    }
+    result.added.sort()
+    result.stale.sort()
+    result
+}
+
+pub fn read_baseline(raw: str) -> Result<Baseline,str> {
+    let result = Baseline {}
+    if raw.is_empty() { return .Ok(move result) }
+    if raw.len() > 4194304 || hemium.kind(raw) != "object" { return .Err("Invalid baseline") }
+    let cycles = hemium.field(raw, "cycles")
+    if !cycles.is_empty() && hemium.kind(cycles) != "object" { return .Err("Invalid baseline cycles") }
+    for group in ["boundaries", "runtime", "typeOnly"] {
+        let source = if group == "boundaries" { hemium.field(raw, group) } else { hemium.field(cycles, group) }
+        if source.is_empty() { continue }
+        if hemium.kind(source) != "array" { return .Err("Invalid baseline group '$group'") }
+        for entry in hemium.array(source) {
+            let key = ""
+            if group == "boundaries" {
+                let a = hemium.text(entry, "from")
+                let b = hemium.text(entry, "to")
+                if a.is_empty() || b.is_empty() { return .Err("Invalid boundary entry") }
+                key = "$a -> $b"
+                result.boundaries.push(key.clone())
+            } else {
+                let names = std.json.decode<Vec<str>>(hemium.field(entry, "cycle")) ?? []
+                if names.is_empty() { return .Err("Invalid cycle entry") }
+                key = cycle_key(names)
+                let stored = std.text.join(names, " > ")
+                if group == "runtime" { result.cycles.runtime.push(move stored) }
+                else { result.cycles.type_only.push(move stored) }
+            }
+            let reason = hemium.text(entry, "reason")
+            if !reason.is_empty() { result.reasons.insert(move key, move reason) }
+        }
+    }
+    .Ok(move result)
+}
+
+priv fn reason_field(previous: Baseline, key: str) -> str {
+    let reason = hemium.read(previous.reasons, key)
+    if reason.is_empty() { return "" }
+    ",\"reason\":${hemium.quote(reason)}"
+}
+
+priv fn cycle_entries(cycles: Vec<str>, previous: Baseline) -> str {
+    let entries = Vec.new<str>()
+    for key in cycles {
+        entries.push("{\"cycle\":${std.json.encode(key.split(" > "))}${reason_field(previous, key)}}")
+    }
+    hemium.list(entries)
+}
+
+/// Return the next baseline document without touching the caller's storage.
+pub fn update_baseline(analysis: Analysis, previous: Baseline) -> str {
+    let entries = Map.new<str,str>()
+    for b in analysis.ownership.boundaries {
+        let key = b.key()
+        let reason = reason_field(previous, key)
+        entries.insert(move key, "{\"from\":${hemium.quote(b.source)},\"to\":${hemium.quote(b.target)}$reason}")
+    }
+    let keys = entries.keys_view().to_vec()
+    keys.sort()
+    let boundaries = Vec.new<str>()
+    for key in keys { boundaries.push(hemium.read(entries, key)) }
+    let runtime = cycle_entries(analysis.cycles.runtime, previous)
+    let types = cycle_entries(analysis.cycles.type_only, previous)
+    let raw = "{\"boundaries\":${hemium.list(boundaries)},\"cycles\":{\"runtime\":$runtime,\"typeOnly\":$types}}"
+    "${std.json.format_pretty(raw) ?? raw.clone()}\n"
+}
+
+pub struct CheckResult {
+    pub ok: bool = true
+    pub findings: Vec<Finding> = []
+    pub warnings: Vec<str> = []
+    pub baselined_boundaries: u64 = 0
+    pub baselined_runtime: u64 = 0
+    pub baselined_type_only: u64 = 0
+}
+
+priv fn compare_rule(mut result: CheckResult, rule: str, current: Vec<str>, baseline: Vec<str>,
+                     descriptions: Map<str,str>) -> u64 {
+    let diff = diff_against_baseline(current, baseline)
+    for key in diff.added {
+        let message = descriptions.get(key) ?? key.clone()
+        result.findings.push(Finding { rule: rule.clone(), key: key.clone(), message: move message })
+    }
+    for key in diff.stale {
+        result.findings.push(Finding { rule: rule.clone(), key: key.clone(), message: key.clone(), status: "stale" })
+    }
+    current.len() - diff.added.len()
+}
+
+pub fn check_package(config: Config, analysis: Analysis, baseline: Baseline) -> CheckResult {
+    let result = CheckResult {}
+    for file in analysis.ownership.unowned_files {
+        result.findings.push(Finding { rule: "unowned-file", key: file.clone(),
+            message: "$file is not owned by any component. Add its path to a component in architecture/model.c4." })
+    }
+    for finding in analysis.package_imports { result.findings.push(finding.clone()) }
+    for edge in analysis.ownership.unused_edges {
+        let message = "edge '$edge' is declared in the model but never used in the code."
+        if config.unused_edges == "error" {
+            result.findings.push(Finding { rule: "unused-edge", key: edge.clone(), message: move message })
+        } else { result.warnings.push(move message) }
+    }
+    for key in analysis.unresolved_imports {
+        if config.unresolved_imports == "error" {
+            result.findings.push(Finding { rule: "unresolved-import", key: key.clone(),
+                message: "$key could not be resolved, so it cannot be checked." })
+        } else { result.warnings.push("$key could not be resolved, so it was not checked.") }
+    }
+    let descriptions = Map.new<str,str>()
+    for b in analysis.ownership.boundaries {
+        let key = b.key()
+        descriptions.insert(key.clone(), "$key (component '${b.from_component}' may not depend on '${b.to_component}')")
+    }
+    let keys = descriptions.keys_view().to_vec()
+    let n = compare_rule(mut result, "boundary", keys, baseline.boundaries, descriptions)
+    let r = compare_rule(mut result, "runtime-cycle", analysis.cycles.runtime, baseline.cycles.runtime, Map.new())
+    let t = compare_rule(mut result, "type-cycle", analysis.cycles.type_only, baseline.cycles.type_only, Map.new())
+    result.baselined_boundaries = n
+    result.baselined_runtime = r
+    result.baselined_type_only = t
+    result.ok = result.findings.is_empty()
+    result
+}
+
+priv fn title(rule: str) -> str {
+    match rule {
+        "unowned-file" => "Files owned by no component",
+        "package-import" => "Package imports",
+        "boundary" => "Component boundaries",
+        "runtime-cycle" => "Runtime import cycles",
+        "type-cycle" => "Type-only import cycles",
+        "unused-edge" => "Unused dependencies in the model",
+        _ => "Unresolved imports",
+    }
+}
+
+priv fn hint(rule: str) -> str {
+    match rule {
+        "unowned-file" => "Add the file to a component in architecture/model.c4.",
+        "package-import" => "Fix the import, or declare the dependency in package.json.",
+        "boundary" => "Remove the import, or declare the edge in architecture/model.c4 if it is intended.",
+        "runtime-cycle" => "Break the cycle (extract shared code to a lower layer).",
+        "type-cycle" => "Move the shared type to a lower layer so the cycle disappears.",
+        "unused-edge" => "Remove the edge from architecture/model.c4.",
+        _ => "Fix the import path, or remove the import.",
+    }
+}
+
+pub fn format_report(result: CheckResult, verbose: bool = false) -> str {
+    let lines = Vec.new<str>()
+    for warning in result.warnings { lines.push("warning: $warning") }
+    if result.ok {
+        lines.push("Architecture OK (baselined: ${result.baselined_boundaries} boundary imports, ${result.baselined_runtime} runtime cycles, ${result.baselined_type_only} type-only cycles).")
+        return std.text.join(lines, "\n")
+    }
+    lines.push("Architecture check failed:")
+    for rule in ["unowned-file","package-import","boundary","runtime-cycle","type-cycle","unused-edge","unresolved-import"] {
+        let started = false
+        let added = false
+        for status in ["new", "stale"] {
+            let label = if status == "new" { "NEW   " } else { "STALE " }
+            let suffix = if status == "new" { "" } else { " (fixed? run with --update-baseline)" }
+            let count: u64 = 0
+            for finding in result.findings {
+                if finding.rule != rule || finding.status != status { continue }
+                if !started { lines.push("${title(rule)}:"); started = true }
+                if status == "new" { added = true }
+                if verbose || count < 5 { lines.push("  $label ${finding.message}$suffix") }
+                count += 1
+            }
+            if !verbose && count > 5 {
+                lines.push("  ... and ${count - 5} more ${label.trim()} (use --verbose to list all)")
+            }
+        }
+        if added { lines.push("  -> ${hint(rule)}") }
+    }
+    std.text.join(lines, "\n")
+}

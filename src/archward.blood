@@ -1,0 +1,247 @@
+// Appium packages/archward/lib/{config,util,analysis/graph,analysis/cycles}.ts.
+// Accept dependency-cruiser results as data. No compiler or filesystem access.
+namespace hemium.archward
+
+pub struct Config {
+    pub source_root: str = "lib"
+    pub tsconfig: str = "tsconfig.json"
+    pub entry_point_scopes: Vec<str> = []
+    pub type_only_cycles: str = "error"
+    pub undeclared_dependencies: str = "ignore"
+    pub unused_edges: str = "warn"
+    pub unresolved_imports: str = "warn"
+}
+
+pub fn normalize_source_root(path: str) -> Result<str,str> {
+    let root = std.path.normalize_in(.Posix, path.replace("\\", "/"))
+    if root.is_empty() || root == "." || root.starts_with("..") || root.starts_with("/") ||
+       root.contains(":") || root.len() > 4096 {
+        return .Err("the source root must be a subdirectory of the package, got '$path'")
+    }
+    .Ok(move root)
+}
+
+pub fn parse_config(raw: str, file: str = "config.json") -> Result<Config,str> {
+    if raw.len() > 65536 || hemium.kind(raw) != "object" { return .Err("$file: expected a JSON object") }
+    let config = Config {}
+    let fields = hemium.obj(raw)
+    for key in fields.keys_view() {
+        let value = hemium.read(fields, key)
+        let s = hemium.string(value)
+        match key {
+            "sourceRoot" | "tsconfig" => {
+                if hemium.kind(value) != "string" { return .Err("$file: '$key' must be a string") }
+                if key == "sourceRoot" {
+                    match normalize_source_root(s) {
+                        .Ok(root) => { config.source_root = move root },
+                        .Err(msg) => { return .Err("$file: $msg") },
+                    }
+                } else { config.tsconfig = move s }
+            },
+            "entryPointScopes" => {
+                let .Ok(scopes) = try std.json.decode<Vec<str>>(value) else {
+                    return .Err("$file: 'entryPointScopes' must be an array of strings")
+                }
+                config.entry_point_scopes = move scopes
+            },
+            "typeOnlyCycles" | "undeclaredDependencies" => {
+                if s != "error" && s != "ignore" { return .Err("$file: '$key' must be 'error' or 'ignore'") }
+                if key == "typeOnlyCycles" { config.type_only_cycles = move s }
+                else { config.undeclared_dependencies = move s }
+            },
+            "unusedEdges" | "unresolvedImports" => {
+                if s != "error" && s != "warn" { return .Err("$file: '$key' must be 'warn' or 'error'") }
+                if key == "unusedEdges" { config.unused_edges = move s }
+                else { config.unresolved_imports = move s }
+            },
+            _ => { return .Err("$file: unknown option '$key'") },
+        }
+    }
+    .Ok(move config)
+}
+
+pub struct Dependency {
+    pub specifier: str
+    pub resolved: str = ""
+    pub unresolved: bool = false
+}
+
+pub struct Module {
+    pub source: str
+    pub dependencies: Vec<Dependency> = []
+}
+
+pub struct SourceGraph {
+    pub modules: Vec<Module> = []
+    pub cycles: Vec<str> = []
+}
+
+pub struct Cycles {
+    pub runtime: Vec<str> = []
+    pub type_only: Vec<str> = []
+}
+
+pub fn cycle_key(files: Vec<str>) -> str {
+    let start: u64 = 0
+    for i in 0..files.len() {
+        if files[i] < files[start] { start = i }
+    }
+    let key = ""
+    for i in 0..files.len() {
+        if i > 0 { key.push(" > ") }
+        key.push(files[(start + i) % files.len()])
+    }
+    key
+}
+
+pub fn parse_graph(raw: str, prefix: str = "lib/") -> Result<SourceGraph,str> {
+    if raw.len() > 16777216 || hemium.kind(raw) != "object" { return .Err("Invalid source graph") }
+    let modules = hemium.field(raw, "modules")
+    if hemium.kind(modules) != "array" { return .Err("Expected a modules array") }
+    let graph = SourceGraph {}
+    let count: u64 = 0
+    for item in hemium.array(modules) {
+        let source = hemium.text(item, "source")
+        if source.is_empty() || source.len() > 4096 || graph.modules.len() >= 16384 {
+            return .Err("Invalid module source or too many modules")
+        }
+        let deps = hemium.field(item, "dependencies")
+        if !deps.is_empty() && hemium.kind(deps) != "array" { return .Err("Expected dependencies array") }
+        let entry = Module { source: move source }
+        for dep in hemium.array(deps) {
+            let specifier = hemium.text(dep, "module")
+            let target = hemium.text(dep, "resolved")
+            count += 1
+            if specifier.is_empty() || specifier.len() > 4096 || target.len() > 4096 || count > 65536 {
+                return .Err("Invalid import or too many dependencies")
+            }
+            entry.dependencies.push(Dependency {
+                specifier: move specifier, resolved: move target,
+                unresolved: hemium.field(dep, "couldNotResolve") == "true",
+            })
+        }
+        graph.modules.push(move entry)
+    }
+    if hemium.field(raw, "summary").is_empty() { return graph_from_modules(graph.modules, prefix) }
+    let cycles = Set.new<str>()
+    for violation in hemium.array(hemium.field(hemium.field(raw, "summary"), "violations")) {
+        let names = Vec.new<str>()
+        for point in hemium.array(hemium.field(violation, "cycle")) {
+            let name = hemium.text(point, "name")
+            if name.is_empty() || name.len() > 4096 { return .Err("Invalid cycle member") }
+            names.push(move name)
+        }
+        if !names.is_empty() { let _ = cycles.insert(cycle_key(names)) }
+    }
+    graph.cycles = cycles.items()
+    .Ok(move graph)
+}
+
+pub fn find_unresolved_imports(modules: Vec<Module>, prefix: str = "") -> Vec<str> {
+    let keys = Set.new<str>()
+    for entry in modules {
+        if !entry.source.starts_with(prefix) { continue }
+        for dep in entry.dependencies {
+            if dep.unresolved && dep.specifier.starts_with(".") {
+                let _ = keys.insert("${entry.source} -> ${dep.specifier}")
+            }
+        }
+    }
+    let result = keys.items()
+    result.sort()
+    result
+}
+
+pub fn is_runtime_cycle(files: Vec<str>, edges: Set<str>) -> bool {
+    for i in 0..files.len() {
+        if !edges.contains("${files[i]} -> ${files[(i + 1) % files.len()]}") { return false }
+    }
+    true
+}
+
+pub fn classify_cycles(all: SourceGraph, runtime: SourceGraph, policy: str = "error") -> Cycles {
+    let result = Cycles { runtime: runtime.cycles.clone() }
+    result.runtime.sort()
+    if policy == "ignore" { return result }
+    let edges = Set.new<str>()
+    for entry in runtime.modules {
+        for dep in entry.dependencies {
+            let _ = edges.insert("${entry.source} -> ${dep.resolved}")
+        }
+    }
+    for key in all.cycles {
+        if !is_runtime_cycle(key.split(" > "), edges) { result.type_only.push(key.clone()) }
+    }
+    result.type_only.sort()
+    result
+}
+
+/// For module lists without a cruiser summary, report a shortest return path for each
+/// cyclic edge. Keep external dependencies for package checks, but never follow them.
+pub fn graph_from_modules(modules: Vec<Module>, prefix: str = "lib/") -> Result<SourceGraph,str> {
+    let n = modules.len()
+    if n > 16384 { return .Err("Too many modules") }
+    let index = Map.new<str,u64>()
+    let count: u64 = 0
+    for i in 0..n {
+        let name = modules[i].source.clone()
+        if name.is_empty() || name.len() > 4096 { return .Err("Invalid module source") }
+        count += modules[i].dependencies.len()
+        if count > 65536 { return .Err("Too many dependencies") }
+        if !name.starts_with(prefix) { continue }
+        if index.contains(name) { return .Err("Duplicate module '$name'") }
+        index.insert(move name, i)
+    }
+    let adjacency = Vec.new<Vec<u64>>()
+    for entry in modules {
+        let targets = Set.new<u64>()
+        if entry.source.starts_with(prefix) {
+            for dep in entry.dependencies {
+                if dep.unresolved { continue }
+                if index.lookup(dep.resolved) is .Some(id) { let _ = targets.insert(id) }
+            }
+        }
+        adjacency.push(targets.items())
+    }
+    let parent = Vec.filled(n, n)
+    let visited = Vec.filled(n, n)
+    let queue = Vec.new<u64>()
+    let keys = Set.new<str>()
+    let steps: u64 = 0
+    let bytes: u64 = 0
+    for start in 0..n {
+        if adjacency[start].is_empty() { continue }
+        queue.clear()
+        queue.push(start)
+        visited[start] = start
+        let head: u64 = 0
+        while head < queue.len() {
+            let node = queue[head]
+            head += 1
+            for target in adjacency[node] {
+                steps += 1
+                if steps > 4194304 { return .Err("Cycle search exceeds the graph work limit") }
+                if target == start {
+                    let names = Vec.new<str>()
+                    let at = node
+                    loop {
+                        bytes += modules[at].source.len() + 3
+                        if bytes > 16777216 { return .Err("Cycle paths exceed the graph output limit") }
+                        names.push(modules[at].source.clone())
+                        if at == start { break }
+                        at = parent[at]
+                    }
+                    names.reverse()
+                    let _ = keys.insert(cycle_key(names))
+                } else if visited[target] != start {
+                    parent[target] = node
+                    visited[target] = start
+                    queue.push(target)
+                }
+            }
+        }
+    }
+    let cycles = keys.items()
+    cycles.sort()
+    .Ok(SourceGraph { modules: modules.clone(), cycles: move cycles })
+}

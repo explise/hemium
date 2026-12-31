@@ -1,0 +1,172 @@
+// Appium packages/archward/lib/analysis/{exports,package-imports}.ts.
+namespace hemium.archward
+
+pub struct Finding {
+    pub rule: str
+    pub key: str
+    pub message: str
+    pub status: str = "new"
+}
+
+pub struct ScopedSpecifier {
+    pub pkg: str = ""
+    pub subpath: str = ""
+}
+
+pub struct DeclaredDependencies {
+    pub name: str = ""
+    pub runtime: Set<str> = Set.new()
+    pub dev: Set<str> = Set.new()
+    pub typed: Set<str> = Set.new()
+}
+
+pub fn parse_scoped_specifier(specifier: str, scopes: Vec<str>) -> Option<ScopedSpecifier> {
+    for scope in scopes {
+        let .Ok(rest) = try specifier.strip_prefix("$scope/") else { continue }
+        if rest.is_empty() || rest.starts_with("/") { continue }
+        if (try rest.split_once("/")) is .Ok(parts) {
+            return .Some(ScopedSpecifier { pkg: "$scope/${parts.before}", subpath: "./${parts.after}" })
+        }
+        return .Some(ScopedSpecifier { pkg: specifier.clone() })
+    }
+    .None
+}
+
+priv fn is_builtin(name: str) -> bool {
+    match name {
+        "_http_agent" | "_http_client" | "_http_common" | "_http_incoming" | "_http_outgoing" |
+        "_http_server" | "_stream_duplex" | "_stream_passthrough" | "_stream_readable" |
+        "_stream_transform" | "_stream_wrap" | "_stream_writable" | "_tls_common" | "_tls_wrap" |
+        "assert" | "async_hooks" | "buffer" | "child_process" | "cluster" | "console" |
+        "constants" | "crypto" | "dgram" | "diagnostics_channel" | "dns" | "domain" | "events" |
+        "fs" | "http" | "http2" | "https" | "inspector" | "module" | "net" | "os" | "path" |
+        "perf_hooks" | "process" | "punycode" | "querystring" | "readline" | "repl" | "stream" |
+        "string_decoder" | "sys" | "timers" | "tls" | "trace_events" | "tty" | "url" | "util" |
+        "v8" | "vm" | "wasi" | "worker_threads" | "zlib" => true,
+        _ => false,
+    }
+}
+
+pub fn external_package_name(specifier: str) -> str {
+    if specifier.is_empty() || specifier.starts_with(".") || specifier.starts_with("/") ||
+       specifier.starts_with("#") || specifier.contains(":") { return "" }
+    let parts = specifier.splitn("/", 3)
+    if specifier.starts_with("@") && parts.len() > 1 { return "${parts[0]}/${parts[1]}" }
+    if is_builtin(parts[0]) { return "" }
+    parts[0].clone()
+}
+
+pub fn read_declared_dependencies(raw: str) -> Result<DeclaredDependencies,str> {
+    if raw.len() > 1048576 || hemium.kind(raw) != "object" { return .Err("Invalid package.json") }
+    let declared = DeclaredDependencies { name: hemium.text(raw, "name") }
+    for field in ["dependencies", "peerDependencies", "optionalDependencies", "devDependencies"] {
+        let deps = hemium.obj(hemium.field(raw, field))
+        for name in deps.keys_view() {
+            if field == "devDependencies" { let _ = declared.dev.insert(name.clone()) }
+            else { let _ = declared.runtime.insert(name.clone()) }
+            let .Ok(typed) = try name.strip_prefix("@types/") else { continue }
+            if typed.is_empty() { continue }
+            if (try typed.split_once("__")) is .Ok(pair) {
+                if !pair.before.is_empty() && !pair.after.is_empty() {
+                    let _ = declared.typed.insert("@${pair.before}/${pair.after}")
+                    continue
+                }
+            }
+            let _ = declared.typed.insert(move typed)
+        }
+    }
+    .Ok(move declared)
+}
+
+/// Node prefers exact entries, then longest prefix, then longest key. A null target blocks access.
+pub fn is_exported_subpath(exports_field: str, subpath: str) -> bool {
+    if exports_field.len() > 1048576 || hemium.kind(exports_field) != "object" { return false }
+    let fields = hemium.obj(exports_field)
+    let has_paths = false
+    let best: u64 = 0
+    let prefix: u64 = 0
+    let allowed = false
+    for key in fields.keys_view() {
+        if key.starts_with(".") { has_paths = true }
+        let .Ok(parts) = try key.split_once("*") else { continue }
+        let before = parts.before.len()
+        if subpath.len() >= key.len() && subpath.starts_with(parts.before) && subpath.ends_with(parts.after) &&
+           (before > prefix || (before == prefix && key.len() > best)) {
+            best = key.len()
+            prefix = before
+            allowed = hemium.kind(hemium.read(fields, key)) != "null"
+        }
+    }
+    if !has_paths { return false }
+    if fields.contains(subpath) { return hemium.kind(hemium.read(fields, subpath)) != "null" }
+    allowed
+}
+
+priv fn is_local_file(dep: Dependency) -> bool {
+    !dep.unresolved && !dep.resolved.is_empty() && !dep.resolved.starts_with("..") &&
+    !dep.resolved.starts_with("/") && !dep.resolved.split("/").contains("node_modules")
+}
+
+/// installed maps package names to the raw JSON of their exports fields.
+pub fn find_package_imports(modules: Vec<Module>, runtime_modules: Vec<Module>, config: Config,
+                            declared: DeclaredDependencies, installed: Map<str,str>) -> Vec<Finding> {
+    let runtime = Set.new<str>()
+    for entry in runtime_modules {
+        for dep in entry.dependencies {
+            let _ = runtime.insert("${hemium.quote(entry.source)}${dep.specifier}")
+        }
+    }
+    let messages = Map.new<str,str>()
+    let prefix = "${config.source_root}/"
+    for entry in modules {
+        let source = entry.source.clone()
+        if !source.starts_with(prefix) { continue }
+        for dep in entry.dependencies {
+            let spec = parse_scoped_specifier(dep.specifier, config.entry_point_scopes) ?? ScopedSpecifier {}
+            if !spec.subpath.is_empty() && !is_exported_subpath(hemium.read(installed, spec.pkg), spec.subpath) {
+                messages.insert("$source -> ${dep.specifier}",
+                    "$source deep-imports '${dep.specifier}'. Import from '${spec.pkg}' entry points only.")
+            }
+            let name = spec.pkg.clone()
+            if config.undeclared_dependencies == "error" {
+                if is_local_file(dep) { continue }
+                name = external_package_name(dep.specifier)
+            }
+            if name.is_empty() || name == declared.name || declared.runtime.contains(name) { continue }
+            let type_only = !runtime.contains("${hemium.quote(source)}${dep.specifier}")
+            if type_only && (declared.dev.contains(name) || (declared.typed.contains(name) && name == dep.specifier)) {
+                continue
+            }
+            messages.insert("$source -> $name",
+                "$source imports '$name', which is not declared in package.json (devDependencies are enough for type-only imports; @types/x covers only x itself, not its subpaths).")
+        }
+    }
+    let keys = messages.keys_view().to_vec()
+    keys.sort()
+    let findings = Vec.new<Finding>()
+    for key in keys {
+        findings.push(Finding { rule: "package-import", key: key.clone(), message: hemium.read(messages, key) })
+    }
+    findings
+}
+
+/// Resolve a package against a supplied snapshot of package.json files, closest ancestor first.
+/// A package with no exports field shadows any hoisted copy with the same name.
+pub fn read_installed_exports(from_dir: str, name: str, manifests: Map<str,str>) -> str {
+    if from_dir.len() > 4096 || name.is_empty() || name.len() > 4096 || !hemium.archive.safe_path(name) {
+        return ""
+    }
+    let dir = std.path.normalize_in(.Posix, from_dir)
+    loop {
+        let file = std.path.join_in(.Posix, dir, "node_modules/$name/package.json")
+        if manifests.get_view(file) is .Some(manifest) {
+            if manifest.len() <= 1048576 && hemium.kind(manifest) == "object" {
+                return hemium.field(manifest, "exports")
+            }
+        }
+        let .Ok(parent) = try std.path.parent_in(.Posix, dir) else { break }
+        if parent == dir { break }
+        dir = move parent
+    }
+    ""
+}

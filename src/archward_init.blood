@@ -1,0 +1,179 @@
+// Appium packages/archward/lib/init/{source-root,derive,render}.ts.
+namespace hemium.archward
+
+pub fn detect_source_root(dirs: Vec<str>, manifest: str, tsconfig: str) -> Result<str,str> {
+    if manifest.len() > 1048576 || tsconfig.len() > 1048576 || hemium.kind(manifest) != "object" {
+        return .Err("Invalid package metadata")
+    }
+    let main = hemium.text(manifest, "main")
+    let output = hemium.text(hemium.field(tsconfig, "compilerOptions"), "outDir")
+    let out_dir = std.path.normalize_in(.Posix, output)
+    let lib = dirs.contains("lib") && out_dir != "lib"
+    let src = dirs.contains("src") && out_dir != "src"
+    if lib && (!src || !std.path.normalize_in(.Posix, main).starts_with("lib/")) { return .Ok("lib") }
+    if src { return .Ok("src") }
+    .Err("Cannot tell where the source is; pass it with --source-root")
+}
+
+pub fn to_identifier(name: str) -> str {
+    let id = ""
+    for ch in name.chars() {
+        let letter = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')
+        if id.is_empty() && !letter { id.push("c") }
+        if letter || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' {
+            std.text.push_char(mut id, ch)
+        } else { id.push("_") }
+    }
+    match id {
+        "views" | "specification" | "global" | "dynamic" | "extend" | "import" | "include" | "exclude" |
+        "with" | "from" | "to" | "view" | "of" | "style" | "tag" | "kind" | "color" | "icon" | "title" |
+        "description" | "technology" | "metadata" | "link" | "this" | "it" | "self" | "extends" | "where" |
+        "and" | "or" | "not" | "is" | "true" | "false" | "navigateTo" | "shape" | "border" | "opacity" |
+        "size" | "autoLayout" | "rank" => "${id}_",
+        _ => id,
+    }
+}
+
+priv fn escape_glob(name: str) -> str {
+    let out = ""
+    for ch in name.chars() {
+        if ch == '\\' || ch == '*' || ch == '?' || ch == '[' || ch == ']' || ch == '{' ||
+           ch == '}' || ch == '(' || ch == ')' || ch == '!' || ch == '+' || ch == '@' {
+            out.push("\\")
+        }
+        std.text.push_char(mut out, ch)
+    }
+    out
+}
+
+priv fn unique_id(name: str, mut used: Set<str>) -> str {
+    let base = to_identifier(name)
+    let id = base.clone()
+    let n: u64 = 2
+    while used.contains(id) {
+        id = "${base}_$n"
+        n += 1
+    }
+    let _ = used.insert(id.clone())
+    id
+}
+
+pub fn derive_components(files: Vec<str>, source_root: str = "lib") -> Vec<Component> {
+    let root = source_root.strip_suffix("/") ?? source_root.clone()
+    let prefix = "$root/"
+    let glob = escape_glob(prefix)
+    let dirs = Set.new<str>()
+    let roots = Set.new<str>()
+    for file in files {
+        let .Ok(relative) = try file.strip_prefix(prefix) else { continue }
+        if relative.is_empty() { continue }
+        if (try relative.split_once("/")) is .Ok(pair) {
+            let _ = dirs.insert(pair.before.clone())
+        } else { let _ = roots.insert(move relative) }
+    }
+    let folders = dirs.items()
+    let names = roots.items()
+    folders.sort()
+    names.sort()
+    let used = Set.new<str>()
+    let result = Vec.new<Component>()
+    for dir in folders {
+        result.push(Component { id: unique_id(dir, mut used), title: dir.clone(), paths: ["$glob${escape_glob(dir)}/**"] })
+    }
+    for file in names {
+        let stem = file.clone()
+        if (try file.rsplit_once(".")) is .Ok(parts) {
+            if !parts.before.is_empty() { stem = parts.before.clone() }
+        }
+        if dirs.contains(stem) { stem.push("_file") }
+        result.push(Component { id: unique_id(stem, mut used), title: file.clone(), paths: ["$glob${escape_glob(file)}"] })
+    }
+    result
+}
+
+pub fn derive_edges(modules: Vec<Module>, components: Vec<Component>) -> Vec<str> {
+    let edges = Set.new<str>()
+    for entry in modules {
+        let .Some(a) = owners_of(components, entry.source).get_cloned(0) else { continue }
+        for dep in entry.dependencies {
+            let .Some(b) = owners_of(components, dep.resolved).get_cloned(0) else { continue }
+            if a != b { let _ = edges.insert("$a -> $b") }
+        }
+    }
+    let result = edges.items()
+    result.sort()
+    result
+}
+
+pub struct RenderedModel {
+    pub spec: str
+    pub model: str
+}
+
+priv fn c4_quote(s: str) -> str {
+    let escaped = s.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n").replace("\r", "\\r")
+    "'$escaped'"
+}
+
+pub fn render_model(package_name: str, components: Vec<Component>, edges: Vec<str>) -> RenderedModel {
+    let bare = package_name.strip_prefix("@") ?? package_name.clone()
+    let container = to_identifier(bare.replace("/", "-"))
+    let spec = "specification {\n  element container\n  element component\n  tag unenforced\n}\n"
+    let model = "model {\n  $container = container ${c4_quote(package_name)} {\n"
+    for c in components {
+        let path = c.paths.get(0) ?? ""
+        model.push("    ${c.id} = component ${c4_quote(c.title)} {\n")
+        model.push("      metadata { paths ${c4_quote(path)} }\n    }\n")
+    }
+    model.push("  }\n\n")
+    for edge in edges {
+        if (try edge.split_once(" -> ")) is .Ok(pair) {
+            model.push("  $container.${pair.before} -> $container.${pair.after}\n")
+        }
+    }
+    model.push("}\n")
+    RenderedModel { spec: move spec, model: move model }
+}
+
+pub struct InitResult {
+    pub files: Map<str,str> = Map.new()
+    pub components: u64 = 0
+    pub edges: u64 = 0
+}
+
+/// Build a complete in-memory architecture directory update. The caller supplies existing
+/// package-relative files, so invalid inputs can be rejected without partial writes.
+pub fn init_package(package_name: str, all: SourceGraph, runtime: SourceGraph, existing: Map<str,str>,
+                    source_root: str = "lib", scopes: Vec<str> = []) -> Result<InitResult,str> {
+    for file in existing.keys_view() {
+        let .Ok(name) = try file.strip_prefix("architecture/") else { continue }
+        if name.ends_with(".c4") && !name.contains("/") { return .Err("architecture already contains a model") }
+    }
+    let .Ok(root) = normalize_source_root(source_root) else { return .Err("Invalid source root") }
+    let baseline_path = "architecture/baseline.json"
+    let raw = hemium.read(existing, baseline_path)
+    if existing.contains(baseline_path) && raw.is_empty() { return .Err("Invalid baseline") }
+    let .Ok(previous) = read_baseline(raw) else { return .Err("Invalid baseline") }
+    let sources = Vec.new<str>()
+    for entry in all.modules {
+        if entry.source.starts_with("$root/") { sources.push(entry.source.clone()) }
+    }
+    if sources.is_empty() { return .Err("No sources found in '$root'") }
+    let components = derive_components(sources, root)
+    let edges = derive_edges(all.modules, components)
+    let ownership = build_ownership(components, edges)
+    let .Ok(boundaries) = find_boundaries(all.modules, ownership, "$root/") else {
+        return .Err("Ambiguous derived model")
+    }
+    let analysis = Analysis { ownership: move boundaries, cycles: classify_cycles(all, runtime) }
+    let rendered = render_model(package_name, components, edges)
+    let result = InitResult { components: components.len(), edges: edges.len() }
+    result.files.insert("architecture/spec.c4", rendered.spec.clone())
+    result.files.insert("architecture/model.c4", rendered.model.clone())
+    let config = Map.new<str,str>()
+    if root != "lib" { config.insert("sourceRoot", hemium.quote(root)) }
+    if !scopes.is_empty() { config.insert("entryPointScopes", std.json.encode(scopes)) }
+    if config.len() > 0 { result.files.insert("architecture/config.json", "${hemium.pack(config)}\n") }
+    result.files.insert(baseline_path, update_baseline(analysis, previous))
+    .Ok(move result)
+}

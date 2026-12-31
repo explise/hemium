@@ -1,0 +1,94 @@
+// Appium packages/archward/test/unit/init/derive.spec.ts.
+namespace hemium.archward
+
+priv fn derived() -> Vec<Component> {
+    derive_components(["lib/driver.ts", "lib/utils.ts", "lib/utils/hash.ts", "lib/web-execution/a.ts",
+                       "lib/2fa/b.ts", "lib/title/c.ts"])
+}
+
+test "archward source detection prefers lib unless it contains build output" {
+    let .Ok(default_root) = detect_source_root(["src","lib"], "{}", "") else { assert false; return }
+    let .Ok(by_main) = detect_source_root(["src","lib"], r#"{"main":"./lib/index.js"}"#, "") else { assert false; return }
+    let .Ok(by_config) = detect_source_root(["src","lib"], "{}", r#"{"compilerOptions":{"outDir":"./lib/"}}"#) else {
+        assert false; return
+    }
+    assert default_root == "lib" && by_main == "src" && by_config == "src"
+    assert detect_source_root([], "{}", "").is_err()
+}
+
+test "archward derives directory and file owners in order with unique LikeC4 identifiers" {
+    let components = derived()
+    let ids = Vec.new<str>()
+    let paths = Vec.new<str>()
+    for c in components {
+        ids.push(c.id.clone())
+        paths.push(c.paths[0].clone())
+    }
+    assert std.text.join(ids, ",") == "c2fa,title_,utils,web-execution,driver,utils_file"
+    assert std.text.join(paths, ",") == "lib/2fa/**,lib/title/**,lib/utils/**,lib/web-execution/**,lib/driver.ts,lib/utils.ts"
+    let collisions = derive_components(["lib/a.js", "lib/a.ts", "lib/a.jsx"])
+    assert collisions[1].id == "a_2" && collisions[2].id == "a_3"
+}
+
+test "archward derives component edges and checks a fresh model against its own imports" {
+    let modules: Vec<Module> = [
+        Module { source: "lib/driver.ts", dependencies: [
+            Dependency { specifier: "./utils/hash", resolved: "lib/utils/hash.ts" },
+            Dependency { specifier: "./utils", resolved: "lib/utils.ts" },
+        ] },
+        Module { source: "lib/utils/hash.ts", dependencies: [Dependency { specifier: "./hash", resolved: "lib/utils/hash.ts" }] },
+        Module { source: "lib/web-execution/a.ts", dependencies: [Dependency { specifier: "../driver", resolved: "lib/driver.ts" }] },
+    ]
+    let components = derived()
+    let edges = derive_edges(modules, components)
+    assert std.text.join(edges, ",") == "driver -> utils,driver -> utils_file,web-execution -> driver"
+    let .Ok(result) = find_boundaries(modules, build_ownership(components, edges)) else { assert false; return }
+    assert result.boundaries.is_empty() && result.unowned_files.is_empty() && result.unused_edges.is_empty()
+}
+
+test "archward derived patterns escape literal metacharacters and retain distinct owners" {
+    let components = derive_components(["src/[id].ts","src/i.ts","src/(group)/a.ts","src/group/b.ts"], "src")
+    assert components[0].paths[0] == "src/\\(group\\)/**" && components[1].paths[0] == "src/group/**"
+    assert components[2].paths[0] == "src/\\[id\\].ts" && components[3].paths[0] == "src/i.ts"
+    let edges = derive_edges([
+        Module { source: "src/i.ts", dependencies: [Dependency { specifier: "./[id]", resolved: "src/[id].ts" }] },
+        Module { source: "src/group/b.ts", dependencies: [Dependency { specifier: "../(group)/a", resolved: "src/(group)/a.ts" }] },
+    ], components)
+    assert std.text.join(edges, ",") == "group -> c_group_,i -> c_id_"
+}
+
+test "archward renders qualified LikeC4 relationships, escaped paths and an unenforced tag" {
+    let rendered = render_model("@scope/pkg", derived(), ["driver -> utils"])
+    assert rendered.spec.contains("tag unenforced")
+    assert rendered.model.contains("scope-pkg = container '@scope/pkg'")
+    assert rendered.model.contains("metadata { paths 'lib/2fa/**' }")
+    assert rendered.model.contains("scope-pkg.driver -> scope-pkg.utils")
+}
+
+test "archward init returns a complete model and baseline and refuses to replace an existing model" {
+    let .Ok(graph) = graph_from_modules([
+        Module { source: "src/a.ts", dependencies: [Dependency { specifier: "./b", resolved: "src/b.ts" }] },
+        Module { source: "src/b.ts", dependencies: [Dependency { specifier: "./a", resolved: "src/a.ts" }] },
+    ], "src/") else { assert false; return }
+    let .Ok(result) = init_package("@scope/pkg", graph, graph, Map.new(), "./src/", ["@scope"]) else {
+        assert false; return
+    }
+    assert result.files.len() == 4 && result.components == 2 && result.edges == 2
+    assert hemium.read(result.files, "architecture/model.c4").contains("scope-pkg.a -> scope-pkg.b")
+    let .Ok(config) = parse_config(hemium.read(result.files, "architecture/config.json")) else { assert false; return }
+    assert config.source_root == "src" && config.entry_point_scopes[0] == "@scope"
+    let .Ok(base) = read_baseline(hemium.read(result.files, "architecture/baseline.json")) else { assert false; return }
+    assert base.cycles.runtime.len() == 1 && base.cycles.runtime[0] == "src/a.ts > src/b.ts"
+    assert init_package("@scope/pkg", graph, graph, result.files, "src").is_err()
+}
+
+test "archward invalid baseline leaves the caller's input untouched for a retry" {
+    let graph = SourceGraph { modules: [Module { source: "lib/a.ts" }] }
+    let existing = Map.new<str,str>()
+    existing.insert("architecture/baseline.json", "{")
+    assert init_package("pkg", graph, graph, existing).is_err()
+    assert existing.len() == 1 && hemium.read(existing, "architecture/baseline.json") == "{"
+    existing.insert("architecture/baseline.json", "{}")
+    let .Ok(result) = init_package("pkg", graph, graph, existing) else { assert false; return }
+    assert !result.files.contains("architecture/config.json") && result.files.len() == 3
+}
