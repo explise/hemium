@@ -1,0 +1,81 @@
+// Adapted from packages/base-driver/lib/basedriver/{core,driver,extension-core}.ts.
+namespace hemium.driver_lifecycle
+
+/// Configure a concrete driver before it creates a session. Proxying is
+/// optional. A subclass can replace or extend the default queue exemptions.
+pub fn configure_driver(mut state: Map<str,str>, initial_options: str,
+        proxy_url: Option<str> = .None, channel_key: Option<str> = .None) {
+    let opts = if hemium.kind(initial_options) == "object" { initial_options.clone() } else { "{}" }
+    let exemptions = hemium.events.queue_exempt_commands(state)
+    state.insert("opts", opts.clone())
+    state.insert("initialOpts", move opts)
+    state.insert("bidiProxyUrl", std.json.encode(proxy_url))
+    state.insert("bidiProxyChannelKey", std.json.encode(channel_key))
+    state.insert("queueExemptCommands", std.json.encode(exemptions))
+}
+
+/// Missing handlers are rejected before entering the serial command queue.
+/// A rejected call still counts as client activity if the driver is idle.
+pub fn missing_driver_command(mut state: Map<str,str>, command: str, now_ms: u64) -> hemium.Reply {
+    hemium.timeouts.clear_new_command_timeout(mut state)
+    if hemium.timeouts.shutdown_unexpectedly(state) {
+        return hemium.err("invalid session id", "The driver was unexpectedly shut down!")
+    }
+    if hemium.timeouts.commands_queue_enabled(state) && !hemium.timeouts.has_running_commands(state) {
+        hemium.timeouts.start_new_command_timeout(mut state, now_ms)
+    }
+    hemium.missing_handler(command, true)
+}
+
+/// A stale host timer can fire after another command started or replaced it.
+pub fn idle_timeout_reason(state: Map<str,str>, now_ms: u64) -> Option<str> {
+    if hemium.timeouts.has_running_commands(state) || hemium.timeouts.shutdown_unexpectedly(state) ||
+        !hemium.timeouts.command_timeout_expired(state, now_ms) { return .None }
+    let seconds = hemium.timeouts.milliseconds_to_seconds_text(hemium.timeouts.effective_command_timeout_ms(state))
+    if seconds.contains(".") {
+        while seconds.ends_with("0") { seconds = seconds[0..seconds.len() - 1].clone() }
+    }
+    .Some("New Command Timeout of $seconds seconds expired. Try customizing the timeout using the 'newCommandTimeout' desired capability")
+}
+
+/// Extension callbacks may reject with an error object or a plain message.
+pub fn cleanup_warning(raw: str) -> str {
+    let reason = match hemium.kind(raw) {
+        "object" => hemium.text(raw, "message"),
+        "string" => hemium.string(raw),
+        _ => raw.clone(),
+    }
+    "Failed to clean up the session after the new command timeout: $reason"
+}
+
+/// A timer has no caller to receive a cleanup failure. Warn and release the
+/// shutdown guard, leaving other sessions free to keep servicing commands.
+pub fn fire_idle_timeout(mut state: Map<str,str>, now_ms: u64, notify: str -> (),
+        cleanup: (mut Map<str,str>) -> Option<str>, warn: str -> ()) -> bool {
+    let .Some(reason) = idle_timeout_reason(state, now_ms) else { return false }
+    let _ = hemium.events.begin_unexpected_shutdown(mut state, reason)
+    defer { hemium.events.finish_unexpected_shutdown(mut state) }
+    notify(reason)
+    if hemium.timeouts.session_is_active(state) {
+        if cleanup(mut state) is .Some(failure) { warn(cleanup_warning(failure)) }
+    }
+    true
+}
+
+/// Load an extension's BiDi module map into the same registry used by
+/// built-in plugin commands. Replacing a module replaces its old methods.
+pub fn update_bidi_commands(mut core: hemium.plugins.ExtensionCore, modules: str) -> Vec<str> {
+    let specs = Vec.new<hemium.plugins.BidiCommandSpec>()
+    let registry = hemium.obj(modules)
+    for module in registry.keys_view() {
+        let commands = hemium.obj(hemium.read(registry, module))
+        for method in commands.keys_view() {
+            let entry = hemium.read(commands, method)
+            let params = hemium.field(entry, "params")
+            let required = std.json.decode<Vec<str>>(hemium.field(params, "required")) ?? []
+            let optional = std.json.decode<Vec<str>>(hemium.field(params, "optional")) ?? []
+            specs.push(hemium.plugins.new_bidi_command(module, method, hemium.text(entry, "command"), required, optional))
+        }
+    }
+    hemium.plugins.core_update_bidi_commands(mut core, specs)
+}

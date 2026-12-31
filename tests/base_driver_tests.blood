@@ -1,0 +1,117 @@
+// Adapted from packages/base-driver/test/unit/basedriver/{driver,extension-core}.spec.ts.
+namespace hemium.driver_lifecycle
+
+priv fn local_driver() -> Map<str,str> {
+    let state = Map.new<str,str>()
+    assert hemium.timeouts.init(mut state, "{}").status == 200
+    configure_driver(mut state, "{\"label\":\"driver\"}")
+    state.insert("sessionId", "session")
+    hemium.timeouts.set_new_command_timeout_ms(mut state, 50)
+    state
+}
+
+test "baseport concrete drivers start without a proxy and support custom command exemptions" {
+    let state = local_driver()
+    assert hemium.read(state, "bidiProxyUrl") == "null"
+    assert hemium.read(state, "bidiProxyChannelKey") == "null"
+    assert hemium.text(hemium.read(state, "opts"), "label") == "driver"
+    let exemptions = hemium.events.queue_exempt_commands(state)
+    assert exemptions == ["getStatus"]
+    exemptions.push("quickCommand")
+    state.insert("queueExemptCommands", std.json.encode(exemptions))
+    configure_driver(mut state, "{}", .Some("ws://example.invalid"), .Some("acme:channel"))
+    assert hemium.read(state, "bidiProxyChannelKey") == "\"acme:channel\""
+    let slow = hemium.events.schedule_command(mut state, "slowCommand", 1)
+    assert hemium.events.claim_command(mut state, slow)
+    for name in ["getStatus", "quickCommand"] {
+        let fast = hemium.events.schedule_command(mut state, name, 2)
+        assert hemium.events.claim_command(mut state, fast)
+        assert hemium.events.settle_command(mut state, fast, hemium.ok("null"), 3)
+        assert hemium.timeouts.command_deadline_ms(state).is_none()
+    }
+    assert hemium.events.settle_command(mut state, slow, hemium.ok("null"), 4)
+    assert hemium.timeouts.command_deadline_ms(state) == .Some(54)
+}
+
+test "baseport no restart when a shutdown signal wins, normal failure still restarts once" {
+    for interrupted in [false, true] {
+        let state = local_driver()
+        let ticket = hemium.events.schedule_command(mut state, "monitoredCommand", 10)
+        assert hemium.events.claim_command(mut state, ticket)
+        let failure = hemium.err("unknown error", "stopped")
+        assert hemium.events.settle_command(mut state, ticket, failure, 12, interrupted)
+        assert !hemium.events.settle_command(mut state, ticket, hemium.ok("true"), 13)
+        let reply = hemium.events.poll_command(state, ticket) ?? hemium.ok("null")
+        assert hemium.text(reply.body, "message") == "stopped"
+        assert !hemium.timeouts.has_running_commands(state)
+        if interrupted { assert hemium.timeouts.command_deadline_ms(state).is_none() }
+        else { assert hemium.timeouts.command_deadline_ms(state) == .Some(62) }
+    }
+}
+
+test "baseport missing commands bypass the queue and respect existing activity" {
+    let state = local_driver()
+    let missing = missing_driver_command(mut state, "absent", 1)
+    assert hemium.text(missing.body, "message").contains("not yet been implemented")
+    assert hemium.timeouts.command_deadline_ms(state) == .Some(51)
+    let ticket = hemium.events.schedule_command(mut state, "slowCommand", 10)
+    assert hemium.events.claim_command(mut state, ticket)
+    assert missing_driver_command(mut state, "absent", 12).status == 405
+    assert hemium.events.queue_len(state) == 1
+    assert hemium.timeouts.command_deadline_ms(state).is_none()
+    assert hemium.events.settle_command(mut state, ticket, hemium.ok("null"), 15)
+    assert hemium.timeouts.command_deadline_ms(state) == .Some(65)
+    let _ = hemium.events.begin_unexpected_shutdown(mut state, "stopped")
+    assert missing_driver_command(mut state, "absent", 18).status == 404
+    assert hemium.timeouts.command_deadline_ms(state).is_none()
+}
+
+test "baseport idle cleanup reports string and error rejections once and keeps other sessions usable" {
+    for rejected in [r#"{"message":"simulated cleanup failure"}"#, r#""simulated cleanup failure""#] {
+        let expired = local_driver()
+        let healthy = local_driver()
+        healthy.insert("sessionId", "healthy")
+        hemium.timeouts.start_new_command_timeout(mut expired, 100)
+        let notices: u64 = 0
+        let cleanups: u64 = 0
+        let warnings = Vec.new<str>()
+        for now in [149u64, 150u64, 200u64] {
+            let fired = fire_idle_timeout(mut expired, now,
+                { reason =>
+                    assert reason.contains("0.05 seconds")
+                    notices += 1
+                },
+                { state =>
+                    assert hemium.timeouts.shutdown_unexpectedly(state)
+                    cleanups += 1
+                    .Some(rejected.clone())
+                },
+                { line => warnings.push(line.clone()) })
+            assert fired == (now == 150)
+        }
+        assert notices == 1 && cleanups == 1
+        assert warnings.len() == 1 && warnings[0].ends_with("simulated cleanup failure")
+        assert !hemium.timeouts.shutdown_unexpectedly(expired)
+        assert hemium.read(healthy, "sessionId") == "healthy"
+        let ticket = hemium.events.schedule_command(mut healthy, "getStatus", 201)
+        let response = hemium.events.run_ready(mut healthy, ticket, 202, { state, command =>
+            hemium.fake.handle(mut state, command, Map.new(), "{}")
+        }) ?? hemium.err("unknown error", "No result")
+        assert response.status == 200 && response.body == "{}"
+    }
+}
+
+test "baseport JSON BiDi command modules replace previous methods and keep ordered nulls" {
+    let core = hemium.plugins.new_extension_core("Driver")
+    let initial = r#"{"m":{"old":{"command":"old"}},"other":{"test":{"command":"keep"}}}"#
+    assert update_bidi_commands(mut core, initial).is_empty()
+    let changed = r#"{"m":{"new":{"command":"new","params":{"required":["first"],"optional":["second","third"]}}}}"#
+    assert update_bidi_commands(mut core, changed) == ["m"]
+    assert !hemium.plugins.core_does_bidi_command_exists(core, "m", "old")
+    assert hemium.plugins.core_does_bidi_command_exists(core, "other", "test")
+    let params = hemium.obj(r#"{"third":null,"first":1,"unknown":2}"#)
+    let call = hemium.plugins.prepare_bidi_call(core, "m.new", params)?
+    assert call.args.len() == 3
+    assert call.args[0] == .Some("1") && call.args[1].is_none() && call.args[2] == .Some("null")
+    assert !call.named.contains("unknown")
+}

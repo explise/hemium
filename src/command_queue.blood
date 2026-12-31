@@ -79,11 +79,14 @@ priv fn first_delete(entries: Vec<QueueEntry>) -> u64 {
   return 0
 }
 
+pub fn queue_exempt_commands(state: Map<str,str>) -> Vec<str> {
+  if !state.contains("queueExemptCommands") { return ["getStatus"] }
+  std.json.decode<Vec<str>>(hemium.read(state, "queueExemptCommands")) ?? []
+}
+
 priv fn bypasses_queue(state: Map<str,str>, cmd: str) -> bool {
   if !hemium.timeouts.commands_queue_enabled(state) { return true }
-  if !state.contains("queueExemptCommands") { return cmd == "getStatus" }
-  let names = std.json.decode<Vec<str>>(hemium.read(state, "queueExemptCommands")) ?? []
-  return names.contains(cmd)
+  return queue_exempt_commands(state).contains(cmd)
 }
 
 priv fn enqueue(mut state: Map<str,str>, cmd: str, managed: bool, start_ms: u64) -> CommandTicket {
@@ -290,8 +293,10 @@ pub fn claim_command(mut state: Map<str,str>, ticket: CommandTicket) -> bool {
   return true
 }
 
-/// Complete exactly once. Timings include queue wait, idle deadlines start at completion.
-pub fn settle_command(mut state: Map<str,str>, ticket: CommandTicket, reply: hemium.Reply, end_ms: u64) -> bool {
+/// Complete exactly once. A shutdown signal can win the race against the
+/// handler before session disposal begins. Never arm an idle timer in that case.
+pub fn settle_command(mut state: Map<str,str>, ticket: CommandTicket, reply: hemium.Reply, end_ms: u64,
+                      interrupted: bool = false) -> bool {
   let entries = entries_of(state)
   let .Some(i) = ticket_index(state, entries, ticket) else { return false }
   if entries[i].status != "running" { return false }
@@ -306,7 +311,7 @@ pub fn settle_command(mut state: Map<str,str>, ticket: CommandTicket, reply: hem
     let _ = state.remove("sessionId")
   }
   save_entries(mut state, entries)
-  hemium.timeouts.finish_command(mut state, end_ms, cmd != "deleteSession")
+  hemium.timeouts.finish_command(mut state, end_ms, !interrupted && cmd != "deleteSession")
   command_finished(mut state, cmd, entries[i].start_ms, end_ms, success)
   return true
 }
