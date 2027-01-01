@@ -210,6 +210,32 @@ pub fn Session.route_driver_command(mut s: Session, options: Options, method: st
         cmd: str, body: str, mut plan: DriverPlan) -> Reply needs { std.sys.Process, std.sys.Clock, http.Client } {
     let port = s.endpoint(options)
     if !s.android.serial.is_empty() {
+        if s.android.chrome_port != 0 && method == "POST" && (path.ends_with("/context") || path.ends_with("/appium/context")) {
+            return hemium.android.switch_webview(mut s.android, body)
+        }
+        if cmd == "execute" || cmd == "executeScript" || cmd == "executeMethod" {
+            let script = text(body, "script")
+            if script.ends_with("MediaStream") || script.ends_with("ScreenStreaming") {
+                if hemium.android.translate("POST", "/execute/sync", body) is .Ok(action) {
+                    if action.local == "startMediaStream" || action.local == "stopMediaStream" ||
+                       action.local == "startScreenStreaming" || action.local == "stopScreenStreaming" {
+                        return hemium.android.streaming(mut s.android, action.local, action.body, s.id)
+                    }
+                }
+            }
+            if script.ends_with("LogsBroadcast") {
+                if hemium.android.translate("POST", "/execute/sync", body) is .Ok(action) {
+                    if action.local == "startLogsBroadcast" || action.local == "stopLogsBroadcast" {
+                        if action.local == "startLogsBroadcast" {
+                            let types = hemium.android.app_log(s.android, "getLogTypes", "{}")
+                            if types.body == "[]" { return err("invalid argument", "Select an emulator test APK") }
+                            s.state.insert("androidLogs", "true")
+                        } else { let _ = s.state.remove("androidLogs") }
+                        return ok("null")
+                    }
+                }
+            }
+        }
         if cmd == "timeouts" || cmd == "getTimeouts" {
             return hemium.timeouts.handle(mut s.state, cmd, Map.new(), body)
         }

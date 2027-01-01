@@ -1,0 +1,82 @@
+// io.appium.settings 9.2.39 streaming-protocol.ts. APST headers and payloads
+// can straddle reads. Stop reading while WebSocket output is backpressured.
+namespace hemium
+
+priv fn close_media(move media: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move media {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => (),
+    }
+}
+
+priv fn media_number(raw: [u8], start: u64, end: u64) -> u64 {
+    let n = 0u64
+    for i in start..end { n = (n << 8) | raw[i].to_u64() }
+    n
+}
+
+pub fn SocketState.media_frames(mut ws: SocketState) -> bool {
+    while ws.media_rx.len() >= 28 && ws.tx.len() < 131072 {
+        let raw = ws.media_rx.view_of()
+        if !std.bytes.starts_with(raw, b"APST") || raw[5] > 3 { return false }
+        let size = media_number(raw, 24, 28)
+        if size > 720000 { return false }
+        if raw.len() < 28 + size { break }
+        let flags = raw[6]
+        let video = raw[5] == 1
+        let key = !video || (flags & 2) != 0
+        let config = video && (flags & 1) != 0
+        let seq = media_number(raw, 8, 16)
+        let ts = media_number(raw, 16, 24)
+        if raw[5] < 2 && size != 0 {
+            let bytes = if video && key && !config { ws.media_config.clone() } else { Vec.new<u8>() }
+            for i in 28..28+size { bytes.push(raw[i]) }
+            if config { ws.media_config = move bytes }
+            else {
+                let data = std.enc.base64_str(bytes, .Standard)
+                let track = if video { "video" } else { "jpeg" }
+                let unit = "{\"track\":\"$track\",\"seq\":$seq,\"ts\":$ts,\"key\":${std.json.encode(key)},\"data\":\"$data\"}"
+                ws.emit_event("appium:mediaStream.units", "{\"streamId\":${quote(ws.media_id)},\"units\":[$unit],\"dropped\":0}")
+            }
+        }
+        ws.media_rx.consume(28 + size)
+    }
+    true
+}
+
+pub fn Peer.pump_media(mut peer: Peer, d: hemium.android.Device) needs { std.sys.Net } {
+    if !peer.state.media_id.is_empty() && (d.stream_port == 0 || d.stream_id != peer.state.media_id) {
+        close_media(std.mem.replace(mut peer.media, .None))
+        peer.state.emit_event("appium:mediaStream.ended", "{\"streamId\":${quote(peer.state.media_id)},\"reason\":\"stopped\"}")
+        peer.state.media_id = ""
+        peer.state.media_rx = std.bytes.Bytes.new()
+        peer.state.media_config = []
+    }
+    if d.stream_port == 0 || peer.state.tx.len() >= 131072 { return }
+    if peer.state.media_id.is_empty() {
+        if !hemium.bidi.matches_event(peer.state.local, "appium:mediaStream.units", "", "") { return }
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), d.stream_port)
+        let timeout = std.os.Timespec { sec: 0, nsec: 250000000 }
+        let .Ok(fd) = try std.sys.Net.connect(addr, .Some(timeout)) else { peer.state.finish_socket(1011); return }
+        if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+            std.sys.Net.close_quiet(move fd)
+            peer.state.finish_socket(1011)
+            return
+        }
+        close_media(std.mem.replace(mut peer.media, .Some(move fd)))
+        peer.state.media_id = d.stream_id.clone()
+        peer.state.emit_event("appium:mediaStream.started", d.stream_info)
+    }
+    let link = std.mem.replace(mut peer.media, .None)
+    match move link {
+        .Some(fd) => {
+            match try std.sys.Net.recv_upto(fd, mut peer.state.media_rx, 65536) {
+                .Ok(n) => { if n == 0 { peer.state.finish_socket(1011) } },
+                .Err(e) => { if !(e.kind is .WouldBlock) { peer.state.finish_socket(1011) } },
+            }
+            close_media(std.mem.replace(mut peer.media, .Some(move fd)))
+            if !peer.state.media_frames() { peer.state.finish_socket(1009) }
+        },
+        .None => (),
+    }
+}

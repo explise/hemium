@@ -22,6 +22,7 @@ Hemium • local WebDriver automation
   --ssl-key-path FILE            Matching unencrypted PEM private key
   --android-device SERIAL        Start native UiAutomator2 sessions on one connected test device
   --android-adb-port N           Local ADB server port (default 5037)
+  --android-chrome-port N        Optional loopback ChromeDriver for the selected APK
   --android-system-port N        Local Android forwarding port (default 8200)
   --android-server-apk FILE      Install the UiAutomator2 server at startup
   --android-test-apk FILE        Install its paired Android instrumentation APK
@@ -29,7 +30,7 @@ Hemium • local WebDriver automation
   --driver-port N                Default local WebDriver for non-Fake sessions
   --driver-ports JSON            Map automation names to local WebDriver ports
   --use-plugins LIST             Comma-separated fake, images, storage, relaxed-caps, universal-xml
-  --allow-insecure LIST          Enable *:session_discovery or *:cors
+  --allow-insecure LIST          Enable scoped server or driver features
   --deny-insecure LIST           Deny specific features even if enabled
   --allow-cors                   Allow browser-origin requests
   --use-drivers LIST             Limit sessions to these automation names
@@ -110,7 +111,7 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
         .Err(message) => return diagnostic(message),
     }
     if !android.serial.is_empty() {
-        if backend == android.system_port.to_u64() || backend == android.adb_port.to_u64() {
+        if (backend != 0 && backend == android.chrome_port.to_u64()) || backend == android.system_port.to_u64() || backend == android.adb_port.to_u64() {
             return diagnostic("An Android port overlaps the default driver port")
         }
         backends.insert("uiautomator2", android.system_port)
@@ -128,6 +129,14 @@ priv fn execute(args: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
         .Ok(configured) => configured,
         .Err(problem) => return diagnostic(problem),
     }
+    if features.enabled("test_camera", "uiautomator2") { android.allowed.push("camera") }
+    if features.enabled("reset_mock_location", "uiautomator2") { android.allowed.push("resetLocation") }
+    if features.enabled("adb_shell", "uiautomator2") { android.allowed.push("shell") }
+    if features.enabled("emulator_console", "uiautomator2") { android.allowed.push("execEmuConsoleCommand") }
+    if features.enabled("set_stylus_handwriting", "uiautomator2") { android.allowed.push("setStylusHandwriting") }
+    if features.enabled("test_messages", "uiautomator2") { android.allowed.push("listSms") }
+    if features.enabled("test_notifications", "uiautomator2") { android.allowed.push("getNotifications") }
+    if features.enabled("test_projection", "uiautomator2") { android.allowed.push("projection") }
     let permissions = server_features(features.allowed, features.denied, features.relaxed, field(raw, "allowCors") == "true")
     let drivers = Vec.new<str>()
     for name in string_list(raw, "useDrivers") { drivers.push(lower(name)) }

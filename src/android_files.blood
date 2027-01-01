@@ -11,10 +11,10 @@ priv fn transfer_name(name: str) -> bool {
     true
 }
 
-priv fn transfer_read(d: Device, path: str) -> Option<str> needs { std.sys.Process } {
+priv fn transfer_read(d: Device, path: str, limit: u64 = 1048576) -> Option<str> needs { std.sys.Process } {
     let .Ok(raw) = invoke(d, ["shell", "stat", "-c", "%s", path.clone()]) else { return .None }
     let size = std.num.parse_u64(raw) ?? std.u64.MAX
-    if size > 1048576 { return .None }
+    if size > limit { return .None }
     let .Ok(result) = invoke(d, ["exec-out", "base64", path.clone()]) else { return .None }
     let data = result.replace("\n", "").replace("\r", "")
     if data.len() != ((size+2)/3)*4 || hemium.images.base64_decode(data).len() != size { return .None }

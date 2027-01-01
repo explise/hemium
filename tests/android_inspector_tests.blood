@@ -20,9 +20,12 @@ priv fn android_sample_args(spec: str) -> str {
       "uri":"example://one","component":"org.example.demo/.Main","categories":["android.intent.category.DEFAULT"],
       "url":"example://one","package":"org.example.demo","waitForLaunch":true,
       "packageName":"org.example.demo","dataType":"memoryinfo","dataReadTimeout":1,
-      "seconds":0.25,"user":0,"format":"YYYY-MM-DD",
+      "host":"127.0.0.1","port":8093,"kind":"jpeg","streamId":"test","fps":3,"quality":70,"codec":"h264","bitrate":1000000,
+      "waitForWebviewMs":500,"seconds":0.25,"user":0,"format":"YYYY-MM-DD",
       "extras":[["i","count","42"]],"intent":"org.example.demo/.Main","mimeType":"text/plain","identifier":"abc",
       "remotePath":"/sdcard/Download/hemium-test/fixture","payload":"aGk=",
+      "args":["size"],"includeStderr":false,"execTimeout":5000,"enabled":true,"max":3,
+      "resolution":"720x1280","priority":"low","maxDurationSec":10,
       "state":"on","strength":3,"netspeed":"lte","signalStrength":3,"phoneNumber":"5551234","message":"hello",
       "sensorType":"acceleration","durationMs":600,"fingerprintId":1,"engine":"com.a/.A","type":"requested",
       "permissions":["android.permission.POST_NOTIFICATIONS"],"target":"pm","content":"dGVzdA==",
@@ -57,7 +60,7 @@ test "android_inspector every advertised mobile method translates with the param
     let rest = hemium.field(result, "rest")
     assert hemium.field(result, "bidi").is_empty() && hemium.field(rest, "base").is_empty()
     let scripts = hemium.obj(hemium.field(rest, "driver"))
-    assert scripts.len() == 91
+    assert scripts.len() == 111
     for name in scripts.keys_view() {
         assert name.starts_with("mobile: ")
         let spec = hemium.read(scripts, name)
@@ -66,7 +69,7 @@ test "android_inspector every advertised mobile method translates with the param
         let body = "{\"script\":${hemium.quote(name)},\"args\":[$args]}"
         check_android_translation("POST", "/execute/sync", body)
     }
-    for name in ["shell", "execEmuConsoleCommand", "viewportElementRect", "getPixelRatio"] {
+    for name in ["getPixelRatio"] {
         assert !scripts.contains("mobile: $name")
     }
 }

@@ -50,11 +50,14 @@ pub layer hemium.DriverWorkers.Live(requests: std.sync.Channel<DriverRequest>,
 
 priv fn driver_loop(requests: std.sync.Channel<DriverRequest>, results: std.sync.Channel<DriverResult>,
         wake: std.sync.Shared<std.sync.Mutex<http.OffloadWake>>)
-    needs { std.sys.Process, std.sys.Clock, http.Client } {
+    needs { std.sys.Process, std.sys.Clock, http.Client, std.sys.Fs, std.sys.Random } {
     loop {
         let .Ok(req) = try requests.recv() else { break }
         let reply = if req.android.serial.is_empty() {
             hemium.backend.request(req.port, req.method, req.path, req.body)
+        } else if req.method == "POST" && (req.path.ends_with("/execute/sync") || req.path.ends_with("/execute")) &&
+            text(req.body, "script") == "mobile: injectEmulatorCameraImage" {
+            hemium.android.inject_camera(req.android, req.body)
         } else {
             hemium.android.request(req.android, req.method, req.path, req.body, req.implicit_ms)
         }

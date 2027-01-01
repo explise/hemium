@@ -9,7 +9,7 @@ priv fn valid_ime(name: str) -> bool {
     let component = parts[1]
     if pkg.starts_with(".") || !identifier(pkg, false) || component.is_empty() { return false }
     let service = if component.starts_with(".") { component[1..component.len()].clone() } else { component.clone() }
-    !service.is_empty() && identifier(service, false)
+    !service.starts_with(".") && !service.ends_with(".") && !name.contains("..") && !pkg.ends_with(".") && identifier(service, false)
 }
 
 priv fn parse_engines(raw: str) -> Vec<str> {

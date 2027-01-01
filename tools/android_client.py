@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import time
@@ -20,13 +21,13 @@ from xml.etree import ElementTree
 from appium import webdriver
 from appium.options.android import UiAutomator2Options
 from appium.webdriver.common.appiumby import AppiumBy
-from selenium.common.exceptions import InvalidArgumentException, InvalidSessionIdException, SessionNotCreatedException
+from selenium.common.exceptions import InvalidArgumentException, InvalidSessionIdException, SessionNotCreatedException, WebDriverException
 from selenium.webdriver.common.actions import interaction
 from selenium.webdriver.common.actions.action_builder import ActionBuilder
 from selenium.webdriver.common.actions.pointer_input import PointerInput
 from selenium.webdriver.support.ui import WebDriverWait
 
-from smoke import call, running
+from smoke import call, running, websocket
 
 
 class AndroidClient(webdriver.Remote):
@@ -630,6 +631,136 @@ def exercise_teardown(port, args):
         live.command_executor.close()
 
 
+TEST_FEATURES = ",".join("uiautomator2:" + feature for feature in (
+    "adb_shell", "emulator_console", "set_stylus_handwriting", "test_messages",
+    "test_notifications", "test_projection", "test_camera"))
+
+
+def exercise_streams(driver, port):
+    def mobile(name, **options):
+        return driver.execute_script("mobile: " + name, options)
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        screen_port = probe.getsockname()[1]
+    mobile("startScreenStreaming", host="127.0.0.1", port=screen_port)
+    try:
+        with socket.create_connection(("127.0.0.1", screen_port), timeout=5) as stream:
+            stream.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            data = bytearray()
+            while len(data) < 2_000_000 and b"\xff\xd9" not in data:
+                chunk = stream.recv(65536)
+                assert chunk
+                data.extend(chunk)
+            assert b"multipart" in data and b"\xff\xd8" in data and b"\xff\xd9" in data
+    finally:
+        mobile("stopScreenStreaming")
+    print("Live MJPEG verified", flush=True)
+    path = f"/bidi/{driver.session_id}"
+    assert driver.capabilities["webSocketUrl"].endswith(path)
+    with websocket(port, path) as (_, receive, command):
+        command(1, "session.subscribe", {"events": ["appium:mediaStream"]})
+        for kind, options in [("jpeg", {"quality": 65}), ("video", {"resolution": "360x640", "codec": "h264"})]:
+            info = mobile("startMediaStream", kind=kind, fps=5, **options)
+            try:
+                assert info["kind"] == kind and info["tracks"] == [kind]
+                started = receive()
+                assert started["method"] == "appium:mediaStream.started" and started["params"] == info
+                event = receive()
+                assert event["method"] == "appium:mediaStream.units"
+                assert event["params"]["streamId"] == info["streamId"]
+                unit = event["params"]["units"][0]
+                assert unit["track"] == kind and unit["key"]
+                frame = base64.b64decode(unit["data"], validate=True)
+                if kind == "jpeg":
+                    assert frame.startswith(b"\xff\xd8") and frame.endswith(b"\xff\xd9")
+                else:
+                    assert frame.startswith(b"\x00\x00\x00\x01")
+                if shutil.which("ffmpeg"):
+                    subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-threads", "1", "-f",
+                                    "mjpeg" if kind == "jpeg" else "h264", "-i", "pipe:0",
+                                    "-frames:v", "1", "-f", "null", "-"], input=frame, check=True, timeout=15)
+            finally:
+                mobile("stopMediaStream", streamId=info["streamId"])
+            for _ in range(100):
+                end = receive()
+                if end["method"] == "appium:mediaStream.ended":
+                    break
+            assert end["method"] == "appium:mediaStream.ended" and end["params"]["streamId"] == info["streamId"]
+            print(f"BiDi {kind} stream start, frame and end verified", flush=True)
+
+
+def exercise_helpers(driver, port, chrome_port):
+    """Opt-in checks for a disposable emulator with Appium Settings installed."""
+    def mobile(name, **options):
+        return driver.execute_script("mobile: " + name, options)
+
+    sdk = mobile("shell", command="getprop", args=["ro.build.version.sdk"], includeStderr=True)
+    assert int(sdk["stdout"]) >= 29 and not sdk["stderr"]
+    assert mobile("execEmuConsoleCommand", command="avd name").strip()
+    mobile("setStylusHandwriting", enabled=False)
+    mobile("setStylusHandwriting", enabled=True)
+    assert any("Fixture" in item["body"] for item in mobile("listSms", max=5)["items"])
+    assert isinstance(mobile("getNotifications")["statusBarNotifications"], list)
+    try:
+        mobile("resetGeolocation")
+    except WebDriverException as exc:
+        assert "Geolocation reset does not work on emulators" in str(exc)
+        driver.unavailable.add("mobile: resetGeolocation")
+    else:
+        raise AssertionError("Emulator should reject geolocation reset")
+    print("Emulator diagnostics, stylus, SMS, notifications and location error verified", flush=True)
+    assert mobile("getContexts", waitForWebviewMs=150) == []
+    package = "org.hemium.fixture"
+    mobile("deepLink", package=package, url="hemium://web", waitForLaunch=True)
+    def fixture_page(current):
+        views = mobile("getContexts", waitForWebviewMs=500)
+        return next((view for view in views if view["webviewName"] == "WEBVIEW_" + package
+                     and any(page["title"] == "Hemium fixture" for page in view["pages"])), None)
+    assert WebDriverWait(driver, 10).until(fixture_page)["info"]["Browser"]
+    if chrome_port:
+        context = "WEBVIEW_" + package
+        assert context in driver.contexts
+        driver.switch_to.context(context)
+        try:
+            assert driver.current_context == context
+            assert mobile("getChromeCapabilities")["browserName"] == "chrome"
+            button = driver.find_element(AppiumBy.CSS_SELECTOR, "button")
+            assert button.text == "Submit"
+            rect = mobile("viewportElementRect", elementId=button.id)
+            assert rect["width"] > 0 and rect["height"] > 0
+            button.click()
+        finally:
+            driver.switch_to.context("NATIVE_APP")
+        assert driver.current_context == "NATIVE_APP"
+        print("ChromeDriver context, capabilities, web element, viewport and native return verified", flush=True)
+    else:
+        driver.unavailable.update({"mobile: getChromeCapabilities", "mobile: viewportElementRect"})
+    mobile("startActivity", component=package + "/.MainActivity", wait=True, stop=True)
+    mobile("injectEmulatorCameraImage", payload=driver.get_screenshot_as_base64())
+    mobile("startLogsBroadcast")
+    try:
+        with websocket(port, f"/ws/session/{driver.session_id}/appium/device/logcat") as (_, receive, _):
+            assert receive(raw=True).strip()
+    finally:
+        mobile("stopLogsBroadcast")
+    print("Native context discovery, virtual camera command and log socket verified", flush=True)
+    capabilities = mobile("getMediaStreamCapabilities")
+    assert capabilities["supported"] and "jpeg" in capabilities["kinds"]
+    assert not mobile("isMediaProjectionRecordingRunning")
+    assert mobile("startMediaProjectionRecording", resolution="360x640", maxDurationSec=30)
+    assert mobile("isMediaProjectionRecordingRunning")
+    driver.activate_app("org.hemium.fixture")
+    time.sleep(2)
+    video = base64.b64decode(mobile("stopMediaProjectionRecording"), validate=True)
+    assert video[4:8] == b"ftyp" and b"moov" in video and b"mdat" in video
+    if shutil.which("ffmpeg"):
+        subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-threads", "1", "-i", "pipe:0",
+                        "-frames:v", "1", "-f", "null", "-"], input=video, check=True, timeout=15)
+    assert not mobile("isMediaProjectionRecordingRunning")
+    print("Media capabilities and MP4 projection lifecycle verified", flush=True)
+
+
 def exercise_fixture(port, args):
     """Check an installed form, a catalog install and cleanup on the same server."""
     package = "org.hemium.fixture"
@@ -642,6 +773,7 @@ def exercise_fixture(port, args):
         "appium:enforceAppInstall": True, "appium:shouldTerminateApp": True,
         "appium:settings[waitForIdleTimeout]": 250,
     })
+    options.set_capability("webSocketUrl", True)
     with AndroidClient(address, options=options) as driver:
         caps = driver.capabilities
         assert caps["appPackage"] == package and caps["appActivity"].endswith(".MainActivity")
@@ -724,6 +856,8 @@ def exercise_fixture(port, args):
         exercise_device_status(driver)
         exercise_activities(driver)
         exercise_legacy(port, driver, args)
+        exercise_helpers(driver, port, args.chrome_port)
+        exercise_streams(driver, port)
         exercise_reset(driver)
         assert datetime.fromisoformat(call(port, "GET", f"/session/{driver.session_id}/appium/device/system_time")).tzinfo is not None
         year = call(port, "POST", f"/session/{driver.session_id}/appium/device/system_time", {"format": "YYYY"})
@@ -739,7 +873,7 @@ def exercise_fixture(port, args):
         assert advertised == driver.mobile_methods | driver.unavailable, (
             sorted(advertised - driver.mobile_methods), sorted(driver.mobile_methods - advertised))
         print(f"{len(driver.mobile_methods)}/{len(advertised)} advertised mobile methods succeeded. "
-              f"Hardware unavailable for {sorted(driver.unavailable)}", flush=True)
+              f"Expected emulator exclusions for {sorted(driver.unavailable)}", flush=True)
 
 
 def main():
@@ -752,6 +886,7 @@ def main():
     parser.add_argument("--apks", type=Path, help="UiAutomator2 APK directory for --native")
     parser.add_argument("--fixture-apk", type=Path, help="APK built by tools/android-fixture/build.sh")
     parser.add_argument("--adb-port", type=int, default=5037)
+    parser.add_argument("--chrome-port", type=int, help="Matching local ChromeDriver for the fixture")
     parser.add_argument("--system-port", type=int, default=8200)
     args = parser.parse_args()
     if not __debug__ or not re.fullmatch(r"emulator-\d+", args.serial):
@@ -771,6 +906,9 @@ def main():
         flags = ["--android-device", args.serial, "--android-adb-port", str(args.adb_port),
                  "--android-system-port", str(args.system_port)]
         if args.fixture_apk:
+            if args.chrome_port:
+                flags.extend(["--android-chrome-port", str(args.chrome_port)])
+            flags.extend(["--allow-insecure", TEST_FEATURES])
             flags.extend(["--android-apps", json.dumps({"form": str(args.fixture_apk.resolve(strict=True))})])
         if args.apks:
             server, = args.apks.glob("appium-uiautomator2-server-v*.apk")

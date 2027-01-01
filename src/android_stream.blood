@@ -1,0 +1,103 @@
+// UiAutomator2's built-in MJPEG server and Appium Settings APST streams.
+namespace hemium.android
+
+priv fn remove_stream_port(d: Device, port: u16) needs { std.sys.Process } {
+    let _ = invoke(d, ["forward","--remove","tcp:$port"])
+}
+
+priv fn stop_projection_stream(d: Device) needs { std.sys.Process } {
+    let kind = hemium.text(d.stream_info, "kind")
+    let _ = invoke(d, ["shell","am","start","-n",PROJECTION_APP.clone(),"-a","io.appium.settings.streaming.$kind.ACTION_STOP"])
+    if d.stream_port != 0 { remove_stream_port(d, d.stream_port) }
+}
+
+priv fn mjpeg_stream(mut d: Device, start: bool, args: str) -> hemium.Reply needs { std.sys.Process } {
+    if !start {
+        if d.mjpeg != 0 { remove_stream_port(d, d.mjpeg); d.mjpeg = 0 }
+        return hemium.ok("null")
+    }
+    let params = hemium.obj(args)
+    let port = std.num.parse_u64(params.get("port") ?? "8093") ?? 0
+    if port < 1024 || port > 65535 || (params.contains("host") && hemium.text(args,"host") != "127.0.0.1") {
+        return hemium.err("invalid argument", "Expected loopback host and a port in 1024..65535")
+    }
+    for key in params.keys_view() {
+        if key != "host" && key != "port" { return hemium.err("invalid argument", "Use MJPEG settings for encoding options") }
+    }
+    if d.mjpeg != 0 { return hemium.err("invalid argument", "A screen stream is already active") }
+    if invoke(d, ["forward","--no-rebind","tcp:$port","tcp:7810"]).is_err() {
+        return hemium.err("unknown error", "Cannot forward MJPEG port")
+    }
+    d.mjpeg = port.to_u16()
+    hemium.ok("null")
+}
+
+priv fn stream_options(args: str, mut argv: Vec<str>) -> bool {
+    let params = hemium.obj(args)
+    let jpeg = hemium.text(args, "kind") == "jpeg"
+    for key in params.keys_view() {
+        if key == "kind" { continue }
+        let raw = hemium.read(params, key)
+        let value = std.num.parse_u64(raw) ?? 0
+        let item = std.text.show(value)
+        if key == "fps" && value >= 1 && value <= 60 {}
+        else if jpeg && key == "quality" && value >= 1 && value <= 100 {}
+        else if !jpeg && key == "bitrate" && value >= 10000 && value <= 20000000 {}
+        else if !jpeg && key == "codec" {
+            item = hemium.string(raw)
+            if item != "h264" && item != "hevc" { return false }
+        } else if !jpeg && key == "resolution" {
+            item = hemium.string(raw)
+            let dimensions = item.split("x")
+            if dimensions.len() != 2 { return false }
+            for dim in dimensions {
+                let n = std.num.parse_u64(dim) ?? 0
+                if n < 16 || n > 4096 || std.text.show(n) != dim { return false }
+            }
+        } else { return false }
+        argv.push("--es")
+        argv.push(key.clone())
+        argv.push(move item)
+    }
+    true
+}
+
+pub fn streaming(mut d: Device, action: str, args: str, session: str) -> hemium.Reply needs { std.sys.Process, std.sys.Clock } {
+    if d.projection.is_empty() { return hemium.err("unknown error", "Enable projection on a disposable emulator") }
+    if action.ends_with("ScreenStreaming") { return mjpeg_stream(mut d, action.starts_with("start"), args) }
+    if !d.media_bidi { return hemium.err("invalid argument", "Request webSocketUrl for media events") }
+    if action == "stopMediaStream" {
+        if d.stream_id.is_empty() || hemium.text(args, "streamId") != d.stream_id {
+            return hemium.err("invalid argument", "Unknown media stream")
+        }
+        if d.stream_port != 0 { stop_projection_stream(d); d.stream_port = 0 }
+        return hemium.ok("null")
+    }
+    let kind = hemium.text(args, "kind")
+    if kind != "jpeg" && kind != "video" { return hemium.err("invalid argument", "Expected jpeg or video") }
+    if d.stream_port != 0 || (projection_active(d) ?? true) { return hemium.err("invalid argument", "A projection is already running") }
+    let id = "$session-${std.sys.Clock.now()}"
+    let socket = "io.appium.settings.${kind}stream.$id"
+    let argv: Vec<str> = ["shell","am","start","-n",PROJECTION_APP.clone(),"-a","io.appium.settings.streaming.$kind.ACTION_START","--es","socket_name",socket.clone()]
+    if !stream_options(args, mut argv) { return hemium.err("invalid argument", "Invalid or unsupported stream options") }
+    if invoke(d, argv).is_err() { return hemium.err("unknown error", "Cannot start Appium Settings stream") }
+    let codec = if kind == "jpeg" { "jpeg" } else if hemium.text(args,"codec") == "hevc" { "hevc" } else { "h264" }
+    d.stream_id = id.clone()
+    d.stream_info = "{\"streamId\":\"$id\",\"kind\":\"$kind\",\"tracks\":[\"$kind\"],\"codec\":\"$codec\",\"event\":\"appium:mediaStream\"}"
+    for i in 0..30 {
+        std.sys.Clock.sleep(std.time.nanos(100000000))
+        if invoke(d, ["shell","cat","/proc/net/unix"]) is .Ok(sockets) {
+            if !sockets.contains("@$socket") { continue }
+            if invoke(d, ["forward","tcp:0","localabstract:$socket"]) is .Ok(raw) {
+                let port = std.num.parse_u64(raw) ?? 0
+                if port > 0 && port <= 65535 {
+                    d.stream_port = port.to_u16()
+                    return hemium.ok(d.stream_info.clone())
+                }
+            }
+            break
+        }
+    }
+    stop_projection_stream(d)
+    hemium.err("unknown error", "Appium Settings stream socket unavailable")
+}

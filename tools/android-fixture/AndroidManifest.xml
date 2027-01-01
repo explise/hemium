@@ -15,6 +15,7 @@
                 <category android:name="android.intent.category.DEFAULT"/>
                 <category android:name="android.intent.category.BROWSABLE"/>
                 <data android:scheme="hemium" android:host="receipt"/>
+                <data android:scheme="hemium" android:host="web"/>
             </intent-filter>
         </activity>
     </application>

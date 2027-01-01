@@ -138,3 +138,20 @@ test "websocket broadcasts tab events to other listeners with matching session a
         assert other.tx.len() == 0 && owner.tx.len() == 0
     }
 }
+
+test "android_media buffers split APST records and rejects invalid headers and excessive payloads" {
+    let ws = SocketState { session: "test" }
+    ws.media_rx.push_bytes(b"APST")
+    assert ws.media_frames() && ws.media_rx.len() == 4
+    ws.media_rx.push_bytes([1u8,1,1,0,0,0,0,0,0,0,0,2,0,0,0,0,0,0,0,3,0,0,0,2,7])
+    assert ws.media_frames() && ws.media_rx.len() == 29
+    ws.media_rx.push_bytes([8u8])
+    assert ws.media_frames() && ws.media_rx.is_empty()
+    assert ws.media_config.len() == 2 && ws.media_config[1] == 8
+    ws.media_rx.push_bytes(b"APST")
+    ws.media_rx.push_bytes([1u8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,255,255,255,255])
+    assert !ws.media_frames()
+    ws.media_rx = std.bytes.Bytes.new()
+    ws.media_rx.push_bytes(b"not-an-APST-stream-0000000000000")
+    assert !ws.media_frames()
+}

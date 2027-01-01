@@ -48,7 +48,7 @@ priv fn log_records(raw: str) -> str {
     hemium.list(records)
 }
 
-priv fn app_log(d: Device, action: str, args: str) -> hemium.Reply needs { std.sys.Process } {
+pub fn app_log(d: Device, action: str, args: str) -> hemium.Reply needs { std.sys.Process } {
     let pkg = current_test_package(d)
     let enabled = emulator_serial(d.serial) && !pkg.is_empty()
     if action == "getLogTypes" { return hemium.ok(if enabled { "[\"logcat\"]" } else { "[]" }) }

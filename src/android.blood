@@ -6,8 +6,18 @@ pub struct Device {
     pub serial: str = ""
     pub adb: str = ""
     pub adb_port: u16 = 5037
+    pub chrome_port: u16 = 0
+    pub chrome_session: str = ""
+    pub chrome_caps: str = ""
     pub system_port: u16 = 8200
     pub terminate: str = ""
+    pub allowed: Vec<str> = []
+    pub mjpeg: u16 = 0
+    pub stream_port: u16 = 0
+    pub stream_info: str = ""
+    pub stream_id: str = ""
+    pub media_bidi: bool = false
+    pub projection: str = ""
     pub recording: str = ""
     pub transfer: str = ""
     pub primary: str = ""
@@ -32,9 +42,10 @@ priv fn identifier(name: str, serial: bool) -> bool {
 pub fn configured(raw: str, listener: u16, backends: Map<str,u16>) -> Result<Device,str> {
     let serial = hemium.text(raw, "androidDevice")
     let adb = std.num.parse_u64(hemium.field(raw, "androidAdbPort")) ?? 5037
+    let chrome = std.num.parse_u64(hemium.field(raw, "androidChromePort")) ?? 0
     let system = std.num.parse_u64(hemium.field(raw, "androidSystemPort")) ?? 8200
     if serial.is_empty() {
-        for key in ["androidDevice", "androidAdbPort", "androidSystemPort", "androidServerApk", "androidTestApk", "androidApps"] {
+        for key in ["androidDevice", "androidChromePort", "androidAdbPort", "androidSystemPort", "androidServerApk", "androidTestApk", "androidApps"] {
             if !hemium.field(raw, key).is_empty() { return .Err("Android options require --android-device SERIAL") }
         }
         return .Ok(Device {})
@@ -47,12 +58,16 @@ pub fn configured(raw: str, listener: u16, backends: Map<str,u16>) -> Result<Dev
         adb == listener.to_u64() || system == listener.to_u64() {
         return .Err("Supply distinct Android system, ADB and listener ports in 1..65535")
     }
+    if !hemium.field(raw, "androidChromePort").is_empty() &&
+        (chrome == 0 || chrome > 65535 || chrome == adb || chrome == system || chrome == listener.to_u64()) {
+        return .Err("Supply a distinct loopback ChromeDriver port")
+    }
     if backends.contains("uiautomator2") { return .Err("UiAutomator2 already has a configured driver endpoint") }
     for key in backends.keys_view() {
         let port = backends.get(key) ?? 0
-        if port.to_u64() == system || port.to_u64() == adb { return .Err("An Android port overlaps an external driver") }
+        if port.to_u64() == chrome || port.to_u64() == system || port.to_u64() == adb { return .Err("An Android port overlaps an external driver") }
     }
-    .Ok(Device { serial: move serial, adb_port: adb.to_u16(), system_port: system.to_u16() })
+    .Ok(Device { serial: move serial, chrome_port: chrome.to_u16(), adb_port: adb.to_u16(), system_port: system.to_u16() })
 }
 
 priv fn invoke(d: Device, args: Vec<str>, limit_ms: u64 = 12000) -> Result<str,str> needs { std.sys.Process } {
@@ -122,7 +137,9 @@ pub fn validate(d: Device, caps: str) -> str {
         if hemium.text(caps, "app").is_empty() { return "fullReset requires a named application from --android-apps" }
         if hemium.field(caps, "noReset") == "true" { return "noReset and fullReset are mutually exclusive" }
     }
-    if hemium.field(caps, "webSocketUrl") == "true" { return "Native Android mode does not support BiDi" }
+    if hemium.field(caps, "webSocketUrl") == "true" && (!emulator_serial(d.serial) || !d.allowed.contains("projection")) {
+        return "Android media BiDi requires an explicitly enabled test emulator"
+    }
     let app = hemium.text(caps, "appPackage")
     let activity = hemium.text(caps, "appActivity")
     for key in ["appPackage", "appActivity"] {
@@ -136,7 +153,17 @@ priv fn unforward(d: Device) needs { std.sys.Process } {
     let _ = invoke(d, ["forward", "--remove", "tcp:${d.system_port}"])
 }
 
-pub fn close(d: Device) needs { std.sys.Process } {
+pub fn close(d: Device) needs { std.sys.Process, http.Client } {
+    if d.mjpeg != 0 { remove_stream_port(d, d.mjpeg) }
+    if d.stream_port != 0 { stop_projection_stream(d) }
+    if !d.chrome_session.is_empty() { let _ = chrome_request(d, "DELETE", "", "{}") }
+    if !d.projection.is_empty() {
+        let path = "$PROJECTION_ROOT/${d.projection}"
+        if invoke(d, ["shell","test","-f",path.clone()]).is_ok() {
+            if projection_active(d) is .Some(true) { let _ = projection_request(d, false, "{}") }
+            let _ = invoke(d, ["shell","rm","-f",path])
+        }
+    }
     if !d.transfer.is_empty() { let _ = invoke(d, ["shell", "rmdir", d.transfer.clone()]) }
     if !d.recording.is_empty() { let _ = finish_recording(d, true) }
     let _ = invoke(d, ["shell", "am", "force-stop", SERVER.clone()])
@@ -244,9 +271,11 @@ pub fn start(mut s: hemium.Session, d: Device, requested: str, settings: str) ->
     result.insert("deviceName", hemium.quote(d.serial))
     result.insert("deviceUDID", hemium.quote(d.serial))
     result.insert("udid", hemium.quote(d.serial))
+    device.media_bidi = hemium.field(requested, "webSocketUrl") == "true"
     if emulator_serial(device.serial) {
         device.recording = recording_file(s.id)
         if !device.recording.is_empty() {
+            if d.allowed.contains("projection") { device.projection = "hemium-${s.id}.mp4" }
             device.transfer = "/sdcard/Download/hemium-${s.id}"
             result.insert("hemium:transferDirectory", hemium.quote(device.transfer))
         }

@@ -26,3 +26,13 @@ test "android_ime dispatches legacy checks and rejects malformed requests" {
         assert ime_command(Device {}, "unknown", "{}").status == 400
     }
 }
+
+test "android_ime rejects empty name segments and out of range editor actions" {
+    for name in ["", "com.example/", "com.example/..Input", "com..example/.Input", "com.example/a."] {
+        assert !valid_ime(name)
+    }
+    assert (editor_action("2147483647") ?? "") == "2147483647"
+    assert editor_action("2147483648") is .None
+    assert (editor_action("\"previous\"") ?? "") == "previous"
+    assert editor_action("\"jump\"") is .None
+}

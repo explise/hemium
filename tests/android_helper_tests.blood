@@ -1,0 +1,74 @@
+namespace hemium.android
+
+test "android_helper diagnostics require an enabled emulator and reject metacharacters" {
+    assert shell_query("wm", ["size"]) && shell_query("getprop", ["ro.build.version.sdk"])
+    assert !shell_query("getprop", ["ro.build;id"]) && !shell_query("echo", ["$(id)"])
+    assert console_query("sensor get light") && !console_query("avd status\nkill")
+    provide { std.sys.Process.Test } {
+        for action in ["shell","execEmuConsoleCommand","listSms","getNotifications","setStylusHandwriting"] {
+            assert helper_command(Device { serial: "emulator-5554" }, action, "{}").status != 200
+            assert helper_command(Device { serial: "phone", allowed: [action.clone()] }, action, "{}").status != 200
+        }
+    }
+}
+
+test "android_helper broadcast replies retain JSON strings and require a successful result" {
+    let reply = r#"Broadcast completed: result=-1, data="{"items":[{"body":"hello"}]}""#
+    assert (helper_payload(reply, "items") ?? "") == r#"{"items":[{"body":"hello"}]}"#
+    assert helper_payload(reply, "statusBarNotifications") is .None
+    assert helper_payload(reply.replace("result=-1", "result=0"), "items") is .None
+}
+
+test "android_media distinguishes missing codecs, decoder only and software encoders" {
+    assert codec_inventory("") == "null"
+    let dump = """
+    Media type 'video/avc':
+      Encoder "c2.android.avc.encoder" supports
+        software-only: 1
+        size-range = "16x16-2048x1088"
+      Decoder "other" supports
+    Media type 'audio/opus':
+      Encoder "unrelated" supports
+    """
+    let output = codec_inventory(dump)
+    assert hemium.field(output, "hevc") == "[]"
+    let entries = hemium.array(hemium.field(output, "h264"))
+    assert entries.len() == 1 && hemium.field(entries[0], "maxHeight") == "1088"
+    assert hemium.field(entries[0], "softwareOnly") == "true"
+}
+
+test "android_helper location reset rejects emulators and disabled physical devices" {
+    provide { std.sys.Process.Test } {
+        let denied = reset_location(Device { serial: "emulator-5578", allowed: ["resetLocation"] })
+        assert denied.status == 500 && denied.body.contains("does not work on emulators")
+        assert reset_location(Device { serial: "phone" }).status != 200
+    }
+}
+
+test "android_stream validates transport arguments before starting a service" {
+    let args = Vec.new<str>()
+    assert stream_options(r#"{"kind":"video","resolution":"360x640","fps":10,"codec":"h264"}"#, mut args)
+    assert args.contains("360x640") && args.contains("10")
+    for raw in [r#"{"kind":"jpeg","fps":0}"#, r#"{"kind":"jpeg","quality":101}"#,
+                r#"{"kind":"video","resolution":"360x640;id"}"#, r#"{"kind":"video","audio":true}"#] {
+        assert !stream_options(raw, mut args)
+    }
+    provide { std.sys.Process.Test } {
+        let d = Device {}
+        assert mjpeg_stream(mut d, true, r#"{"host":"0.0.0.0"}"#).status == 400
+        assert mjpeg_stream(mut d, true, r#"{"port":80}"#).status == 400
+        assert mjpeg_stream(mut d, false, "{}").status == 200
+    }
+}
+
+test "android_webview restricts ChromeDriver traffic to web routes and rejects port collisions" {
+    assert web_route("POST", "/execute/sync", r#"{"script":"return document.title"}"#)
+    assert web_route("GET", "/element/id/rect", "{}")
+    assert !web_route("POST", "/execute/sync", r#"{"script":"mobile: getChromeCapabilities"}"#)
+    assert !web_route("POST", "/appium/device/activate_app", "{}")
+    let ports = Map.new<str,u16>()
+    for port in [0u64,4723,5037,8200,65536] {
+        assert configured("{\"androidDevice\":\"usb\",\"androidChromePort\":$port}", 4723, ports).is_err()
+    }
+    assert configured(r#"{"androidDevice":"usb","androidChromePort":9515}"#, 4723, ports).is_ok()
+}

@@ -196,6 +196,10 @@ priv fn mobile(action: str, args: str) -> Result<Command,str> {
             .Ok(Command { route: "/appium/device/set_clipboard", body: fields(args, ["content", "contentType", "label"]) })
         },
         "viewportRect" | "viewportScreenshot" => .Ok(Command { local: action.clone() }),
+        "startMediaStream" | "stopMediaStream" | "startScreenStreaming" | "stopScreenStreaming" |
+        "viewportElementRect" | "getChromeCapabilities" | "startLogsBroadcast" | "stopLogsBroadcast" | "injectEmulatorCameraImage" | "getContexts" | "resetGeolocation" |
+        "shell" | "execEmuConsoleCommand" | "setStylusHandwriting" | "listSms" | "getNotifications" |
+        "isMediaProjectionRecordingRunning" | "startMediaProjectionRecording" | "stopMediaProjectionRecording" | "getMediaStreamCapabilities" |
         "broadcast" | "startService" | "stopService" | "powerAc" | "powerCapacity" |
         "networkSpeed" | "gsmSignal" | "gsmCall" | "gsmVoice" | "sendSms" |
         "sensorGet" | "sensorSet" | "shake" | "getPermissions" | "changePermissions" |
@@ -712,6 +716,9 @@ pub fn request(d: Device, method: str, path: str, body: str, implicit_ms: u64) -
         close(d)
         return deleted
     }
+    if !d.chrome_session.is_empty() && web_route(method, tail, body) {
+        return chrome_request(d, method, tail, body)
+    }
     let cmd = match translate(method, tail, body) {
         .Ok(command) => move command,
         .Err(message) => return hemium.err("invalid argument", message),
@@ -719,6 +726,13 @@ pub fn request(d: Device, method: str, path: str, body: str, implicit_ms: u64) -
     if !cmd.local.is_empty() {
         if cmd.local == "unsupported" { return hemium.err("unknown method", "Unsupported native Android command") }
         if cmd.local == "invalidSelector" { return hemium.err("invalid selector", "Expected a valid Android selector") }
+        if cmd.local == "context" && !d.chrome_session.is_empty() { return hemium.ok(hemium.quote("WEBVIEW_${current_test_package(d)}")) }
+        if cmd.local == "contexts" && d.chrome_port != 0 { return context_names(d) }
+        if cmd.local == "getChromeCapabilities" || cmd.local == "viewportElementRect" {
+            if d.chrome_session.is_empty() { return hemium.err("unknown error", "This command requires a webview context") }
+            if cmd.local == "getChromeCapabilities" { return hemium.ok(d.chrome_caps.clone()) }
+            return webview_rect(d, base, cmd.body)
+        }
         if cmd.local == "context" { return hemium.ok("\"NATIVE_APP\"") }
         if cmd.local == "contexts" { return hemium.ok("[\"NATIVE_APP\"]") }
         if cmd.local == "setContext" {
@@ -731,6 +745,14 @@ pub fn request(d: Device, method: str, path: str, body: str, implicit_ms: u64) -
             return viewport(d, base, cmd.local == "viewportScreenshot")
         }
         match cmd.local {
+            "shell" | "execEmuConsoleCommand" | "setStylusHandwriting" | "listSms" | "getNotifications" =>
+                return helper_command(d, cmd.local, cmd.body),
+            "getContexts" => return webviews(d, cmd.body),
+            "resetGeolocation" => return reset_location(d),
+            "injectEmulatorCameraImage" => return hemium.err("unsupported operation", "Camera injection requires a driver worker"),
+            "getMediaStreamCapabilities" => return media_capabilities(d),
+            "isMediaProjectionRecordingRunning" | "startMediaProjectionRecording" | "stopMediaProjectionRecording" =>
+                return projection_command(d, cmd.local, cmd.body),
             "broadcast" | "startService" | "stopService" =>
                 return start_activity(d, cmd.local, cmd.body),
             "powerAc" | "powerCapacity" =>

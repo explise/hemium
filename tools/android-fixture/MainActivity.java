@@ -15,6 +15,13 @@ import android.widget.TextView;
 public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        if (getIntent().getData() != null && "web".equals(getIntent().getData().getHost())) {
+            android.webkit.WebView.setWebContentsDebuggingEnabled(true);
+            android.webkit.WebView view = new android.webkit.WebView(this);
+            setContentView(view);
+            view.loadData("<title>Hemium fixture</title><button>Submit</button>", "text/html", "UTF-8");
+            return;
+        }
         if (getIntent().getData() != null && "receipt".equals(getIntent().getData().getHost())) {
             TextView receipt = new TextView(this);
             receipt.setPadding(dp(16), dp(48), dp(16), dp(16));

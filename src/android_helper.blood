@@ -1,0 +1,139 @@
+// appium-android-driver 17.0.24 misc, ime, shell and emulator-console.
+// Sensitive operations are disabled by default and limited to emulators.
+namespace hemium.android
+
+priv fn helper_payload(output: str, key: str) -> Option<str> {
+    let marker = "result=-1, data=\""
+    let .Ok(pos) = try output.find(marker) else { return .None }
+    let start = pos + marker.len()
+    let end = output.len()
+    while end > start && output.byte(end-1) != 34 { end -= 1 }
+    if end <= start { return .None }
+    let raw = output[start..end-1].trim()
+    if hemium.kind(raw) != "object" || hemium.kind(hemium.field(raw, key)) != "array" { return .None }
+    .Some(raw.clone())
+}
+
+priv fn console_query(command: str) -> bool {
+    match command {
+        "avd name" | "avd status" | "gsm status" | "gsm list" | "network status" |
+        "power display" | "sensor status" | "help" | "version" => true,
+        _ => command.starts_with("sensor get ") && sensor_arity(command[11..command.len()]) > 0,
+    }
+}
+
+priv fn shell_query(command: str, args: Vec<str>) -> bool {
+    if command == "getprop" && args.len() == 1 {
+        return args[0].starts_with("ro.") && identifier(args[0], false)
+    }
+    if command == "echo" {
+        for word in args { if !identifier(word, true) { return false } }
+        return true
+    }
+    if command == "wm" && args.len() == 1 { return args[0] == "size" || args[0] == "density" }
+    if command == "dumpsys" && args.len() == 1 { return args[0] == "battery" || args[0] == "power" }
+    args.is_empty() && (command == "date" || command == "uptime" || command == "pwd")
+}
+
+priv fn query_emulator(d: Device, action: str, args: str) -> hemium.Reply needs { std.sys.Process } {
+    let command = hemium.text(args, "command")
+    let shell = action == "shell"
+    let limit = hemium.field(args, if shell { "timeout" } else { "execTimeout" })
+    let ms = if limit.is_empty() { 20000u64 } else { std.num.parse_u64(limit) ?? 0 }
+    if ms == 0 || ms > 120000 { return hemium.err("invalid argument", "Expected 1 to 120000 milliseconds") }
+    if !shell {
+        if !console_query(command) { return hemium.err("invalid argument", "Expected an emulator status query") }
+        let .Ok(out) = invoke(d, ["emu", command], ms) else { return hemium.err("unknown error", "Console query failed") }
+        let result = out.replace("\r", "")
+        if !result.ends_with("OK") { return hemium.err("unknown error", "Console query rejected") }
+        return hemium.ok(hemium.quote(result[0..result.len()-2].trim()))
+    }
+    let raw = hemium.field(args, "args")
+    let words = Vec.new<str>()
+    if hemium.kind(raw) == "string" { words.push(hemium.string(raw)) }
+    else if !raw.is_empty() {
+        let .Ok(parsed) = try std.json.decode<Vec<str>>(raw) else { return hemium.err("invalid argument", "Expected string arguments") }
+        words = move parsed
+    }
+    if !shell_query(command, words) { return hemium.err("invalid argument", "Expected an allowed diagnostic command") }
+    let argv: Vec<str> = ["-P", std.text.show(d.adb_port), "-s", d.serial.clone(), "shell", command.clone()]
+    for word in words { argv.push(word.clone()) }
+    let cmd = std.sys.Command { program: d.adb.clone(), args: move argv, cwd: "",
+        stdout: .Capture, stderr: .Capture, timeout_ns: ms * 1000000 }
+    let .Ok(result) = try std.sys.Process.run_status(cmd) else { return hemium.err("unknown error", "ADB failed") }
+    if result.timed_out || result.status != .Code(0) { return hemium.err("unknown error", "Diagnostic failed") }
+    let out = hemium.quote(result.stdout)
+    if hemium.field(args, "includeStderr") == "true" {
+        return hemium.ok("{\"stdout\":$out,\"stderr\":${hemium.quote(result.stderr)}}")
+    }
+    hemium.ok(out)
+}
+
+priv fn helper_command(d: Device, action: str, args: str) -> hemium.Reply needs { std.sys.Process } {
+    if !emulator_serial(d.serial) || !d.allowed.contains(action) {
+        return hemium.err("unknown error", "This command requires an explicitly enabled emulator feature")
+    }
+    if action == "shell" || action == "execEmuConsoleCommand" { return query_emulator(d, action, args) }
+    if action == "setStylusHandwriting" {
+        let value = hemium.field(args, "enabled")
+        if hemium.kind(value) != "boolean" { return hemium.err("invalid argument", "Expected boolean enabled") }
+        let bit = if value == "true" { "1" } else { "0" }
+        if invoke(d, ["shell", "settings", "put", "secure", "stylus_handwriting_enabled", bit]).is_err() {
+            return hemium.err("unknown error", "Cannot change stylus handwriting")
+        }
+        return hemium.ok("null")
+    }
+    let sms = action == "listSms"
+    let argv: Vec<str> = ["shell","am","broadcast"]
+    if sms {
+        for word in ["-n","io.appium.settings/.receivers.SmsReader","-a","io.appium.settings.sms.read"] { argv.push(word.clone()) }
+        let raw = hemium.field(args, "max")
+        if !raw.is_empty() {
+            let count = std.num.parse_u64(raw) ?? 0
+            if count == 0 || count > 100 { return hemium.err("invalid argument", "Expected 1 to 100 messages") }
+            argv.push("--es")
+            argv.push("max")
+            argv.push(std.text.show(count))
+        }
+    } else {
+        argv.push("-a")
+        argv.push("io.appium.settings.notifications")
+        argv.push("-p")
+        argv.push("io.appium.settings")
+    }
+    let .Ok(output) = invoke(d, argv) else { return hemium.err("unknown error", "Appium Settings request failed") }
+    let .Some(data) = helper_payload(output, if sms { "items" } else { "statusBarNotifications" }) else {
+        return hemium.err("unknown error", "Check the Appium Settings version and emulator permissions")
+    }
+    hemium.ok(data)
+}
+
+priv fn reset_location(d: Device) -> hemium.Reply needs { std.sys.Process } {
+    if emulator_serial(d.serial) { return hemium.err("unknown error", "Geolocation reset does not work on emulators") }
+    if !d.allowed.contains("resetLocation") { return hemium.err("unknown error", "Mock location reset is disabled") }
+    if invoke(d, ["shell","appops","set","io.appium.settings","android:mock_location","deny"]).is_err() {
+        return hemium.err("unknown error", "Cannot reset Appium Settings mock location")
+    }
+    hemium.ok("null")
+}
+
+pub fn inject_camera(d: Device, body: str) -> hemium.Reply needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
+    if !emulator_serial(d.serial) || !d.allowed.contains("camera") {
+        return hemium.err("unknown error", "Camera injection requires an explicitly enabled emulator")
+    }
+    let .Ok(cmd) = translate("POST", "/execute/sync", body) else { return hemium.err("invalid argument", "Expected camera options") }
+    let .Ok(png) = display_png(hemium.text(cmd.body, "payload"), 4194304) else {
+        return hemium.err("invalid argument", "Expected a base64 PNG up to 4 MiB encoded")
+    }
+    let .Ok(uuid) = try std.Uuid.v4() else { return hemium.err("unknown error", "Cannot allocate camera path") }
+    let dir = "/tmp/hemium-camera-${uuid.text()}"
+    if (try std.sys.Fs.create_dir_mode(dir, 0o700)).is_err() { return hemium.err("unknown error", "Cannot create camera directory") }
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    let path = "$dir/table.png"
+    if (try std.sys.Fs.write(path, hemium.images.base64_decode(png))).is_err() {
+        return hemium.err("unknown error", "Cannot stage camera image")
+    }
+    let .Ok(output) = invoke(d, ["emu","virtualscene-image","table",path]) else { return hemium.err("unknown error", "Camera injection failed") }
+    if !output.ends_with("OK") { return hemium.err("unknown error", "Emulator rejected the virtual scene image") }
+    hemium.ok("null")
+}

@@ -6,6 +6,7 @@ priv const WS_MAX: u64 = 1048576
 priv const WS_LIMIT: u64 = 64
 
 pub struct Handshake {
+    pub logcat: bool = false
     pub session: str
     pub upload: str = ""
     pub writer: bool = false
@@ -17,6 +18,12 @@ pub struct Handshake {
 }
 
 pub struct SocketState {
+    pub media_id: str = ""
+    pub media_rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub media_config: Vec<u8> = []
+    pub log_poll: u64 = 0
+    pub log_cursor: u64 = 0
+    pub logcat: bool = false
     pub session: str
     pub upload: str = ""
     pub writer: bool = false
@@ -46,6 +53,7 @@ pub struct SocketState {
 pub linear struct Peer {
     pub fd: std.os.Fd
     pub state: SocketState
+    pub media: Option<std.os.Fd>
     pub link: Option<DriverSocket>
 }
 
@@ -77,6 +85,7 @@ pub fn Server.upgrade(mut server: Server, req: http.Request, ticket: u64) -> htt
     let id = ""
     let target = ""
     let upload = ""
+    let logcat = false
     let writer = false
     let generation: u64 = 0
     let revision: u64 = 0
@@ -90,12 +99,23 @@ pub fn Server.upgrade(mut server: Server, req: http.Request, ticket: u64) -> htt
         generation = item.generation
         revision = item.revision
         writer = path.ends_with("/stream")
+    } else if path.starts_with("/ws/session/") && path.ends_with("/appium/device/logcat") {
+        let parts = path.split("/")
+        if parts.len() != 7 { return .Reply(response(err("unknown command", ""), false)) }
+        id = parts[3].clone()
+        let .Some(s) = server.sessions.get_view(id) else {
+            return .Reply(response(err("invalid session id", ""), false))
+        }
+        if s.android.serial.is_empty() || !s.state.contains("androidLogs") {
+            return .Reply(response(err("unknown command", "Log broadcast is inactive"), false))
+        }
+        logcat = true
     } else if path.starts_with("/bidi/") {
         id = path[6..path.len()].clone()
         let .Some(s) = server.sessions.get_view(id) else {
             return .Reply(response(err("invalid session id", ""), false))
         }
-        if !s.remote.is_empty() && s.driver_path.is_empty() {
+        if !s.remote.is_empty() && s.driver_path.is_empty() && !s.android.media_bidi {
             return .Reply(response(err("unsupported operation", "The driver did not provide a local BiDi endpoint"), false))
         }
         target = s.driver_path.clone()
@@ -113,7 +133,7 @@ pub fn Server.upgrade(mut server: Server, req: http.Request, ticket: u64) -> htt
         return .Reply(response(err("unknown error", "Cannot negotiate WebSocket upgrade"), false))
     }
     server.waiting.insert(ticket, Handshake {
-        session: move id, target: move target, started: std.sys.Clock.now() / 1000000, upload: move upload,
+        logcat, session: move id, target: move target, started: std.sys.Clock.now() / 1000000, upload: move upload,
         generation: generation, upload_revision: revision, ticket: ticket + 1, writer: writer,
     })
     .Upgrade { head: move head, flight: http.FlightId.new(ticket) }
@@ -137,15 +157,16 @@ pub fn connect_peer(mut peers: Vec<Peer>, pending: Handshake, move detached: htt
         return
     }
     let state = SocketState {
-        session: pending.session.clone(), relay: RelayQueue { target: pending.target.clone() }, rx: move buffered, last_progress: pending.started, last_ping: pending.started,
+        logcat: pending.logcat, session: pending.session.clone(), relay: RelayQueue { target: pending.target.clone() }, rx: move buffered, last_progress: pending.started, last_ping: pending.started,
         upload: pending.upload.clone(), generation: pending.generation, upload_revision: pending.upload_revision,
         ticket: pending.ticket, writer: pending.writer,
     }
-    peers.push(Peer { fd: move fd, state: move state, link: .None })
+    peers.push(Peer { fd: move fd, state: move state, link: .None, media: .None })
 }
 
 priv fn shutdown_peer(move peer: Peer) needs { std.sys.Net, std.sys.Random } {
-    let Peer { fd, state, link } = move peer
+    let Peer { fd, state, link, media } = move peer
+    close_media(move media)
     close_driver_socket(move link, state.driver_close_code, state.driver_close_reason)
     std.sys.Net.close_quiet(move fd)
 }
@@ -222,6 +243,7 @@ pub fn SocketState.process_frame(mut ws: SocketState, mut server: Server, frame:
         return
     }
     if frame.opcode == 10 { ws.missed_pongs = 0; return }
+    if ws.logcat { ws.finish_socket(1003); return }
     if frame.opcode == 2 && !ws.writer { ws.finish_socket(1003); return }
     if frame.opcode > 2 || (frame.opcode == 0) != ws.partial {
         ws.finish_socket(1002)
@@ -280,6 +302,25 @@ priv fn pump_peer(mut peer: Peer, mut server: Server, now: u64) -> bool
         peer.state.driver_close_code = 1000
         peer.state.finish_socket(1001)
     }
+    if peer.state.logcat && !peer.state.closing {
+        if server.sessions.get_view(peer.state.session) is .Some(s) {
+            if !s.state.contains("androidLogs") { peer.state.finish_socket(1000) }
+            else if now >= peer.state.log_poll && peer.state.tx.is_empty() {
+                peer.state.log_poll = now + 750
+                let logs = hemium.android.app_log(s.android, "getLog", r#"{"type":"logcat"}"#)
+                let cursor = peer.state.log_cursor
+                if logs.status == 200 {
+                    for entry in array(logs.body) {
+                        let stamp = std.num.parse_u64(field(entry, "timestamp")) ?? 0
+                        if stamp <= cursor { continue }
+                        peer.state.send_text(text(entry, "message"))
+                        peer.state.log_cursor = stamp
+                        if peer.state.closing { break }
+                    }
+                }
+            }
+        }
+    }
     if !peer.state.closing && peer.state.writer { let _ = peer.state.claim_upload(mut server, now) }
     if !peer.state.closing && peer.state.tx.len() < WS_MAX {
         let received = try std.sys.Net.recv_upto(peer.fd, mut peer.state.rx, 65536)
@@ -305,6 +346,11 @@ priv fn pump_peer(mut peer: Peer, mut server: Server, now: u64) -> bool
         if peer.state.rx.len() > WS_MAX + 14 { peer.state.finish_socket(1009) }
     }
     if !peer.state.closing {
+        if !peer.state.logcat && !peer.state.session.is_empty() {
+            if server.sessions.get_view(peer.state.session) is .Some(s) {
+                if s.android.media_bidi { peer.pump_media(s.android) }
+            }
+        }
         if !peer.state.relay.target.is_empty() { peer.pump_driver(mut server, now) }
         if !peer.state.closing && peer.state.upload.is_empty() {
             if !peer.state.congested { peer.state.send_clock(server, now) }

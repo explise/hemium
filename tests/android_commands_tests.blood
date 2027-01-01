@@ -56,7 +56,7 @@ test "android_cmd unknown routes, wrong methods and nonmobile scripts never hit 
             "/element/item/name", "/element/item/attribute/text", "/appium/gestures/unknown", "/source"] {
             assert android_call("POST", path).status == 405
         }
-        for script in ["return 1", "mobile: shell", "mobile: execEmuConsoleCommand", "mobile: unsupported"] {
+        for script in ["return 1", "mobile: unsupported"] {
             assert android_call("POST", "/execute/sync", "{\"script\":\"$script\",\"args\":[]}").status == 405
         }
         assert android_call("POST", "/execute/sync", r#"{"script":"mobile: clickGesture","args":[1]}"#).status == 400

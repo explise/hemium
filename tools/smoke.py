@@ -94,7 +94,7 @@ def websocket(port, path, *, tls=None):
                 masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
                 sock.sendall(bytes([opcode | (128 if final else 0)]) + length + mask + masked)
 
-            def receive(expected=1):
+            def receive(expected=1, *, raw=False):
                 header = reader.read(2)
                 assert len(header) == 2 and header[0] == 128 | expected, header
                 size = header[1]
@@ -103,7 +103,7 @@ def websocket(port, path, *, tls=None):
                     size = int.from_bytes(reader.read(2 if size == 126 else 8), "big")
                 data = reader.read(size)
                 assert len(data) == size
-                return json.loads(data) if expected == 1 else data
+                return json.loads(data) if expected == 1 and not raw else data
 
             def command(seq, method, params=None, **extra):
                 raw = {"id": seq, "method": method, "params": params or {}, **extra}

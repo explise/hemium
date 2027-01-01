@@ -1,0 +1,137 @@
+// Android driver context/helpers.ts. Inspect only the debug socket owned
+// by the selected test process. ADB assigns an ephemeral forwarding port.
+namespace hemium.android
+
+priv fn devtools(port: u16, path: str, expected: str) -> Option<str> needs { http.Client } {
+    let .Ok(req) = hemium.proxy.prepare_request(port, "GET", path, "", Map.new<str,str>()) else { return .None }
+    req.timeout.total_ms = 1500
+    let .Ok(response) = try http.Client.execute(req) else { return .None }
+    if response.status != 200 { return .None }
+    let raw = response.text() ?? ""
+    if hemium.kind(raw) != expected { return .None }
+    .Some(raw.clone())
+}
+
+priv fn inspect_webview(d: Device, pkg: str, pid: u64) -> Option<str> needs { http.Client, std.sys.Process } {
+    let name = "webview_devtools_remote_$pid"
+    let .Ok(sockets) = invoke(d, ["shell","cat","/proc/net/unix"]) else { return .None }
+    let found = false
+    for line in sockets.split("\n") { if line.trim().ends_with(" @$name") { found = true } }
+    if !found { return .None }
+    let .Ok(raw) = invoke(d, ["forward","tcp:0","localabstract:$name"]) else { return .None }
+    let port = std.num.parse_u64(raw) ?? 0
+    if port == 0 || port > 65535 { return .None }
+    defer { let _ = invoke(d, ["forward","--remove","tcp:$port"]) }
+    let .Some(pages) = devtools(port.to_u16(), "/json/list", "array") else { return .None }
+    let info = devtools(port.to_u16(), "/json/version", "object") ?? "{}"
+    .Some("{\"proc\":\"@$name\",\"webview\":\"WEBVIEW_$pid\",\"webviewName\":${hemium.quote("WEBVIEW_$pkg")},\"info\":$info,\"pages\":$pages}")
+}
+
+priv fn webviews(d: Device, args: str) -> hemium.Reply needs { std.sys.Process, http.Client, std.sys.Clock } {
+    let pkg = current_test_package(d)
+    if pkg.is_empty() { return hemium.err("invalid argument", "Select a test APK to discover its WebViews") }
+    let wait = std.num.parse_u64(hemium.obj(args).get("waitForWebviewMs") ?? "0") ?? 60001
+    if wait > 60000 { return hemium.err("invalid argument", "Expected 0 to 60000 milliseconds") }
+    let started = std.sys.Clock.now() / 1000000
+    loop {
+        if invoke(d, ["shell","pidof","-s",pkg.clone()]) is .Ok(raw) {
+            let pid = std.num.parse_u64(raw) ?? 0
+            if pid != 0 {
+                if inspect_webview(d, pkg, pid) is .Some(view) { return hemium.ok("[$view]") }
+            }
+        }
+        if elapsed_ms(started) >= wait { return hemium.ok("[]") }
+        std.sys.Clock.sleep(std.time.nanos(100000000))
+    }
+}
+
+priv fn chrome_request(d: Device, method: str, tail: str, body: str) -> hemium.Reply needs { http.Client } {
+    hemium.backend.request(d.chrome_port, method, hemium.backend.session_path(d.chrome_session, tail), body)
+}
+
+// Keep Android extension commands on the device and send W3C web commands
+// only to the operator-selected ChromeDriver session.
+priv fn web_route(method: str, tail: str, body: str) -> bool {
+    if tail == "/execute/sync" || tail == "/execute" { return !hemium.text(body, "script").starts_with("mobile:") }
+    for prefix in ["/element","/elements","/url","/title","/source","/execute/async","/window","/frame",
+                   "/refresh","/back","/forward","/cookie","/alert","/actions","/shadow","/screenshot"] {
+        if tail == prefix || tail.starts_with("$prefix/") { return true }
+    }
+    false
+}
+
+priv fn context_names(d: Device) -> hemium.Reply needs { std.sys.Process, http.Client, std.sys.Clock } {
+    let names: Vec<str> = ["\"NATIVE_APP\""]
+    if !d.chrome_session.is_empty() || (!current_test_package(d).is_empty() && webviews(d, "{}").body.starts_with("[{")) {
+        names.push(hemium.quote("WEBVIEW_${current_test_package(d)}"))
+    }
+    hemium.ok(hemium.list(names))
+}
+
+pub fn switch_webview(mut d: Device, body: str) -> hemium.Reply needs { std.sys.Process, http.Client, std.sys.Clock } {
+    let name = hemium.text(body, "name")
+    if name == "NATIVE_APP" || hemium.field(body, "name") == "null" {
+        if !d.chrome_session.is_empty() {
+            let closed = chrome_request(d, "DELETE", "", "{}")
+            if closed.status != 200 && closed.status != 404 { return closed }
+            d.chrome_session = ""
+            d.chrome_caps = ""
+        }
+        return hemium.ok("null")
+    }
+    let pkg = current_test_package(d)
+    if pkg.is_empty() || name != "WEBVIEW_$pkg" || d.chrome_port == 0 {
+        return hemium.err("unknown error", "No such context found.")
+    }
+    if !d.chrome_session.is_empty() { return hemium.ok("null") }
+    if !webviews(d, "{}").body.starts_with("[{") { return hemium.err("unknown error", "No such context found.") }
+    let opts = "{\"androidPackage\":${hemium.quote(pkg)},\"androidDeviceSerial\":${hemium.quote(d.serial)},\"androidUseRunningApp\":true}"
+    let caps = "{\"capabilities\":{\"alwaysMatch\":{\"browserName\":\"chrome\",\"goog:chromeOptions\":$opts}}}"
+    let result = hemium.backend.request(d.chrome_port, "POST", "/session", caps)
+    if result.status != 200 { return result }
+    let id = hemium.proxy.session_id_from_value(result.body)
+    if id.is_empty() || id == "." || id == ".." { return hemium.err("unknown error", "Missing ChromeDriver session") }
+    d.chrome_session = move id
+    d.chrome_caps = hemium.field(result.body, "capabilities")
+    hemium.ok("null")
+}
+
+// Adapted from UiAutomator2 commands/viewport.ts. Pass both rectangles
+// through WebDriver arguments so no client input becomes JavaScript.
+priv const VIEW_RECT: str = """
+let r = arguments[0].getBoundingClientRect(), b = arguments[1], w = window;
+let l = r.left, t = r.top, h = r.bottom, a = r.right;
+while (w !== w.top) {
+  const f = w.frameElement;
+  if (!f) throw Error('Cannot inspect a cross-origin frame');
+  const p = f.getBoundingClientRect();
+  l = p.left + f.clientLeft + Math.max(0, l);
+  t = p.top + f.clientTop + Math.max(0, t);
+  a = p.left + f.clientLeft + Math.min(f.clientWidth, a);
+  h = p.top + f.clientTop + Math.min(f.clientHeight, h);
+  w = w.parent;
+}
+const v = w.visualViewport, k = v.scale * w.devicePixelRatio;
+const x = Math.max(0, Math.round((l - v.offsetLeft) * k));
+const y = Math.max(0, Math.round((t - v.offsetTop) * k));
+const width = Math.min(b.width, Math.round((a - v.offsetLeft) * k)) - x;
+const height = Math.min(b.height, Math.round((h - v.offsetTop) * k)) - y;
+return width > 0 && height > 0 ? {x:x+b.x,y:y+b.y,width,height} : null;
+"""
+
+priv fn webview_rect(d: Device, base: str, args: str) -> hemium.Reply needs { http.Client } {
+    let web = hemium.text(args, "elementId")
+    if web.is_empty() { return hemium.err("invalid argument", "Expected WebView elementId") }
+    let found = hemium.backend.request(d.system_port, "POST", "$base/element",
+        r#"{"strategy":"class name","selector":"android.webkit.WebView","context":"","multiple":false}"#)
+    if found.status != 200 { return found }
+    let id = hemium.text(found.body, "element-6066-11e4-a52e-4f735466cecf")
+    if !identifier(id, true) || id == "." || id == ".." { return hemium.err("unknown error", "Missing native WebView") }
+    let rect = hemium.backend.request(d.system_port, "GET", "$base/element/$id/rect", "{}")
+    if rect.status != 200 { return rect }
+    let ref = "{\"element-6066-11e4-a52e-4f735466cecf\":${hemium.quote(web)}}"
+    let script = "{\"script\":${hemium.quote(VIEW_RECT)},\"args\":[$ref,${rect.body}]}"
+    let result = chrome_request(d, "POST", "/execute/sync", script)
+    if result.status == 200 && result.body == "null" { return hemium.err("element not interactable", "Element is outside the WebView") }
+    result
+}

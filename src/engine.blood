@@ -74,6 +74,7 @@ priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
     } else if native_android {
         let attached = hemium.android.start(mut session, server.options.android, caps, input.settings)
         if attached.status != 200 { return attached }
+        if session.android.media_bidi { session.advertise_bidi(server.options) }
     } else {
         let port = server.options.backends.get(driver) ?? server.options.backend
         let attached = session.attach_backend(port, hemium.caps.downstream_request(caps))

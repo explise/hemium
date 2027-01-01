@@ -1,0 +1,134 @@
+// appium-android-driver media-stream/capabilities.ts. A missing codec
+// inventory differs from a valid inventory containing only audio encoders.
+namespace hemium.android
+
+priv fn codec_inventory(dump: str) -> str {
+    let seen = false
+    let codec = ""
+    let encoder = Map.new<str,str>()
+    let h264 = Vec.new<str>()
+    let hevc = Vec.new<str>()
+    let lines = dump.split("\n")
+    lines.push("Media type ''")
+    for raw in lines {
+        let line = raw.trim()
+        if line.starts_with("Media type '") || line.starts_with("Encoder \"") || line.starts_with("Decoder \"") {
+            if !encoder.is_empty() {
+                if codec == "h264" { h264.push(hemium.pack(encoder)) } else { hevc.push(hemium.pack(encoder)) }
+                encoder = Map.new()
+            }
+            if line.starts_with("Media type '") {
+                codec = if line.starts_with("Media type 'video/avc':") { "h264" }
+                    else if line.starts_with("Media type 'video/hevc':") { "hevc" } else { "" }
+            } else if line.starts_with("Encoder \"") && line.contains("\" supports") {
+                seen = true
+                if codec.is_empty() { continue }
+                encoder.insert("name", hemium.quote(line.split("\"")[1]))
+                encoder.insert("codec", hemium.quote(codec))
+                encoder.insert("softwareOnly", "false")
+            }
+        } else if !encoder.is_empty() {
+            if line.contains("software-only: 1") { encoder.insert("softwareOnly", "true") }
+            if line.contains("size-range = \"") {
+                let size = line.split("\"")[1].split("-")
+                if size.len() != 2 { continue }
+                let dimensions = size[1].split("x")
+                if dimensions.len() != 2 { continue }
+                let width = std.num.parse_u64(dimensions[0]) ?? 0
+                let height = std.num.parse_u64(dimensions[1]) ?? 0
+                if width > 0 && height > 0 {
+                    encoder.insert("maxWidth", std.text.show(width))
+                    encoder.insert("maxHeight", std.text.show(height))
+                }
+            }
+        }
+    }
+    if !seen { return "null" }
+    "{\"h264\":${hemium.list(h264)},\"hevc\":${hemium.list(hevc)}}"
+}
+
+priv fn media_capabilities(d: Device) -> hemium.Reply needs { std.sys.Process } {
+    let .Some(api) = api_level(d) else { return hemium.err("unknown error", "Cannot read Android API level") }
+    if api < 29 || !installed(d, "io.appium.settings") {
+        let code = if api < 29 { "api_level_too_low" } else { "settings_app_missing" }
+        let message = if api < 29 { "Media streaming requires API Level 29+, the device has $api" }
+            else { "io.appium.settings is not installed on the device" }
+        return hemium.ok("{\"supported\":false,\"apiLevel\":$api,\"kinds\":[],\"reason\":{\"code\":\"$code\",\"message\":\"$message\"}}")
+    }
+    let codecs = "null"
+    if invoke(d, ["shell", "dumpsys", "media.player"]) is .Ok(output) { codecs = codec_inventory(output) }
+    let video = codecs != r#"{"h264":[],"hevc":[]}"#
+    let kinds = if video { "[\"video\",\"jpeg\"]" } else { "[\"jpeg\"]" }
+    hemium.ok("{\"supported\":true,\"apiLevel\":$api,\"kinds\":$kinds,\"audio\":$video,\"codecs\":$codecs}")
+}
+
+priv const PROJECTION_SERVICE: str = "io.appium.settings/.recorder.RecorderService"
+priv const PROJECTION_APP: str = "io.appium.settings/io.appium.settings.Settings"
+priv const PROJECTION_ROOT: str = "/storage/emulated/0/Android/data/io.appium.settings/files"
+
+priv fn projection_active(d: Device) -> Option<bool> needs { std.sys.Process } {
+    let .Ok(output) = invoke(d, ["shell","dumpsys","activity","services",PROJECTION_SERVICE.clone()]) else { return .None }
+    .Some(output.contains(PROJECTION_SERVICE))
+}
+
+priv fn projection_request(d: Device, start: bool, args: str) -> hemium.Reply needs { std.sys.Process } {
+    let verb = if start { "START" } else { "STOP" }
+    let argv: Vec<str> = ["shell","am","start","-n",PROJECTION_APP.clone(),"-a","io.appium.settings.recording.ACTION_$verb"]
+    if start {
+        let fields = hemium.obj(args)
+        let duration = std.num.parse_u64(fields.get("maxDurationSec") ?? "30") ?? 0
+        if duration == 0 || duration > 900 { return hemium.err("invalid argument", "Expected 1 to 900 seconds") }
+        for word in ["--es","filename",d.projection.clone(),"--es","max_duration_sec",std.text.show(duration)] { argv.push(word.clone()) }
+        for key in ["priority","resolution"] {
+            if !fields.contains(key) { continue }
+            let value = hemium.text(args, key)
+            if key == "priority" {
+                if value != "high" && value != "normal" && value != "low" { return hemium.err("invalid argument", "Invalid priority") }
+            } else {
+                let pair = value.split("x")
+                if pair.len() != 2 { return hemium.err("invalid argument", "Expected WIDTHxHEIGHT") }
+                for dimension in pair {
+                    let n = std.num.parse_u64(dimension) ?? 0
+                    if n < 16 || n > 4096 || std.text.show(n) != dimension { return hemium.err("invalid argument", "Invalid resolution") }
+                }
+            }
+            argv.push("--es")
+            argv.push(key.clone())
+            argv.push(value.clone())
+        }
+    }
+    let .Ok(out) = invoke(d, argv) else { return hemium.err("unknown error", "Cannot contact Appium Settings") }
+    if out.contains("Error") { return hemium.err("unknown error", "Appium Settings rejected recording") }
+    hemium.ok("null")
+}
+
+priv fn projection_command(d: Device, action: str, args: str) -> hemium.Reply needs { std.sys.Process, std.sys.Clock } {
+    let .Some(active) = projection_active(d) else { return hemium.err("unknown error", "Cannot query projection service") }
+    if action == "isMediaProjectionRecordingRunning" { return hemium.ok(std.json.encode(active)) }
+    if d.projection.is_empty() { return hemium.err("invalid argument", "Projection requires an enabled test emulator") }
+    let start = action == "startMediaProjectionRecording"
+    if start && active { return hemium.ok("false") }
+    if (!start && !hemium.obj(args).is_empty()) || !hemium.field(args, "filename").is_empty() {
+        return hemium.err("invalid argument", "Only inline session recordings are supported")
+    }
+    let path = "$PROJECTION_ROOT/${d.projection}"
+    if start || active {
+        if !start && invoke(d, ["shell","test","-f",path.clone()]).is_err() {
+            return hemium.err("unknown error", "Recording belongs to another session")
+        }
+        let request = projection_request(d, start, args)
+        if request.status != 200 { return request }
+        for i in 0..30 {
+            std.sys.Clock.sleep(std.time.nanos(100000000))
+            if projection_active(d) is .Some(running) {
+                if running == start { break }
+            }
+        }
+        if (projection_active(d) ?? !start) != start { return hemium.err("unknown error", "Check Appium Settings recording permission") }
+        if start { return hemium.ok("true") }
+    }
+    let .Some(data) = transfer_read(d, path, 16777216) else { return hemium.err("unknown error", "No session recording up to 16 MiB available") }
+    if data.is_empty() { return hemium.err("unknown error", "Empty projection recording") }
+    let _ = invoke(d, ["shell","rm","-f",path])
+    hemium.ok(hemium.quote(data))
+}

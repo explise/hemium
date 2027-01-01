@@ -8,7 +8,7 @@ pub fn with_channel(raw: str, channel: str) -> str {
     pack(record)
 }
 
-priv fn SocketState.emit_event(mut ws: SocketState, method: str, params: str, context: str = "", user: str = "") {
+pub fn SocketState.emit_event(mut ws: SocketState, method: str, params: str, context: str = "", user: str = "") {
     if !ws.has_local_subscribers() { return }
     if !ws.relay.target.is_empty() {
         let event = "{\"type\":\"event\",\"method\":${quote(method)},\"params\":$params}"
@@ -101,6 +101,10 @@ priv fn SocketState.command_result(mut ws: SocketState, mut server: Server, raw:
     }
     let .Some(session) = server.sessions.remove(ws.session) else {
         return hemium.bidi.error_response(id, "invalid session id", "No such session")
+    }
+    if session.android.media_bidi && method != "session.subscribe" && method != "session.unsubscribe" && method != "session.status" {
+        server.sessions.insert(ws.session.clone(), move session)
+        return hemium.bidi.error_response(id, "unknown command", "Only media subscriptions are supported on Android")
     }
     hemium.events.command_started(mut session.state, method, wall)
     let result = ""

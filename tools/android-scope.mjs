@@ -81,7 +81,7 @@ const output = [
   '## Mobile methods outside the native registry', '',
   'Names below omit the `mobile:` prefix. Use the optional [external driver](../README.md#use-an-installed-appium-driver) ' +
     'when a test needs other UiAutomator2 features. Device setup and driver restrictions still apply.', '',
-  ...absent.map(name => '- ' + format(name)), '',
+  ...(absent.length ? absent.map(name => '- ' + format(name)) : ['All mobile method names are registered.']), '',
   '## Additional HTTP routes outside the native registry', '',
   ...(unlisted.length ? unlisted.map(row => row.name).sort().map(name => '- ' + format(name))
     : ['All additional route names are registered. See the emulator checks for supported options and limits.']), '',
