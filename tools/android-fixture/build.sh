@@ -9,7 +9,7 @@ sdk="$ANDROID_HOME/platforms/android-35/android.jar"
 tools="$ANDROID_HOME/build-tools/35.0.0"
 temp="$(mktemp -d)"
 trap 'rm -rf -- "$temp"' EXIT
-javac --release 8 -classpath "$sdk" -d "$temp" "$src/MainActivity.java"
+javac --release 8 -classpath "$sdk" -d "$temp" "$src/MainActivity.java" "$src/ProbeReceiver.java" "$src/ProbeService.java"
 "$tools/d8" --lib "$sdk" --min-api 26 --output "$temp" "$temp"/org/hemium/fixture/*.class
 "$tools/aapt2" compile --dir "$src/res" -o "$temp/resources.zip"
 "$tools/aapt2" link -I "$sdk" --manifest "$src/AndroidManifest.xml" "$temp/resources.zip" -o "$temp/base.apk"

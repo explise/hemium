@@ -1,0 +1,169 @@
+namespace hemium.android
+
+// Legacy Appium IME commands: only validated installed ids reach adb.
+
+priv fn valid_ime(name: str) -> bool {
+    let parts = name.split("/")
+    if parts.len() != 2 { return false }
+    let pkg = parts[0]
+    let component = parts[1]
+    if pkg.starts_with(".") || !identifier(pkg, false) || component.is_empty() { return false }
+    let service = if component.starts_with(".") { component[1..component.len()].clone() } else { component.clone() }
+    !service.is_empty() && identifier(service, false)
+}
+
+priv fn parse_engines(raw: str) -> Vec<str> {
+    let engines: Vec<str> = []
+    for line in raw.split("\n") {
+        if line.is_empty() || line.starts_with(" ") { continue }
+        let trimmed = line.trim().clone()
+        if trimmed.is_empty() { continue }
+        let end = if trimmed.byte(trimmed.len() - 1) == 58 { trimmed.len() - 1 } else { trimmed.len() }
+        let id = trimmed[0..end].clone()
+        if valid_ime(id) { engines.push(id) }
+    }
+    engines
+}
+
+priv fn available_engines(d: Device) -> Result<Vec<str>,str> needs { std.sys.Process } {
+    let .Ok(raw) = invoke(d, ["shell", "ime", "list", "-a"]) else {
+        return .Err("Cannot list Android input methods")
+    }
+    .Ok(parse_engines(raw))
+}
+
+priv fn ime_verb(d: Device, verb: str, id: str) -> bool needs { std.sys.Process } {
+    if !valid_ime(id) { return false }
+    let .Ok(reply) = invoke(d, ["shell", "ime", verb.clone(), id.clone()]) else { return false }
+    !reply.contains("Error") && !reply.contains("Unknown")
+}
+
+priv fn active_engine(d: Device) -> Result<str,str> needs { std.sys.Process } {
+    let .Ok(raw) = invoke(d, ["shell", "settings", "get", "secure", "default_input_method"]) else {
+        return .Err("Cannot get the active Android input method")
+    }
+    let active = raw.trim().clone()
+    if active.is_empty() || active == "null" { return .Ok("null") }
+    if !valid_ime(active) { return .Err("Unexpected active Android input method") }
+    .Ok(active)
+}
+
+pub fn ime_command(d: Device, action: str, args: str) -> hemium.Reply needs { std.sys.Process } {
+    if action == "isIMEActivated" {
+        return hemium.ok("true")
+    }
+    if action == "availableIMEEngines" {
+        let engines = match available_engines(d) {
+            .Ok(items) => items,
+            .Err(message) => return hemium.err("unknown error", message),
+        }
+        return hemium.ok(std.json.encode(engines))
+    }
+    if action == "getActiveIMEEngine" {
+        let active = match active_engine(d) {
+            .Ok(value) => value,
+            .Err(message) => return hemium.err("unknown error", message),
+        }
+        return hemium.ok(hemium.quote(active))
+    }
+    if !emulator_serial(d.serial) { return hemium.err("invalid argument", "IME changes require an emulator") }
+    if action == "activateIMEEngine" {
+        let raw = hemium.field(args, "engine")
+        if raw.is_empty() || hemium.kind(raw) != "string" {
+            return hemium.err("invalid argument", "Expected an IME identifier")
+        }
+        let id = hemium.string(raw)
+        if !valid_ime(id) {
+            return hemium.err("invalid argument", "Expected an IME identifier")
+        }
+        let engines = match available_engines(d) {
+            .Ok(items) => items,
+            .Err(message) => return hemium.err("unknown error", message),
+        }
+        if !engines.contains(id) {
+            return hemium.err("invalid argument", "IME is not available")
+        }
+        if !ime_verb(d, "enable", id.clone()) {
+            return hemium.err("unknown error", "Cannot enable the Android input method")
+        }
+        if !ime_verb(d, "set", id) {
+            return hemium.err("unknown error", "Cannot activate the Android input method")
+        }
+        return hemium.ok("null")
+    }
+    if action == "deactivateIMEEngine" {
+        let active = match active_engine(d) {
+            .Ok(value) => value,
+            .Err(message) => return hemium.err("unknown error", message),
+        }
+        if active == "null" { return hemium.ok("null") }
+        let engines = match available_engines(d) {
+            .Ok(items) => items,
+            .Err(message) => return hemium.err("unknown error", message),
+        }
+        if !engines.contains(active) {
+            return hemium.err("unknown error", "Active Android input method is not installed")
+        }
+        if !ime_verb(d, "disable", active) {
+            return hemium.err("unknown error", "Cannot deactivate the Android input method")
+        }
+        return hemium.ok("null")
+    }
+    hemium.err("invalid argument", "Unsupported IME command")
+}
+
+// Match io.appium.settings' AppiumIME protocol on disposable emulators.
+// Restore the previous engine before returning, including on command failure.
+priv const HELPER_IME: str = "io.appium.settings/.AppiumIME"
+
+priv fn editor_action(raw: str) -> Option<str> {
+    if hemium.kind(raw) == "number" {
+        let code = std.num.parse_u64(raw) ?? std.u64.MAX
+        if code <= 2147483647 { return .Some(std.text.show(code)) }
+    }
+    let name = hemium.string(raw)
+    match name {
+        "normal" | "unspecified" | "none" | "go" | "search" | "send" | "next" | "done" | "previous" => .Some(name),
+        _ => .None,
+    }
+}
+
+priv fn helper_ime(d: Device, action: str, args: str) -> hemium.Reply needs { std.sys.Process, std.sys.Clock } {
+    if !emulator_serial(d.serial) { return hemium.err("invalid argument", "Expected a disposable emulator") }
+    let editor = action == "performEditorAction"
+    let code = editor_action(hemium.field(args, "action")) ?? ""
+    if editor && code.is_empty() { return hemium.err("invalid argument", "Expected a valid editor action") }
+    if !editor && !hemium.field(args, "contentType").is_empty() && hemium.text(args, "contentType") != "plaintext" {
+        return hemium.err("invalid argument", "Only plaintext clipboard content is supported")
+    }
+    let .Ok(before) = active_engine(d) else { return hemium.err("unknown error", "Cannot read current IME") }
+    let .Ok(enabled) = invoke(d, ["shell", "ime", "list", "-s"]) else {
+        return hemium.err("unknown error", "Cannot list enabled input methods")
+    }
+    let engines = parse_engines(enabled)
+    if !engines.contains(before) { return hemium.err("unknown error", "Cannot restore current IME") }
+    let changed = before != HELPER_IME
+    let enable = !engines.contains(HELPER_IME)
+    if enable && !ime_verb(d, "enable", HELPER_IME) {
+        return hemium.err("unknown error", "Install the Appium Settings helper APK on the emulator")
+    }
+    if changed && !ime_verb(d, "set", HELPER_IME) {
+        if enable { let _ = ime_verb(d, "disable", HELPER_IME) }
+        return hemium.err("unknown error", "Cannot select Appium Settings IME")
+    }
+    if changed { std.sys.Clock.sleep(std.time.nanos(300000000)) }
+    let result = if editor {
+        invoke(d, ["shell", "input", "text", "/$code/"])
+    } else {
+        invoke(d, ["shell", "am", "broadcast", "-n", "io.appium.settings/.receivers.ClipboardReceiver",
+            "-a", "io.appium.settings.clipboard.get"])
+    }
+    let restored = !changed || ime_verb(d, "set", before)
+    let disabled = !enable || ime_verb(d, "disable", HELPER_IME)
+    if !restored || !disabled { return hemium.err("unknown error", "Failed to restore the original IME") }
+    let .Ok(output) = result else { return hemium.err("unknown error", "Appium Settings operation failed") }
+    if editor { return hemium.ok("null") }
+    let parts = output.split("data=\"")
+    if parts.len() != 2 || !parts[1].contains("\"") { return hemium.err("unknown error", "Clipboard data unavailable") }
+    hemium.ok(hemium.quote(parts[1].split("\"")[0].trim()))
+}

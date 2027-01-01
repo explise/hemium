@@ -1,0 +1,150 @@
+// Emulator-only motion controls. Real devices reject the emulator console.
+namespace hemium.android
+
+priv fn sensor_arity(name: str) -> u64 {
+    if name == "magnetic-field-uncalibrated" || name == "gyroscope-uncalibrated" { return 6 }
+    if name == "rgbc-light" { return 4 }
+    if name == "acceleration" || name == "gyroscope" || name == "magnetic-field" || name == "orientation" { return 3 }
+    if name == "temperature" || name == "proximity" || name == "light" || name == "pressure" ||
+        name == "humidity" || name == "hinge-angle0" || name == "hinge-angle1" || name == "hinge-angle2" ||
+        name == "heart-rate" { return 1 }
+    0
+}
+
+priv fn sensor_bounds(name: str) -> Vec<f64> {
+    if name == "humidity" || name == "proximity" { return [0.0, 100.0] }
+    if name == "heart-rate" { return [0.0, 300.0] }
+    if name == "hinge-angle0" || name == "hinge-angle1" || name == "hinge-angle2" { return [0.0, 360.0] }
+    if name == "rgbc-light" || name == "light" { return [0.0, 1000000.0] }
+    if name == "temperature" { return [-273.15, 10000.0] }
+    if name == "pressure" { return [0.0, 10000.0] }
+    if name == "orientation" { return [-360.0, 360.0] }
+    if name == "acceleration" { return [-1000.0, 1000.0] }
+    if name == "gyroscope" || name == "gyroscope-uncalibrated" { return [-10000.0, 10000.0] }
+    if name == "magnetic-field" || name == "magnetic-field-uncalibrated" { return [-100000.0, 100000.0] }
+    return [-1000000.0, 1000000.0]
+}
+
+priv fn parse_values(sensor: str, raw: str) -> Result<Vec<f64>,str> {
+    let expected = sensor_arity(sensor)
+    if expected == 0 { return .Err("Unknown emulator sensor") }
+    let parts = raw.split(":")
+    if parts.len() != expected { return .Err("Unexpected sensor value count") }
+    let bounds = sensor_bounds(sensor)
+    let values: Vec<f64> = []
+    for part in parts {
+        if part.is_empty() { return .Err("Expected finite sensor values") }
+        let .Ok(number) = try std.num.parse_f64(part) else { return .Err("Expected finite sensor values") }
+        if !std.f64.is_finite(number) || number < bounds[0] || number > bounds[1] {
+            return .Err("Sensor value out of range")
+        }
+        values.push(number)
+    }
+    .Ok(move values)
+}
+
+priv fn join_numbers(values: Vec<f64>) -> str {
+    let out = ""
+    let index = 0u64
+    for value in values {
+        if index > 0 { out.push(":") }
+        out.push(std.text.show(value))
+        index += 1
+    }
+    out
+}
+
+priv fn parse_reading(sensor: str, output: str) -> Result<Vec<f64>,str> {
+    let text = output.replace("\r", "").trim()
+    if text.ends_with("\nOK") { text = text[0..text.len()-3].trim() }
+    let prefix = "${sensor} = "
+    if !text.starts_with(prefix) || text.contains("\n") || text.contains("\r") {
+        return .Err("Unexpected emulator sensor response")
+    }
+    parse_values(sensor, text[prefix.len()..text.len()].clone())
+}
+
+priv fn sensor_name(raw: str) -> Result<str,str> {
+    if !hemium.support.has_json_value(raw) || hemium.kind(raw) != "string" {
+        return .Err("Expected a sensor name")
+    }
+    let name = hemium.string(raw)
+    if sensor_arity(name) == 0 { return .Err("Unknown emulator sensor") }
+    .Ok(move name)
+}
+
+priv fn sensor_value(raw: str) -> Result<str,str> {
+    if !hemium.support.has_json_value(raw) { return .Err("Expected a sensor value") }
+    if hemium.kind(raw) == "string" { return .Ok(hemium.string(raw)) }
+    if hemium.kind(raw) == "number" { return .Ok(raw.clone()) }
+    .Err("Expected a sensor value as a string or number")
+}
+
+priv fn sensor_set(d: Device, args: str) -> hemium.Reply needs { std.sys.Process } {
+    let .Ok(sensor) = sensor_name(hemium.field(args, "sensorType")) else {
+        return hemium.err("invalid argument", "Expected a supported sensor name")
+    }
+    let .Ok(raw) = sensor_value(hemium.field(args, "value")) else {
+        return hemium.err("invalid argument", "Expected a finite sensor value")
+    }
+    let .Ok(values) = parse_values(sensor, raw) else {
+        return hemium.err("invalid argument", "Sensor value must match the sensor arity and bounds")
+    }
+    let .Ok(output) = invoke(d, ["emu", "sensor", "set", sensor, join_numbers(values)]) else {
+        return hemium.err("unknown error", "Cannot set the emulator sensor")
+    }
+    if output != "OK" && !output.is_empty() { return hemium.err("unknown error", "Cannot set the emulator sensor") }
+    hemium.ok("null")
+}
+
+priv fn sensor_get(d: Device, args: str) -> hemium.Reply needs { std.sys.Process } {
+    let .Ok(sensor) = sensor_name(hemium.field(args, "sensorType")) else {
+        return hemium.err("invalid argument", "Expected a supported sensor name")
+    }
+    let .Ok(output) = invoke(d, ["emu", "sensor", "get", sensor.clone()]) else {
+        return hemium.err("unknown error", "Cannot read the emulator sensor")
+    }
+    let .Ok(values) = parse_reading(sensor, output) else {
+        return hemium.err("unknown error", "Unexpected emulator sensor response")
+    }
+    hemium.ok(std.json.encode(values))
+}
+
+// Swing the screen axis closest to horizontal. Always restore the reading,
+// including when a later console operation fails.
+priv fn shake(d: Device, args: str) -> hemium.Reply needs { std.sys.Process, std.sys.Clock } {
+    let raw = hemium.field(args, "durationMs")
+    let ms = if raw.is_empty() { 3000u64 } else { std.num.parse_u64(raw) ?? 0 }
+    if ms < 500 || ms > 60000 { return hemium.err("invalid argument", "Expected 500 to 60000 milliseconds") }
+    let .Ok(output) = invoke(d, ["emu", "sensor", "get", "acceleration"]) else {
+        return hemium.err("unknown error", "Cannot read the accelerometer")
+    }
+    let .Ok(values) = parse_reading("acceleration", output) else {
+        return hemium.err("unknown error", "Cannot parse the accelerometer")
+    }
+    let initial = join_numbers(values)
+    let axis = if values[0]*values[0] <= values[1]*values[1] { 0u64 } else { 1u64 }
+    let origin = values[axis]
+    let failed = false
+    let count = (ms+75)/150
+    for i in 0..count {
+        values[axis] = origin + (if i % 2 == 0 { 33.0 } else { -33.0 })
+        let result = invoke(d, ["emu", "sensor", "set", "acceleration", join_numbers(values)])
+        if !console_success(result) { failed = true; break }
+        std.sys.Clock.sleep(std.time.nanos(ms*1000000/count))
+    }
+    let restore = invoke(d, ["emu", "sensor", "set", "acceleration", initial])
+    if !console_success(restore) { return hemium.err("unknown error", "Cannot restore the accelerometer") }
+    if failed { return hemium.err("unknown error", "Cannot shake the emulator") }
+    hemium.ok("null")
+}
+
+priv fn motion_command(d: Device, action: str, args: str) -> hemium.Reply needs { std.sys.Process, std.sys.Clock } {
+    if !emulator_serial(d.serial) { return hemium.err("invalid argument", "Expected an Android emulator") }
+    match action {
+        "sensorSet" => sensor_set(d, args),
+        "sensorGet" => sensor_get(d, args),
+        "shake" => shake(d, args),
+        _ => hemium.err("invalid argument", "Unknown motion action"),
+    }
+}

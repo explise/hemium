@@ -1,0 +1,69 @@
+namespace hemium.android
+
+test "android_power permits only disposable emulator serials" {
+    assert emulator_serial("emulator-5554")
+    assert emulator_serial("emulator-0")
+    assert emulator_serial("emulator-123")
+    for serial in ["", "emulator", "emulator-", "emulator-abc", "emulator-5554:5555",
+                   "EMULATOR-5554", "R58M12345", " emulator-5554", "emulator-5554 "] {
+        assert !emulator_serial(serial)
+    }
+}
+
+test "android_power parser helpers reject coercions" {
+    assert (power_state("\"on\"") ?? "") == "on"
+    assert (power_state("\"off\"") ?? "") == "off"
+    assert power_state("\"On\"") is .None
+    assert power_state("true") is .None
+    assert power_state("\"on \"") is .None
+    assert (power_capacity("0") ?? 999) == 0
+    assert (power_capacity("100") ?? 999) == 100
+    for raw in ["-1", "101", "1.0", "1e2", "050", "\"5\"", "true"] {
+        assert power_capacity(raw) is .None
+    }
+}
+
+test "android_power powerAc validates state and builds fixed emulator arguments" {
+    let .Ok(on) = power_command("powerAc", "{\"state\":\"on\"}") else { assert false; return }
+    assert on.len() == 4
+    assert on[0] == "emu"
+    assert on[1] == "power"
+    assert on[2] == "ac"
+    assert on[3] == "on"
+    let .Ok(off) = power_command("powerAc", "{\"state\":\"off\"}") else { assert false; return }
+    assert off.len() == 4
+    assert off[3] == "off"
+    for raw in ["\"ON\"", "\"off \"", "\"\"", "true", "1", "null", "[]", "{}"] {
+        assert power_command("powerAc", "{\"state\":$raw}").is_err()
+    }
+    assert power_command("powerAc", "{}").is_err()
+    assert power_command("powerAc", "[]").is_err()
+    assert power_command("powerAc", "null").is_err()
+    assert power_command("powerAc", "\"on\"").is_err()
+    assert power_command("powerAc", "").is_err()
+}
+
+test "android_power powerCapacity accepts only integer percentages in range" {
+    for raw in ["0", "42", "100"] {
+        let .Ok(argv) = power_command("powerCapacity", "{\"percent\":$raw}") else { assert false; return }
+        assert argv.len() == 4
+        assert argv[0] == "emu"
+        assert argv[1] == "power"
+        assert argv[2] == "capacity"
+        assert argv[3] == raw
+    }
+    for raw in ["-1", "101", "1.5", "50.0", "1e2", "050", "\"50\"", "true", "null", "[]", "{}", "18446744073709551616"] {
+        assert power_command("powerCapacity", "{\"percent\":$raw}").is_err()
+    }
+    assert power_command("powerCapacity", "{}").is_err()
+    assert power_command("powerCapacity", "[]").is_err()
+}
+
+test "android_power rejects unknown actions and non-object arguments" {
+    for action in ["", "powerac", "power_ac", "mobile: powerAc", "powerCapacity "] {
+        assert power_command(action, "{}").is_err()
+    }
+    for args in ["", "null", "[]", "\"on\""] {
+        assert power_command("powerAc", args).is_err()
+    }
+}

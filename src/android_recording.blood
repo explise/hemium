@@ -1,0 +1,101 @@
+// Emulator screenrecord. Only the server-generated session UUID selects the
+// file. No client paths, uploads, shell snippets or process IDs are accepted.
+namespace hemium.android
+
+priv fn recording_file(session: str) -> str {
+    if session.len() != 36 { return "" }
+    for i in 0..36 {
+        let b = session.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != 45 { return "" }
+        } else if !std.text.is_ascii_digit(b) && (b < 97 || b > 102) { return "" }
+    }
+    "/data/local/tmp/hemium-$session.mp4"
+}
+
+priv fn recording_flags(opts: str) -> Option<str> {
+    let fields = hemium.obj(opts)
+    for name in fields.keys_view() {
+        if name == "forceRestart" || name == "bugReport" {
+            if hemium.kind(hemium.read(fields, name)) != "boolean" { return .None }
+        } else if name != "timeLimit" && name != "bitRate" && name != "videoSize" { return .None }
+    }
+    let seconds = std.num.parse_u64(fields.get("timeLimit") ?? "30") ?? 0
+    let rate = std.num.parse_u64(fields.get("bitRate") ?? "2000000") ?? 0
+    if seconds < 1 || seconds > 180 || rate < 100000 || rate > 20000000 || rate * seconds > 96000000 { return .None }
+    let flags = "--time-limit $seconds --bit-rate $rate"
+    if fields.contains("videoSize") {
+        let parts = hemium.text(opts, "videoSize").split("x")
+        if parts.len() != 2 { return .None }
+        let width = std.num.parse_u64(parts[0]) ?? 0
+        let height = std.num.parse_u64(parts[1]) ?? 0
+        if width < 16 || height < 16 || width > 4096 || height > 4096 { return .None }
+        flags.push(" --size ${width}x$height")
+    }
+    if hemium.read(fields, "bugReport") == "true" { flags.push(" --bugreport") }
+    .Some(flags)
+}
+
+// Match the exact output path before signaling. Other recordings on the
+// emulator are unrelated, even if they started during this session.
+priv fn finish_recording(d: Device, discard: bool) -> hemium.Reply needs { std.sys.Process } {
+    let file = d.recording.clone()
+    if file.is_empty() { return hemium.ok("\"\"") }
+    if invoke(d, ["shell", "test", "-f", file.clone()]).is_err() { return hemium.ok("\"\"") }
+    if invoke(d, ["shell", "pidof", "screenrecord"]) is .Ok(ids) {
+        for raw in ids.split(" ") {
+            let pid = std.num.parse_u64(raw) ?? 0
+            if pid <= 1 { continue }
+            let path = "/proc/$pid/cmdline"
+            let .Ok(cmd) = invoke(d, ["shell", "cat", path.clone()]) else { continue }
+            if !cmd.contains(file) { continue }
+            if invoke(d, ["shell", "kill", "-2", std.text.show(pid)]).is_err() {
+                return hemium.err("unknown error", "Cannot stop the session recording")
+            }
+            // Wait on-device so teardown can also run during server shutdown.
+            let wait = "for i in 1 2 3 4 5 6 7 8 9 10; do test -e $path || exit 0; sleep 0.2; done"
+            let _ = invoke(d, ["shell", wait])
+            if invoke(d, ["shell", "cat", path]) is .Ok(still) {
+                if still.contains(file) { return hemium.err("timeout", "Screen recording has not finished") }
+            }
+        }
+    }
+    let data = ""
+    if !discard {
+        let .Ok(raw) = invoke(d, ["shell", "stat", "-c", "%s", file.clone()]) else {
+            return hemium.err("unknown error", "Cannot inspect recording")
+        }
+        let size = std.num.parse_u64(raw) ?? 0
+        if size < 12 || size > 16777216 { return hemium.err("unknown error", "Empty or oversized screen recording") }
+        let .Ok(encoded) = invoke(d, ["exec-out", "base64", file.clone()], 30000) else {
+            return hemium.err("unknown error", "Cannot retrieve recording")
+        }
+        data = encoded.replace("\n", "").replace("\r", "")
+        if data.len() != ((size+2)/3)*4 { return hemium.err("unknown error", "Incomplete screen recording") }
+    }
+    if invoke(d, ["shell", "rm", "-f", file]).is_err() {
+        return hemium.err("unknown error", "Cannot remove session recording")
+    }
+    hemium.ok(hemium.quote(data))
+}
+
+priv fn recording_command(d: Device, action: str, args: str) -> hemium.Reply needs { std.sys.Process, std.sys.Clock } {
+    if d.recording.is_empty() { return hemium.err("invalid argument", "Recording requires an emulator session") }
+    let opts = hemium.field(args, "options")
+    if opts.is_empty() { opts = "{}" }
+    if hemium.kind(opts) != "object" { return hemium.err("invalid argument", "Expected recording options") }
+    if action == "stopRecordingScreen" {
+        if !hemium.obj(opts).is_empty() { return hemium.err("invalid argument", "Only inline MP4 output is supported") }
+        return finish_recording(d, false)
+    }
+    let .Some(flags) = recording_flags(opts) else { return hemium.err("invalid argument", "Invalid or excessive recording options") }
+    let previous = finish_recording(d, hemium.field(opts, "forceRestart") == "true")
+    if previous.status != 200 { return previous }
+    let cmd = "screenrecord $flags ${d.recording} </dev/null >/dev/null 2>&1 &"
+    if invoke(d, ["shell", "-n", cmd]).is_err() { return hemium.err("unknown error", "Cannot start recording") }
+    for i in 0..15 {
+        std.sys.Clock.sleep(std.time.nanos(100000000))
+        if invoke(d, ["shell", "test", "-f", d.recording.clone()]).is_ok() { return previous }
+    }
+    hemium.err("unknown error", "Emulator did not start recording")
+}

@@ -1,0 +1,76 @@
+namespace hemium.android
+
+priv fn emulator_serial(serial: str) -> bool {
+    if !serial.starts_with("emulator-") { return false }
+    let port = serial[9..serial.len()]
+    if port.is_empty() { return false }
+    for i in 0..port.len() {
+        if !std.text.is_ascii_digit(port.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn power_state(raw: str) -> Option<str> {
+    if hemium.kind(raw) != "string" { return .None }
+    let state = hemium.string(raw)
+    if state == "on" || state == "off" { return .Some(state) }
+    .None
+}
+
+priv fn power_capacity(raw: str) -> Option<u64> {
+    if hemium.kind(raw) != "number" { return .None }
+    let percent = std.num.parse_u64(raw) ?? std.u64.MAX
+    if percent > 100 || std.text.show(percent) != raw { return .None }
+    .Some(percent)
+}
+
+priv fn power_command(action: str, args: str) -> Result<Vec<str>, str> {
+    if action != "powerAc" && action != "powerCapacity" {
+        return .Err("Expected powerAc or powerCapacity")
+    }
+    if args.is_empty() || hemium.kind(args) != "object" {
+        return .Err("Expected a JSON argument object")
+    }
+    if action == "powerAc" {
+        let state = power_state(hemium.field(args, "state")) ?? ""
+        if state.is_empty() { return .Err("Expected state to be on or off") }
+        let argv: Vec<str> = ["emu", "power", "ac", state]
+        return .Ok(argv)
+    }
+    let percent = power_capacity(hemium.field(args, "percent")) ?? std.u64.MAX
+    if percent > 100 { return .Err("Expected percent to be an integer from 0 to 100") }
+    let argv: Vec<str> = ["emu", "power", "capacity", std.text.show(percent)]
+    .Ok(argv)
+}
+
+pub fn emulator_power(d: Device, action: str, args: str) -> hemium.Reply needs { std.sys.Process } {
+    if !emulator_serial(d.serial.clone()) {
+        return hemium.err("invalid argument", "Power controls require an Android emulator")
+    }
+    let argv = match power_command(action, args) {
+        .Ok(argv) => argv,
+        .Err(message) => return hemium.err("invalid argument", message),
+    }
+    if !console_success(invoke(d, argv)) {
+        return hemium.err("unknown error", "The emulator rejected the power command")
+    }
+    hemium.ok("null")
+}
+
+priv fn console_success(result: Result<str,str>) -> bool {
+    let .Ok(out) = result else { return false }
+    out.is_empty() || out == "OK"
+}
+
+priv fn simulated_finger(d: Device, args: str) -> hemium.Reply needs { std.sys.Process } {
+    let value = hemium.field(args, "fingerprintId")
+    let raw = if hemium.kind(value) == "string" { hemium.string(value) } else { value.clone() }
+    let id = std.num.parse_u64(raw) ?? 0
+    if !emulator_serial(d.serial) || id == 0 || id > 2147483647 {
+        return hemium.err("invalid argument", "Expected a positive virtual fingerprint ID on an emulator")
+    }
+    if !console_success(invoke(d, ["emu", "finger", "touch", std.text.show(id)])) {
+        return hemium.err("unknown error", "Emulator rejected the simulated touch")
+    }
+    hemium.ok("null")
+}

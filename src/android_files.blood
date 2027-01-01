@@ -1,0 +1,77 @@
+// A flat transfer folder under shared storage for each disposable emulator
+// session. No access to host paths, private app storage or other sessions.
+namespace hemium.android
+
+priv fn transfer_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 || name.starts_with(".") || name.starts_with("-") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_digit(c) && !std.text.is_ascii_alpha(c) && c != 45 && c != 46 && c != 95 { return false }
+    }
+    true
+}
+
+priv fn transfer_read(d: Device, path: str) -> Option<str> needs { std.sys.Process } {
+    let .Ok(raw) = invoke(d, ["shell", "stat", "-c", "%s", path.clone()]) else { return .None }
+    let size = std.num.parse_u64(raw) ?? std.u64.MAX
+    if size > 1048576 { return .None }
+    let .Ok(result) = invoke(d, ["exec-out", "base64", path.clone()]) else { return .None }
+    let data = result.replace("\n", "").replace("\r", "")
+    if data.len() != ((size+2)/3)*4 || hemium.images.base64_decode(data).len() != size { return .None }
+    .Some(data)
+}
+
+priv fn transfer_folder(d: Device) -> hemium.Reply needs { std.sys.Process } {
+    let .Ok(raw) = invoke(d, ["shell", "ls", "-1", d.transfer.clone()]) else {
+        return hemium.err("unknown error", "Cannot list the transfer folder")
+    }
+    let archive = zip.Archive.new()
+    let total = 0u64
+    let entries = raw.split("\n")
+    if entries.len() > 64 { return hemium.err("invalid argument", "Expected at most 64 files") }
+    for name in entries {
+        if name.is_empty() { continue }
+        if !transfer_name(name) { return hemium.err("invalid argument", "Invalid transfer file name") }
+        let .Some(content) = transfer_read(d, "${d.transfer}/$name") else {
+            return hemium.err("unknown error", "Cannot read a transfer file")
+        }
+        let bytes = hemium.images.base64_decode(content)
+        total += bytes.len()
+        if total > 4194304 { return hemium.err("invalid argument", "Transfer folder exceeds 4 MiB") }
+        if (try archive.put(name, bytes, .Stored)).is_err() { return hemium.err("unknown error", "Cannot create ZIP") }
+    }
+    hemium.ok(hemium.quote(hemium.images.base64_encode(archive.to_bytes())))
+}
+
+priv fn file_command(d: Device, action: str, args: str) -> hemium.Reply needs { std.sys.Process } {
+    let root = d.transfer.clone()
+    let path = if hemium.field(args, "remotePath").is_empty() { hemium.text(args, "path") } else { hemium.text(args, "remotePath") }
+    if root.is_empty() { return hemium.err("invalid argument", "Expected an Android emulator") }
+    if action == "pullFolder" && (path == root || path == "$root/") { return transfer_folder(d) }
+    if !path.starts_with("$root/") || !transfer_name(path[root.len()+1..path.len()]) {
+        return hemium.err("invalid argument", "Expected a simple file name inside hemium:transferDirectory")
+    }
+    if action == "pushFile" {
+        let input = if hemium.field(args, "payload").is_empty() { hemium.field(args, "data") } else { hemium.field(args, "payload") }
+        let payload = hemium.string(input)
+        if hemium.kind(input) != "string" || payload.len() > 65536 ||
+            hemium.images.base64_encode(hemium.images.base64_decode(payload)) != payload {
+            return hemium.err("invalid argument", "Expected canonical base64 for up to 48 KiB")
+        }
+        if invoke(d, ["shell", "mkdir", "-p", root]).is_err() ||
+            invoke(d, ["shell", "echo '$payload' | base64 -d > $path"]).is_err() {
+            return hemium.err("unknown error", "Cannot write the transfer file")
+        }
+        return hemium.ok("null")
+    }
+    if action == "deleteFile" {
+        if invoke(d, ["shell", "test", "-f", path.clone()]).is_err() { return hemium.ok("false") }
+        if invoke(d, ["shell", "rm", path]).is_err() { return hemium.err("unknown error", "Cannot delete the transfer file") }
+        return hemium.ok("true")
+    }
+    if action == "pullFile" {
+        let .Some(data) = transfer_read(d, path) else { return hemium.err("unknown error", "Expected a readable file up to 1 MiB") }
+        return hemium.ok(hemium.quote(data))
+    }
+    hemium.err("invalid argument", "Expected this session's transfer folder")
+}

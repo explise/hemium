@@ -1,0 +1,29 @@
+namespace hemium.android
+
+test "android_radios parses connection masks and network types" {
+    assert connection_mask(true, true, true) == 1
+    assert connection_mask(false, false, false) == 0
+    assert connection_mask(false, true, false) == 2
+    assert connection_mask(false, false, true) == 4
+    assert connection_mask(false, true, true) == 6
+    for raw in ["0", "1", "2", "3", "4", "5", "6", "7"] {
+        let .Some(value) = network_type(raw) else { assert false; return }
+        assert value == (std.num.parse_u64(raw) ?? 8)
+    }
+    for raw in ["", "+1", " 1", "1 ", "-1", "1.5", "8", "true", "null"] {
+        assert network_type(raw) is .None
+    }
+}
+
+test "android_radios validates connectivity option booleans" {
+    assert connectivity_opt("{}", "wifi") is .Ok(.None)
+    let .Ok(wifi) = connectivity_opt(r#"{"wifi":true}"#, "wifi") else { assert false; return }
+    let .Some(enabled) = wifi else { assert false; return }
+    assert enabled == true
+    let .Ok(data) = connectivity_opt(r#"{"data":false}"#, "data") else { assert false; return }
+    let .Some(enabled_data) = data else { assert false; return }
+    assert enabled_data == false
+    for args in [r#"{"wifi":"true"}"#, r#"{"wifi":1}"#, r#"{"wifi":null}"#, r#"{"wifi":[]}"#] {
+        assert connectivity_opt(args, "wifi").is_err()
+    }
+}

@@ -1,0 +1,12 @@
+namespace hemium.android
+
+test "android_recording accepts only a server UUID and bounded recording flags" {
+    assert recording_file("a1234567-9876-4432-b123-abcde1234567").ends_with(".mp4")
+    for bad in ["", "../demo", "11234567-9876-4432-b123-abcde123456;"] { assert recording_file(bad).is_empty() }
+    let flags = recording_flags(r#"{"timeLimit":5,"bitRate":4000000,"videoSize":"360x640","bugReport":true}"#)
+    assert (flags ?? "") == "--time-limit 5 --bit-rate 4000000 --size 360x640 --bugreport"
+    for raw in [r#"{"videoSize":"360x640;id"}"#,r#"{"timeLimit":0}"#,r#"{"timeLimit":181}"#,
+        r#"{"forceRestart":1}"#,r#"{"remotePath":"file"}"#,r#"{"bitRate":20000000,"timeLimit":100}"#] {
+        assert recording_flags(raw) is .None
+    }
+}

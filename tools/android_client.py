@@ -6,12 +6,15 @@ The script starts Hemium, exercises Android Settings and ends its own session.
 import argparse
 import base64
 from datetime import datetime
+import io
 import json
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import time
+import zipfile
 from xml.etree import ElementTree
 
 from appium import webdriver
@@ -30,6 +33,7 @@ class AndroidClient(webdriver.Remote):
     """Record only mobile extensions for which the real server returned success."""
     def __init__(self, *args, **kwargs):
         self.mobile_methods = set()
+        self.unavailable = set()
         super().__init__(*args, **kwargs)
 
     def execute_script(self, script, *args):
@@ -147,7 +151,206 @@ def exercise_full_reset(port, args):
     print("Full reset launched the named APK and uninstalled it at quit", flush=True)
 
 
-def exercise_legacy(port, driver):
+def exercise_emulator(driver, check, args):
+    """Only run on a disposable emulator with Appium Settings installed."""
+    pkg = "org.hemium.fixture"
+    wait = WebDriverWait(driver, 8, poll_frequency=.25)
+
+    def adb(*command):
+        return subprocess.check_output(["adb", "-P", str(args.adb_port), "-s", args.serial, "shell", *command],
+                                       text=True, timeout=5)
+
+    def mobile(name, **opts):
+        return driver.execute_script("mobile: " + name, opts)
+
+    def legacy(path, **opts):
+        return check("/appium/device/" + path, opts)
+
+    def power(level, plugged):
+        wait.until(lambda _: round(mobile("batteryInfo")["level"] * 100) == level)
+        assert ("AC powered: " + str(plugged).lower()) in adb("dumpsys", "battery")
+
+    initial = mobile("batteryInfo")
+    was_plugged = "AC powered: true" in adb("dumpsys", "battery")
+    try:
+        mobile("powerAc", state="off")
+        mobile("powerCapacity", percent=61)
+        power(61, False)
+        legacy("power_ac", state="on")
+        legacy("power_capacity", percent=76)
+        power(76, True)
+    finally:
+        mobile("powerAc", state="on" if was_plugged else "off")
+        mobile("powerCapacity", percent=round(initial["level"] * 100))
+    print("Battery changes and readback verified", flush=True)
+
+    def sensor():
+        return mobile("sensorGet", sensorType="acceleration")
+
+    original = sensor()
+    try:
+        mobile("sensorSet", sensorType="acceleration", value="0:9.5:1")
+        assert sensor() == [0, 9.5, 1]
+        mobile("shake", durationMs=600)
+        assert sensor() == [0, 9.5, 1]
+    finally:
+        mobile("sensorSet", sensorType="acceleration", value=":".join(map(str, original)))
+    mobile("fingerprint", fingerprintId=17)
+    legacy("finger_print", fingerprintId=18)
+    print("Sensor readback, shake restoration and virtual finger commands verified", flush=True)
+
+    engine = check("/ime/active_engine")
+    engines = check("/ime/available_engines")
+    assert engine in engines and check("/ime/activated") is True
+    helper = "io.appium.settings/.AppiumIME"
+    assert helper in engines, engines
+    try:
+        check("/ime/activate", {"engine": helper})
+        assert check("/ime/active_engine") == helper
+        check("/ime/deactivate", {})
+    finally:
+        check("/ime/activate", {"engine": engine})
+    driver.find_element(AppiumBy.ACCESSIBILITY_ID, "Input").click()
+    mobile("performEditorAction", action="done")
+    content = base64.b64encode(b"Hemium clipboard").decode()
+    mobile("setClipboard", content=content, contentType="plaintext", label="fixture")
+    assert mobile("getClipboard") == content
+    assert legacy("get_clipboard", contentType="plaintext") == content
+    assert check("/ime/active_engine") == engine
+    print("Input methods, editor action and plaintext clipboard round trip verified", flush=True)
+
+    permission = "android.permission.POST_NOTIFICATIONS"
+    assert permission in mobile("getPermissions", type="requested", appPackage=pkg)
+    try:
+        mobile("changePermissions", permissions=[permission], action="grant", target="pm")
+        assert permission in mobile("getPermissions", type="granted")
+    finally:
+        mobile("changePermissions", permissions=permission, action="revoke")
+    assert permission in mobile("getPermissions", type="denied")
+    mobile("installMultipleApks", apks=["form"], options={"replace": True})
+    driver.activate_app(pkg)
+    wait.until(lambda _: driver.current_package == pkg)
+    assert check("/log/types") == ["logcat"]
+    logs = check("/log", {"type": "logcat"})
+    assert logs and all(isinstance(row["timestamp"], int) and row["message"] for row in logs)
+    mobile("sendTrimMemory", pkg=pkg, level="RUNNING_LOW")
+    mobile("deviceidle", action="whitelistAdd", packages=pkg)
+    mobile("deviceidle", action="whitelistRemove", packages=[pkg])
+    bluetooth = adb("settings", "get", "global", "bluetooth_on").strip()
+    mobile("bluetooth", action="enable" if bluetooth in ("1", "2") else "disable")
+    if "feature:android.hardware.nfc" in adb("pm", "list", "features").splitlines():
+        enabled = "enabled" in adb("cmd", "nfc", "status").lower()
+        mobile("nfc", action="enable" if enabled else "disable")
+    else:
+        driver.unavailable.add("mobile: nfc")
+    print("Test app permissions, install-multiple, logcat and device state commands verified", flush=True)
+
+    mobile("lock")
+    wait.until(lambda _: mobile("isLocked"))
+    mobile("unlock")
+    assert not mobile("isLocked")
+    legacy("lock")
+    wait.until(lambda _: mobile("isLocked"))
+    legacy("unlock")
+    assert not mobile("isLocked")
+    print("Simple emulator sleep and wake verified", flush=True)
+
+    gps = mobile("isGpsEnabled")
+    mobile("toggleGps")
+    wait.until(lambda _: mobile("isGpsEnabled") != gps)
+    legacy("toggle_location_services")
+    wait.until(lambda _: mobile("isGpsEnabled") == gps)
+    folder = driver.capabilities["hemium:transferDirectory"]
+    path = folder + "/test.bin"
+    payload = b"Hemium\0\xff"
+    encoded = base64.b64encode(payload).decode()
+    mobile("pushFile", remotePath=path, payload=encoded)
+    assert mobile("pullFile", remotePath=path) == encoded
+    zipped = mobile("pullFolder", remotePath=folder)
+    with zipfile.ZipFile(io.BytesIO(base64.b64decode(zipped, validate=True))) as archive:
+        assert archive.namelist() == ["test.bin"] and archive.read("test.bin") == payload
+    assert mobile("deleteFile", remotePath=path) is True
+    assert mobile("deleteFile", remotePath=path) is False
+    driver.push_file(path, base64data=encoded)
+    assert driver.pull_file(path) == encoded
+    with zipfile.ZipFile(io.BytesIO(base64.b64decode(driver.pull_folder(folder), validate=True))) as archive:
+        assert archive.read("test.bin") == payload
+    assert mobile("deleteFile", remotePath=path) is True
+    print("Session file, ZIP folder and deletion verified", flush=True)
+
+    response = mobile("broadcast", action=pkg + ".PROBE", component=pkg + "/.ProbeReceiver",
+                      mimeType="text/plain", identifier="check-1",
+                      extras=[["i", "count", "42"], ["s", "message", "Hello Android"], ["z", "ready", "true"]])
+    assert "result=42" in response, response
+    component = pkg + "/.ProbeService"
+    assert "Starting service" in mobile("startService", intent=component)
+    assert "Service stopped" in mobile("stopService", component=component)
+    print("Explicit broadcast, typed extras and service lifecycle verified", flush=True)
+
+    assert check("/appium/start_recording_screen", {"options": {
+        "timeLimit": 8, "bitRate": 1500000, "videoSize": "360x640"
+    }}) == ""
+    try:
+        driver.find_element(AppiumBy.ACCESSIBILITY_ID, "Input").click()
+        time.sleep(1)
+    finally:
+        recording = check("/appium/stop_recording_screen", {})
+    mp4 = base64.b64decode(recording, validate=True)
+    assert mp4[4:8] == b"ftyp" and b"moov" in mp4 and b"mdat" in mp4 and len(mp4) > 1024
+    if shutil.which("ffprobe"):
+        result = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                 "stream=width,height,codec_name", "-of", "json", "-i", "pipe:0"],
+                                input=mp4, capture_output=True, check=True, timeout=8)
+        stream = json.loads(result.stdout)["streams"][0]
+        assert (stream["width"], stream["height"], stream["codec_name"]) == (360, 640, "h264")
+    assert check("/appium/stop_recording_screen", {}) == ""
+    print("Screen recording returned an inline MP4 and released the file", flush=True)
+
+    position = {"latitude": 37.31234, "longitude": -122.16123, "altitude": 12}
+    mobile("setGeolocation", **position, satellites=8, speed=0)
+    mobile("refreshGpsCache", timeoutMs=8000)
+
+    def close_to(fix):
+        return all(abs(fix[key] - value) < .0001 for key, value in position.items())
+
+    wait.until(lambda _: close_to(mobile("getGeolocation")))
+    position["latitude"] = 37.22
+    assert isinstance(check("/location", {"location": position}), dict)
+    wait.until(lambda _: close_to(check("/location")))
+    print("GPS fixes verified by mobile and legacy readback", flush=True)
+
+    previous = mobile("getConnectivity")
+    mask = check("/network_connection")
+    try:
+        for route, key in [("toggle_wifi", "wifi"), ("toggle_data", "data"), ("toggle_airplane_mode", "airplaneMode")]:
+            before = mobile("getConnectivity")[key]
+            legacy(route)
+            wait.until(lambda _: mobile("getConnectivity")[key] != before)
+            legacy(route)
+            wait.until(lambda _: mobile("getConnectivity")[key] == before)
+    finally:
+        mobile("setConnectivity", **previous)
+    wait.until(lambda _: mobile("getConnectivity") == previous)
+    assert check("/network_connection", {"parameters": {"type": mask}}) == mask
+    print("Network mask and reversible Wi-Fi, mobile data, airplane mode and GPS changes verified", flush=True)
+
+    mobile("networkSpeed", speed="lte")
+    legacy("network_speed", netspeed="full")
+    mobile("gsmSignal", strength=3)
+    legacy("gsm_signal", signalStrength=4)
+    mobile("gsmVoice", state="roaming")
+    legacy("gsm_voice", state="home")
+    phone = "5550100"
+    mobile("sendSms", phoneNumber=phone, message="Fixture A")
+    legacy("send_sms", phoneNumber=phone, message="Fixture B")
+    mobile("gsmCall", phoneNumber=phone, action="call")
+    legacy("gsm_call", phoneNumber=phone, action="cancel")
+    driver.activate_app(pkg)
+    wait.until(lambda _: driver.current_package == pkg)
+    print("Emulator modem accepted synthetic SMS, call, signal and network commands", flush=True)
+
+
+def exercise_legacy(port, driver, args):
     """Exercise the extra HTTP routes still advertised for older clients."""
     base = f"/session/{driver.session_id}"
     advertised = call(port, "GET", base + "/appium/commands")["rest"]["driver"]
@@ -200,6 +403,7 @@ def exercise_legacy(port, driver):
     })[0] == ["power"]
     check("/appium/device/start_activity", {"appPackage":"org.hemium.fixture", "appActivity":".MainActivity"})
     wait.until(lambda current: current.find_element(AppiumBy.ACCESSIBILITY_ID, "Input").is_displayed())
+    exercise_emulator(driver, check, args)
     expected = {(path, method) for path, methods in advertised.items() for method in methods}
     assert seen == expected, (expected - seen, seen - expected)
     print(f"All {len(seen)} advertised additional Android HTTP routes verified", flush=True)
@@ -519,15 +723,23 @@ def exercise_fixture(port, args):
         print("APK selection, exclusive session, typing, gesture and app lifecycle verified", flush=True)
         exercise_device_status(driver)
         exercise_activities(driver)
-        exercise_legacy(port, driver)
+        exercise_legacy(port, driver, args)
         exercise_reset(driver)
         assert datetime.fromisoformat(call(port, "GET", f"/session/{driver.session_id}/appium/device/system_time")).tzinfo is not None
         year = call(port, "POST", f"/session/{driver.session_id}/appium/device/system_time", {"format": "YYYY"})
         assert year == driver.get_device_time("YYYY")
         advertised = {name for name in extensions["rest"]["driver"] if name.startswith("mobile: ")}
-        assert advertised and advertised == driver.mobile_methods, (
+        registry = (Path(__file__).resolve().parents[1] / "src/android_inspector.blood").read_text()
+        scripts, routes = (json.loads(part) for part in registry.split('"""')[1::2])
+        assert advertised == set(scripts)
+        live = call(port, "GET", f"/session/{driver.session_id}/appium/commands")["rest"]["driver"]
+        assert {path: set(mapping) for path, mapping in live.items()} == {
+            path: set(mapping) for path, mapping in routes.items()}
+        assert advertised and driver.unavailable.isdisjoint(driver.mobile_methods)
+        assert advertised == driver.mobile_methods | driver.unavailable, (
             sorted(advertised - driver.mobile_methods), sorted(driver.mobile_methods - advertised))
-        print(f"All {len(advertised)} advertised mobile methods succeeded on Android", flush=True)
+        print(f"{len(driver.mobile_methods)}/{len(advertised)} advertised mobile methods succeeded. "
+              f"Hardware unavailable for {sorted(driver.unavailable)}", flush=True)
 
 
 def main():

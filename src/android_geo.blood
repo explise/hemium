@@ -1,0 +1,145 @@
+// Appium Android driver 17.0.24, commands/geolocation.ts.
+// Emulators only: mock fixes travel through the console bridge and are read back
+// from `dumpsys location`. Host GPS is never sampled and no client text reaches
+// a shell.
+namespace hemium.android
+
+// The emulator console speaks fixed decimals; six places keep the command line
+// byte for byte predictable.
+priv fn geo_coordinate(value: f64) -> str {
+    let magnitude = if value < 0.0 { -value } else { value }
+    let micro = (magnitude * 1000000.0 + 0.5).to_u64()
+    let out = ""
+    if value < 0.0 && micro > 0 { out.push("-") }
+    out.push(std.text.show(micro / 1000000))
+    out.push(".")
+    let fraction = std.text.show(micro % 1000000)
+    let pad = "000000"
+    out.push(pad[0..(6 - fraction.len())])
+    out.push(fraction)
+    out
+}
+
+priv fn geo_bound(args: str, key: str, min: f64, max: f64) -> Result<Option<f64>, str> {
+    let raw = hemium.field(args, key)
+    if raw.is_empty() || hemium.kind(raw) == "null" { return .Ok(.None) }
+    let .Ok(value) = try std.num.parse_f64(raw) else { return .Err("Expected a numeric $key") }
+    if hemium.kind(raw) != "number" || !std.f64.is_finite(value) || value < min || value > max {
+        return .Err("Expected a numeric $key within range")
+    }
+    .Ok(.Some(value))
+}
+
+// Emulator console order differs from the JSON API. Speed needs a satellite count.
+priv fn geo_fix_args(args: str) -> Result<Vec<str>, str> {
+    let latitude = match geo_bound(args, "latitude", -90.0, 90.0) {
+        .Ok(.Some(value)) => value,
+        _ => return .Err("Expected an Android latitude between -90 and 90"),
+    }
+    let longitude = match geo_bound(args, "longitude", -180.0, 180.0) {
+        .Ok(.Some(value)) => value,
+        _ => return .Err("Expected an Android longitude between -180 and 180"),
+    }
+    let altitude = match geo_bound(args, "altitude", -1000.0, 100000.0) {
+        .Ok(.Some(value)) => value,
+        .Err(_) => return .Err("Expected an Android altitude between -1000 and 100000"),
+        .Ok(.None) => 0.0,
+    }
+    let argv: Vec<str> = ["emu", "geo", "fix", geo_coordinate(longitude), geo_coordinate(latitude), geo_coordinate(altitude)]
+    let raw = hemium.field(args, "satellites")
+    if !raw.is_empty() && hemium.kind(raw) != "null" {
+        let count = std.num.parse_u64(raw) ?? 0
+        if hemium.kind(raw) != "number" || count < 1 || count > 12 {
+            return .Err("Expected satellites as an integer between 1 and 12")
+        }
+        argv.push(std.text.show(count))
+    }
+    match geo_bound(args, "speed", 0.0, 100000.0) {
+        .Ok(.Some(speed)) => {
+            if argv.len() == 6 { argv.push("12") }
+            argv.push(geo_coordinate(speed))
+        },
+        .Err(message) => return .Err(message.clone()),
+        _ => {},
+    }
+    .Ok(argv)
+}
+
+priv fn geo_token(raw: str) -> str {
+    let text = raw.trim()
+    if text.len() > 0 && text.byte(text.len()-1) == 93 { text[0..text.len()-1].clone() } else { text.clone() }
+}
+
+priv fn geo_report(raw: str) -> Result<Vec<str>, str> {
+    for line in raw.split("\n") {
+        if !line.contains("Location[gps ") { continue }
+        let body = line.split("Location[gps ")[1]
+        let pair = body.split(" ")[0].split(",")
+        if pair.len() != 2 { continue }
+        let .Ok(latitude) = try std.num.parse_f64(geo_token(pair[0])) else { continue }
+        let .Ok(longitude) = try std.num.parse_f64(geo_token(pair[1])) else { continue }
+        let altitude = 0.0
+        let parts = body.split("alt=")
+        if parts.len() > 1 {
+            let .Ok(value) = try std.num.parse_f64(geo_token(parts[1].split(" ")[0])) else { continue }
+            altitude = value
+        }
+        if !std.f64.is_finite(latitude) || latitude < -90.0 || latitude > 90.0 ||
+            !std.f64.is_finite(longitude) || longitude < -180.0 || longitude > 180.0 ||
+            !std.f64.is_finite(altitude) || altitude < -1000.0 || altitude > 100000.0 { continue }
+        let values: Vec<str> = [geo_coordinate(latitude), geo_coordinate(longitude), geo_coordinate(altitude)]
+        return .Ok(values)
+    }
+    .Err("No Android geolocation reported")
+}
+
+priv fn gps_cache(d: Device, args: str) -> hemium.Reply needs { std.sys.Process, std.sys.Clock } {
+    let raw = hemium.field(args, "timeoutMs")
+    let ms = if raw.is_empty() { 20000u64 } else { std.num.parse_u64(raw) ?? std.u64.MAX }
+    if ms > 60000 { return hemium.err("invalid argument", "Expected timeoutMs from 0 to 60000") }
+    let logs: Vec<str> = ["logcat", "-t", "16", "-v", "epoch", "-s", "LocationTracker"]
+    let before = ""
+    if ms > 0 {
+        let .Ok(lines) = invoke(d, logs) else { return hemium.err("unknown error", "Cannot read LocationTracker") }
+        before = move lines
+    }
+    let .Ok(reply) = invoke(d, ["shell", "am", "broadcast", "-n", "io.appium.settings/.receivers.LocationInfoReceiver",
+        "-a", "io.appium.settings.location", "--ez", "forceUpdate", "true"]) else {
+        return hemium.err("unknown error", "Cannot ask Appium Settings to update GPS")
+    }
+    if !reply.contains("data=") { return hemium.err("unknown error", "Appium Settings location helper unavailable") }
+    if ms == 0 { return hemium.ok("null") }
+    let start = std.sys.Clock.now() / 1000000
+    while elapsed_ms(start) < ms {
+        if invoke(d, logs) is .Ok(output) {
+            for entry in output.split("\n") {
+                if entry.contains("The current location has been successfully retrieved") && !before.contains(entry.trim()) {
+                    return hemium.ok("null")
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.nanos(200000000))
+    }
+    hemium.err("timeout", "No GPS cache update reported by Appium Settings")
+}
+
+priv fn geo_command(d: Device, action: str, args: str) -> hemium.Reply needs { std.sys.Process, std.sys.Clock } {
+    if !emulator_serial(d.serial) { return hemium.err("invalid argument", "Expected an Android emulator") }
+    if action == "refreshGpsCache" { return gps_cache(d, args) }
+    if action != "getGeolocation" {
+        let request = if action == "setGeoLocation" { hemium.field(args, "location") } else { args.clone() }
+        let argv = match geo_fix_args(request) {
+            .Ok(fix) => fix,
+            .Err(message) => return hemium.err("invalid argument", message),
+        }
+        if !console_success(invoke(d, argv)) { return hemium.err("unknown error", "Cannot set the emulator GPS fix") }
+        if action == "setGeolocation" { return hemium.ok("null") }
+        let refresh = gps_cache(d, r#"{"timeoutMs":3000}"#)
+        if refresh.status != 200 { return refresh }
+    }
+    let .Ok(output) = invoke(d, ["shell", "dumpsys", "location"]) else {
+        return hemium.err("unknown error", "Cannot read emulator GPS")
+    }
+    let .Ok(fix) = geo_report(output) else { return hemium.err("unknown error", "No GPS fix available") }
+    hemium.ok("{\"latitude\":${fix[0]},\"longitude\":${fix[1]},\"altitude\":${fix[2]}}")
+}

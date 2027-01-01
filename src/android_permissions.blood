@@ -1,0 +1,76 @@
+// Android driver commands/permissions.ts and appium-adb tools/app-commands.ts.
+// Limit writes to permissions requested by this session's named test APK.
+namespace hemium.android
+
+priv fn permission_names(dump: str, filter: str) -> Vec<str> {
+    let names = Vec.new<str>()
+    let section = ""
+    let depth = 0u64
+    for line in dump.split("\n") {
+        let item = line.trim()
+        if item.is_empty() { continue }
+        let indent = std.text.find_byte_in(line, 0, line.len(), item.byte(0))
+        if indent <= depth { section = "" }
+        if item == "requested permissions:" || item == "runtime permissions:" || item == "install permissions:" {
+            section = item.clone()
+            depth = indent
+            continue
+        }
+        if section.is_empty() { continue }
+        if filter == "requested" {
+            if section != "requested permissions:" { continue }
+        } else {
+            let flag = if filter == "granted" { "granted=true" } else { "granted=false" }
+            if section == "requested permissions:" || !item.contains(flag) { continue }
+        }
+        let name = item.split(":")[0].trim()
+        if identifier(name, false) && name.contains(".") && !names.contains(name) { names.push(name.clone()) }
+    }
+    names
+}
+
+priv fn requested_changes(raw: str, allowed: Vec<str>) -> Option<Vec<str>> {
+    let values = hemium.array(raw)
+    if hemium.kind(raw) == "string" { values.push(raw.clone()) }
+    if values.is_empty() || values.len() > 64 { return .None }
+    let names = Vec.new<str>()
+    for value in values {
+        let name = hemium.string(value)
+        if !identifier(name, false) || !allowed.contains(name) { return .None }
+        if !names.contains(name) { names.push(name.clone()) }
+    }
+    .Some(names)
+}
+
+priv fn permission_command(d: Device, action: str, args: str) -> hemium.Reply needs { std.sys.Process } {
+    let pkg = current_test_package(d)
+    if pkg.is_empty() || (!hemium.field(args, "appPackage").is_empty() && hemium.text(args, "appPackage") != pkg) {
+        return hemium.err("invalid argument", "Expected the selected catalog application")
+    }
+    let .Ok(dump) = invoke(d, ["shell", "dumpsys", "package", pkg.clone()]) else {
+        return hemium.err("unknown error", "Cannot inspect package permissions")
+    }
+    if !dump.contains("Package [$pkg]") { return hemium.err("unknown error", "Package is not installed") }
+    if action == "getPermissions" {
+        let filter = if hemium.field(args, "type").is_empty() { "requested" } else { hemium.lower(hemium.text(args, "type")) }
+        if filter != "requested" && filter != "granted" && filter != "denied" {
+            return hemium.err("invalid argument", "Expected requested, granted or denied")
+        }
+        return hemium.ok(std.json.encode(permission_names(dump, filter)))
+    }
+    let op = if hemium.field(args, "action").is_empty() { "grant" } else { hemium.lower(hemium.text(args, "action")) }
+    if !emulator_serial(d.serial) || (op != "grant" && op != "revoke") ||
+        (!hemium.field(args, "target").is_empty() && hemium.text(args, "target") != "pm") {
+        return hemium.err("invalid argument", "Expected an emulator and a pm grant or revoke")
+    }
+    let .Some(names) = requested_changes(hemium.field(args, "permissions"), permission_names(dump, "requested")) else {
+        return hemium.err("invalid argument", "Expected explicit permissions requested by the test APK")
+    }
+    for name in names {
+        let .Ok(output) = invoke(d, ["shell", "pm", op.clone(), pkg.clone(), name.clone()]) else {
+            return hemium.err("unknown error", "Android rejected the permission change")
+        }
+        if !output.is_empty() { return hemium.err("unknown error", "Android rejected the permission change") }
+    }
+    hemium.ok("null")
+}

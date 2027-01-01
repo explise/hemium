@@ -188,7 +188,21 @@ priv fn mobile(action: str, args: str) -> Result<Command,str> {
             let route = if action == "getActionHistory" { "/appium/action_history" } else { "/appium/unschedule_action" }
             .Ok(Command { route: move route, body: fields(args, ["name"]) })
         },
+        "setClipboard" => {
+            if hemium.kind(hemium.field(args, "content")) != "string" ||
+                (!hemium.field(args, "contentType").is_empty() && hemium.text(args, "contentType") != "plaintext") {
+                return .Err("Expected base64 plaintext clipboard content")
+            }
+            .Ok(Command { route: "/appium/device/set_clipboard", body: fields(args, ["content", "contentType", "label"]) })
+        },
         "viewportRect" | "viewportScreenshot" => .Ok(Command { local: action.clone() }),
+        "broadcast" | "startService" | "stopService" | "powerAc" | "powerCapacity" |
+        "networkSpeed" | "gsmSignal" | "gsmCall" | "gsmVoice" | "sendSms" |
+        "sensorGet" | "sensorSet" | "shake" | "getPermissions" | "changePermissions" |
+        "getClipboard" | "performEditorAction" | "lock" | "unlock" | "pushFile" |
+        "pullFile" | "pullFolder" | "deleteFile" | "fingerprint" | "toggleGps" |
+        "setConnectivity" | "bluetooth" | "deviceidle" | "sendTrimMemory" | "nfc" |
+        "setGeolocation" | "getGeolocation" | "refreshGpsCache" | "installMultipleApks" |
         "screenshots" | "getAppStrings" | "startActivity" | "deepLink" |
         "isLocked" | "isGpsEnabled" | "getConnectivity" | "getUiMode" | "setUiMode" | "statusBar" |
         "getPerformanceData" | "getPerformanceDataTypes" |
@@ -496,6 +510,7 @@ priv fn servlet(method: str, tail: str, body: str) -> Result<Command,str> {
             .Ok(Command { route: "/orientation", body: "{\"orientation\":\"$orientation\"}", conversion: "void" })
         },
         "/rotation" => .Ok(Command { route: "/rotation", body: fields(body, ["x", "y", "z"]), conversion: "void" }),
+        "/appium/device/set_clipboard" => mobile("setClipboard", body),
         "/back" | "/appium/device/open_notifications" | "/appium/reset_ax_cache" | "/appium/list_displays" =>
             .Ok(Command { route: tail.clone() }),
         "/alert/accept" | "/accept_alert" => mobile("acceptAlert", body),
@@ -526,21 +541,58 @@ pub fn translate(method: str, tail: str, body: str) -> Result<Command,str> {
         }
         return mobile(script[7..script.len()].trim(), args.get(0) ?? "{}")
     }
-    if method == "GET" && (tail == "/context" || tail == "/appium/context") { return .Ok(Command { local: "context" }) }
-    if method == "GET" && (tail == "/contexts" || tail == "/appium/contexts") { return .Ok(Command { local: "contexts" }) }
-    if method == "POST" && (tail == "/context" || tail == "/appium/context") {
-        return .Ok(Command { local: "setContext", body: body.clone() })
+    if method == "GET" {
+        let local = match tail {
+            "/ime/available_engines" => "availableIMEEngines",
+            "/ime/active_engine" => "getActiveIMEEngine",
+            "/ime/activated" => "isIMEActivated",
+            "/network_connection" => "getNetworkConnection",
+            "/location" => "getGeolocation",
+            "/log/types" | "/se/log/types" => "getLogTypes",
+            _ => "",
+        }
+        if !local.is_empty() { return .Ok(Command { local: move local, body: body.clone() }) }
     }
     if method == "POST" {
-        let native = match tail {
+        let local = match tail {
+            "/ime/deactivate" => "deactivateIMEEngine",
+            "/ime/activate" => "activateIMEEngine",
+            "/appium/device/lock" => "lock",
+            "/appium/device/unlock" => "unlock",
+            "/appium/start_recording_screen" => "startRecordingScreen",
+            "/appium/stop_recording_screen" => "stopRecordingScreen",
+            "/appium/device/finger_print" => "fingerprint",
+            "/appium/device/send_sms" => "sendSms",
+            "/appium/device/gsm_call" => "gsmCall",
+            "/appium/device/gsm_signal" => "gsmSignal",
+            "/appium/device/gsm_voice" => "gsmVoice",
+            "/appium/device/power_capacity" => "powerCapacity",
+            "/appium/device/power_ac" => "powerAc",
+            "/appium/device/network_speed" => "networkSpeed",
+            "/appium/device/toggle_airplane_mode" => "toggleFlightMode",
+            "/appium/device/toggle_data" => "toggleData",
+            "/appium/device/toggle_wifi" => "toggleWiFi",
+            "/appium/device/toggle_location_services" => "toggleLocationServices",
+            "/network_connection" => "setNetworkConnection",
+            "/location" => "setGeoLocation",
+            "/appium/device/get_clipboard" => "getClipboard",
             "/appium/device/is_locked" => "isLocked",
             "/appium/device/start_activity" => "startActivityLegacy",
             "/appium/app/strings" => "getAppStrings",
             "/appium/performanceData/types" => "getPerformanceDataTypes",
             "/appium/getPerformanceData" => "getPerformanceData",
+            "/appium/device/push_file" => "pushFile",
+            "/appium/device/pull_file" => "pullFile",
+            "/appium/device/pull_folder" => "pullFolder",
+            "/log" | "/se/log" => "getLog",
             _ => "",
         }
-        if !native.is_empty() { return .Ok(Command { local: move native, body: body.clone() }) }
+        if !local.is_empty() { return .Ok(Command { local: move local, body: body.clone() }) }
+    }
+    if method == "GET" && (tail == "/context" || tail == "/appium/context") { return .Ok(Command { local: "context" }) }
+    if method == "GET" && (tail == "/contexts" || tail == "/appium/contexts") { return .Ok(Command { local: "contexts" }) }
+    if method == "POST" && (tail == "/context" || tail == "/appium/context") {
+        return .Ok(Command { local: "setContext", body: body.clone() })
     }
     if tail == "/appium/device/system_time" && (method == "GET" || method == "POST") {
         return mobile("getDeviceTime", body)
@@ -679,6 +731,38 @@ pub fn request(d: Device, method: str, path: str, body: str, implicit_ms: u64) -
             return viewport(d, base, cmd.local == "viewportScreenshot")
         }
         match cmd.local {
+            "broadcast" | "startService" | "stopService" =>
+                return start_activity(d, cmd.local, cmd.body),
+            "powerAc" | "powerCapacity" =>
+                return emulator_power(d, cmd.local, cmd.body),
+            "networkSpeed" | "gsmSignal" | "gsmCall" | "gsmVoice" | "sendSms" =>
+                return modem_command(d, cmd.local, cmd.body),
+            "sensorGet" | "sensorSet" | "shake" =>
+                return motion_command(d, cmd.local, cmd.body),
+            "getPermissions" | "changePermissions" =>
+                return permission_command(d, cmd.local, cmd.body),
+            "isIMEActivated" | "availableIMEEngines" | "getActiveIMEEngine" | "activateIMEEngine" | "deactivateIMEEngine" =>
+                return ime_command(d, cmd.local, cmd.body),
+            "getClipboard" | "performEditorAction" =>
+                return helper_ime(d, cmd.local, cmd.body),
+            "lock" | "unlock" =>
+                return screen_command(d, cmd.local, cmd.body),
+            "getLog" | "getLogTypes" =>
+                return app_log(d, cmd.local, cmd.body),
+            "pushFile" | "pullFile" | "pullFolder" | "deleteFile" =>
+                return file_command(d, cmd.local, cmd.body),
+            "startRecordingScreen" | "stopRecordingScreen" =>
+                return recording_command(d, cmd.local, cmd.body),
+            "fingerprint" =>
+                return simulated_finger(d, cmd.body),
+            "toggleGps" | "setConnectivity" | "getNetworkConnection" | "setNetworkConnection" | "toggleFlightMode" | "toggleWiFi" | "toggleData" | "toggleLocationServices" =>
+                return radios_command(d, cmd.local, cmd.body),
+            "bluetooth" | "deviceidle" | "sendTrimMemory" | "nfc" =>
+                return state_command(d, cmd.local, cmd.body),
+            "setGeolocation" | "getGeolocation" | "refreshGpsCache" | "setGeoLocation" =>
+                return geo_command(d, cmd.local, cmd.body),
+            "installMultipleApks" =>
+                return apkset_command(d, cmd.local, cmd.body),
             "startActivity" | "startActivityLegacy" | "deepLink" => return start_activity(d, cmd.local, cmd.body),
             "screenshots" => return display_screenshots(d, cmd.body),
             "getAppStrings" => {

@@ -1,0 +1,65 @@
+namespace hemium.android
+
+priv fn android_modem_expect_argv(action: str, args: str, expected: Vec<str>) {
+    let .Ok(argv) = modem_argv(action, args) else {
+        assert false
+        return
+    }
+    assert argv.len() == expected.len()
+    for i in 0..expected.len() {
+        assert argv[i] == expected[i]
+    }
+}
+
+test "android_modem builds adb emu argv for validated modem actions" {
+    android_modem_expect_argv("networkSpeed", r#"{"speed":"full"}"#, ["emu","network","speed","full"])
+    android_modem_expect_argv("networkSpeed", r#"{"netspeed":"gsm"}"#, ["emu","network","speed","gsm"])
+    android_modem_expect_argv("gsmSignal", r#"{"strength":0}"#, ["emu","gsm","signal-profile","0"])
+    android_modem_expect_argv("gsmSignal", r#"{"signalStrength":4}"#, ["emu","gsm","signal-profile","4"])
+    android_modem_expect_argv("gsmVoice", r#"{"state":"roaming"}"#, ["emu","gsm","voice","roaming"])
+    android_modem_expect_argv("gsmCall", r#"{"phoneNumber":"5551234","action":"call"}"#, ["emu","gsm","call","5551234"])
+    android_modem_expect_argv("gsmCall", r#"{"phoneNumber":"+15551234567","action":"hold"}"#, ["emu","gsm","hold","+15551234567"])
+    android_modem_expect_argv("sendSms", r#"{"phoneNumber":"5551234","message":"Hello, emulator!"}"#, ["emu","sms","send","5551234","Hello, emulator!"])
+}
+
+test "android_modem rejects unsupported actions, states and signal strengths" {
+    for name in ["", "mobileNetworkSpeed", "network_speed", "fingerprint"] {
+        assert modem_argv(name, "{}").is_err()
+    }
+    for speed in ["\"5g\"", "\"GSM\"", "\"\"", "1", "null", "true", "[]"] {
+        assert modem_argv("networkSpeed", "{\"speed\":$speed}").is_err()
+    }
+    assert modem_argv("networkSpeed", "{}").is_err()
+    for strength in ["-1", "5", "1.0", "\"3\"", "null", "true"] {
+        assert modem_argv("gsmSignal", "{\"strength\":$strength}").is_err()
+    }
+    assert modem_argv("gsmSignal", "{}").is_err()
+    for state in ["\"HOME\"", "\"offline\"", "\"\"", "1", "null"] {
+        assert modem_argv("gsmVoice", "{\"state\":$state}").is_err()
+    }
+    for call in ["\"answer\"", "\"CALL\"", "\"\"", "1", "null"] {
+        assert modem_argv("gsmCall", "{\"phoneNumber\":\"5551234\",\"action\":$call}").is_err()
+    }
+    assert modem_argv("gsmCall", r#"{"phoneNumber":"5551234"}"#).is_err()
+}
+
+test "android_modem strictly validates phone numbers and sms messages" {
+    for number in ["\"\"", "\"12\"", "\"1234567890123456\"", "\"555-1234\"", "\"+12a4\"", "\" 5551234\"", "\"5551234 \"", "5551234", "null", "\"+\""] {
+        assert modem_argv("sendSms", "{\"phoneNumber\":$number,\"message\":\"hi\"}").is_err()
+        assert modem_argv("gsmCall", "{\"phoneNumber\":$number,\"action\":\"call\"}").is_err()
+    }
+    android_modem_expect_argv("sendSms", r#"{"phoneNumber":"123","message":"x"}"#, ["emu","sms","send","123","x"])
+    android_modem_expect_argv("sendSms", r#"{"phoneNumber":"+123456789012345","message":"ok"}"#, ["emu","sms","send","+123456789012345","ok"])
+    assert modem_argv("sendSms", r#"{"phoneNumber":"5551234","message":""}"#).is_err()
+    assert modem_argv("sendSms", r#"{"phoneNumber":"5551234","message":"line\nbreak"}"#).is_err()
+    assert modem_argv("sendSms", r#"{"phoneNumber":"5551234","message":"tab\there"}"#).is_err()
+    assert modem_argv("sendSms", r#"{"phoneNumber":"5551234","message":"caf\u00e9"}"#).is_err()
+    assert modem_argv("sendSms", r#"{"phoneNumber":"5551234"}"#).is_err()
+    assert modem_argv("sendSms", r#"{"phoneNumber":"5551234","message":123}"#).is_err()
+    let long = ""
+    for i in 0..161 { long.push("a") }
+    assert modem_argv("sendSms", "{\"phoneNumber\":\"5551234\",\"message\":\"$long\"}").is_err()
+    let full = ""
+    for i in 0..160 { full.push("a") }
+    android_modem_expect_argv("sendSms", "{\"phoneNumber\":\"5551234\",\"message\":\"$full\"}", ["emu","sms","send","5551234",full.clone()])
+}

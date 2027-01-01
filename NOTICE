@@ -9,7 +9,8 @@ Changes include a native Blood runtime, new interfaces, and Blood test cases.
 Hemium is not affiliated with or endorsed by the Appium project.
 
 The native Android bridge adapts command metadata and behavior from
-appium-android-driver 17.0.24, appium-uiautomator2-driver 10.13.4 and
-appium-uiautomator2-server 11.10.10 under Apache License, Version 2.0.
+appium-android-driver 17.0.24, appium-uiautomator2-driver 10.13.4,
+appium-uiautomator2-server 11.10.10, appium-adb 18.0.11 and
+io.appium.settings 9.2.39 under Apache License, Version 2.0.
 Source: https://github.com/appium/appium-android
 The Android instrumentation APKs are distributed separately by Appium.

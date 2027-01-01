@@ -1,0 +1,16 @@
+namespace hemium.android
+
+test "android_emulator log timestamps use milliseconds and skip log buffer banners" {
+    let entries = hemium.array(log_records("--------- beginning of main\n      1720000000.125  41 I Test: \"ready\"\n"))
+    assert entries.len() == 1
+    assert hemium.field(entries[0], "timestamp") == "1720000000125"
+    assert hemium.text(entries[0], "message") == "41 I Test: \"ready\""
+}
+
+test "android_emulator helper IME actions are validated before shell arguments are built" {
+    assert (editor_action("\"done\"") ?? "") == "done"
+    assert (editor_action("6") ?? "") == "6"
+    for input in ["null", "false", "-1", "1.5", "\"done/ more\"", "\"done\\n\""] {
+        assert editor_action(input) is .None
+    }
+}

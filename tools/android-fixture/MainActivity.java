@@ -11,7 +11,7 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
-/** A local, permission-free target shared by the two WebDriver clients. */
+/** Local target for the WebDriver checks. Never posts notifications. */
 public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);

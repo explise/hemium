@@ -8,6 +8,8 @@ pub struct Device {
     pub adb_port: u16 = 5037
     pub system_port: u16 = 8200
     pub terminate: str = ""
+    pub recording: str = ""
+    pub transfer: str = ""
     pub primary: str = ""
     pub full_reset: bool = false
     pub apps: Map<str,App> = Map.new()
@@ -135,6 +137,8 @@ priv fn unforward(d: Device) needs { std.sys.Process } {
 }
 
 pub fn close(d: Device) needs { std.sys.Process } {
+    if !d.transfer.is_empty() { let _ = invoke(d, ["shell", "rmdir", d.transfer.clone()]) }
+    if !d.recording.is_empty() { let _ = finish_recording(d, true) }
     let _ = invoke(d, ["shell", "am", "force-stop", SERVER.clone()])
     if !d.terminate.is_empty() && identifier(d.terminate, false) {
         let _ = invoke(d, ["shell", "am", "force-stop", d.terminate.clone()])
@@ -240,6 +244,13 @@ pub fn start(mut s: hemium.Session, d: Device, requested: str, settings: str) ->
     result.insert("deviceName", hemium.quote(d.serial))
     result.insert("deviceUDID", hemium.quote(d.serial))
     result.insert("udid", hemium.quote(d.serial))
+    if emulator_serial(device.serial) {
+        device.recording = recording_file(s.id)
+        if !device.recording.is_empty() {
+            device.transfer = "/sdcard/Download/hemium-${s.id}"
+            result.insert("hemium:transferDirectory", hemium.quote(device.transfer))
+        }
+    }
     add_device_details(d, hemium.backend.session_path(s.remote, ""), mut result)
     s.state.insert("caps", hemium.pack(result))
     s.android = move device

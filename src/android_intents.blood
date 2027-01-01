@@ -32,30 +32,79 @@ priv fn intent_uri(raw: str) -> Option<str> {
     .Some("'$raw'")
 }
 
+// am extras use a short type name, a key and (except for null) a string
+// value. Only these fixed type switches reach the emulator shell.
+priv fn append_extras(mut cmd: Vec<str>, raw: str) -> bool {
+    let .Ok(entries) = try std.json.decode<Vec<Vec<str>>>(raw) else { return false }
+    if entries.is_empty() || entries.len() > 64 { return false }
+    for row in entries {
+        if row.len() < 2 || !identifier(row[1], false) { return false }
+        let tag = row[0]
+        if tag == "sn" {
+            if row.len() != 2 { return false }
+            cmd.push("--esn")
+            cmd.push(row[1].clone())
+            continue
+        }
+        if row.len() != 3 || row[2].len() > 4096 { return false }
+        let value = row[2]
+        match tag {
+            "s" => {
+                if value.contains("'") || value.contains("\n") || value.contains("\r") || value.contains("\\") { return false }
+                for i in 0..value.len() { if value.byte(i) < 32 { return false } }
+            },
+            "i" | "l" => {
+                let parsed: Option<i64> = try std.num.parse_i64(value)
+                let .Some(n) = parsed else { return false }
+                if tag == "i" && (n < -2147483648 || n > 2147483647) { return false }
+            },
+            "f" => {
+                let .Ok(n) = try std.num.parse_f64(value) else { return false }
+                if !std.f64.is_finite(n) { return false }
+            },
+            "u" => { if intent_uri(value) is .None { return false } },
+            "z" => { if value != "true" && value != "false" { return false } },
+            _ => return false,
+        }
+        cmd.push("--e$tag")
+        cmd.push(row[1].clone())
+        cmd.push("'$value'")
+    }
+    true
+}
+
 priv fn intent_args(action: str, body: str) -> Result<Vec<str>,str> {
     let deep = action == "deepLink"
     let legacy = action == "startActivityLegacy"
     let args = hemium.obj(body)
+    let service = action == "startService" || action == "stopService"
+    let broadcast = action == "broadcast"
     let allowed: Vec<str> = if deep {
         ["url", "package", "waitForLaunch"]
     } else if legacy {
         ["appPackage","appActivity","intentAction","intentCategory","intentFlags","dontStopAppOnReset"]
+    } else if service || broadcast {
+        ["user","action","package","uri","component","categories","flags","mimeType","identifier","extras","intent"]
     } else {
         ["wait","stop","windowingMode","activityType","display","user","action","package","uri",
-         "component","categories","flags"]
+         "component","categories","flags","mimeType","identifier","extras","intent"]
     }
     for key in args.keys_view() {
         if !allowed.contains(key) { return .Err("Unsupported Android activity argument $key") }
         let raw = hemium.read(args, key)
         if key == "wait" || key == "stop" || key == "waitForLaunch" || key == "dontStopAppOnReset" {
             if hemium.kind(raw) != "boolean" { return .Err("Expected a boolean for $key") }
-        } else if key == "categories" || key == "windowingMode" || key == "activityType" || key == "display" || key == "user" {
+        } else if key == "extras" || key == "categories" || key == "windowingMode" || key == "activityType" || key == "display" || key == "user" {
             continue
         } else if hemium.kind(raw) != "string" || hemium.string(raw).is_empty() {
             return .Err("Expected a nonempty string for $key")
         }
     }
-    let cmd: Vec<str> = ["shell","am","start-activity"]
+    let operation = match action {
+        "startService" => "start-service", "stopService" => "stop-service",
+        "broadcast" => "broadcast", _ => "start-activity",
+    }
+    let cmd: Vec<str> = ["shell","am",operation]
     let wait = legacy || (deep && hemium.read(args, "waitForLaunch") != "false") || hemium.read(args, "wait") == "true"
     if wait { cmd.push("-W") }
     if hemium.read(args, "stop") == "true" || (legacy && hemium.read(args, "dontStopAppOnReset") != "true") {
@@ -73,6 +122,10 @@ priv fn intent_args(action: str, body: str) -> Result<Vec<str>,str> {
     }
     let pkg = hemium.text(body, if legacy { "appPackage" } else { "package" })
     let component = hemium.text(body,"component")
+    if args.contains("intent") {
+        if !component.is_empty() { return .Err("Choose intent or component") }
+        component = hemium.text(body, "intent")
+    }
     if legacy { component = "$pkg/${hemium.text(body,"appActivity")}" }
     if !pkg.is_empty() && !identifier(pkg, false) { return .Err("Invalid package") }
     if !component.is_empty() {
@@ -95,6 +148,27 @@ priv fn intent_args(action: str, body: str) -> Result<Vec<str>,str> {
         let .Some(value) = intent_uri(uri) else { return .Err("Expected an encoded URL with a scheme") }
         cmd.push("-d")
         cmd.push(move value)
+    }
+    if args.contains("mimeType") {
+        let mime = hemium.text(body, "mimeType")
+        let parts = mime.split("/")
+        if parts.len() != 2 || mime.len() > 256 { return .Err("Expected a MIME type") }
+        for token in parts {
+            if token != "*" && !identifier(token.replace("-", "_").replace("+", "_"), false) {
+                return .Err("Invalid MIME type")
+            }
+        }
+        cmd.push("-t")
+        cmd.push("'$mime'")
+    }
+    if args.contains("identifier") {
+        let id = hemium.text(body, "identifier")
+        if !identifier(id, true) { return .Err("Expected an intent identifier") }
+        cmd.push("-i")
+        cmd.push(id.clone())
+    }
+    if args.contains("extras") && !append_extras(mut cmd, hemium.read(args, "extras")) {
+        return .Err("Invalid Android intent extras")
     }
     let raw = hemium.read(args, if legacy { "intentCategory" } else { "categories" })
     if !raw.is_empty() {
@@ -120,15 +194,30 @@ priv fn intent_args(action: str, body: str) -> Result<Vec<str>,str> {
 }
 
 priv fn start_activity(d: Device, action: str, body: str) -> hemium.Reply needs { std.sys.Process } {
+    let extra = action == "broadcast" || action == "startService" || action == "stopService"
+    if extra {
+        let pkg = current_test_package(d)
+        let target = if hemium.field(body, "intent").is_empty() { hemium.text(body, "component") } else { hemium.text(body, "intent") }
+        if !emulator_serial(d.serial) || pkg.is_empty() || !target.starts_with("$pkg/") {
+            return hemium.err("invalid argument", "Expected an explicit component in the selected emulator test app")
+        }
+    }
     let cmd = match intent_args(action, body) {
         .Err(message) => return hemium.err("invalid argument", message),
         .Ok(argv) => move argv,
     }
-    let .Ok(output) = invoke(d, cmd, 30000) else {
-        return hemium.err("unknown error","Android could not start this activity")
+    let output = match invoke(d, cmd, 30000) {
+        .Ok(value) => value,
+        .Err(message) => {
+            // Android 15 am stop-service exits 255 and writes its result to stderr.
+            if action == "stopService" && (message == "Service stopped" || message == "Service not stopped: was not running.") {
+                return hemium.ok(hemium.quote(message))
+            }
+            return hemium.err("unknown error", "Android rejected the intent")
+        },
     }
     if output.contains("Error:") || output.contains("Error type ") || output.contains("Status: timeout") {
         return hemium.err("unknown error", "Could not resolve or start the requested activity")
     }
-    hemium.ok(if action == "startActivity" { hemium.quote(output) } else { "null" })
+    hemium.ok(if extra || action == "startActivity" { hemium.quote(output) } else { "null" })
 }

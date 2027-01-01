@@ -1,0 +1,13 @@
+namespace hemium.android
+
+test "android_files transfer paths and base64 stay inside the current session" {
+    assert transfer_name("image-3_a.png")
+    for name in ["", ".", "..", ".hidden", "-a", "ab/c", "a;b", "a b", "a\nb", "a'b"] { assert !transfer_name(name) }
+    provide { std.sys.Process.Test } {
+        let d = Device { transfer: "/sdcard/Download/hemium-test" }
+        for path in ["/etc/passwd", "/sdcard/other", "/sdcard/Download/hemium-test/../other", "/sdcard/Download/hemium-test-2/file"] {
+            assert file_command(d, "deleteFile", "{\"remotePath\":\"$path\"}").status == 400
+        }
+        assert file_command(d, "pushFile", r#"{"remotePath":"/sdcard/Download/hemium-test/a","payload":"bad;data"}"#).status == 400
+    }
+}

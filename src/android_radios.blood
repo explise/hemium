@@ -1,0 +1,156 @@
+namespace hemium.android
+priv fn perform(d: Device, argv: Vec<str>, msg: str) -> hemium.Reply needs { std.sys.Process } {
+    let .Ok(_) = invoke(d, argv) else { return hemium.err("unknown error", msg) }
+    hemium.ok("null")
+}
+
+priv fn api_level(d: Device) -> Option<u64> needs { std.sys.Process } {
+    let .Ok(raw) = invoke(d, ["shell", "getprop", "ro.build.version.sdk"]) else { return .None }
+    let api = std.num.parse_u64(raw.trim()) ?? 0
+    if api == 0 { return .None }
+    .Some(api)
+}
+
+priv fn location_modern(d: Device) -> Option<bool> needs { std.sys.Process } {
+    let .Some(api) = api_level(d) else { return .None }
+    if api >= 31 { return .Some(true) }
+    if api < 30 { return .Some(false) }
+    let .Ok(raw) = invoke(d, ["shell", "getprop", "ro.build.version.release"]) else { return .None }
+    .Some(hemium.lower(raw.trim()) == "s")
+}
+
+priv fn connectivity_state(d: Device) -> Option<Map<str,bool>> needs { std.sys.Process } {
+    let reply = device_status(d, "getConnectivity", "{}")
+    if reply.status != 200 { return .None }
+    let .Ok(state) = try std.json.decode<Map<str,bool>>(reply.body) else { return .None }
+    .Some(state)
+}
+
+priv fn network_type(raw: str) -> Option<u64> {
+    let value = std.num.parse_u64(raw) ?? 8
+    if raw.is_empty() || raw.trim() != raw || raw.starts_with("+") || value > 7 { return .None }
+    .Some(value)
+}
+
+priv fn connectivity_opt(args: str, name: str) -> Result<Option<bool>, str> {
+    let raw = hemium.field(args, name)
+    if raw.is_empty() { return .Ok(.None) }
+    if raw == "true" { return .Ok(.Some(true)) }
+    if raw == "false" { return .Ok(.Some(false)) }
+    .Err("Expected a boolean connectivity option")
+}
+
+priv fn connection_mask(airplane: bool, wifi: bool, data: bool) -> u64 {
+    if airplane { return 1 }
+    (if wifi { 2u64 } else { 0u64 }) + (if data { 4u64 } else { 0u64 })
+}
+
+priv fn set_airplane(d: Device, enabled: bool) -> hemium.Reply needs { std.sys.Process } {
+    let .Some(api) = api_level(d) else { return hemium.err("unknown error", "Cannot read Android API level") }
+    if api >= 30 {
+        let value = if enabled { "enable" } else { "disable" }
+        return perform(d, ["shell", "cmd", "connectivity", "airplane-mode", value], "Android airplane mode command failed")
+    }
+    let value = if enabled { "1" } else { "0" }
+    let reply = perform(d, ["shell", "settings", "put", "global", "airplane_mode_on", value], "Cannot set Android airplane mode")
+    if reply.status != 200 { return reply }
+    let state = if enabled { "true" } else { "false" }
+    perform(d, ["shell", "am", "broadcast", "-a", "android.intent.action.AIRPLANE_MODE", "--ez", "state", state], "Cannot broadcast Android airplane mode")
+}
+
+priv fn set_service(d: Device, service: str, enabled: bool) -> hemium.Reply needs { std.sys.Process } {
+    let value = if enabled { "enable" } else { "disable" }
+    perform(d, ["shell", "svc", service.clone(), value], "Android connectivity command failed")
+}
+
+priv fn toggle_service(d: Device, service: str) -> hemium.Reply needs { std.sys.Process } {
+    let .Some(state) = connectivity_state(d) else { return hemium.err("unknown error", "Cannot read Android connectivity state") }
+    set_service(d, service, !(state.get(service) ?? false))
+}
+
+priv fn toggle_location(d: Device, args: str, gps_only: bool) -> hemium.Reply needs { std.sys.Process } {
+    let .Some(modern) = location_modern(d) else { return hemium.err("unknown error", "Cannot read Android API level") }
+    if modern || gps_only {
+        let reply = device_status(d, "isGpsEnabled", args)
+        if reply.status != 200 { return reply }
+        if modern {
+            let value = if reply.body == "true" { "false" } else { "true" }
+            return perform(d, ["shell", "cmd", "location", "set-location-enabled", value], "Android location command failed")
+        }
+        let value = if reply.body == "true" { "-gps" } else { "+gps" }
+        return perform(d, ["shell", "settings", "put", "secure", "location_providers_allowed", value], "Cannot toggle Android GPS")
+    }
+    let .Ok(raw) = invoke(d, ["shell", "settings", "get", "secure", "location_mode"]) else { return hemium.err("unknown error", "Cannot read Android location mode") }
+    let mode = std.num.parse_u64(raw.trim()) ?? 0
+    let value = if mode == 0 { "3" } else { "0" }
+    perform(d, ["shell", "settings", "put", "secure", "location_mode", value], "Cannot toggle Android location services")
+}
+
+priv fn radios_command(d: Device, action: str, args: str) -> hemium.Reply needs { std.sys.Process } {
+    if !emulator_serial(d.serial) { return hemium.err("invalid argument", "Radio controls require an emulator") }
+    match action {
+        "getNetworkConnection" => {
+            let .Some(state) = connectivity_state(d) else { return hemium.err("unknown error", "Cannot read Android connectivity state") }
+            hemium.ok(std.json.encode(connection_mask(state.get("airplaneMode") ?? false, state.get("wifi") ?? false, state.get("data") ?? false)))
+        },
+        "setNetworkConnection" => {
+            let nested = hemium.field(args, "parameters")
+            let input = if nested.is_empty() { args.clone() } else { nested }
+            let .Some(mask) = network_type(hemium.field(input, "type")) else { return hemium.err("invalid argument", "Expected network connection type 0 to 7") }
+            let .Some(state) = connectivity_state(d) else { return hemium.err("unknown error", "Cannot read Android connectivity state") }
+            let old_airplane = state.get("airplaneMode") ?? false
+            let old_wifi = state.get("wifi") ?? false
+            let old_data = state.get("data") ?? false
+            let want_airplane = mask % 2 == 1
+            let want_wifi = (mask / 2) % 2 == 1
+            let want_data = mask >= 4
+            let change_airplane = want_airplane != old_airplane
+            if change_airplane {
+                let reply = set_airplane(d, want_airplane)
+                if reply.status != 200 { return reply }
+            }
+            if change_airplane || want_wifi != old_wifi {
+                let reply = set_service(d, "wifi", want_wifi)
+                if reply.status != 200 { return reply }
+            }
+            if !want_airplane && (if old_airplane { want_data || old_data } else { want_data != old_data }) {
+                let reply = set_service(d, "data", want_data)
+                if reply.status != 200 { return reply }
+            }
+            let .Some(state) = connectivity_state(d) else { return hemium.err("unknown error", "Cannot read Android connectivity state") }
+            hemium.ok(std.json.encode(connection_mask(state.get("airplaneMode") ?? false, state.get("wifi") ?? false, state.get("data") ?? false)))
+        },
+        "setConnectivity" => {
+            let .Ok(wifi) = connectivity_opt(args, "wifi") else { return hemium.err("invalid argument", "Connectivity options must be booleans") }
+            let .Ok(data) = connectivity_opt(args, "data") else { return hemium.err("invalid argument", "Connectivity options must be booleans") }
+            let .Ok(airplane) = connectivity_opt(args, "airplaneMode") else { return hemium.err("invalid argument", "Connectivity options must be booleans") }
+            if wifi is .None && data is .None && airplane is .None { return hemium.err("invalid argument", "Provide wifi, data or airplaneMode") }
+            let .Some(state) = connectivity_state(d) else { return hemium.err("unknown error", "Cannot read Android connectivity state") }
+            let old_airplane = state.get("airplaneMode") ?? false
+            let old_wifi = state.get("wifi") ?? false
+            let change_airplane = airplane is .Some(_) && (airplane ?? false) != old_airplane
+            if change_airplane {
+                let reply = set_airplane(d, airplane ?? false)
+                if reply.status != 200 { return reply }
+            }
+            if wifi is .Some(_) && (change_airplane || (wifi ?? false) != old_wifi) {
+                let reply = set_service(d, "wifi", wifi ?? false)
+                if reply.status != 200 { return reply }
+            }
+            if data is .Some(_) && (data ?? false) != (state.get("data") ?? false) {
+                let reply = set_service(d, "data", data ?? false)
+                if reply.status != 200 { return reply }
+            }
+            hemium.ok("null")
+        },
+        "toggleData" => toggle_service(d, "data"),
+        "toggleWiFi" => toggle_service(d, "wifi"),
+        "toggleFlightMode" => {
+            let .Some(state) = connectivity_state(d) else { return hemium.err("unknown error", "Cannot read Android connectivity state") }
+            set_airplane(d, !(state.get("airplaneMode") ?? false))
+        },
+        "toggleLocationServices" => toggle_location(d, args, false),
+        "toggleGps" => toggle_location(d, args, true),
+        _ => hemium.err("unknown method", "Unsupported Android radio operation"),
+    }
+}

@@ -1,0 +1,44 @@
+namespace hemium.android
+
+test "android_motion validates finite sensor values and exact emulator readings" {
+    assert sensor_arity("acceleration") == 3
+    assert sensor_arity("rgbc-light") == 4
+    assert sensor_arity("magnetic-field-uncalibrated") == 6
+    assert sensor_arity("heart-rate") == 1
+    assert sensor_arity("unknown") == 0
+    let .Ok(values) = parse_values("acceleration", "9.5:0:-1.25") else { assert false; return }
+    assert values.len() == 3
+    assert values[0] == 9.5
+    assert values[1] == 0.0
+    assert values[2] == -1.25
+    assert join_numbers(values).contains("9.5")
+    for raw in ["", "1", "1:2", "1:2:3:4", "1:2:NaN", "1:2:inf", "1:2:1e1000", "1001:0:0"] {
+        assert parse_values("acceleration", raw).is_err()
+    }
+    let .Ok(light) = parse_values("light", "12.5") else { assert false; return }
+    assert light.len() == 1
+    assert light[0] == 12.5
+    assert parse_values("light", "-1").is_err()
+    assert parse_values("light", "1000001").is_err()
+    let .Ok(reading) = parse_reading("light", "light = 12.5\nOK") else { assert false; return }
+    assert reading.len() == 1
+    assert reading[0] == 12.5
+    let .Ok(reading) = parse_reading("acceleration", "acceleration = 1:2:3") else { assert false; return }
+    assert reading.len() == 3
+    for raw in ["light = 1:2\nOK", "acceleration = 1:2:3", "light = NaN", "light = 1\njunk", "light 1\nOK"] {
+        assert parse_reading("light", raw).is_err()
+    }
+    assert std.json.encode(light) == "[12.5]"
+}
+
+test "android_motion rejects unsupported actions and malformed arguments" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed } {
+        assert motion_command(Device { serial: "emulator-5554" }, "unknown", "{}").status == 400
+        assert motion_command(Device { serial: "emulator-5554" }, "sensorGet", "{}").status == 400
+        assert motion_command(Device { serial: "emulator-5554" }, "sensorGet", "{\"sensorType\":\"unknown\"}").status == 400
+        assert motion_command(Device { serial: "emulator-5554" }, "sensorGet", "{\"sensorType\":7}").status == 400
+        assert motion_command(Device { serial: "emulator-5554" }, "sensorSet", "{\"sensorType\":\"acceleration\",\"value\":\"1:2\"}").status == 400
+        assert motion_command(Device { serial: "emulator-5554" }, "sensorSet", "{\"sensorType\":\"acceleration\",\"value\":true}").status == 400
+        assert motion_command(Device { serial: "emulator-5554" }, "sensorSet", "{\"sensorType\":\"light\",\"value\":\"NaN\"}").status == 400
+    }
+}

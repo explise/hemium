@@ -1,0 +1,56 @@
+// appium-android-driver commands/{bluetooth,nfc,deviceidle,memory}.
+namespace hemium.android
+
+priv fn state_argv(action: str, args: str) -> Result<Vec<Vec<str>>,str> {
+    let sub = hemium.text(args, "action")
+    let commands = Vec.new<Vec<str>>()
+    if action == "bluetooth" || action == "nfc" {
+        if sub != "enable" && sub != "disable" { return .Err("Expected enable or disable") }
+        commands.push(["shell", "svc", action.clone(), sub])
+    } else if action == "deviceidle" {
+        let sign = match sub {
+            "whitelistAdd" => "+",
+            "whitelistRemove" => "-",
+            _ => return .Err("Expected whitelistAdd or whitelistRemove"),
+        }
+        let raw = hemium.field(args, "packages")
+        let packages = Vec.new<str>()
+        if hemium.kind(raw) == "string" { packages.push(hemium.string(raw)) }
+        else {
+            let .Ok(names) = try std.json.decode<Vec<str>>(raw) else { return .Err("Expected package names") }
+            packages = move names
+        }
+        if packages.is_empty() || packages.len() > 64 { return .Err("Expected 1 to 64 packages") }
+        for pkg in packages {
+            if !identifier(pkg, false) { return .Err("Invalid package name") }
+            commands.push(["shell", "dumpsys", "deviceidle", "whitelist", "$sign$pkg"])
+        }
+    } else if action == "sendTrimMemory" {
+        let pkg = hemium.text(args, "pkg")
+        let level = hemium.text(args, "level")
+        if !identifier(pkg, false) { return .Err("Expected a package name") }
+        match level {
+            "COMPLETE" | "MODERATE" | "BACKGROUND" | "UI_HIDDEN" | "RUNNING_CRITICAL" |
+            "RUNNING_LOW" | "RUNNING_MODERATE" => commands.push(["shell", "am", "send-trim-memory", pkg, level.clone()]),
+            _ => return .Err("Expected a named Android memory trim level"),
+        }
+    } else { return .Err("Unsupported device state action") }
+    .Ok(commands)
+}
+
+priv fn state_command(d: Device, action: str, args: str) -> hemium.Reply needs { std.sys.Process } {
+    if !emulator_serial(d.serial) { return hemium.err("invalid argument", "Expected an Android emulator") }
+    let commands = match state_argv(action, args) {
+        .Ok(commands) => commands,
+        .Err(message) => return hemium.err("invalid argument", message),
+    }
+    for argv in commands {
+        let .Ok(output) = invoke(d, argv) else { return hemium.err("unknown error", "Cannot update emulator state") }
+        let lower = hemium.lower(output)
+        if lower.contains("error") || lower.contains("unknown") || lower.contains("not found") ||
+            lower.contains("null nfcadapter") || lower.contains("not supported") || lower.contains("exception") || lower.contains("failed") {
+            return hemium.err("unknown error", "Emulator rejected the device state change")
+        }
+    }
+    hemium.ok("null")
+}

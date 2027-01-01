@@ -1,0 +1,40 @@
+namespace hemium.android
+
+test "android_state builds allowlisted emulator commands" {
+    let .Ok(bt) = state_argv("bluetooth", r#"{"action":"enable"}"#) else { assert false; return }
+    assert bt.len() == 1 && bt[0][0] == "shell" && bt[0][1] == "svc" && bt[0][2] == "bluetooth" && bt[0][3] == "enable"
+    assert state_argv("bluetooth", r#"{"action":"unpairAll"}"#).is_err()
+    let .Ok(nfc) = state_argv("nfc", r#"{"action":"disable"}"#) else { assert false; return }
+    assert nfc[0][2] == "nfc" && nfc[0][3] == "disable"
+    let .Ok(idle) = state_argv("deviceidle", r#"{"action":"whitelistAdd","packages":["org.demo","org.other"]}"#) else { assert false; return }
+    assert idle.len() == 2
+    assert idle[0][4] == "+org.demo" && idle[1][4] == "+org.other"
+    let .Ok(remove) = state_argv("deviceidle", r#"{"action":"whitelistRemove","packages":"org.demo"}"#) else { assert false; return }
+    assert remove.len() == 1 && remove[0][4] == "-org.demo"
+    let .Ok(trim) = state_argv("sendTrimMemory", r#"{"pkg":"org.demo","level":"UI_HIDDEN"}"#) else { assert false; return }
+    assert trim[0][2] == "send-trim-memory" && trim[0][3] == "org.demo" && trim[0][4] == "UI_HIDDEN"
+}
+
+test "android_state rejects unknown actions, packages and levels" {
+    for raw in [r#"{"action":"reboot"}"#, r#"{"action":"enable "}"#, r#"{"action":true}"#, "{}"] {
+        assert state_argv("bluetooth", raw).is_err()
+        assert state_argv("nfc", raw).is_err()
+    }
+    assert state_argv("nfc", r#"{"action":"unpairAll"}"#).is_err()
+    for raw in [
+        r#"{"action":"whitelistAdd","packages":[]}"#,
+        r#"{"action":"whitelistAdd","packages":""}"#,
+        r#"{"action":"whitelistAdd","packages":"org.bad/name"}"#,
+        r#"{"action":"whitelistAdd","packages":["org.demo",7]}"#,
+        r#"{"action":"whitelistAdd","packages":["org.demo",]}"#,
+        r#"{"action":"other","packages":"org.demo"}"#,
+    ] { assert state_argv("deviceidle", raw).is_err() }
+    for raw in [
+        r#"{"pkg":"org.demo","level":0}"#,
+        r#"{"pkg":"org.demo","level":25}"#,
+        r#"{"pkg":"org.demo","level":"20"}"#,
+        r#"{"pkg":"org.bad/name","level":20}"#,
+        r#"{"pkg":"org.demo","level":20.0}"#,
+    ] { assert state_argv("sendTrimMemory", raw).is_err() }
+    assert state_argv("reboot", "{}").is_err()
+}

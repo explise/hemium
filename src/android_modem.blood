@@ -1,0 +1,109 @@
+namespace hemium.android
+
+priv fn modem_field(args: str, key: str, alt: str) -> str {
+    let first = hemium.field(args, key)
+    if !first.is_empty() || alt.is_empty() { return first }
+    hemium.field(args, alt)
+}
+
+priv fn modem_string(args: str, key: str, alt: str) -> Option<str> {
+    let raw = modem_field(args, key, alt)
+    if raw.is_empty() || hemium.kind(raw) != "string" { return .None }
+    .Some(hemium.string(raw))
+}
+
+priv fn modem_state(args: str, key: str, alt: str, states: Vec<str>) -> Option<str> {
+    let .Some(value) = modem_string(args, key, alt) else { return .None }
+    for state in states {
+        if value == state { return .Some(value) }
+    }
+    .None
+}
+
+priv fn modem_signal(args: str) -> Option<str> {
+    let raw = modem_field(args, "strength", "signalStrength")
+    if raw.is_empty() || hemium.kind(raw) != "number" { return .None }
+    let value = std.num.parse_u64(raw) ?? 5
+    if value > 4 { return .None }
+    .Some(std.text.show(value))
+}
+
+priv fn modem_phone(args: str, key: str, alt: str) -> Option<str> {
+    let .Some(number) = modem_string(args, key, alt) else { return .None }
+    let digits = if number.starts_with("+") { number[1..number.len()].clone() } else { number.clone() }
+    if digits.len() < 3 || digits.len() > 15 { return .None }
+    for i in 0..digits.len() {
+        if !std.text.is_ascii_digit(digits.byte(i)) { return .None }
+    }
+    .Some(number)
+}
+
+priv fn modem_message(args: str, key: str, alt: str) -> Option<str> {
+    let .Some(message) = modem_string(args, key, alt) else { return .None }
+    if message.is_empty() || message.len() > 160 { return .None }
+    for i in 0..message.len() {
+        let c = message.byte(i)
+        if c < 32 || c > 126 { return .None }
+    }
+    .Some(message)
+}
+
+priv fn modem_argv(action: str, args: str) -> Result<Vec<str>,str> {
+    if action == "networkSpeed" {
+        let states: Vec<str> = ["gsm","scsd","gprs","edge","umts","hsdpa","lte","evdo","full"]
+        let .Some(speed) = modem_state(args, "speed", "netspeed", states) else {
+            return .Err("Expected speed: gsm, scsd, gprs, edge, umts, hsdpa, lte, evdo or full")
+        }
+        return .Ok(["emu", "network", "speed", speed])
+    }
+    if action == "gsmSignal" {
+        let .Some(strength) = modem_signal(args) else {
+            return .Err("Expected strength as an integer from 0 to 4")
+        }
+        return .Ok(["emu", "gsm", "signal-profile", strength])
+    }
+    if action == "gsmVoice" {
+        let states: Vec<str> = ["unregistered","home","roaming","searching","denied","off","on"]
+        let .Some(state) = modem_state(args, "state", "", states) else {
+            return .Err("Expected state: unregistered, home, roaming, searching, denied, off or on")
+        }
+        return .Ok(["emu", "gsm", "voice", state])
+    }
+    if action == "gsmCall" {
+        let actions: Vec<str> = ["call","accept","cancel","hold"]
+        let .Some(call) = modem_state(args, "action", "", actions) else {
+            return .Err("Expected action: call, accept, cancel or hold")
+        }
+        let .Some(number) = modem_phone(args, "phoneNumber", "") else {
+            return .Err("Expected phoneNumber as + and 3 to 15 digits")
+        }
+        return .Ok(["emu", "gsm", call, number])
+    }
+    if action == "sendSms" {
+        let .Some(number) = modem_phone(args, "phoneNumber", "") else {
+            return .Err("Expected phoneNumber as + and 3 to 15 digits")
+        }
+        let .Some(message) = modem_message(args, "message", "") else {
+            return .Err("Expected message of 1 to 160 printable ASCII bytes")
+        }
+        return .Ok(["emu", "sms", "send", number, message])
+    }
+    .Err("Unsupported modem action")
+}
+
+pub fn modem_command(d: Device, action: str, args: str) -> hemium.Reply needs { std.sys.Process } {
+    let argv = match modem_argv(action, args) {
+        .Ok(argv) => argv,
+        .Err(message) => return hemium.err("invalid argument", message),
+    }
+    if !emulator_serial(d.serial) {
+        return hemium.err("invalid argument", "Modem actions require an Android emulator")
+    }
+    let .Ok(output) = invoke(d, argv) else {
+        return hemium.err("unknown error", "Android emulator rejected the modem command")
+    }
+    if output != "OK" && !output.is_empty() {
+        return hemium.err("unknown error", "Android emulator rejected the modem command")
+    }
+    hemium.ok("null")
+}

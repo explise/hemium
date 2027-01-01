@@ -1,0 +1,24 @@
+namespace hemium.android
+
+test "android_permissions distinguishes requested, granted and denied permissions" {
+    let dump = """
+      requested permissions:
+        android.permission.A
+        android.permission.B
+      install permissions:
+        android.permission.A: granted=true
+      User 0:
+        runtime permissions:
+          android.permission.B: granted=false, flags=[ USER_SET ]
+        unrelated:
+          android.permission.C: granted=true
+    """
+    let names = permission_names(dump, "requested")
+    assert names.len() == 2
+    assert std.json.encode(permission_names(dump, "granted")) == r#"["android.permission.A"]"#
+    assert std.json.encode(permission_names(dump, "denied")) == r#"["android.permission.B"]"#
+    assert requested_changes(r#""android.permission.A""#, names) is .Some(_)
+    for raw in ["[]", "true", r#""all""#, r#"["android.permission.B","unrequested"]"#, r#""android.permission.A;id""#] {
+        assert requested_changes(raw, names) is .None
+    }
+}

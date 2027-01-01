@@ -1,0 +1,106 @@
+// Installs an operator-catalog APK set as one split install. Only named
+// aliases are accepted; callers never supply raw paths or shell text.
+namespace hemium.android
+
+pub struct ApkSetPlan {
+    pub argv: Vec<str>
+    pub limit_ms: u64
+}
+
+priv fn apkset_key(key: str) -> bool {
+    key == "allowTestPackages" || key == "replace" || key == "noIncremental" || key == "timeout"
+}
+
+priv fn apkset_bool(args: str, key: str, fallback: bool) -> Option<bool> {
+    let raw = app_option(args, key)
+    if raw.is_empty() { return .Some(fallback) }
+    if raw == "true" { return .Some(true) }
+    if raw == "false" { return .Some(false) }
+    .None
+}
+
+pub fn apkset_plan(d: Device, args: str) -> Result<ApkSetPlan,str> {
+    let raw = hemium.field(args, "apks")
+    if raw.is_empty() { return .Err("Expected a non-empty apks array") }
+    if hemium.kind(raw) != "array" { return .Err("Expected an array of APK names") }
+    let .Ok(names) = try std.json.decode<Vec<str>>(raw) else {
+        return .Err("Expected an array of APK names")
+    }
+    if names.len() == 0 { return .Err("No apks are given to install") }
+    if names.len() > 32 { return .Err("Too many APKs for one install (maximum 32)") }
+    let options = hemium.field(args, "options")
+    if !options.is_empty() && hemium.kind(options) != "object" {
+        return .Err("Expected installation options")
+    }
+    let opts = if options.is_empty() { "{}" } else { options }
+    let nested = hemium.obj(opts)
+    for key in nested.keys_view() {
+        if !apkset_key(key) { return .Err("Unsupported installation option $key") }
+        if !hemium.field(args, key).is_empty() { return .Err("Duplicate installation option $key") }
+    }
+    let top = hemium.obj(args)
+    for key in top.keys_view() {
+        if key != "apks" && key != "options" && !apkset_key(key) {
+            return .Err("Unsupported installation option $key")
+        }
+    }
+    let .Some(allow_test) = apkset_bool(args, "allowTestPackages", true) else {
+        return .Err("Expected a boolean for allowTestPackages")
+    }
+    let .Some(replace) = apkset_bool(args, "replace", true) else {
+        return .Err("Expected a boolean for replace")
+    }
+    let .Some(no_incremental) = apkset_bool(args, "noIncremental", true) else {
+        return .Err("Expected a boolean for noIncremental")
+    }
+    let .Some(limit_ms) = app_timeout(args, 120000) else {
+        return .Err("Invalid APK set timeout")
+    }
+    if limit_ms == 0 { return .Err("Expected a positive install timeout") }
+    let paths = Vec.new<str>()
+    let seen = Vec.new<str>()
+    let package_name = ""
+    for name in names {
+        if name.is_empty() || name.len() > 4096 { return .Err("Invalid Android app name") }
+        if seen.contains(name) { return .Err("Duplicate Android app name $name") }
+        seen.push(name.clone())
+        let .Some(app) = d.apps.get_view(name) else {
+            return .Err("Unknown APK name. Configure --android-apps first")
+        }
+        if !identifier(app.package_name, false) {
+            return .Err("Invalid Android package name for $name")
+        }
+        if package_name.is_empty() {
+            package_name = app.package_name.clone()
+        }
+        if package_name != app.package_name {
+            return .Err("APK names must belong to the same package")
+        }
+        let path = app.apk.clone()
+        if !path.ends_with(".apk") { return .Err("Expected an APK file for $name") }
+        if paths.contains(path.clone()) { return .Err("Duplicate APK file for $name") }
+        paths.push(path)
+    }
+    let argv: Vec<str> = ["install-multiple"]
+    if no_incremental { argv.push("--no-incremental") }
+    if replace { argv.push("-r") } else { argv.push("-R") }
+    if allow_test { argv.push("-t") }
+    for path in paths { argv.push(path.clone()) }
+    .Ok(ApkSetPlan { argv: move argv, limit_ms: limit_ms })
+}
+
+pub fn apkset_command(d: Device, action: str, args: str) -> hemium.Reply needs { std.sys.Process } {
+    if action != "installMultipleApks" {
+        return hemium.err("invalid argument", "Unsupported APK set action")
+    }
+    let plan = match apkset_plan(d, args) {
+        .Ok(value) => value,
+        .Err(message) => return hemium.err("invalid argument", message),
+    }
+    let limit_ms = plan.limit_ms
+    let argv = plan.argv
+    if invoke(d, argv, limit_ms) is .Ok(output) {
+        if output.contains("Success") { return hemium.ok("null") }
+    }
+    hemium.err("unknown error", "Android did not install the APK set")
+}

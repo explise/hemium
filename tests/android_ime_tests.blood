@@ -1,0 +1,28 @@
+namespace hemium.android
+
+test "android_ime validates identifiers and parses installed engine lists" {
+    assert valid_ime("com.example/.LatinIME")
+    assert valid_ime("com.example/com.example.ime.Service")
+    assert !valid_ime("com.example")
+    assert !valid_ime("com.example/.Latin IME")
+    assert !valid_ime("bad/name/extra")
+    assert !valid_ime(".example/.LatinIME")
+    assert !valid_ime("com.example/.")
+    let engines = parse_engines("com.a/.A:\n  hidden/.B:\ncom.b/.B:\nbad\ncom.c/.C\n")
+    assert engines.len() == 3
+    assert engines[0] == "com.a/.A"
+    assert engines[1] == "com.b/.B"
+    assert engines[2] == "com.c/.C"
+}
+
+test "android_ime dispatches legacy checks and rejects malformed requests" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let active = ime_command(Device {}, "isIMEActivated", "{}")
+        assert active.status == 200
+        assert active.body == "true"
+        assert ime_command(Device {}, "activateIMEEngine", "{}").status == 400
+        assert ime_command(Device {}, "activateIMEEngine", "{\"engine\":42}").status == 400
+        assert ime_command(Device {}, "activateIMEEngine", "{\"engine\":\"bad\"}").status == 400
+        assert ime_command(Device {}, "unknown", "{}").status == 400
+    }
+}

@@ -75,6 +75,10 @@ priv layer AndroidProcess: std.sys.Process {
         let prefix = "-P 15037 -s emulator-5558 "
         assert args.starts_with(prefix)
         let action = args[prefix.len()..args.len()]
+        if action.starts_with("shell rmdir /sdcard/Download/hemium-") { return std.sys.Output { status: .Code(0), stdout: "", stderr: "" } }
+        if action.starts_with("shell test -f /data/local/tmp/hemium-") && action.ends_with(".mp4") {
+            return std.sys.Output { status: .Code(1), stdout: "", stderr: "" }
+        }
         let out = match action {
             "shell pidof io.appium.uiautomator2.server" => return std.sys.Output { status: .Code(1), stdout: "", stderr: "" },
             "forward --no-rebind tcp:8301 tcp:6790" | "forward --remove tcp:8301" |

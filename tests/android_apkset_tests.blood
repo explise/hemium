@@ -1,0 +1,84 @@
+namespace hemium.android
+
+fn apkset_test_device() -> Device {
+    let d = Device {}
+    d.apps.insert("base", App { apk: "/tmp/base.apk", package_name: "org.demo" })
+    d.apps.insert("split", App { apk: "/tmp/split.apk", package_name: "org.demo" })
+    d.apps.insert("copy", App { apk: "/tmp/base.apk", package_name: "org.demo" })
+    d.apps.insert("badpkg", App { apk: "/tmp/bad.apk", package_name: "bad/pkg" })
+    d.apps.insert("notapk", App { apk: "/tmp/notapk.aab", package_name: "org.demo" })
+    d.apps.insert("other", App { apk: "/tmp/other.apk", package_name: "org.other" })
+    d
+}
+
+test "android_apkset plans split installation from named catalog aliases" {
+    let d = apkset_test_device()
+    let .Ok(plan) = apkset_plan(d, "{\"apks\":[\"base\",\"split\"]}") else {
+        assert false
+        return
+    }
+    assert plan.limit_ms == 120000
+    assert plan.argv.len() == 6
+    assert plan.argv[0] == "install-multiple"
+    assert plan.argv[1] == "--no-incremental"
+    assert plan.argv[2] == "-r"
+    assert plan.argv[3] == "-t"
+    assert plan.argv[4] == "/tmp/base.apk"
+    assert plan.argv[5] == "/tmp/split.apk"
+}
+
+test "android_apkset honors narrow flags and timeouts" {
+    let d = apkset_test_device()
+    let raw = "{\"apks\":[\"base\",\"split\"],\"options\":{\"allowTestPackages\":false,\"replace\":false,\"noIncremental\":false,\"timeout\":60000}}"
+    let .Ok(plan) = apkset_plan(d, raw) else {
+        assert false
+        return
+    }
+    assert plan.limit_ms == 60000
+    assert plan.argv.len() == 4
+    assert plan.argv[0] == "install-multiple"
+    assert plan.argv[1] == "-R"
+    assert plan.argv[2] == "/tmp/base.apk"
+    assert plan.argv[3] == "/tmp/split.apk"
+    let direct = "{\"apks\":[\"split\"],\"allowTestPackages\":false,\"replace\":false,\"noIncremental\":false,\"timeout\":30000}"
+    let .Ok(plan2) = apkset_plan(d, direct) else {
+        assert false
+        return
+    }
+    assert plan2.limit_ms == 30000
+    assert plan2.argv.len() == 3
+    assert plan2.argv[1] == "-R"
+    assert plan2.argv[2] == "/tmp/split.apk"
+}
+
+test "android_apkset rejects unscoped, malformed, and unsupported requests" {
+    let d = apkset_test_device()
+    for raw in [
+        "{}",
+        "{\"apks\":[]}",
+        "{\"apks\":\"base\"}",
+        "{\"apks\":[1]}",
+        "{\"apks\":[\"\"]}",
+        "{\"apks\":[\"base\",\"base\"]}",
+        "{\"apks\":[\"base\",\"copy\"]}",
+        "{\"apks\":[\"/tmp/base.apk\"]}",
+        "{\"apks\":[\"missing\"]}",
+        "{\"apks\":[\"base\",\"other\"]}",
+        "{\"apks\":[\"base\",\"badpkg\"]}",
+        "{\"apks\":[\"base\",\"notapk\"]}",
+        "{\"apks\":[\"base\"],\"options\":[]}",
+        "{\"apks\":[\"base\"],\"options\":null}",
+        "{\"apks\":[\"base\"],\"options\":{\"grantPermissions\":true}}",
+        "{\"apks\":[\"base\"],\"options\":{\"replace\":\"yes\"}}",
+        "{\"apks\":[\"base\"],\"options\":{\"allowTestPackages\":1}}",
+        "{\"apks\":[\"base\"],\"options\":{\"timeout\":0}}",
+        "{\"apks\":[\"base\"],\"options\":{\"timeout\":180001}}",
+        "{\"apks\":[\"base\"],\"options\":{\"timeout\":\"10\"}}",
+        "{\"apks\":[\"base\"],\"timeout\":1000,\"options\":{\"timeout\":2000}}",
+        "{\"apks\":[\"base\"],\"replace\":true,\"options\":{\"replace\":false}}",
+        "{\"apks\":[\"base\"],\"grantPermissions\":true}",
+        "{\"apks\":[\"base\"],\"bogus\":1}"
+    ] {
+        assert apkset_plan(d, raw).is_err()
+    }
+}

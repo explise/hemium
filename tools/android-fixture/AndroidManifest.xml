@@ -1,7 +1,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.hemium.fixture">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <application android:label="@string/form_name" android:allowBackup="false"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <service android:name=".ProbeService" android:exported="true"/>
+        <receiver android:name=".ProbeReceiver" android:exported="true"/>
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>

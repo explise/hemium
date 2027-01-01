@@ -25,3 +25,16 @@ test "android_intents explicit modern and legacy requests validate all launch ar
         assert intent_args("startActivity", args).is_err()
     }
 }
+
+test "android_intents explicit broadcasts validate typed extra values" {
+    let .Ok(argv) = intent_args("broadcast", """
+        {"intent":"org.demo/.Receiver","mimeType":"text/plain","identifier":"fixture-1",
+         "extras":[["i","count","42"],["z","ready","true"],["s","message","Hello Android"]]}
+    """) else { assert false; return }
+    assert std.text.join(argv," ").contains("--ei count '42' --ez ready 'true' --es message 'Hello Android'")
+    for raw in [r#"[["s","k","'"]]"#,r#"[["z","k","yes"]]"#,r#"[["i","k","2147483648"]]"#,
+                r#"[["s","bad key","x"]]"#,r#"[["s","k"]]"#,r#"[["cmd","k","x"]]"#] {
+        let cmd = Vec.new<str>()
+        assert !append_extras(mut cmd, raw)
+    }
+}

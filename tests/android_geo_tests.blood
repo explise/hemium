@@ -1,0 +1,48 @@
+namespace hemium.android
+
+test "android_geo formats emulator coordinates with six decimal places" {
+    assert geo_coordinate(0.0) == "0.000000"
+    assert geo_coordinate(37.4219999) == "37.422000"
+    assert geo_coordinate(-122.084) == "-122.084000"
+    assert geo_coordinate(-0.0000001) == "0.000000"
+    assert geo_coordinate(100000.0) == "100000.000000"
+    assert geo_coordinate(-90.0000004) == "-90.000000"
+}
+
+test "android_geo builds emulator geo fix commands and rejects bad arguments" {
+    let .Ok(fix) = geo_fix_args(r#"{"latitude":37.4219999,"longitude":-122.084,"altitude":12.5}"#) else { assert false; return }
+    assert fix.len() == 6
+    assert fix[0] == "emu"
+    assert fix[1] == "geo"
+    assert fix[2] == "fix"
+    assert fix[3] == "-122.084000"
+    assert fix[4] == "37.422000"
+    assert fix[5] == "12.500000"
+    let .Ok(orbital) = geo_fix_args(r#"{"latitude":0,"longitude":0,"satellites":12}"#) else { assert false; return }
+    assert orbital.len() == 7
+    assert orbital[5] == "0.000000"
+    assert orbital[6] == "12"
+    for raw in ["{}", "null", r#"{"latitude":37}"#,
+                r#"{"latitude":"37","longitude":-122}"#, r#"{"latitude":91,"longitude":0}"#,
+                r#"{"latitude":0,"longitude":-180.1}"#, r#"{"latitude":0,"longitude":0,"altitude":-1000.5}"#,
+                r#"{"latitude":0,"longitude":0,"satellites":0}"#, r#"{"latitude":0,"longitude":0,"satellites":12.5}"#,
+                r#"{"latitude":0,"longitude":0,"satellites":"6"}"#] {
+        assert geo_fix_args(raw).is_err()
+    }
+}
+
+test "android_geo reads the emulator gps fix from dumpsys location" {
+    let sample = "  last location:\n    Location[network 40.500000,-70.250000 hAcc=100 et=+1h]\n    Location[gps 37.421998,-122.084000 hAcc=20 et=+1d2h alt=12.500000 vel=0.000000]\n"
+    let .Ok(fix) = geo_report(sample) else { assert false; return }
+    assert fix.len() == 3
+    assert fix[0] == "37.421998"
+    assert fix[1] == "-122.084000"
+    assert fix[2] == "12.500000"
+    let .Ok(bare) = geo_report("Location[gps -1.25,2.5]\n") else { assert false; return }
+    assert bare[0] == "-1.250000"
+    assert bare[1] == "2.500000"
+    assert bare[2] == "0.000000"
+    for raw in ["", "  Location[network 1.0,2.0 hAcc=10]\n", "Location[gps 91.0,0.0]\n", "Location[gps 0.0,0.0 alt=101000]\n"] {
+        assert geo_report(raw).is_err()
+    }
+}

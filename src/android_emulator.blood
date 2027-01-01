@@ -1,0 +1,67 @@
+// Non-credential lockscreen and bounded logs for a disposable emulator.
+namespace hemium.android
+
+priv fn screen_command(d: Device, action: str, args: str) -> hemium.Reply needs { std.sys.Process, std.sys.Clock } {
+    if !emulator_serial(d.serial) { return hemium.err("invalid argument", "Screen controls require an emulator") }
+    if action == "lock" {
+        let seconds = hemium.field(args, "seconds")
+        let delay = 0u64
+        if !seconds.is_empty() {
+            let .Ok(value) = try std.num.parse_f64(seconds) else { return hemium.err("invalid argument", "Expected seconds") }
+            if !std.f64.is_finite(value) || value < 0.0 || value > 180.0 {
+                return hemium.err("invalid argument", "Expected 0 to 180 seconds")
+            }
+            delay = (value * 1000.0).to_u64()
+        }
+        if invoke(d, ["shell", "input", "keyevent", "KEYCODE_SLEEP"]).is_err() {
+            return hemium.err("unknown error", "Cannot put emulator to sleep")
+        }
+        if delay == 0 { return hemium.ok("null") }
+        std.sys.Clock.sleep(std.time.nanos(delay * 1000000))
+    } else if !hemium.obj(args).is_empty() {
+        return hemium.err("invalid argument", "Only a simple, non-credential emulator screen is supported")
+    }
+    if invoke(d, ["shell", "input", "keyevent", "KEYCODE_WAKEUP"]).is_err() ||
+        invoke(d, ["shell", "input", "keyevent", "KEYCODE_MENU"]).is_err() {
+        return hemium.err("unknown error", "Cannot wake emulator")
+    }
+    for i in 0..20 {
+        std.sys.Clock.sleep(std.time.nanos(100000000))
+        let check = device_status(d, "isLocked", "{}")
+        if check.status == 200 && check.body == "false" { return hemium.ok("null") }
+    }
+    hemium.err("unknown error", "The emulator is still locked")
+}
+
+priv fn log_records(raw: str) -> str {
+    let records = Vec.new<str>()
+    for entry in raw.split("\n") {
+        let line = entry.trim()
+        let split = std.text.find_byte_in(line, 0, line.len(), 32)
+        if split == 0 || split == line.len() { continue }
+        let .Ok(stamp) = try std.num.parse_f64(line[0..split]) else { continue }
+        if !std.f64.is_finite(stamp) || stamp < 0.0 || stamp > 100000000000.0 { continue }
+        let ms = (stamp * 1000.0).to_u64()
+        let msg = hemium.quote(line[split..line.len()].trim())
+        records.push("{\"timestamp\":$ms,\"level\":\"ALL\",\"message\":$msg}")
+    }
+    hemium.list(records)
+}
+
+priv fn app_log(d: Device, action: str, args: str) -> hemium.Reply needs { std.sys.Process } {
+    let pkg = current_test_package(d)
+    let enabled = emulator_serial(d.serial) && !pkg.is_empty()
+    if action == "getLogTypes" { return hemium.ok(if enabled { "[\"logcat\"]" } else { "[]" }) }
+    if !enabled || hemium.text(args, "type") != "logcat" {
+        return hemium.err("invalid argument", "Expected logcat for a selected emulator test APK")
+    }
+    let .Ok(raw) = invoke(d, ["shell", "pidof", "-s", pkg]) else {
+        return hemium.err("unknown error", "Test application is not running")
+    }
+    let pid = std.num.parse_u64(raw) ?? 0
+    if pid == 0 { return hemium.err("unknown error", "Expected a test process ID") }
+    let .Ok(lines) = invoke(d, ["logcat", "--pid=$pid", "-t", "250", "-v", "epoch"]) else {
+        return hemium.err("unknown error", "Cannot read test application logs")
+    }
+    hemium.ok(log_records(lines))
+}
