@@ -31,7 +31,7 @@ compiler() {
     tar -xzf "$scratch/$archive" -C "$scratch/bin"
 }
 export PATH="$scratch/bin:$PATH"
-if step compiler compiler && step dependencies blood pkg fetch --frozen; then
+if step compiler compiler && step dependencies blood pkg fetch; then
     step check blood check --offline --frozen || :
     step build blood build --release --offline --frozen -o "$scratch/hemium" || :
     step unit blood test --release --offline --frozen -k ios_ || :
@@ -42,6 +42,11 @@ if step reference npm install --prefix "$scratch/ref" --no-save --no-audit --no-
     appium@4.2.0 appium-xcuitest-driver@13.17.10 appium-webdriveragent@17.8.2; then
     step inventory node tools/ios-scope.mjs "$scratch/ref" --check || :
     if [[ -x "$scratch/hemium" ]]; then
+        if step device-host node tools/ios-services-test.mjs "$scratch/ref" "$scratch/hemium" >"$scratch/fixture.log" 2>&1; then
+            echo "PASS device-host"
+        else
+            tail -n 40 "$scratch/fixture.log"
+        fi
         step contract python3 -B tools/ios_contract.py "$scratch/hemium" "$scratch/ref" || :
     fi
     if [[ $fixture == 1 ]]; then

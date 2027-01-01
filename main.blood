@@ -21,6 +21,7 @@ Hemium • local WebDriver automation
   --ssl-cert-path FILE           PEM chain for local tests (experimental TLS 1.3)
   --ssl-key-path FILE            Matching unencrypted PEM private key
   --ios-wda-port N               Attach XCUITest to a dedicated loopback WebDriverAgent
+  --ios-services-port N          Optional Hemium macOS device service on loopback
   --ios-apps JSON                Test bundle IDs mapped to trusted simulator .app paths
   --ios-simulator UDID           Enable scoped simctl operations for that simulator
   --android-device SERIAL        Start native UiAutomator2 sessions on one connected test device

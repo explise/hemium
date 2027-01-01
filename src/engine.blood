@@ -85,6 +85,7 @@ priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
     } else if native_ios {
         let attached = hemium.ios.start(mut session, server.options.ios, caps, input.settings)
         if attached.status != 200 { return attached }
+        if !session.driver_path.is_empty() { session.advertise_bidi(server.options) }
     } else if native_android {
         let attached = hemium.android.start(mut session, server.options.android, caps, input.settings)
         if attached.status != 200 { return attached }

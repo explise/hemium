@@ -218,6 +218,14 @@ pub fn Session.route_driver_command(mut s: Session, options: Options, method: st
         if cmd == "timeouts" || cmd == "getTimeouts" {
             return hemium.timeouts.handle(mut s.state, cmd, Map.new(), body)
         }
+        if s.ios.services != 0 && method == "POST" && (path.ends_with("/context") || path.ends_with("/appium/context")) {
+            let result = s.forward(port, method, path, body)
+            if result.status == 200 {
+                let name = text(body,"name")
+                s.ios.web = !name.is_empty() && name != "NATIVE_APP"
+            }
+            return result
+        }
         if cmd == "logCustomEvent" || cmd == "getLogEvents" {
             return hemium.events.handle(mut s.state, cmd, Map.new(), body)
         }

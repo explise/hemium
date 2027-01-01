@@ -4,6 +4,9 @@ namespace hemium.ios
 
 pub struct Device {
     pub port: u16 = 0
+    pub services: u16 = 0
+    pub wda_id: str = ""
+    pub web: bool = false
     pub apps: Map<str,str> = Map.new()
     pub simulator: str = ""
 }
@@ -30,7 +33,21 @@ pub fn configured(raw: str, listener: u16, backends: Map<str,u16>, android: hemi
             return .Err("Expected a test bundle ID and absolute .app path")
         }
     }
-    if value.is_empty() && sim.is_empty() { return .Ok(Device {}) }
+    let service = hemium.field(raw,"iosServicesPort")
+    let aux = std.num.parse_u64(service) ?? 0
+    if !service.is_empty() {
+        if aux == 0 || aux > 65535 || aux == listener.to_u64() ||
+           aux == (std.num.parse_u64(value) ?? 0) || aux == (std.num.parse_u64(hemium.field(raw,"driverPort")) ?? 0) {
+            return .Err("Expected distinct iOS service, WDA and server ports")
+        }
+        if !android.serial.is_empty() && (android.adb_port == aux.to_u16() || android.chrome_port == aux.to_u16()) {
+            return .Err("iOS service overlaps Android")
+        }
+        for key in backends.keys_view() {
+            if (backends.get(key) ?? 0) == aux.to_u16() { return .Err("iOS service overlaps another driver") }
+        }
+    }
+    if aux == 0 && value.is_empty() && sim.is_empty() { return .Ok(Device {}) }
     let n = std.num.parse_u64(value) ?? 0
     if n == 0 || n > 65535 || n == listener.to_u64() || n == (std.num.parse_u64(hemium.field(raw,"driverPort")) ?? 0) {
         return .Err("Supply a distinct --ios-wda-port in 1..65535")
@@ -43,13 +60,13 @@ pub fn configured(raw: str, listener: u16, backends: Map<str,u16>, android: hemi
     if !android.serial.is_empty() && (android.adb_port == n.to_u16() || android.chrome_port == n.to_u16()) {
         return .Err("WDA port overlaps Android")
     }
-    .Ok(Device { port: n.to_u16(), simulator: move sim, apps: move apps })
+    .Ok(Device { port: n.to_u16(), services: aux.to_u16(), simulator: move sim, apps: move apps })
 }
 
 pub fn validate(d: Device, raw: str) -> Result<(),str> {
     if hemium.lower(hemium.text(raw, "platformName")) != "ios" { return .Err("Expected platformName iOS") }
     let serial = hemium.text(raw, "udid")
-    if !serial.is_empty() && hemium.lower(serial) != hemium.lower(d.simulator) {
+    if !serial.is_empty() && (d.services == 0 || !d.simulator.is_empty()) && hemium.lower(serial) != hemium.lower(d.simulator) {
         return .Err("The requested UDID does not match --ios-simulator")
     }
     for key in ["webDriverAgentUrl","wdaBaseUrl","wdaRemotePort","wdaLocalPort","derivedDataPath","app","otherApps","xcodeConfigFile","keychainPath"] {
@@ -57,6 +74,7 @@ pub fn validate(d: Device, raw: str) -> Result<(),str> {
     }
     if !hemium.text(raw,"browserName").is_empty() { return .Err("Use an external XCUITest driver for browser sessions") }
     for key in ["fullReset","webSocketUrl","useNewWDA"] {
+        if key == "webSocketUrl" && d.services != 0 { continue }
         if hemium.field(raw,key) == "true" { return .Err("Unsupported iOS capability $key") }
     }
     if capabilities(raw) is .Err(message) { return .Err(message) }
@@ -65,19 +83,34 @@ pub fn validate(d: Device, raw: str) -> Result<(),str> {
 
 pub fn start(mut s: hemium.Session, d: Device, raw: str, settings: str) -> hemium.Reply needs { http.Client } {
     let .Ok(payload) = capabilities(raw) else { return hemium.err("invalid argument", "Invalid iOS capabilities") }
-    let created = s.attach_backend(d.port, payload)
+    let created = if d.services == 0 {
+        s.attach_backend(d.port, payload)
+    } else {
+        let options = hemium.obj(raw)
+        options.insert("hemium:wdaPort", "${d.port}")
+        if !d.simulator.is_empty() { options.insert("udid", hemium.quote(d.simulator)) }
+        s.attach_backend(d.services, hemium.caps.downstream_request(hemium.pack(options)))
+    }
     if created.status != 200 { return created }
     let applied = hemium.driver_lifecycle.apply_driver_settings(s, settings)
     if applied.status != 200 { return applied }
     let caps = hemium.obj(raw)
     let reported = hemium.obj(hemium.read(s.state, "caps"))
+    s.ios = d.clone()
+    if d.services != 0 {
+        let wda = hemium.string(reported.remove("hemium:wdaId") ?? "")
+        if wda.is_empty() || component(wda) != wda {
+            let _ = hemium.backend.request(d.services,"DELETE",hemium.backend.session_path(s.remote,""),"{}")
+            return hemium.err("session not created","Device service did not return a WDA session")
+        }
+        s.ios.wda_id = move wda
+    }
     for key in reported.keys_view() { caps.insert(key.clone(), hemium.read(reported,key)) }
     caps.insert("platformName", "\"iOS\"")
     caps.insert("automationName", "\"XCUITest\"")
     if !d.simulator.is_empty() { caps.insert("udid", hemium.quote(d.simulator)) }
     s.state.insert("caps", hemium.pack(caps))
-    s.ios = d.clone()
-    s.driver_path = ""
-    s.driver_metadata = metadata(!d.simulator.is_empty(), !d.apps.is_empty())
+    if d.services == 0 { s.driver_path = "" }
+    s.driver_metadata = metadata(!d.simulator.is_empty(), !d.apps.is_empty(), d.services != 0)
     hemium.ok("null")
 }

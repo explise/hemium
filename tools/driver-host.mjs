@@ -118,7 +118,7 @@ function driverRouters(Driver, Router, configure, errors) {
   return {addRoutes, attach(server) { listener = server; }, close};
 }
 
-export async function startDriver(prefix, name, port = 0) {
+export async function startDriver(prefix, name, port = 0, adapt = Driver => Driver) {
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Expected a port from 0 to 65535');
   const {manifest, url} = await installed(prefix, name);
   const {mainClass, automationName, driverName} = manifest.appium ?? {};
@@ -127,7 +127,7 @@ export async function startDriver(prefix, name, port = 0) {
   const transport = await installed(prefix, '@appium/http-server');
   const {routeConfiguringFunction, errors} = await import(base.url);
   const {server} = await import(transport.url);
-  const Driver = (await import(url))[mainClass];
+  const Driver = adapt((await import(url))[mainClass], manifest, url, errors);
   if (typeof Driver !== 'function') throw new Error(`${name} does not export ${mainClass}`);
   const {Router} = createRequire(transport.url)('express');
   const instances = driverRouters(Driver, Router, routeConfiguringFunction, errors);

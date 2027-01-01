@@ -11,6 +11,7 @@ priv const EXTRA: str = """
   "driver-ports": {"type":"object"},
   "driver-port": {"type":"integer","minimum":1,"maximum":65535},
   "ios-wda-port": {"type":"integer","minimum":1,"maximum":65535},
+  "ios-services-port": {"type":"integer","minimum":1,"maximum":65535},
   "ios-apps": {"type":"object"},
   "ios-simulator": {"type":"string","minLength":1},
   "android-device": {"type":"string","minLength":1},

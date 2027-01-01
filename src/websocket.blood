@@ -99,6 +99,15 @@ pub fn Server.upgrade(mut server: Server, req: http.Request, ticket: u64) -> htt
         generation = item.generation
         revision = item.revision
         writer = path.ends_with("/stream")
+    } else if path.starts_with("/ws/session/") && path.ends_with("/appium/device/syslog") {
+        let parts = path.split("/")
+        if parts.len() != 7 { return .Reply(response(err("unknown command", ""), false)) }
+        id = parts[3].clone()
+        let .Some(s) = server.sessions.get_view(id) else {
+            return .Reply(response(err("invalid session id", ""), false))
+        }
+        if s.ios.services == 0 { return .Reply(response(err("unknown command", "No iOS services"), false)) }
+        target = "/ws/session/${s.remote}/appium/device/syslog"
     } else if path.starts_with("/ws/session/") && path.ends_with("/appium/device/logcat") {
         let parts = path.split("/")
         if parts.len() != 7 { return .Reply(response(err("unknown command", ""), false)) }

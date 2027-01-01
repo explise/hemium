@@ -33,11 +33,26 @@ priv fn legacy(method: str, tail: str, body: str) -> Result<Command,str> {
             return .Ok(Command { method: "GET", route: "/element/${parts[2]}/rect", conversion: move mode })
         }
     }
+    if get && tail == "/log/types" { return host_command("getLogTypes","{}") }
     if !post { return unsupported() }
+    if parts.len() == 4 && parts[1] == "element" && parts[3] == "submit" {
+        return host_command("submit","{\"elementId\":${hemium.quote(parts[2])}}")
+    }
+    if tail == "/appium/simulator/toggle_touch_id_enrollment" {
+        let enabled = hemium.obj(body).get("enabled") ?? "true"
+        return host_command("enrollBiometric","{\"isEnabled\":$enabled}")
+    }
+    if tail == "/appium/start_recording_screen" || tail == "/appium/stop_recording_screen" {
+        let action = if tail.contains("start_") { "startScreenRecording" } else { "stopScreenRecording" }
+        return mobile(action,hemium.obj(body).get("options") ?? "{}")
+    }
     if parts.len() == 5 && parts[1] == "appium" && parts[2] == "element" && parts[4] == "value" {
         return .Ok(Command { route: "/element/${parts[3]}/value", body: body.clone() })
     }
     match tail {
+        "/log" => host_command("getLog",body),
+        "/appium/device/shake" => host_command("shake","{}"),
+        "/appium/app/strings" => host_command("getAppStrings",body),
         "/keys" => .Ok(Command { route: "/wda/keys", body: body.clone() }),
         "/appium/simulator/touch_id" => {
             if hemium.kind(hemium.field(body,"match")) != "boolean" { return .Err("Expected boolean match") }

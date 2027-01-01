@@ -1,0 +1,39 @@
+// Commands requiring macOS frameworks or a stateful device connection.
+// Only names selected by the generated registry or legacy routes reach here.
+namespace hemium.ios
+
+priv fn host_command(name: str, args: str) -> Result<Command,str> {
+    if hemium.kind(args) != "object" { return .Err("Expected options object") }
+    for key in ["isEnabled","match","isRoot","closeAllWindows","restorePreviousContext","forceRestart"] {
+        let raw = hemium.field(args,key)
+        if !raw.is_empty() && hemium.kind(raw) != "boolean" { return .Err("Expected boolean $key") }
+    }
+    for key in ["bundleId","elementId","type","service","streamId","testRunnerBundleId","appUnderTestBundleId","xctestBundleId","xctestApp","conditionID","profileID","stringFile"] {
+        if !hemium.field(args,key).is_empty() && hemium.text(args,key).is_empty() { return .Err("Expected nonempty $key") }
+    }
+    if name == "pushNotification" {
+        let payload = hemium.field(args,"payload")
+        if hemium.kind(hemium.field(payload,"aps")) != "object" { return .Err("Expected an aps object") }
+    }
+    if name == "pushFile" || name == "pullFile" || name == "deleteFile" ||
+       name == "pullFolder" || name == "deleteFolder" {
+        let path = hemium.text(args,"remotePath")
+        if path.is_empty() || path == "/" || path.contains("\\") || path.split("/").contains("..") {
+            return .Err("Invalid device path")
+        }
+        if name.ends_with("File") && path.ends_with("/") { return .Err("Expected a file path") }
+        if name == "pushFile" {
+            let kind = hemium.kind(hemium.field(args,"payload"))
+            if kind != "string" && kind != "array" { return .Err("Expected Base64 content") }
+        }
+    }
+    if name == "getLog" && hemium.text(args,"type").is_empty() { return .Err("Expected log type") }
+    if name == "submit" && component(hemium.text(args,"elementId")).is_empty() { return .Err("Invalid element ID") }
+    if (name.starts_with("stop") || name == "startScreenRecording") && !hemium.field(args,"remotePath").is_empty() {
+        return .Err("Remote recording uploads are disabled")
+    }
+    if name == "updateSafariPreferences" && hemium.kind(hemium.field(args,"preferences")) != "object" {
+        return .Err("Expected Safari preferences object")
+    }
+    .Ok(Command { conversion: "mac:$name", body: args.clone() })
+}

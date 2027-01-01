@@ -22,18 +22,25 @@ priv fn element(raw: str) -> str {
     hemium.payload.element_id(raw)
 }
 
-priv fn metadata(sim: bool, catalog: bool = false) -> str {
+priv fn metadata(sim: bool, catalog: bool = false, services: bool = false) -> str {
     let methods = hemium.obj(EXECUTE)
-    if !sim || !catalog {
+    if !sim || !catalog || !services {
         let groups = hemium.obj(GROUPS)
         for name in groups.keys_view() {
             let group = hemium.string(hemium.read(groups,name))
-            if (!sim && group == "simulator") || (!catalog && group == "catalog") {
+            if (!services && group.starts_with("mac-")) || (!sim && group == "simulator") || (!catalog && group == "catalog") {
                 let _ = methods.remove("mobile: $name")
             }
         }
     }
-    "{\"executeMethodMap\":${hemium.pack(methods)},\"newMethodMap\":$ROUTES}"
+    let routes = hemium.obj(ROUTES)
+    if !services {
+        for tail in ["element/:elementId/submit","appium/device/shake","appium/start_recording_screen",
+            "appium/stop_recording_screen","appium/simulator/toggle_touch_id_enrollment","appium/app/strings","log","log/types"] {
+            let _ = routes.remove("/session/:sessionId/$tail")
+        }
+    }
+    "{\"executeMethodMap\":${hemium.pack(methods)},\"newMethodMap\":${hemium.pack(routes)}}"
 }
 
 pub fn mobile(action: str, args: str) -> Result<Command,str> {
@@ -55,7 +62,9 @@ pub fn mobile(action: str, args: str) -> Result<Command,str> {
         if !approved.contains(name) && hemium.read(values,name) != "null" { return .Err("Unsupported $action option $name") }
     }
     let clean = hemium.pack(approved)
-    match hemium.text(GROUPS,action) {
+    let group = hemium.text(GROUPS,action)
+    if group.starts_with("mac-") { return host_command(action,clean) }
+    match group {
         "gesture" => gesture(action, clean),
         "input" => input(action, clean),
         "device" => device(action, clean),
@@ -115,8 +124,19 @@ pub fn request(d: Device, method: str, path: str, body: str, implicit_ms: u64) -
     let clean = hemium.proxy.path_only(path)
     let id = hemium.proxy.session_id_from_path(clean)
     if id.is_empty() || !clean.starts_with("/session/") { return hemium.err("invalid session id","") }
-    let base = "/session/$id"
-    let tail = clean[base.len()..clean.len()].clone()
+    let remote = "/session/$id"
+    let tail = clean[remote.len()..clean.len()].clone()
+    if d.services != 0 && ((method == "DELETE" && tail.is_empty()) ||
+       tail == "/context" || tail == "/contexts" || tail == "/appium/context" || tail == "/appium/contexts" ||
+       tail == "/appium/settings") {
+        return hemium.backend.request(d.services,method,clean,body)
+    }
+    if d.services != 0 && d.web && !tail.starts_with("/appium/") && !tail.ends_with("/submit") &&
+       !tail.starts_with("/log") && !hemium.text(body,"script").trim().starts_with("mobile:") {
+        if hemium.text(body,"script").trim().starts_with("hemium:") { return hemium.err("invalid argument","Reserved script") }
+        return hemium.backend.request(d.services,method,clean,body)
+    }
+    let base = if d.services != 0 { "/session/${d.wda_id}" } else { remote.clone() }
     let cmd = match translate(method,tail,body) {
         .Ok(command) => move command,
         .Err(reason) => {
@@ -126,6 +146,12 @@ pub fn request(d: Device, method: str, path: str, body: str, implicit_ms: u64) -
         },
     }
     let mode = cmd.conversion
+    if mode.starts_with("mac:") {
+        if d.services == 0 { return hemium.err("unsupported operation","Configure --ios-services-port for this command") }
+        let script = hemium.quote("hemium: ${mode[4..mode.len()]}")
+        return hemium.backend.request(d.services,"POST","$remote/execute/sync",
+            "{\"script\":$script,\"args\":[${cmd.body}]}")
+    }
     if mode == "local" { return hemium.ok(cmd.body) }
     if mode.starts_with("sim:") { return run_simulator(d,base,mode[4..mode.len()],cmd.body) }
     if mode == "viewportRect" || mode == "viewportScreenshot" { return viewport(d,base,mode) }

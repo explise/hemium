@@ -93,13 +93,21 @@ def run(scratch):
                    "-destination", "id=" + udid, "-derivedDataPath", str(scratch / "derived"),
                    "-parallel-testing-enabled", "NO", "-jobs", "2", f"USE_PORT={port}", "test"]
         with service("WDA", command, scratch / "xcode.log", port, 420, wda=True):
-            targets = ("hemium", "upstream", "external") if binary.is_file() else ("upstream",)
+            targets = ("hemium", "services", "upstream", "external") if binary.is_file() else ("upstream",)
             for target in targets:
                 try:
                     if target == "hemium":
                         with running(binary, "--ios-wda-port", str(port), "--ios-simulator", udid,
                                      "--ios-apps", json.dumps({"org.hemium.fixture": str(scratch / "Fixture.app")})) as listener:
                             Batch(listener, target, report).suite(udid)
+                    elif target == "services":
+                        aux = free_port()
+                        host = ["node", "tools/ios-services.mjs", str(prefix), str(aux), udid, str(port)]
+                        with service("Device services", host, scratch / "services.log", aux, 45):
+                            with running(binary, "--ios-wda-port", str(port), "--ios-simulator", udid,
+                                         "--ios-services-port", str(aux), "--ios-apps",
+                                         json.dumps({"org.hemium.fixture": str(scratch / "Fixture.app")})) as listener:
+                                Batch(listener, target, report).suite(udid)
                     else:
                         listener = free_port()
                         host = ["node", "tools/driver-host.mjs", str(prefix), "appium-xcuitest-driver", str(listener)]
@@ -123,7 +131,10 @@ def run(scratch):
         groups.setdefault(row["case"], {})[row["driver"]] = row
     failures = []
     for name, pair in groups.items():
-        if len(pair) != len(targets) or any(row["status"] != "pass" for row in pair.values()):
+        expected = set(targets)
+        if name.startswith("services/"):
+            expected.discard("hemium")
+        if set(pair) != expected or any(row["status"] != "pass" for row in pair.values()):
             failures.append(name)
         elif name != "inspect" and any(row["result"] != pair["upstream"]["result"] for row in pair.values()):
             failures.append(name)

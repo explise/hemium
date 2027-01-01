@@ -165,12 +165,57 @@ class Batch:
         assert self.mobile("isLocked") is False
         return self.get("/orientation")
 
+    def service_files(self):
+        folder = "@" + BUNDLE + "/Documents/hemium-review/"
+        path = folder + "sample.txt"
+        payload = base64.b64encode(b"Hemium file round trip").decode()
+        self.mobile("pushFile", remotePath=path, payload=payload)
+        try:
+            assert self.mobile("pullFile", remotePath=path) == payload
+            assert base64.b64decode(self.mobile("pullFolder", remotePath=folder)).startswith(b"PK")
+            self.mobile("deleteFile", remotePath=path)
+        finally:
+            self.mobile("deleteFolder", remotePath=folder)
+        return "file and archive"
+
+    def service_biometrics(self):
+        original = self.mobile("isBiometricEnrolled")
+        try:
+            self.mobile("enrollBiometric", isEnabled=True)
+            assert self.mobile("isBiometricEnrolled") is True
+            self.mobile("sendBiometricMatch", type="faceId", match=False)
+        finally:
+            self.mobile("enrollBiometric", isEnabled=original)
+        return "enrollment and match"
+
+    def service_contexts(self):
+        contexts = self.mobile("getContexts", waitForWebviewMs=0)
+        assert any(row.get("id") == "NATIVE_APP" for row in contexts), contexts
+        return "native context"
+
+    def service_logs(self):
+        assert "syslog" in self.get("/log/types")
+        self.mobile("startLogsBroadcast")
+        try:
+            assert isinstance(self.post("/log", {"type":"syslog"}), list)
+        finally:
+            self.mobile("stopLogsBroadcast")
+        return "syslog"
+
+    def service_media(self):
+        assert isinstance(self.mobile("getMediaStreamCapabilities")["supported"], bool)
+        assert self.mobile("getXCTestScreenRecordingInfo") is None
+        return "media capabilities"
+
     def suite(self, udid, wda=None):
         try:
             if not self.run("session", lambda: self.start(udid, wda)):
                 return
             for name in ("inspect", "selectors", "form", "source", "display", "capture", "apps", "device", "gestures"):
                 self.run(name, getattr(self, name))
+            if self.name != "hemium":
+                for name in ("files", "contexts", "logs", "media", "biometrics"):
+                    self.run("services/" + name, getattr(self, "service_" + name))
         finally:
             if self.session:
                 self.run("quit", lambda: self.call("DELETE", ""))

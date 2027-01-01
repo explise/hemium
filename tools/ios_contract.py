@@ -24,7 +24,11 @@ class Peer(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         self.server.history.append((self.command, self.path, body))
         status, value = 200, None
-        if self.path == "/session":
+        if self.path == "/session" and self.server.service:
+            value = {"sessionId": "svc", "capabilities": {"platformName": "iOS", "hemium:wdaId": "wda-42"}}
+        elif self.server.service and self.path.startswith("/session/svc"):
+            value = body.get("script")
+        elif self.path == "/session":
             value = {"sessionId": "wda-42", "capabilities": {"platformName": "iOS"}}
         elif self.path == SESSION + "/appium/settings" and self.server.fail_settings:
             value = {"error": "invalid argument", "message": "settings rejected"}
@@ -61,8 +65,9 @@ class Peer(BaseHTTPRequestHandler):
 
 
 @contextlib.contextmanager
-def peer():
+def peer(service=False):
     with HTTPServer(("127.0.0.1", 0), Peer) as server:
+        server.service = service
         server.history, server.fail_settings, server.top = [], False, 20
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
@@ -93,6 +98,8 @@ def check_routes(client, wda, prefix):
     tested = set()
     for script, spec in scripts.items():
         name = script.removeprefix("mobile: ")
+        if groups[name].startswith("mac-"):
+            continue
         if groups[name] in ("simulator", "catalog") and name not in ("getPasteboard", "setPasteboard"):
             continue
         args = {key:sample[key] for key in spec.get("params", {}).get("required", [])}
@@ -121,7 +128,57 @@ def check_routes(client, wda, prefix):
     print(f"{len(tested)} mobile commands sent to a test double with routes checked against WDA source")
 
 
+def check_services(binary):
+    text = (Path(__file__).resolve().parents[1] / "src/ios_registry.blood").read_text()
+    scripts, groups, _ = [json.loads(raw) for raw in text.split('"""')[1::2]]
+    with peer() as wda, peer(True) as svc, running(binary, "--ios-wda-port", str(wda.server_port),
+            "--ios-services-port", str(svc.server_port), "--ios-simulator", UDID,
+            "--ios-apps", json.dumps({BUNDLE: "/test/Fixture.app"})) as port:
+        client = Batch(port, "service", [])
+        client.start(UDID)
+        try:
+            assert svc.history[0][2]["capabilities"]["alwaysMatch"]["hemium:wdaPort"] == wda.server_port
+            assert client.inspect()["scripts"] == 122
+            client.mobile("tap", x=1, y=2)
+            assert wda.history[-1][1].startswith(SESSION + "/")
+            sample = dict(preferences={}, payload="YQ==", content="YQ==", bundleId=BUNDLE, service="camera")
+            tested = 0
+            for name, group in groups.items():
+                if not group.startswith("mac-"):
+                    continue
+                spec = scripts["mobile: " + name]
+                args = {key: sample.get(key, "test") for key in spec.get("params", {}).get("required", [])}
+                if name == "pushNotification":
+                    args["payload"] = {"aps": {}}
+                assert client.mobile(name, **args) == "hemium: " + name, name
+                assert svc.history[-1][1:] == ("/session/svc/execute/sync", {"script": "hemium: "+name,"args":[args]})
+                tested += 1
+            assert tested == 51
+            for verb, route, args, name in [
+                ("POST", "/element/button/submit", {}, "submit"),
+                ("POST", "/appium/device/shake", {}, "shake"),
+                ("POST", "/appium/start_recording_screen", {"options":{"timeLimit":10}}, "startScreenRecording"),
+                ("POST", "/appium/stop_recording_screen", {}, "stopScreenRecording"),
+                ("POST", "/appium/simulator/toggle_touch_id_enrollment", {"enabled": False}, "enrollBiometric"),
+                ("POST", "/appium/app/strings", {}, "getAppStrings"),
+                ("GET", "/log/types", None, "getLogTypes"),
+                ("POST", "/log", {"type":"syslog"}, "getLog"),
+            ]:
+                assert client.call(verb,route,args) == "hemium: " + name, route
+            client.post("/context", {"name":"WEBVIEW_1"})
+            client.get("/source")
+            assert svc.history[-1][1] == "/session/svc/source"
+            client.post("/context", {"name":"NATIVE_APP"})
+            client.get("/source")
+            assert wda.history[-1][1].startswith(SESSION + "/source")
+        finally:
+            client.call("DELETE","")
+        assert svc.history[-1][:2] == ("DELETE", "/session/svc")
+        print("51 macOS commands and eight HTTP routes reached the service double, session IDs and contexts isolated")
+
+
 def check(binary):
+    check_services(binary)
     with peer() as wda, running(binary, "--ios-wda-port", str(wda.server_port), "--ios-simulator", UDID) as port:
         client = Batch(port, "contract", [])
         assert client.start(UDID) == "iOS" and client.session != SESSION

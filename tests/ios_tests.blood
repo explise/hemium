@@ -8,9 +8,9 @@ priv fn example(name: str, args: str = "{}") -> Command {
 
 test "ios_registry every advertised extension translates and checks required fields" {
     let scripts = hemium.obj(EXECUTE)
-    assert scripts.len() == 71
+    assert scripts.len() == 122
     let sample = hemium.obj("""
-    {"app":"org.hemium.fixture","access":{"camera":"no"},"action":"accept","angle":45,"bundleId":"org.hemium.fixture","command":"listapps","content":"YQ==",
+    {"remotePath":"@org.hemium.fixture/Documents/test","payload":"YQ==","kind":"video","streamId":"test","conditionID":"a","profileID":"b","preferences":{},"audioInput":"default","testRunnerBundleId":"a","appUnderTestBundleId":"b","xctestBundleId":"c","xctestApp":"fixture","app":"org.hemium.fixture","access":{"camera":"no"},"action":"accept","angle":45,"bundleId":"org.hemium.fixture","command":"listapps","content":"YQ==",
     "delta":1,"direction":"up","duration":1,"durationSeconds":1,"elementId":"cell","fromX":10,"fromY":12,
     "holdDuration":1,"increaseContrast":"enabled","keys":["a"],"latitude":12,"longitude":24,"name":"home",
     "order":"next","page":1,"pressDuration":1,"rotation":1,"scale":2,"service":"camera","size":"large",
@@ -25,6 +25,7 @@ test "ios_registry every advertised extension translates and checks required fie
             assert sample.contains(field) && mobile(name,"{}").is_err()
             args.insert(field.clone(),hemium.read(sample,field))
         }
+        if name == "pushNotification" { args.insert("payload",r#"{"aps":{}}"#) }
         if name == "scroll" { args.insert("direction","\"up\"") }
         if name == "dragFromToWithVelocity" || name == "doubleTap" || name == "touchAndHold" || name == "forcePress" {
             for field in ["fromX","fromY","toX","toY","x","y"] {
@@ -47,12 +48,12 @@ test "ios_registry all advertised HTTP methods translate with the specified verb
         let tail = path.replace("/session/:sessionId","").replace(":elementId","cell").replace(":windowhandle","current")
         let methods = hemium.obj(hemium.read(routes,path))
         for verb in methods.keys_view() {
-            let args = r#"{"name":"NATIVE_APP","location":{"latitude":1,"longitude":2},"bundleId":"org.hemium.fixture","match":true,"content":"YQ==","text":"hello","seconds":1,"value":["a"]}"#
+            let args = r#"{"type":"syslog","name":"NATIVE_APP","location":{"latitude":1,"longitude":2},"bundleId":"org.hemium.fixture","match":true,"content":"YQ==","text":"hello","seconds":1,"value":["a"]}"#
             assert translate(verb,tail,args).is_ok()
             count += 1
         }
     }
-    assert count == 22
+    assert count == 30
 }
 
 test "ios_caps translate process arguments locale and noReset into the WDA first match" {
@@ -106,4 +107,17 @@ test "ios_simulator does not accept client-selected host tools or device selecto
     let scripts = hemium.field(metadata(false),"executeMethodMap")
     assert hemium.field(scripts,"mobile: simctl").is_empty()
     assert !hemium.field(scripts,"mobile: tap").is_empty()
+}
+
+test "ios_services distinguish local WDA from host APIs and validate device paths" {
+    assert hemium.obj(hemium.field(metadata(true,true,true),"executeMethodMap")).len() == 122
+    assert hemium.obj(hemium.field(metadata(true,true,false),"executeMethodMap")).len() == 71
+    assert hemium.obj(hemium.field(metadata(true,true,true),"newMethodMap")).len() == 27
+    assert hemium.obj(hemium.field(metadata(true,true,false),"newMethodMap")).len() == 19
+    assert mobile("pushNotification",r#"{"bundleId":"a","payload":{}}"#).is_err()
+    assert mobile("enrollBiometric",r#"{"isEnabled":"true"}"#).is_err()
+    assert mobile("deleteFolder",r#"{"remotePath":"@bundle/../../"}"#).is_err()
+    assert mobile("startScreenRecording",r#"{"remotePath":"https://example.org"}"#).is_err()
+    assert example("pullFile",r#"{"remotePath":"@bundle/a"}"#).conversion == "mac:pullFile"
+    assert example("getXCTestScreenRecordingInfo").conversion == "mac:getXCTestScreenRecordingInfo"
 }
