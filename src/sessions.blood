@@ -51,6 +51,7 @@ pub struct Session {
     pub remote: str = ""
     pub driver_port: u16 = 0
     pub driver_path: str = ""
+    pub driver_metadata: str = ""
     pub in_flight: u64 = 0
     pub state: Map<str,str> = Map.new()
 }
@@ -173,6 +174,11 @@ pub fn Session.attach_backend(mut s: Session, port: u16, body: str) -> Reply nee
     s.driver_port = port
     let caps = field(result.body, "capabilities")
     if kind(caps) == "object" {
+        let fields = obj(caps)
+        if fields.remove("hemium:driverMetadata") is .Some(metadata) {
+            if kind(metadata) == "object" { s.driver_metadata = move metadata }
+            caps = pack(fields)
+        }
         s.driver_path = driver_target(text(caps, "webSocketUrl"), port)
         s.state.insert("caps", move caps)
     }

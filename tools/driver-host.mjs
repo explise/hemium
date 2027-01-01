@@ -70,6 +70,13 @@ function driverRouters(Driver, Router, configure, errors) {
               }
               sessions.set(assigned, entry);
               driver.onUnexpectedShutdown?.(() => sessions.delete(assigned));
+              // Forward the installed class maps once per session. Hemium
+              // removes this private field before returning capabilities.
+              if (Array.isArray(result) && result[1] && Driver.executeMethodMap) {
+                const {executeMethodMap, newMethodMap, newBidiCommands} = Driver;
+                const metadata = {executeMethodMap, newMethodMap, newBidiCommands};
+                return [result[0], {...result[1], 'hemium:driverMetadata': metadata}, ...result.slice(2)];
+              }
               return result;
             } catch (error) {
               // A driver can fail after BaseDriver allocated its session.

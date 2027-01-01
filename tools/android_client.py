@@ -571,6 +571,16 @@ def main():
     with running(args.binary.resolve(), *flags, "--use-plugins", "images", startup_seconds=260) as port:
         client = webdriver.Remote(f"http://127.0.0.1:{port}", options=opts)
         try:
+            if not args.native:
+                assert "hemium:driverMetadata" not in client.capabilities
+                base = f"/session/{client.session_id}/appium/"
+                scripts = call(port, "GET", base + "extensions")["rest"]["driver"]
+                commands = call(port, "GET", base + "commands")["rest"]["driver"]
+                assert "mobile: viewportElementRect" in scripts and "mobile: clickGesture" in scripts
+                assert "POST" in commands["/session/:sessionId/appium/start_recording_screen"]
+                count = sum(name.startswith("mobile: ") for name in scripts)
+                print(f"Installed driver advertises {count} mobile methods and "
+                      f"{sum(map(len, commands.values()))} HTTP mappings including base overlaps", flush=True)
             exercise(client)
         finally:
             client.quit()

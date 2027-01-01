@@ -129,7 +129,8 @@ priv fn session_command(mut s: Session, server: Server, hit: hemium.routes.Hit, 
     }
     let plugin = server.options.plugins.contains("fake")
     if cmd == "listCommands" || cmd == "listExtensions" {
-        return ok(hemium.inspector.inspect(server, cmd == "listExtensions", s.remote.is_empty(), !s.android.serial.is_empty()))
+        return ok(hemium.inspector.inspect(server, cmd == "listExtensions", s.remote.is_empty(),
+            !s.android.serial.is_empty(), s.driver_metadata))
     }
     if plugin {
         if cmd == "getFakeSessionData" || cmd == "setFakeSessionData" || cmd == "getFakePluginArgs" {

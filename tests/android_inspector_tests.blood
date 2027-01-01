@@ -150,3 +150,21 @@ test "android_inspector engine answers discovery locally for the selected native
         assert http.ClientStubCtrl.request_count() == 0
     }
 }
+
+test "android_inspector installed driver maps stay with the selected session" {
+    let server = hemium.Server.new(hemium.Options { plugins: ["universal-xml"] })
+    let metadata = """
+    {
+      "executeMethodMap":{"mobile: custom":{"command":"custom","params":{"required":["input"]}}},
+      "newMethodMap":{"/session/:sessionId/custom":{"GET":{"command":"readCustom"}}}
+    }
+    """
+    let scripts = hemium.field(inspect(server, true, false, false, metadata), "rest")
+    let driver = hemium.obj(hemium.field(scripts, "driver"))
+    assert driver.len() == 1 && driver.contains("mobile: custom")
+    assert hemium.field(hemium.read(driver, "mobile: custom"), "params") == r#"[{"name":"input","required":true}]"#
+    assert !hemium.field(hemium.field(scripts, "plugins"), "UniversalXMLPlugin").is_empty()
+    let rest = hemium.field(inspect(server, false, false, false, metadata), "rest")
+    assert !hemium.field(hemium.field(rest, "driver"), "/session/:sessionId/custom").is_empty()
+    assert hemium.field(hemium.field(inspect(server, true, false), "rest"), "driver") == "{}"
+}
