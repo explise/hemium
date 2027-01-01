@@ -37,6 +37,8 @@ const gaps = [];
 function compare(name, local, reference, field) {
   assert(reference, 'Unknown upstream entry ' + name);
   assert.equal(local.command, reference.command, name);
+  assert.equal(Boolean(local.deprecated), Boolean(reference.deprecated), name);
+  assert.equal(local[field]?.unwrap, reference[field]?.unwrap, name);
   for (const key of ['required', 'optional']) {
     const parameters = local[field]?.[key] ?? [];
     const expected = reference[field]?.[key] ?? [];
@@ -81,7 +83,8 @@ const output = [
     'when a test needs other UiAutomator2 features. Device setup and driver restrictions still apply.', '',
   ...absent.map(name => '- ' + format(name)), '',
   '## Additional HTTP routes outside the native registry', '',
-  ...unlisted.map(row => row.name).sort().map(name => '- ' + format(name)), '',
+  ...(unlisted.length ? unlisted.map(row => row.name).sort().map(name => '- ' + format(name))
+    : ['All additional route names are registered. See the emulator checks for supported options and limits.']), '',
   '[Reproduce the comparison](../CONTRIBUTING.md#android-emulator) with the [registry checker](../tools/android-scope.mjs).', '',
 ].join('\n');
 const path = join(root, 'docs/android-scope.md');

@@ -92,7 +92,7 @@ Use `--print` to inspect a change and `--write` to regenerate the file. A loop c
 
 ## Android emulator
 
-Use a booted, unlocked **disposable emulator**. The native check installs two UiAutomator2 APKs and a small [test app](tools/android-fixture). It launches Android Settings, operates the form, changes orientation and opens the notification shade. Use the default AOSP keyboard and enable the on-screen keyboard. The reference emulator uses Android 15 on x86-64, API 35, 720 × 1280 at 320 dpi, with the hardware keyboard disabled. The [emulator command-line guide](https://developer.android.com/studio/run/emulator-commandline) covers headless boot.
+Use a booted, unlocked **disposable emulator**. The native check installs two UiAutomator2 APKs and a small [test app](tools/android-fixture). It launches Android Settings, operates the form, changes orientation and opens the notification shade. Use the default AOSP keyboard, enable the on-screen keyboard and location, and leave screen credentials unset. The check also changes emulator power, radio, GPS and IME settings, grants and revokes the fixture notification permission, simulates incoming SMS and calls, and records the fixture screen. The reference emulator uses Android 15 on x86-64, API 35, 720 × 1280 at 320 dpi, with the hardware keyboard disabled. The [emulator command-line guide](https://developer.android.com/studio/run/emulator-commandline) covers headless boot.
 
 Build Hemium as described in the [quick start](README.md#run-a-session). Set `ANDROID_HOME`, add JDK 17 to your path and install SDK Platform 35, Build Tools 35.0.0, Platform Tools and `zip`. Run the following in Bash from the repository in a Python virtual environment. Replace `emulator-5554` with the serial shown by `adb devices`.
 
@@ -103,16 +103,18 @@ python3 -m pip install Appium-Python-Client==6.8.8 selenium==4.55.0
   set -eu
   scratch=$(mktemp -d)
   trap 'rm -rf -- "$scratch"' EXIT
-  npm install --prefix "$scratch" --ignore-scripts --no-save --no-audit --no-fund appium-uiautomator2-server@11.10.10
+  npm install --prefix "$scratch" --ignore-scripts --no-save --no-audit --no-fund appium-uiautomator2-server@11.10.10 io.appium.settings@9.2.39
+  adb -s emulator-5554 install -r -g "$scratch/node_modules/io.appium.settings/apks/settings_apk-debug.apk"
+  adb -s emulator-5554 shell am start -n io.appium.settings/.Settings
   bash tools/android-fixture/build.sh "$scratch/form.apk"
   python3 -B tools/android_client.py ./hemium emulator-5554 --native \
     --apks "$scratch/node_modules/appium-uiautomator2-server/apks" --fixture-apk "$scratch/form.apk"
 )
 ```
 
-Each build signs the fixture with a new disposable key. Use a fresh emulator when rebuilding, or remove only `org.hemium.fixture` from your test profile before installing the new build. Omit `--fixture-apk` for the Settings-only check. If the helper APKs are already installed, omit `--apks`. The test starts its own Hemium listener. `--adb-port` defaults to 5037 and `--system-port` to 8200. No screenshots or XML dumps are saved. The full-reset check uninstalls the fixture at quit. The two UiAutomator2 helper APKs stay installed. Discard the disposable emulator when finished.
+Each build signs the fixture with a new disposable key. Use a fresh emulator when rebuilding, or remove only `org.hemium.fixture` from your test profile before installing the new build. Omit `--fixture-apk` for the Settings-only check. If the helper APKs are already installed, omit `--apks`. The test starts its own Hemium listener. `--adb-port` defaults to 5037 and `--system-port` to 8200. No screenshots or XML dumps are saved. The full-reset check uninstalls the fixture at quit. The two UiAutomator2 helper APKs and Appium Settings stay installed. Discard the disposable emulator when finished.
 
-To exercise the [optional npm driver host](README.md#use-an-installed-appium-driver), start the host on port 4724 and run `python3 -B tools/android_client.py ./hemium emulator-5554 --driver-port 4724`. This separate path covers Settings, native element bounds, an image lookup within two pixels, screenshots and scrolling.
+To exercise the [optional npm driver host](README.md#use-an-installed-appium-driver), start the host on port 4724 and run `python3 -B tools/android_client.py ./hemium emulator-5554 --driver-port 4724`. This separate path checks installed driver metadata, Settings, native element bounds, an image lookup within two pixels, screenshots and scrolling.
 
 The [command inventory](docs/android-scope.md) uses the pinned driver packages in the benchmark setup. To check the inventory alone, run the npm install and `node tools/android-scope.mjs "$scratch" --check` steps below. Use `--write` to regenerate the report after reviewing changes. The inventory requires no device.
 

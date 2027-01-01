@@ -20,7 +20,7 @@ The [HTTP report](fake-http.md) and [BiDi report](fake-bidi.md) compare one samp
 
 For a single app, pass `--fixture app.xml` or a ZIP containing XML. A named catalog passed with `--fixtures` accepts up to 64 entries, 16 MiB per input, 8 MiB of XML per fixture and 32 MiB of XML in total. When the catalog is present, `appium:app` must name an entry. A client path never instructs the built-in Fake driver to read a new file. `--screenshot` accepts PNG files up to 12 MiB subject to the decoded image limit.
 
-The [native Android check](../CONTRIBUTING.md#android-emulator) ran on Android 15, API 35, x86-64, with the UiAutomator2 11.10.10 server and test APKs. It covers Android Settings, a permission-free form, native dialogs and cleanup. The optional npm host uses a separate driver implementation. Physical devices and iOS remain unverified.
+The [native Android check](../CONTRIBUTING.md#android-emulator) ran on Android 15, API 35, x86-64, with the UiAutomator2 11.10.10 server and test APKs. It covers Android Settings, a test form, native dialogs, emulator controls, recording, file transfers and cleanup. The optional npm host uses a separate driver implementation. Physical devices and iOS remain unverified.
 
 For other Android features or iOS, run a compatible WebDriver with its platform tooling, then [map it to a port](../README.md#connect-to-a-platform-driver). The external driver controls app installation, device access and platform behavior. `--app-url-rules` checks literal hosts, names and schemes in `app` and `otherApps` before dispatch. Resolution, redirects and downloads belong to the driver. The proxy allows up to 240 seconds per downstream request, including session creation.
 
