@@ -2,7 +2,24 @@
 
 **Beta** · [Android setup](docs/android.md) · [iOS setup](docs/ios.md) · [Compatibility](docs/compatibility.md) · [Contributing](CONTRIBUTING.md)
 
-Hemium is an Appium-compatible mobile automation server written in [Blood](https://github.com/anomalyco/blood). Point your WebDriver client at `http://127.0.0.1:4723` to automate Android and iOS apps. The server targets [Appium 4.2.0](https://github.com/appium/appium/tree/2d6de5e09b2faf968e8ff7f733388845f205b5c7).
+Hemium is an Appium-compatible mobile automation server written in [Blood](https://github.com/anomalyco/blood). Point your WebDriver client at `http://127.0.0.1:4723` to automate Android and iOS apps.
+
+## Benchmarks vs [Appium 4.2.0](https://github.com/appium/appium/tree/2d6de5e09b2faf968e8ff7f733388845f205b5c7)
+
+Hemium used **under 10 MiB of server RAM** in both tests and started **22.4× faster on Android**. The iOS test used direct WebDriverAgent (WDA).
+
+| Test environment | Metric | Hemium | Appium | Difference |
+| --- | --- | ---: | ---: | ---: |
+| Android 17 emulator | Server RAM | **9.58 MiB** | 187.85 MiB | **94.9% less** |
+| | Server startup | **56 ms** | 1,265 ms | **22.4× faster** |
+| iOS 27.2 Simulator · direct WDA | Server RAM | **7.55 MiB** | 253.76 MiB | **97.0% less** |
+| | Server startup | **207 ms** | 693 ms | **3.3× faster** |
+
+Medians from two launches per configuration. RAM is host server RSS after the test, excluding the emulator, Simulator and WDA. Enabling the [optional iOS device service](docs/ios.md#enable-the-macos-device-service) brought combined server and helper RSS to **255.88 MiB**.
+
+Form tests took similar time on both servers.
+
+[Android results](docs/benchmarks/android-17.md) · [iOS results](docs/benchmarks/ios-27-2.md) · [Run a session](#run-a-session)
 
 ## Beta coverage
 
