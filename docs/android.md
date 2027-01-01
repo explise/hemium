@@ -1,6 +1,6 @@
 # Android automation with Hemium
 
-Hemium runs the WebDriver listener, session logic, command translation, and ADB orchestration in Blood. The Android device still runs Appium's UiAutomator2 instrumentation. This mode needs no Node process or separate Appium listener. For WebViews or other driver-specific features, use the [external driver host](../README.md#use-an-installed-appium-driver).
+Hemium runs the WebDriver listener, session logic, command translation, and ADB orchestration in Blood. The Android device still runs Appium's UiAutomator2 instrumentation. This mode needs no Node process or separate Appium listener. For broader browser support or additional driver features, use the [external driver host](../README.md#use-an-installed-appium-driver).
 
 ## Start a server
 
@@ -89,14 +89,38 @@ The following commands have narrower limits than the [installed Android driver](
 - File commands use the session folder in `driver.capabilities["hemium:transferDirectory"]`. Use simple filenames with ASCII letters, digits, dots, hyphens and underscores. Push accepts up to 48 KiB of binary content encoded as base64. Pull accepts up to 1 MiB per file. Pulling the flat folder returns a base64 ZIP of up to 64 files and 4 MiB of input. Delete test files before quitting. Teardown removes the empty folder.
 - Screen recording returns an inline base64 MP4 when stopped. The default is 30 seconds at 2 Mbps. Set `timeLimit`, `bitRate`, `videoSize`, `bugReport` or `forceRestart` inside `options`. The limit is 180 seconds with a total budget of 96 megabits. Teardown discards a remaining session recording. Remote uploads are unsupported.
 
+## WebViews and opt-in emulator commands
+
+For a debug-enabled WebView in the main process of a named test APK, run a matching ChromeDriver on loopback, then add `--android-chrome-port 9515` to Hemium. Both servers must use the same ADB port. Use `mobile: getContexts` for DevTools page details. Switch to `WEBVIEW_<package>` to use CSS locators, web element commands and JavaScript. Switching to `NATIVE_APP` ends that ChromeDriver session. Viewport conversion targets the first native WebView and supports same-origin frames. Discovery does not cover WebViews hosted in another app process. Multiple WebViews and cross-origin frames remain unverified.
+
+Use a **disposable emulator with no personal data** for the following options. Enable only the features your test needs. For example, `--allow-insecure uiautomator2:test_projection,uiautomator2:test_camera` grants screen access and camera injection to local clients. Appium Settings needs the [test permissions](../CONTRIBUTING.md#android-emulator). Anyone with access to the local listener can use enabled features.
+
+| Feature under `uiautomator2:` | Scope |
+| --- | --- |
+| `adb_shell` | Read-only diagnostics such as `getprop ro.build.version.sdk`, `wm size` and `dumpsys battery`. The server rejects arbitrary shell input. |
+| `emulator_console` | Status queries such as `avd name`, `power display` and `sensor get light`. |
+| `test_messages`, `test_notifications` | Read emulator messages and notification data through Appium Settings. |
+| `set_stylus_handwriting` | Toggle the emulator's secure handwriting setting. |
+| `test_camera` | Send a PNG to the virtual scene table. Uses a driver worker, a private temporary directory and up to 4 MiB of base64 data. |
+| `test_projection` | Record an inline MP4 up to 16 MiB or run a screen stream. |
+
+For MJPEG, call `startScreenStreaming` with a free loopback port (default 8093). Hemium forwards that port to the UiAutomator2 MJPEG server until stop or session end. For Appium Settings streams request `webSocketUrl: true`, subscribe to `appium:mediaStream` on the returned socket, then call `startMediaStream` with `kind` set to `jpeg` or `video`. Pass the returned `streamId` to `stopMediaStream`. Use one subscriber and one stream at a time. This implementation sends individual units up to 720,000 bytes and has no audio, batching, idle replay or format-change events. The BiDi test decoded JPEG and H.264. HEVC remains unverified. The native Android BiDi endpoint supports media subscriptions only.
+
+The legacy log socket at `/ws/session/<id>/appium/device/logcat` polls up to 250 recent records from the selected emulator app process. Bursts and same-millisecond records can be missed. The physical-device option `uiautomator2:reset_mock_location` revokes mock location for Appium Settings only. It has no hardware verification.
+
 ## What ran on the emulator
 
-The [release check](../tools/android_client.py) used the standard Appium Python client on an Android 15 AOSP x86-64 emulator, API 35, 720 × 1280 at 320 dpi, with UiAutomator2 11.10.10. It ran Android Settings and a [test app with a notification permission](../tools/android-fixture). The client records each successful `mobile:` call and compares the set with both the live Inspector response and the source registry. Hardware exclusions are tracked separately. It also compares the additional HTTP routes it used with the advertised route and verb pairs.
+The [release check](../tools/android_client.py) used the standard Appium Python client on an Android 15 AOSP x86-64 emulator, API 35, 720 × 1280 at 320 dpi, with UiAutomator2 11.10.10. It ran Android Settings and a [test app with a notification permission](../tools/android-fixture). The client records each successful `mobile:` call and compares the set with both the live Inspector response and the source registry. Hardware exclusions and expected errors are tracked separately. It also compares the additional HTTP routes it used with the advertised route and verb pairs.
 
-**90 of 91 registered native mobile methods and all 49 additional HTTP routes passed.** The AOSP image had no NFC adapter, so the check skipped `mobile: nfc`. Each counted command succeeded with at least one set of inputs. These counts describe Hemium’s advertised Android subset. The [pinned comparison](android-scope.md) lists 111 mobile methods and 49 driver HTTP routes outside the base map. These counts exclude plugins and do not measure all Android behavior.
+**109 of 111 mobile methods and all 49 additional HTTP routes succeeded.** The AOSP image lacked NFC. The test also confirmed that `resetGeolocation` returns the upstream emulator error. Each success covers at least one set of inputs. The [pinned comparison](android-scope.md) lists omitted parameters and counts only routes outside the base map.
 
 | Area | Methods after `mobile:` | Observable checks |
 | --- | --- | --- |
+| Diagnostics | `shell`, `execEmuConsoleCommand`, `setStylusHandwriting`, `listSms`, `getNotifications` | Read the API level and AVD name, toggled handwriting, found a synthetic SMS and checked the notification array. |
+| WebViews | `getContexts`, `getChromeCapabilities`, `viewportElementRect` | Discovered the fixture page, switched to ChromeDriver, checked a web button's dimensions, clicked it and returned to native mode. |
+| Virtual scene and logs | `injectEmulatorCameraImage`, `startLogsBroadcast`, `stopLogsBroadcast` | The emulator acknowledged the PNG command. The test did not inspect camera pixels. Read a log message over WebSocket. |
+| Projection | `startMediaProjectionRecording`, `isMediaProjectionRecordingRunning`, `stopMediaProjectionRecording` | Checked service transitions and decoded an MP4 frame. |
+| Streaming | `getMediaStreamCapabilities`, `startMediaStream`, `stopMediaStream`, `startScreenStreaming`, `stopScreenStreaming` | Read multipart MJPEG, decoded JPEG and H.264 frames from BiDi and checked stream end events. |
 | App lifecycle | `installApp`, `isAppInstalled`, `listApps`, `activateApp`, `terminateApp`, `queryAppState`, `backgroundApp`, `getCurrentActivity`, `getCurrentPackage` | Installed the named APK, checked package versions and the current activity, observed background, foreground and stopped states, then reinstalled and reopened the form. |
 | Test app data | `clearApp`, `removeApp` | Refused other package IDs. Cleared, removed, reinstalled and reopened the named test APK. A full-reset session removed the APK on quit. |
 | Activities and resources | `deepLink`, `startActivity`, `getAppStrings` | Opened a receipt using a URL with two query parameters, checked the decoded order, restarted the form activity and compared default and French strings. |
@@ -129,5 +153,5 @@ The server rejected an unknown APK name and a second session on the occupied dev
 - The server binds on IPv4 loopback at port 4723. `--android-adb-port` defaults to 5037. `--android-system-port` defaults to 8200 and forwards to instrumentation port 6790 on the device. Set matching `appium:adbPort` and `appium:systemPort` if your client sends those capabilities.
 - Hemium refuses to replace an existing forward or a running UiAutomator2 process. Explicit quit, idle expiry and orderly shutdown stop the runner and remove the forward. Keep ADB and the device connected through shutdown.
 - The native context supports element searches, element actions, source, screenshots, settings, W3C pointer actions, device information, app lifecycle commands, and a subset of mobile gestures. Query `GET /session/{id}/appium/extensions` for the native mobile methods and `GET /session/{id}/appium/commands` for route metadata. The base registry can include methods a device does not implement.
-- WebViews, browser automation, Android BiDi, arbitrary shell commands, automatic permission grants and remote ADB hosts are outside this mode. Some optional capabilities may be ignored. CSS translation covers a subset of selectors. The focused text command uses the UiAutomator2 keys endpoint.
+- Standalone browser automation, general Android BiDi commands, arbitrary shell commands, automatic permission grants and remote ADB hosts are outside this mode. Some optional capabilities may be ignored. CSS translation covers a subset of selectors. The focused text command uses the UiAutomator2 keys endpoint.
 - The [emulator check](../CONTRIBUTING.md#android-emulator) uses the standard Python client and a disposable test app. Physical phones and iOS remain unverified.

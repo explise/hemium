@@ -94,6 +94,8 @@ Use `--print` to inspect a change and `--write` to regenerate the file. A loop c
 
 Use a booted, unlocked **disposable emulator**. The native check installs two UiAutomator2 APKs and a small [test app](tools/android-fixture). It launches Android Settings, operates the form, changes orientation and opens the notification shade. Use the default AOSP keyboard, enable the on-screen keyboard and location, and leave screen credentials unset. The check also changes emulator power, radio, GPS and IME settings, grants and revokes the fixture notification permission, simulates incoming SMS and calls, and records the fixture screen. The reference emulator uses Android 15 on x86-64, API 35, 720 × 1280 at 320 dpi, with the hardware keyboard disabled. The [emulator command-line guide](https://developer.android.com/studio/run/emulator-commandline) covers headless boot.
 
+Use a virtual scene rear camera (`-camera-back virtualscene`) and a clean emulator with no personal messages or notifications. The setup below gives Appium Settings access to emulator notifications and screen capture. The full fixture check enables diagnostic, camera, stylus, message, notification and projection features for its own server. Install FFmpeg for frame decoding. For the WebView checks, start a matching ChromeDriver in a separate terminal with `chromedriver --port=9515 --adb-port=5037` and add `--chrome-port 9515` to the Python command. Stop ChromeDriver after the run. Without that flag two WebView methods are skipped. The reference run used Android System WebView 124.0.6367.219 and ChromeDriver 124.0.6367.207.
+
 Build Hemium as described in the [quick start](README.md#run-a-session). Set `ANDROID_HOME`, add JDK 17 to your path and install SDK Platform 35, Build Tools 35.0.0, Platform Tools and `zip`. Run the following in Bash from the repository in a Python virtual environment. Replace `emulator-5554` with the serial shown by `adb devices`.
 
 ```sh
@@ -106,6 +108,8 @@ python3 -m pip install Appium-Python-Client==6.8.8 selenium==4.55.0
   npm install --prefix "$scratch" --ignore-scripts --no-save --no-audit --no-fund appium-uiautomator2-server@11.10.10 io.appium.settings@9.2.39
   adb -s emulator-5554 install -r -g "$scratch/node_modules/io.appium.settings/apks/settings_apk-debug.apk"
   adb -s emulator-5554 shell am start -n io.appium.settings/.Settings
+  adb -s emulator-5554 shell cmd notification allow_listener io.appium.settings/.NLService
+  adb -s emulator-5554 shell appops set io.appium.settings PROJECT_MEDIA allow
   bash tools/android-fixture/build.sh "$scratch/form.apk"
   python3 -B tools/android_client.py ./hemium emulator-5554 --native \
     --apks "$scratch/node_modules/appium-uiautomator2-server/apks" --fixture-apk "$scratch/form.apk"
