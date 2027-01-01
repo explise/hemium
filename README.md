@@ -1,16 +1,34 @@
 # Hemium
 
-Hemium is an experimental [Blood](https://github.com/anomalyco/blood) port of the [Appium 4.2.0 server](https://github.com/appium/appium/tree/2d6de5e09b2faf968e8ff7f733388845f205b5c7). Use a standard WebDriver client to control an Android app or run a simulated app. The native server runs without Node.js.
+**Beta** · [Android setup](docs/android.md) · [iOS setup](docs/ios.md) · [Compatibility](docs/compatibility.md) · [Contributing](CONTRIBUTING.md)
 
-**[Control Android over ADB](docs/android.md)** with `./hemium --android-device emulator-5554` and the matching UiAutomator2 APKs. The Blood server runs on the desktop. UiAutomator2 runs on the device. The [emulator check](CONTRIBUTING.md#android-emulator) uses Android 15, the Appium Python client, Android Settings and a small test app. The [emulator results](docs/android.md#what-ran-on-the-emulator) cover 109 of 111 registered mobile methods and all 49 additional HTTP routes. The emulator lacked NFC and returned the expected geolocation reset error. WebView automation used ChromeDriver. The [command inventory](docs/android-scope.md) lists remaining gaps. Physical phones remain unverified.
+Hemium is an Appium-compatible mobile automation server written in [Blood](https://github.com/anomalyco/blood). Point your WebDriver client at `http://127.0.0.1:4723` to automate Android and iOS apps. The server targets [Appium 4.2.0](https://github.com/appium/appium/tree/2d6de5e09b2faf968e8ff7f733388845f205b5c7).
 
-**[iOS via WebDriverAgent](docs/ios.md)** is experimental. The Blood adapter and optional macOS device service implement the 122 mobile commands and 30 driver HTTP routes in XCUITest 13.17.10 across configurations. Local checks use simulated Apple APIs. Simulator and physical device behavior remain unverified. See the [command inventory](docs/ios-scope.md) and [macOS batch review](docs/ios-grok.md). For other drivers, connect to a local WebDriver endpoint or use the optional Node host.
+## Beta coverage
 
-The [compatibility guide](docs/compatibility.md) describes the supported commands, plugins, limits and remaining gaps. The [original test results](docs/unit-results.md) show which TypeScript cases ran against Blood. The [unit-test scope report](docs/unit-scope.md) counts original declarations and links to gaps. The [test inventory](docs/upstream-tests.md) separately maps upstream files to related native tests. The [HTTP comparison](docs/fake-http.md) and [BiDi comparison](docs/fake-bidi.md) show how each Fake driver responded to the same requests, including shared errors and differences.
+Hemium implements **233 platform-specific `mobile:` command entries** across the two pinned drivers. A command shared by Android and iOS counts once per platform. Availability depends on the device and server configuration.
+
+| Platform | Command inventory | Verified behavior |
+| --- | --- | --- |
+| Android · UiAutomator2 10.13.4 | [111/111 mobile commands](docs/android-scope.md) and 49 additional HTTP routes | [Android 15 emulator](docs/android.md#what-ran-on-the-emulator) succeeded on 109 commands and all 49 routes. The image lacked NFC and returned the expected geolocation reset error. |
+| iOS · XCUITest 13.17.10 | [122/122 mobile commands](docs/ios-scope.md) and 30 driver HTTP routes | [iOS 27 Simulator](docs/ios.md#iphone-simulator-results) passed 59/59 cases across four modes, including 16 upstream baseline cases. The suite covers 16 distinct case groups. |
+
+**Node.js is optional.** Android uses ADB and UiAutomator2. Direct iOS sessions use WebDriverAgent. Both run without a Node server. The [macOS device service](docs/ios.md#enable-the-macos-device-service) uses Node.js and the pinned XCUITest runtime for 51 more iOS commands and eight of the 30 routes.
+
+Physical phones remain unverified. Check the [compatibility guide](docs/compatibility.md) for supported options, BiDi behavior and plugin limits before migrating a suite.
+
+## Choose a session
+
+| Goal | Start Hemium after setup |
+| --- | --- |
+| Try the built-in Fake app without a device | `./hemium` |
+| [Automate an Android emulator](docs/android.md#start-a-server) with the matching instrumentation APKs | `./hemium --android-device emulator-5554` |
+| [Attach to a running WebDriverAgent](docs/ios.md#attach-to-wda) on loopback | `./hemium --ios-wda-port 8100` |
+| [Forward sessions to installed drivers](#connect-to-a-platform-driver) | `./hemium --driver-ports '{"UiAutomator2":4724,"XCUITest":4725}'` |
 
 ## Run a session
 
-Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), Clang 16 or newer, and Git. Linux x86-64 is the verified build target. The package manifest pins the compiler and the lockfile pins all dependencies.
+Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), Clang 16 or newer, and Git. The steps below build on Linux x86-64. The [iPhone Simulator batch](CONTRIBUTING.md#iphone-simulator) builds on Apple Silicon macOS. The package manifest pins the compiler and the lockfile pins all dependencies.
 
 ```sh
 git clone https://github.com/explise/hemium.git
@@ -21,7 +39,7 @@ BLOOD_CPU=generic blood build --release --offline --frozen -o hemium
 ./hemium
 ```
 
-The server listens on IPv4 loopback, port 4723. In another terminal, run this example with Python 3. It creates a session, finds a text input, writes a value, reads it back, and deletes the session even if an assertion fails.
+The server listens on IPv4 loopback, port 4723. This example uses the built-in Fake app. Run it from another terminal with Python 3. It creates a session, finds a text input, writes a value, reads it back, and deletes the session even if an assertion fails.
 
 ```python
 import json
@@ -107,6 +125,12 @@ bash tools/check.sh --release
 The check script runs uncached Blood tests, builds a temporary server and uses Python 3.9+ to test it over loopback. With the `openssl` command available it also checks HTTPS and BiDi over WSS. Blood's TLS library is experimental and unaudited. Keep TLS tests local.
 
 [CONTRIBUTING.md](CONTRIBUTING.md) covers the optional Appium Python client, WebdriverIO, original upstream assertions and comparison with the published Fake driver. The main test suite runs without a phone or emulator.
+
+### Test reports
+
+- The release suite at `db0b200` passed 1,396 Blood tests. The [native test inventory](docs/upstream-tests.md) maps related tests to upstream files.
+- The [Appium unit report](docs/unit-results.md) records 3,114 selected TypeScript cases passed and two skipped. The [scope report](docs/unit-scope.md) explains which assertions were selected.
+- The [HTTP](docs/fake-http.md) and [BiDi](docs/fake-bidi.md) comparisons show where Hemium and Appium's Fake drivers differ, including errors and unsupported operations.
 
 ## License
 

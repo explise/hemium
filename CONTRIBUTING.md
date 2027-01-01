@@ -142,6 +142,18 @@ The [Linux benchmark](tools/android_benchmark.py) uses the helpers from the nati
 
 The script starts one server at a time, reverses order in round two, discards a warmup workflow per launch and checks all typed values and results. It disables optional device initialization, logcat capture, unlocking and helper installation for both servers. RSS comes from the desktop server's Linux process after each run. It excludes the client, ADB, Android instrumentation and the emulator.
 
+## iPhone Simulator
+
+Use Apple Silicon macOS with full Xcode selected, an installed iPhone Simulator runtime, Python 3, Node 24.19 or later in the 24.x line and npm 10 or later. The script downloads its pinned compiler and reference packages, so it needs network access.
+
+```sh
+bash tools/ios-batch.sh
+```
+
+The batch builds the UIKit fixture and runs WebDriverAgent on a disposable simulator. It compares direct WDA, Hemium with device services, upstream XCUITest and Hemium forwarding to XCUITest. The [results table](docs/ios.md#iphone-simulator-results) explains which cases apply to each mode.
+
+For a bug report, include the Git revision, local fixture changes, Xcode and runtime versions, failing mode, request and redacted response. Separate setup failures from behavioral differences. Confirm that the disposable simulator was deleted. For checks without Xcode, see [portable verification](docs/ios.md#portable-verification).
+
 ## Upstream snapshots
 
 Run these commands from Hemium, substituting the path to a clean checkout of the same revision.

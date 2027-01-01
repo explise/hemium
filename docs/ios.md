@@ -1,8 +1,24 @@
 # iOS automation
 
-The experimental Blood adapter connects to a running Appium WebDriverAgent (WDA). It handles one native XCUITest session per listener. The operator starts WDA and owns its lifecycle. Keep both listeners on loopback and use a dedicated test device. Clients can control that device and read its screen.
+Hemium’s Blood adapter connects to a running Appium WebDriverAgent (WDA). It handles one native XCUITest session per listener. The operator starts WDA and owns its lifecycle. Keep both listeners on loopback and use a dedicated test device. Clients can control that device and read its screen.
 
 [Review one macOS batch](ios-grok.md) · [Command inventory](ios-scope.md) · [Pinned upstream tests](ios-reference.md)
+
+## iPhone Simulator results
+
+The reported iOS 27 run on a macOS VM passed all 11 steps of `bash tools/ios-batch.sh` and exited with status 0. The VM run used an uncommitted scene lifecycle update to the UIKit fixture. The driver sources were unchanged. The fixture in this checkout implements that change independently. Its exact revision still needs a Mac run.
+
+| Mode | Cases passed |
+| --- | ---: |
+| Hemium with direct WDA | 11/11 |
+| Hemium with device services | 16/16 |
+| Upstream XCUITest | 16/16 |
+| Hemium forwarding to XCUITest | 16/16 |
+| **Total** | **59/59** |
+
+All four modes passed session creation, inspection, selectors, form submission, source, display, capture, apps, device queries, gestures and teardown. The form returned `submitted: Hemium`. The three service modes also passed files, contexts, logs, media and biometrics.
+
+The 59 cases comprise 43 Hemium runs and 16 upstream baseline runs across 16 distinct case groups. The suite does not exercise every command or option. Physical iPhones and hardware-only services remain unverified.
 
 ## Attach to WDA
 

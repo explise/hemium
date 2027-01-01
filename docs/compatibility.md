@@ -1,10 +1,19 @@
 # Compatibility with Appium 4.2.0
 
-Hemium targets [this Appium revision](https://github.com/appium/appium/tree/2d6de5e09b2faf968e8ff7f733388845f205b5c7). The generated registry describes 131 core HTTP routes, five additional Fake driver routes and 67 core BiDi commands. A registry entry describes a protocol operation. Execution depends on the selected driver and enabled plugins.
+Hemium Beta targets [this Appium revision](https://github.com/appium/appium/tree/2d6de5e09b2faf968e8ff7f733388845f205b5c7). The generated registry describes 131 core HTTP routes, five additional Fake driver routes and 67 core BiDi commands. A registry entry describes a protocol operation. Execution depends on the selected driver and enabled plugins.
+
+## Mobile driver coverage
+
+The two pinned driver maps contain 233 mobile entries. Android and iOS count shared names independently. HTTP routes can expose the same operation as a mobile method.
+
+- **Android** implements [111 mobile names and 49 additional routes](android-scope.md). The route count excludes eight overlaps with the Appium base map. The [emulator run](android.md#what-ran-on-the-emulator) succeeded on 109 mobile methods and all 49 routes.
+- **iOS** implements [122 mobile names and 30 driver routes](ios-scope.md), including overlaps with the base map. The [Simulator run](ios.md#iphone-simulator-results) passed 43 Hemium cases and 16 upstream comparison cases. See the [configuration matrix](ios.md#enable-the-macos-device-service) for Node.js and device requirements.
+
+Physical devices, every combination of command options and arbitrary third-party plugins remain outside the verified scope.
 
 ## Direct comparisons
 
-The [HTTP report](fake-http.md) and [BiDi report](fake-bidi.md) compare one sample per command with the published Appium server. Read the matching successes and shared unsupported responses separately. Where the native simulator offers extra behavior, such as local tab creation, the report records a difference. Set `appium:strictFake` to `true` to match the published Fake driver more closely. The strict suite matched 136 normalized HTTP and 71 BiDi samples, including shared errors. Neither comparison uses an Android device.
+The [HTTP report](fake-http.md) and [BiDi report](fake-bidi.md) compare one sample per command with the published Appium server. In default Fake mode, three HTTP samples and 13 BiDi samples differed. The reports distinguish matching successes from shared unsupported responses. Where the native simulator offers extra behavior, such as local tab creation, the report records a difference. Set `appium:strictFake` to `true` to match the published Fake driver more closely. The strict suite matched 136 normalized HTTP and 71 BiDi samples, including shared errors. These comparisons use simulated applications.
 
 ## What a session can do
 
@@ -14,14 +23,14 @@ The [HTTP report](fake-http.md) and [BiDi report](fake-bidi.md) compare one samp
 | Lifecycle | Up to 128 active sessions. A new session gets a UUID and its own driver state. The default idle timeout is 60 seconds. `appium:newCommandTimeout` is in seconds and zero disables it. `--session-override` releases prior sessions. Deletion, expiry, and orderly server shutdown request downstream cleanup. |
 | Fake application | XML elements, values, clicks, selection, visibility, alerts, orientation, screenshots, actions, logs, contexts, frames, settings and named execute methods. The Fake driver simulates state. It has no rendering engine. CSS and XPath cover a subset of expressions. Arbitrary scripts and asynchronous execution are unavailable. |
 | Native Android | [Configure a device over ADB](android.md). Hemium owns one native Android session per listener and talks to UiAutomator2 on the device. It can launch installed apps, install named local APKs, operate native controls, process screenshots and attach to a debug-enabled WebView through a matching local ChromeDriver. |
-| Native iOS | [Attach a dedicated WebDriverAgent](ios.md). Session creation, native locators, gestures, app commands, settings and display operations have loopback coverage. [Registration and limits](ios-scope.md) vary by simulator, app catalog and [macOS device service](ios.md#enable-the-macos-device-service) configuration. |
+| Native iOS | [Attach a dedicated WebDriverAgent](ios.md). The Simulator suite covers session creation, native locators, gestures, app commands and display operations. [Registration and limits](ios-scope.md) vary by simulator, app catalog and [macOS device service](ios.md#enable-the-macos-device-service) configuration. |
 | External WebDriver | `--driver-ports` selects a named endpoint case-insensitively. `--driver-port` is a fallback for non-Fake sessions. `--use-drivers` restricts the allowed names. Each endpoint must serve HTTP on IPv4 loopback at `/`. Hemium maps session IDs and forwards query strings, custom commands, driver responses and errors. |
 | Inspection | Use `GET /session/{id}/appium/commands` and `GET /session/{id}/appium/extensions`. Session discovery at `GET /appium/sessions` requires `--allow-insecure '*:session_discovery'` or the corresponding broader configuration. |
 | Retries | Supply `X-Idempotency-Key` to replay a POST or PATCH to the same method, path and query. The in-memory cache holds 64 responses for up to 30 minutes, with a 1 MiB limit per response. Reuse the key only for the same operation. A pending image lookup can share its eventual result with a retry. |
 
 For a single app, pass `--fixture app.xml` or a ZIP containing XML. A named catalog passed with `--fixtures` accepts up to 64 entries, 16 MiB per input, 8 MiB of XML per fixture and 32 MiB of XML in total. When the catalog is present, `appium:app` must name an entry. A client path never instructs the built-in Fake driver to read a new file. `--screenshot` accepts PNG files up to 12 MiB subject to the decoded image limit.
 
-The [native Android check](../CONTRIBUTING.md#android-emulator) ran on Android 15, API 35, x86-64, with the UiAutomator2 11.10.10 server and test APKs. It covers Android Settings, a test form, native dialogs, emulator controls, WebView context switching, recording, MJPEG, BiDi JPEG and H.264 streaming, file transfers and cleanup. The optional npm host uses a separate driver implementation. Physical devices and the iOS Simulator remain unverified.
+The [native Android check](../CONTRIBUTING.md#android-emulator) ran on Android 15, API 35, x86-64, with the UiAutomator2 11.10.10 server and test APKs. It covers Android Settings, a test form, native dialogs, emulator controls, WebView context switching, recording, MJPEG, BiDi JPEG and H.264 streaming, file transfers and cleanup. The optional npm host uses a separate driver implementation.
 
 For additional Android or iOS features, run a compatible WebDriver with its platform tooling, then [map it to a port](../README.md#connect-to-a-platform-driver). The external driver controls app installation, device access and platform behavior. `--app-url-rules` checks literal hosts, names and schemes in `app` and `otherApps` before dispatch. Resolution, redirects and downloads belong to the driver. The proxy allows up to 240 seconds per downstream request, including session creation.
 
