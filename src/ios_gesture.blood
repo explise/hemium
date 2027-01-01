@@ -1,0 +1,234 @@
+namespace hemium.ios
+
+priv fn numeric(args: str, key: str, required: bool) -> Result<str,str> {
+    let raw = hemium.field(args, key)
+    let kind = hemium.kind(raw)
+    if kind == "number" { return .Ok(raw.clone()) }
+    if !required && (kind.is_empty() || kind == "null") { return .Ok("") }
+    .Err("Expected numeric $key")
+}
+
+priv fn element_id(args: str, key: str, required: bool) -> Result<str,str> {
+    let raw = hemium.field(args, key)
+    let kind = hemium.kind(raw)
+    if kind.is_empty() || kind == "null" {
+        if required { return .Err("Expected $key") }
+        return .Ok("")
+    }
+    let id = element(raw)
+    if id.is_empty() {
+        if required { return .Err("Expected $key") }
+        return .Ok("")
+    }
+    .Ok(id)
+}
+
+priv fn encode(id: str) -> Result<str,str> {
+    let value = component(id)
+    if value.is_empty() { return .Err("Invalid element id") }
+    .Ok(value)
+}
+
+priv fn scoped(args: str, key: str, fallback: str, suffix: str) -> Result<str,str> {
+    let id = match element_id(args, key, false) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    if id.is_empty() { return .Ok(fallback.clone()) }
+    let encoded = match encode(id) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    .Ok("/wda/element/$encoded/$suffix")
+}
+
+pub fn gesture(action: str, args: str) -> Result<Command,str> {
+    if hemium.kind(args) != "object" { return .Err("Expected JSON object") }
+    match action {
+        "tap" => {
+            let x = match numeric(args, "x", true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let y = match numeric(args, "y", true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let payload = Map.new<str,str>()
+            payload.insert("x", move x)
+            payload.insert("y", move y)
+            let route = match scoped(args, "elementId", "/wda/tap", "tap") { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            .Ok(Command { route: move route, body: hemium.pack(payload) })
+        },
+        "scroll" => {
+            let payload = Map.new<str,str>()
+            let name_raw = hemium.field(args, "name")
+            let direction_raw = hemium.field(args, "direction")
+            let predicate_raw = hemium.field(args, "predicateString")
+            let visible_raw = hemium.field(args, "toVisible")
+            let name = if hemium.kind(name_raw) == "string" { hemium.string(name_raw) } else { "" }
+            let direction = if hemium.kind(direction_raw) == "string" { hemium.string(direction_raw) } else { "" }
+            let predicate = if hemium.kind(predicate_raw) == "string" { hemium.string(predicate_raw) } else { "" }
+            if !name.is_empty() {
+                payload.insert("name", hemium.quote(name))
+            } else if !direction.is_empty() {
+                let dir = hemium.lower(direction)
+                if dir != "up" && dir != "down" && dir != "left" && dir != "right" {
+                    return .Err("Invalid direction")
+                }
+                payload.insert("direction", hemium.quote(direction))
+                let distance = match numeric(args, "distance", false) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+                if !distance.is_empty() { payload.insert("distance", move distance) }
+            } else if !predicate.is_empty() {
+                payload.insert("predicateString", hemium.quote(predicate))
+            } else if hemium.kind(visible_raw) == "boolean" && visible_raw == "true" {
+                payload.insert("toVisible", "true")
+            } else {
+                return .Err("Expected a scroll strategy")
+            }
+            let route = match scoped(args, "elementId", "/wda/scroll", "scroll") { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            .Ok(Command { route: move route, body: hemium.pack(payload) })
+        },
+        "selectPickerWheelValue" => {
+            let id = match element_id(args, "elementId", true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let order_raw = hemium.field(args, "order")
+            if hemium.kind(order_raw) != "string" { return .Err("Expected order") }
+            let order = hemium.string(order_raw)
+            let normalized = hemium.lower(order)
+            if normalized != "next" && normalized != "previous" { return .Err("Invalid order") }
+            let payload = Map.new<str,str>()
+            payload.insert("order", hemium.quote(order))
+            let offset = match numeric(args, "offset", false) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            if !offset.is_empty() { payload.insert("offset", move offset) }
+            let value_raw = hemium.field(args, "value")
+            let value_kind = hemium.kind(value_raw)
+            if value_kind == "string" {
+                payload.insert("value", hemium.quote(hemium.string(value_raw)))
+            } else if !value_kind.is_empty() && value_kind != "null" {
+                return .Err("Expected string value")
+            }
+            let max_attempts = match numeric(args, "maxAttempts", false) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            if !max_attempts.is_empty() { payload.insert("maxAttempts", move max_attempts) }
+            let encoded = match encode(id) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let route = "/wda/pickerwheel/$encoded/select"
+            .Ok(Command { route: move route, body: hemium.pack(payload) })
+        },
+        "swipe" => {
+            let direction_raw = hemium.field(args, "direction")
+            if hemium.kind(direction_raw) != "string" { return .Err("Expected direction") }
+            let direction = hemium.string(direction_raw)
+            let normalized = hemium.lower(direction)
+            if normalized != "up" && normalized != "down" && normalized != "left" && normalized != "right" {
+                return .Err("Invalid direction")
+            }
+            let payload = Map.new<str,str>()
+            payload.insert("direction", hemium.quote(direction))
+            let velocity = match numeric(args, "velocity", false) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            if !velocity.is_empty() { payload.insert("velocity", move velocity) }
+            let route = match scoped(args, "elementId", "/wda/swipe", "swipe") { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            .Ok(Command { route: move route, body: hemium.pack(payload) })
+        },
+        "pinch" => {
+            let scale = match numeric(args, "scale", true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let velocity = match numeric(args, "velocity", true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let payload = Map.new<str,str>()
+            payload.insert("scale", move scale)
+            payload.insert("velocity", move velocity)
+            let route = match scoped(args, "elementId", "/wda/pinch", "pinch") { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            .Ok(Command { route: move route, body: hemium.pack(payload) })
+        },
+        "doubleTap" => {
+            let x = match numeric(args, "x", false) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let y = match numeric(args, "y", false) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let payload = Map.new<str,str>()
+            if !x.is_empty() { payload.insert("x", move x) }
+            if !y.is_empty() { payload.insert("y", move y) }
+            let route = match scoped(args, "elementId", "/wda/doubleTap", "doubleTap") { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            .Ok(Command { route: move route, body: hemium.pack(payload) })
+        },
+        "twoFingerTap" => {
+            let route = match scoped(args, "elementId", "/wda/twoFingerTap", "twoFingerTap") { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            .Ok(Command { route: move route })
+        },
+        "tapWithNumberOfTaps" => {
+            let touches = match numeric(args, "numberOfTouches", false) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let taps = match numeric(args, "numberOfTaps", false) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            if touches.is_empty() { touches = "1" }
+            if taps.is_empty() { taps = "1" }
+            let payload = Map.new<str,str>()
+            payload.insert("numberOfTaps", move taps)
+            payload.insert("numberOfTouches", move touches)
+            let route = match scoped(args, "elementId", "/wda/tapWithNumberOfTaps", "tapWithNumberOfTaps") { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            .Ok(Command { route: move route, body: hemium.pack(payload) })
+        },
+        "touchAndHold" => {
+            let duration = match numeric(args, "duration", true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let x = match numeric(args, "x", false) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let y = match numeric(args, "y", false) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let payload = Map.new<str,str>()
+            payload.insert("duration", move duration)
+            if !x.is_empty() { payload.insert("x", move x) }
+            if !y.is_empty() { payload.insert("y", move y) }
+            let route = match scoped(args, "elementId", "/wda/touchAndHold", "touchAndHold") { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            .Ok(Command { route: move route, body: hemium.pack(payload) })
+        },
+        "dragFromToForDuration" => {
+            let duration = match numeric(args, "duration", true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let from_x = match numeric(args, "fromX", true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let from_y = match numeric(args, "fromY", true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let to_x = match numeric(args, "toX", true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let to_y = match numeric(args, "toY", true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let payload = Map.new<str,str>()
+            payload.insert("duration", move duration)
+            payload.insert("fromX", move from_x)
+            payload.insert("fromY", move from_y)
+            payload.insert("toX", move to_x)
+            payload.insert("toY", move to_y)
+            let route = match scoped(args, "elementId", "/wda/dragfromtoforduration", "dragfromtoforduration") { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            .Ok(Command { route: move route, body: hemium.pack(payload) })
+        },
+        "dragFromToWithVelocity" => {
+            let press = match numeric(args, "pressDuration", true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let hold = match numeric(args, "holdDuration", true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let velocity = match numeric(args, "velocity", true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let payload = Map.new<str,str>()
+            payload.insert("pressDuration", move press)
+            payload.insert("holdDuration", move hold)
+            payload.insert("velocity", move velocity)
+            let from_id = match element_id(args, "fromElementId", false) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            if !from_id.is_empty() {
+                let to_id = match element_id(args, "toElementId", true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+                payload.insert("toElement", hemium.quote(to_id))
+                let encoded = match encode(from_id) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+                let route = "/wda/element/$encoded/pressAndDragWithVelocity"
+                return .Ok(Command { route: move route, body: hemium.pack(payload) })
+            }
+            let from_x = match numeric(args, "fromX", true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let from_y = match numeric(args, "fromY", true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let to_x = match numeric(args, "toX", true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let to_y = match numeric(args, "toY", true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            payload.insert("fromX", move from_x)
+            payload.insert("fromY", move from_y)
+            payload.insert("toX", move to_x)
+            payload.insert("toY", move to_y)
+            .Ok(Command { route: "/wda/pressAndDragWithVelocity", body: hemium.pack(payload) })
+        },
+        "forcePress" => {
+            let x = match numeric(args, "x", false) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let y = match numeric(args, "y", false) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let duration = match numeric(args, "duration", false) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let pressure = match numeric(args, "pressure", false) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let payload = Map.new<str,str>()
+            if !x.is_empty() { payload.insert("x", move x) }
+            if !y.is_empty() { payload.insert("y", move y) }
+            if !duration.is_empty() { payload.insert("duration", move duration) }
+            if !pressure.is_empty() { payload.insert("pressure", move pressure) }
+            let route = match scoped(args, "elementId", "/wda/forceTouch", "forceTouch") { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            .Ok(Command { route: move route, body: hemium.pack(payload) })
+        },
+        "rotateElement" => {
+            let rotation = match numeric(args, "rotation", true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let velocity = match numeric(args, "velocity", true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let payload = Map.new<str,str>()
+            payload.insert("rotation", move rotation)
+            payload.insert("velocity", move velocity)
+            let route = match scoped(args, "elementId", "/wda/rotate", "rotate") { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            .Ok(Command { route: move route, body: hemium.pack(payload) })
+        },
+        "scrollToElement" => {
+            let id = match element_id(args, "elementId", true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let encoded = match encode(id) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+            let route = "/wda/element/$encoded/scrollTo"
+            .Ok(Command { route: move route })
+        },
+        _ => .Err("unsupported"),
+    }
+}

@@ -1,0 +1,105 @@
+namespace hemium.ios
+
+// XCUITest find requests. WDA takes the same `using`/`value` pair as W3C,
+// so only what Appium rewrites in find.ts changes: `-ios predicate string`
+// and `-ios class chain` take WDA's own strategy names, `class name` gains
+// the `XCUIElementType` prefix, and legacy `UIA` XPath class names are
+// upgraded. `id`, `accessibility id`, `name` and `xpath` pass through
+// untouched, while `css selector` has no native WDA equivalent.
+
+priv fn cut(value: str, at: u64, until: u64) -> str { value[at..until].clone() }
+
+priv fn starts(value: str, prefix: str) -> bool {
+    value.starts_with(prefix)
+}
+
+// WDA drops the trailing `View` from element type names, except for the
+// four types whose name would otherwise become misleading.
+priv fn strip_view(name: str) -> str {
+    if name == "XCUIElementTypeScrollView" { return name.clone() }
+    if name == "XCUIElementTypeCollectionView" { return name.clone() }
+    if name == "XCUIElementTypeTextView" { return name.clone() }
+    if name == "XCUIElementTypeWebView" { return name.clone() }
+    if name.len() > 4 && name.ends_with("View") {
+        return cut(name, 0, name.len() - 4)
+    }
+    name.clone()
+}
+
+// `UIAButton`, `Button` and `XCUIElementTypeButton` address the same WDA
+// type; only the fully qualified `XCUIElementType` form may be sent.
+priv fn class_name(selector: str) -> str {
+    let name = selector.clone()
+    if starts(name, "UIA") { name = cut(name, 3, name.len()) }
+    if starts(name, "XCUIElementType") { return name.clone() }
+    strip_view("XCUIElementType$name")
+}
+
+// XPath steps still written with legacy UIA class names
+// (`//UIATableView/...`) are rewritten step by step; predicate contents are
+// left alone, as in the driver's legacy `UIA` replacement.
+priv fn xpath(selector: str) -> str {
+    if !selector.contains("UIA") { return selector.clone() }
+    let out = ""
+    let copied = 0u64
+    let i = 0u64
+    while i < selector.len() {
+        let boundary = i == 0 || selector.byte(i-1) == 47
+        if !boundary || i + 3 > selector.len() || selector.byte(i) != 85 || selector.byte(i+1) != 73 || selector.byte(i+2) != 65 {
+            i += 1
+            continue
+        }
+        let name = i + 3
+        let stop = name
+        while stop < selector.len() && selector.byte(stop) != 47 && selector.byte(stop) != 91 { stop += 1 }
+        if stop == name {
+            i = name
+            continue
+        }
+        if i > copied { out.push(cut(selector, copied, i)) }
+        out.push(strip_view("XCUIElementType${cut(selector, name, stop)}"))
+        i = stop
+        copied = stop
+    }
+    if copied < selector.len() { out.push(cut(selector, copied, selector.len())) }
+    out
+}
+
+// Strategies WDA resolves itself, plus the two Appium aliases it renames.
+// `css selector` is deliberately absent: it needs a CSS-to-native rewrite.
+priv fn known(name: str) -> bool {
+    if name == "-ios predicate string" { return true }
+    if name == "predicate string" { return true }
+    if name == "-ios class chain" { return true }
+    if name == "class chain" { return true }
+    if name == "class name" { return true }
+    if name == "xpath" { return true }
+    if name == "id" { return true }
+    if name == "accessibility id" { return true }
+    if name == "name" { return true }
+    false
+}
+
+pub fn find(body: str) -> Result<str,str> {
+    let requested = hemium.text(body, "using")
+    let value = hemium.field(body, "value")
+    if requested.is_empty() || hemium.kind(value) != "string" { return .Err("invalid selector") }
+    if !known(requested) { return .Err("invalid selector") }
+    let selector = hemium.string(value)
+    if selector.is_empty() { return .Err("invalid selector") }
+    let strategy = requested.clone()
+    if requested == "-ios predicate string" || requested == "predicate string" {
+        strategy = "predicate string"
+        if selector.trim().is_empty() { return .Err("invalid selector") }
+    }
+    if requested == "-ios class chain" || requested == "class chain" {
+        strategy = "class chain"
+        if selector.trim().is_empty() { return .Err("invalid selector") }
+    }
+    if requested == "class name" { selector = class_name(selector) }
+    if requested == "xpath" { selector = xpath(selector) }
+    let params = Map.new<str,str>()
+    params.insert("using", hemium.quote(strategy))
+    params.insert("value", hemium.quote(selector))
+    .Ok(hemium.pack(params))
+}

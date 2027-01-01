@@ -26,6 +26,17 @@ priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
             return err("invalid argument", "Unknown appium:app fixture name")
         }
     }
+    let native_ios = driver == "xcuitest" && server.options.ios.port != 0
+    if native_ios {
+        if hemium.ios.validate(server.options.ios, chosen.body) is .Err(reason) { return err("invalid argument", reason) }
+        if !server.options.override_sessions {
+            for key in server.sessions.keys_view() {
+                if server.sessions.get_view(key) is .Some(existing) {
+                    if existing.ios.port != 0 { return err("session not created", "WebDriverAgent is busy") }
+                }
+            }
+        }
+    }
     let native_android = driver == "uiautomator2" && !server.options.android.serial.is_empty()
     if native_android {
         let reason = hemium.android.validate(server.options.android, chosen.body)
@@ -71,6 +82,9 @@ priv fn create(mut server: Server, body: str, now: u64, wall: u64) -> Reply
         let source = server.options.fixtures.get(app) ?? server.options.source.clone()
         let loaded = hemium.fake.load_app(mut session.state, source, server.options.screenshot)
         if loaded.status != 200 { return loaded }
+    } else if native_ios {
+        let attached = hemium.ios.start(mut session, server.options.ios, caps, input.settings)
+        if attached.status != 200 { return attached }
     } else if native_android {
         let attached = hemium.android.start(mut session, server.options.android, caps, input.settings)
         if attached.status != 200 { return attached }
@@ -280,6 +294,9 @@ pub fn Server.plan_command(mut server: Server, method: str, path: str, body: str
         }
         if s.remote.is_empty() && operation == "execute" && !field(hemium.inspector.EXECUTE, script).is_empty() {
             operation = hemium.events.clarify_command_name("execute", script, hemium.inspector.EXECUTE)
+        }
+        if s.ios.port != 0 && operation == "execute" && !field(hemium.ios.EXECUTE, script).is_empty() {
+            operation = hemium.events.clarify_command_name("execute", script, hemium.ios.EXECUTE)
         }
         if !s.android.serial.is_empty() && operation == "execute" && !field(hemium.inspector.ANDROID_EXECUTE, script).is_empty() {
             operation = hemium.events.clarify_command_name("execute", script, hemium.inspector.ANDROID_EXECUTE)

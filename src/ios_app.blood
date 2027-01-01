@@ -1,0 +1,83 @@
+// Translate mobile: application/device commands to WDA 17.8.2 routes.
+// References: appium-xcuitest-driver 13.17.10 lib/commands and WebDriverAgentLib/Commands.
+namespace hemium.ios
+
+priv fn has_text(args: str, key: str) -> bool {
+    let raw = hemium.field(args, key)
+    if hemium.kind(raw) != "string" { return false }
+    !hemium.string(raw).is_empty()
+}
+
+priv fn has_number(args: str, key: str) -> bool {
+    hemium.kind(hemium.field(args, key)) == "number"
+}
+
+pub fn app(action: str, args: str) -> Result<Command,str> {
+    if hemium.kind(args) != "object" { return .Err("Expected a JSON object") }
+    match action {
+        "launchApp" => {
+            if !has_text(args, "bundleId") { return .Err("Expected bundleId") }
+            .Ok(Command { route: "/wda/apps/launch", body: args.clone() })
+        },
+        "terminateApp" => {
+            if !has_text(args, "bundleId") { return .Err("Expected bundleId") }
+            .Ok(Command { route: "/wda/apps/terminate", body: args.clone() })
+        },
+        "queryAppState" => {
+            if !has_text(args, "bundleId") { return .Err("Expected bundleId") }
+            .Ok(Command { route: "/wda/apps/state", body: args.clone() })
+        },
+        "activateApp" => {
+            if !has_text(args, "bundleId") { return .Err("Expected bundleId") }
+            .Ok(Command { route: "/wda/apps/activate", body: args.clone() })
+        },
+        "deepLink" => {
+            if !has_text(args, "url") { return .Err("Expected url") }
+            .Ok(Command { route: "/url", body: args.clone() })
+        },
+        "setSimulatedLocation" => {
+            if !has_number(args, "latitude") || !has_number(args, "longitude") {
+                return .Err("Expected numeric latitude and longitude")
+            }
+            .Ok(Command { route: "/wda/simulatedLocation", body: args.clone() })
+        },
+        "getSimulatedLocation" => .Ok(Command {
+            method: "GET",
+            route: "/wda/simulatedLocation",
+        }),
+        "resetLocationService" | "resetSimulatedLocation" => .Ok(Command {
+            method: "DELETE",
+            route: "/wda/simulatedLocation",
+        }),
+        "lock" => {
+            let seconds = std.num.parse_f64(hemium.obj(args).get("seconds") ?? "0") ?? -1.0
+            if !std.f64.is_finite(seconds) || seconds < 0.0 || seconds > 120.0 { return .Err("Expected 0 to 120 seconds") }
+            .Ok(Command { route: "/wda/lock", body: args.clone(), conversion: "unlockAfter" })
+        },
+        "unlock" => .Ok(Command { route: "/wda/unlock" }),
+        "isLocked" => .Ok(Command { method: "GET", route: "/wda/locked" }),
+        "backgroundApp" => {
+            let seconds = hemium.kind(hemium.field(args, "seconds"))
+            if seconds == "" || seconds == "null" {
+                .Ok(Command { route: "/wda/homescreen", global: true })
+            } else if seconds == "number" {
+                let duration = hemium.field(args, "seconds")
+                if duration.starts_with("-") {
+                    .Ok(Command { route: "/wda/homescreen", global: true })
+                } else {
+                    .Ok(Command {
+                        route: "/wda/deactivateApp",
+                        body: "{\"duration\":$duration}",
+                    })
+                }
+            } else {
+                .Err("unsupported")
+            }
+        },
+        "siriCommand" => {
+            if !has_text(args, "text") { return .Err("Expected text") }
+            .Ok(Command { route: "/wda/siri/activate", body: args.clone() })
+        },
+        _ => .Err("unsupported"),
+    }
+}

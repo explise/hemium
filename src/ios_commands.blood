@@ -1,0 +1,169 @@
+// W3C transport to WebDriverAgent 17.8.2. Public routes never select
+// another WDA session, host or port.
+namespace hemium.ios
+
+pub struct Command {
+    pub method: str = "POST"
+    pub route: str = ""
+    pub body: str = "{}"
+    pub conversion: str = ""
+    pub global: bool = false
+}
+
+priv fn component(value: str) -> str {
+    if value.is_empty() || value == "." || value == ".." || value.contains("/") || value.contains("\\") { return "" }
+    let encoded = ""
+    std.url.encode_component(mut encoded, value)
+    encoded
+}
+
+priv fn element(raw: str) -> str {
+    if hemium.kind(raw) == "string" { return hemium.string(raw) }
+    hemium.payload.element_id(raw)
+}
+
+priv fn metadata(sim: bool, catalog: bool = false) -> str {
+    let methods = hemium.obj(EXECUTE)
+    if !sim || !catalog {
+        let groups = hemium.obj(GROUPS)
+        for name in groups.keys_view() {
+            let group = hemium.string(hemium.read(groups,name))
+            if (!sim && group == "simulator") || (!catalog && group == "catalog") {
+                let _ = methods.remove("mobile: $name")
+            }
+        }
+    }
+    "{\"executeMethodMap\":${hemium.pack(methods)},\"newMethodMap\":$ROUTES}"
+}
+
+pub fn mobile(action: str, args: str) -> Result<Command,str> {
+    let spec = hemium.field(EXECUTE, "mobile: $action")
+    if spec.is_empty() { return .Err("unsupported") }
+    let params = hemium.field(spec, "params")
+    let values = hemium.obj(args)
+    let approved = Map.new<str,str>()
+    for key in ["required","optional"] {
+        for item in hemium.array(hemium.field(params,key)) {
+            let name = hemium.string(item)
+            let value = hemium.read(values,name)
+            if value.is_empty() || value == "null" {
+                if key == "required" { return .Err("Expected $name") }
+            } else { approved.insert(name.clone(), value.clone()) }
+        }
+    }
+    for name in values.keys_view() {
+        if !approved.contains(name) && hemium.read(values,name) != "null" { return .Err("Unsupported $action option $name") }
+    }
+    let clean = hemium.pack(approved)
+    match hemium.text(GROUPS,action) {
+        "gesture" => gesture(action, clean),
+        "input" => input(action, clean),
+        "device" => device(action, clean),
+        "app" => app(action, clean),
+        "catalog" | "simulator" => .Ok(Command { conversion: "sim:$action", body: clean.clone() }),
+        _ => .Err("unsupported"),
+    }
+}
+
+pub fn translate(method: str, tail: str, body: str) -> Result<Command,str> {
+    if method == "POST" && (tail == "/execute/sync" || tail == "/execute") {
+        let script = hemium.text(body, "script")
+        if !script.starts_with("mobile:") { return .Err("unsupported") }
+        let raw = hemium.field(body, "args")
+        let args = hemium.array(raw)
+        if (!raw.is_empty() && hemium.kind(raw) != "array") || args.len() > 1 ||
+            (!args.is_empty() && hemium.kind(args[0]) != "object") { return .Err("Expected one mobile options object") }
+        return mobile(script[7..script.len()].trim(), args.get(0) ?? "{}")
+    }
+    if method == "POST" && tail == "/actions" { return actions(body) }
+    let parts = tail.split("/")
+    let nested = parts.len() == 4 && parts[1] == "element" && !parts[2].is_empty()
+    let reads: Vec<str> = ["rect","text","enabled","displayed","selected","name","screenshot"]
+    let writes: Vec<str> = ["value","click","clear"]
+    if method == "POST" && (tail == "/element" || tail == "/elements" ||
+        (nested && (parts[3] == "element" || parts[3] == "elements"))) {
+        let translated = find(body)
+        let .Ok(payload) = translated else { return .Err("invalid selector") }
+        return .Ok(Command { route: tail.clone(), body: move payload, conversion: "find" })
+    }
+    if method == "GET" && tail == "/source" { return input("source", "{}") }
+    if method == "GET" && tail == "/window" { return .Ok(Command { conversion: "local", body: "\"1\"" }) }
+    if method == "GET" && tail == "/window/handles" { return .Ok(Command { conversion: "local", body: "[\"1\"]" }) }
+    if method == "POST" && tail == "/alert/text" {
+        let value = hemium.field(body,"text")
+        if hemium.kind(value) != "string" { return .Err("Expected alert text") }
+        return .Ok(Command { route: tail.clone(), body: "{\"value\":$value}" })
+    }
+    if method == "DELETE" && tail == "/actions" { return .Ok(Command { conversion: "local", body: "null" }) }
+    if method == "GET" && (tail == "" || tail == "/screenshot" || tail == "/window/rect" || tail == "/window/size" ||
+        tail == "/alert/text" || tail == "/element/active" || tail == "/orientation" || tail == "/appium/settings" ||
+        (nested && reads.contains(parts[3])) ||
+        (parts.len() == 5 && parts[1] == "element" && parts[3] == "attribute")) {
+        return .Ok(Command { method: "GET", route: tail.clone() })
+    }
+    if (method == "DELETE" && tail.is_empty()) ||
+        (method == "POST" && (tail == "/url" || tail == "/orientation" ||
+        tail == "/alert/accept" || tail == "/alert/dismiss" || tail == "/appium/settings" ||
+        (nested && writes.contains(parts[3])))) {
+        return .Ok(Command { method: method.clone(), route: tail.clone(), body: body.clone() })
+    }
+    legacy(method, tail, body)
+}
+
+pub fn request(d: Device, method: str, path: str, body: str, implicit_ms: u64) -> hemium.Reply
+    needs { http.Client, std.sys.Process, std.sys.Clock } {
+    let clean = hemium.proxy.path_only(path)
+    let id = hemium.proxy.session_id_from_path(clean)
+    if id.is_empty() || !clean.starts_with("/session/") { return hemium.err("invalid session id","") }
+    let base = "/session/$id"
+    let tail = clean[base.len()..clean.len()].clone()
+    let cmd = match translate(method,tail,body) {
+        .Ok(command) => move command,
+        .Err(reason) => {
+            if reason == "unsupported" { return hemium.err("unknown method","Unsupported iOS command") }
+            if reason == "invalid selector" { return hemium.err("invalid selector","Invalid native iOS locator") }
+            return hemium.err("invalid argument",reason)
+        },
+    }
+    let mode = cmd.conversion
+    if mode == "local" { return hemium.ok(cmd.body) }
+    if mode.starts_with("sim:") { return run_simulator(d,base,mode[4..mode.len()],cmd.body) }
+    if mode == "viewportRect" || mode == "viewportScreenshot" { return viewport(d,base,mode) }
+    let target = if cmd.global { cmd.route.clone() } else { "$base${cmd.route}" }
+    let started = std.sys.Clock.now() / 1000000
+    loop {
+        let reply = hemium.backend.request(d.port,cmd.method,target,cmd.body)
+        if mode == "keyboard" && hemium.text(reply.body,"error") == "no such element" { return hemium.ok("false") }
+        if mode == "find" && (hemium.text(reply.body,"error") == "no such element" ||
+            (reply.status == 200 && tail.ends_with("/elements") && reply.body == "[]")) {
+            let elapsed = std.u64.saturating_sub(std.sys.Clock.now() / 1000000,started)
+            if elapsed < implicit_ms {
+                std.sys.Clock.sleep(std.time.nanos(std.num.min(implicit_ms-elapsed,100) * 1000000))
+                continue
+            }
+        }
+        if reply.status != 200 { return reply }
+        if mode == "keyboard" || mode == "true" { return hemium.ok("true") }
+        if mode == "null" { return hemium.ok("null") }
+        if mode == "appearance" {
+            let style = hemium.obj(reply.body).get("userInterfaceStyle") ?? hemium.quote("unknown")
+            return hemium.ok("{\"style\":$style}")
+        }
+        if mode == "displays" { return displays(reply.body) }
+        if mode == "position" || mode == "size" {
+            let rect = hemium.obj(reply.body)
+            for name in ["x","y","width","height"] {
+                if (name == "x" || name == "y") == (mode == "size") { let _ = rect.remove(name) }
+            }
+            return hemium.ok(hemium.pack(rect))
+        }
+        if mode == "unlockAfter" {
+            let seconds = std.num.parse_f64(hemium.field(cmd.body,"seconds")) ?? 0.0
+            if seconds > 0.0 {
+                std.sys.Clock.sleep(std.time.nanos((seconds * 1000000000.0).to_u64()))
+                return hemium.backend.request(d.port,"POST","$base/wda/unlock","{}")
+            }
+        }
+        return reply
+    }
+}

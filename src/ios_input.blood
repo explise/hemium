@@ -1,0 +1,150 @@
+// Translate mobile input actions into WebDriverAgent routes.
+// Reference: appium-xcuitest-driver 13.17.10 commands/{keyboard,clipboard,alert,source}.ts
+// and WebDriverAgent 17.8.2 WebDriverAgentLib/Commands.
+namespace hemium.ios
+
+
+// Decoded string parameter, or an empty string when it is absent or not a string.
+priv fn has_value(raw: str) -> bool { !raw.is_empty() && raw != "null" }
+
+priv fn param(args: str, key: str) -> str {
+    let raw = hemium.field(args, key)
+    if hemium.kind(raw) != "string" { return "" }
+    hemium.string(raw)
+}
+
+priv fn escape(value: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, value)
+    out
+}
+
+// mobileHandleAlert: accept and dismiss proxy the alert routes, getButtons reads
+// the WDA button list. Any other action is a driver error.
+priv fn alert(args: str) -> Result<Command,str> {
+    let action = param(args, "action")
+    if action.is_empty() { return .Err("Expected action") }
+    if action == "getButtons" { return .Ok(Command { method: "GET", route: "/wda/alert/buttons" }) }
+    let route = "/alert/accept"
+    if action == "dismiss" { route = "/alert/dismiss" }
+    else if action != "accept" { return .Err("Expected accept, dismiss or getButtons") }
+    let body = "{}"
+    let label = hemium.field(args, "buttonLabel")
+    if has_value(label) {
+        if hemium.kind(label) != "string" { return .Err("Expected string buttonLabel") }
+        let payload = Map.new<str,str>()
+        payload.insert("name", hemium.quote(hemium.string(label)))
+        body = hemium.pack(payload)
+    }
+    .Ok(Command { route: route.clone(), body: body.clone() })
+}
+
+// mobileGetSource requests the AppiumAUT scope in xml or json.
+priv fn source(args: str) -> Result<Command,str> {
+    let format = param(args, "format")
+    if format.is_empty() { format = "xml" }
+    if format != "xml" && format != "json" { return .Err("Expected xml or json format") }
+    let parts = Vec.new<str>()
+    parts.push("format=${escape(format)}")
+    parts.push("scope=AppiumAUT")
+    let excluded = param(args, "excludedAttributes")
+    if !excluded.is_empty() { parts.push("excluded_attributes=${escape(excluded)}") }
+    .Ok(Command { method: "GET", route: "/source?${std.text.join(parts, "&")}" })
+}
+
+// setClipboard and getClipboard proxy only when mode is not xpc; xpc drives the
+// RemoteXPC pasteboard service on real devices instead of a WDA route.
+priv fn clipboard(args: str, write: bool) -> Result<Command,str> {
+    if hemium.lower(param(args, "mode")) == "xpc" { return .Err("unsupported") }
+    let payload = Map.new<str,str>()
+    if write {
+        let content = hemium.field(args, "content")
+        if hemium.kind(content) != "string" { return .Err("Expected content") }
+        payload.insert("content", hemium.quote(hemium.string(content)))
+    }
+    let ctype = hemium.field(args, "contentType")
+    if has_value(ctype) {
+        if hemium.kind(ctype) != "string" { return .Err("Expected string contentType") }
+        payload.insert("contentType", hemium.quote(hemium.string(ctype)))
+    }
+    let route = "/wda/getPasteboard"
+    if write { route = "/wda/setPasteboard" }
+    .Ok(Command { route: route.clone(), body: hemium.pack(payload) })
+}
+
+// mobileKeys posts the key list to the element input route, or to element 0
+// when no element is given.
+priv fn keys(args: str) -> Result<Command,str> {
+    let raw = hemium.field(args, "keys")
+    if hemium.kind(raw) != "array" { return .Err("Expected keys array") }
+    for item in hemium.array(raw) {
+        let item_kind = hemium.kind(item)
+        if item_kind != "string" && item_kind != "object" { return .Err("Expected string or object keys") }
+    }
+    let id = "0"
+    let raw_id = hemium.field(args, "elementId")
+    if has_value(raw_id) {
+        if hemium.kind(raw_id) != "string" { return .Err("Expected string elementId") }
+        id = component(hemium.string(raw_id))
+        if id.is_empty() { return .Err("Invalid elementId") }
+    }
+    .Ok(Command { route: "/wda/element/$id/keyboardInput", body: "{\"keys\":$raw}" })
+}
+
+// mobileHideKeyboard always sends "done" unless the caller already listed it.
+priv fn hide_keyboard(args: str) -> Result<Command,str> {
+    let names = Vec.new<str>()
+    let raw = hemium.field(args, "keys")
+    if hemium.kind(raw) == "array" {
+        let .Ok(values) = try std.json.decode<Vec<str>>(raw) else { return .Err("Expected an array of key names") }
+        for value in values { names.push(value.clone()) }
+    }
+    else if has_value(raw) { return .Err("Expected an array of key names") }
+    let done = false
+    for name in names {
+        if name == "done" { done = true }
+    }
+    if !done { names.push("done") }
+    let quoted = Vec.new<str>()
+    for name in names { quoted.push(hemium.quote(name)) }
+    .Ok(Command { route: "/wda/keyboard/dismiss", body: "{\"keyNames\":${hemium.list(quoted)}}" })
+}
+
+// Actions arrive without the `mobile:` prefix; args is the raw JSON object.
+pub fn input(action: str, args: str) -> Result<Command,str> {
+    if hemium.kind(args) != "object" { return .Err("Expected a JSON object") }
+    if action == "alert" { return alert(args) }
+    if action == "getClipboard" { return clipboard(args, false) }
+    if action == "hideKeyboard" { return hide_keyboard(args) }
+    if action == "keys" { return keys(args) }
+    if action == "setClipboard" { return clipboard(args, true) }
+    if action == "source" { return source(args) }
+    if action == "isKeyboardShown" {
+        return .Ok(Command { route: "/element", body: r#"{"using":"class name","value":"XCUIElementTypeKeyboard"}"#, conversion: "keyboard" })
+    }
+    if action == "viewportRect" || action == "viewportScreenshot" { return .Ok(Command { conversion: action.clone() }) }
+    unsupported()
+}
+
+// XCUITest commands/gesture.ts performActionsViaWDA normalizes Selenium
+// mouse sources and removes duration-zero pauses before dispatch.
+priv fn actions(body: str) -> Result<Command,str> {
+    let raw = hemium.field(body,"actions")
+    if hemium.kind(raw) != "array" { return .Err("Expected actions array") }
+    let sources = Vec.new<str>()
+    for input in hemium.array(raw) {
+        let source = hemium.obj(input)
+        let items = hemium.read(source,"actions")
+        if hemium.kind(items) != "array" { return .Err("Expected actions for each input source") }
+        if hemium.text(input,"type") == "pointer" { source.insert("parameters",r#"{"pointerType":"touch"}"#) }
+        let actions = Vec.new<str>()
+        for item in hemium.array(items) {
+            if hemium.kind(item) != "object" { return .Err("Expected action object") }
+            if hemium.text(item,"type") == "pause" && hemium.field(item,"duration") == "0" { continue }
+            actions.push(item.clone())
+        }
+        source.insert("actions",hemium.list(actions))
+        sources.push(hemium.pack(source))
+    }
+    .Ok(Command { route: "/actions", body: "{\"actions\":${hemium.list(sources)}}" })
+}

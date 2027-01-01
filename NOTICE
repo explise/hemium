@@ -14,3 +14,9 @@ appium-uiautomator2-server 11.10.10, appium-adb 18.0.11 and
 io.appium.settings 9.2.39 under Apache License, Version 2.0.
 Source: https://github.com/appium/appium-android
 The Android instrumentation APKs are distributed separately by Appium.
+
+The native iOS adapter translates command metadata and behavior from
+appium-xcuitest-driver 13.17.10 under Apache License, Version 2.0.
+Source: https://github.com/appium/appium-xcuitest-driver/tree/e309045b410be795bdf242442509bf24d074a85d
+WebDriverAgent 17.8.2 is a separate BSD-licensed dependency.
+Source: https://github.com/appium/WebDriverAgent

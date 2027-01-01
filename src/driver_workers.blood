@@ -3,6 +3,7 @@
 namespace hemium
 
 pub struct DriverRequest {
+    pub ios: hemium.ios.Device = hemium.ios.Device {}
     pub android: hemium.android.Device = hemium.android.Device {}
     pub implicit_ms: u64 = 0
     pub id: str
@@ -53,7 +54,9 @@ priv fn driver_loop(requests: std.sync.Channel<DriverRequest>, results: std.sync
     needs { std.sys.Process, std.sys.Clock, http.Client, std.sys.Fs, std.sys.Random } {
     loop {
         let .Ok(req) = try requests.recv() else { break }
-        let reply = if req.android.serial.is_empty() {
+        let reply = if req.ios.port != 0 {
+            hemium.ios.request(req.ios, req.method, req.path, req.body, req.implicit_ms)
+        } else if req.android.serial.is_empty() {
             hemium.backend.request(req.port, req.method, req.path, req.body)
         } else if req.method == "POST" && (req.path.ends_with("/execute/sync") || req.path.ends_with("/execute")) &&
             text(req.body, "script") == "mobile: injectEmulatorCameraImage" {

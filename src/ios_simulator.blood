@@ -1,0 +1,132 @@
+// Only the simulator selected by the operator may receive simctl commands.
+// Never let the HTTP client choose an executable, device or host path.
+namespace hemium.ios
+
+priv fn simulator(action: str, args: str) -> Result<Vec<str>,str> {
+    if action == "isAppInstalled" {
+        let bundle = hemium.text(args,"bundleId")
+        if !safe_id(bundle) { return .Err("Expected a bundle identifier") }
+        return .Ok(["appinfo",bundle.clone()])
+    }
+    if action == "contentSize" { return .Ok(["ui","content_size"]) }
+    if action == "getIncreaseContrast" { return .Ok(["ui","increase_contrast"]) }
+
+    if action == "setContentSize" {
+        let size = hemium.lower(hemium.text(args,"size"))
+        for opt in ["extra-small","small","medium","large","extra-large","extra-extra-large","extra-extra-extra-large",
+            "accessibility-medium","accessibility-large","accessibility-extra-large","accessibility-extra-extra-large","accessibility-extra-extra-extra-large"] {
+            if size == opt { return .Ok(["ui","content_size",size.clone()]) }
+        }
+        return .Err("Unknown dynamic text size")
+    }
+    if action == "setIncreaseContrast" {
+        let value = hemium.lower(hemium.text(args,"increaseContrast"))
+        if value != "enabled" && value != "disabled" { return .Err("Expected enabled or disabled") }
+        return .Ok(["ui","increase_contrast",value.clone()])
+    }
+    if action == "simctl" {
+        let cmd = hemium.text(args,"command")
+        let raw = hemium.obj(args).get("args") ?? "[]"
+        let .Ok(params) = try std.json.decode<Vec<str>>(raw) else { return .Err("Expected simctl arguments") }
+        if cmd == "listapps" && params.is_empty() { return .Ok(["listapps"]) }
+        if cmd == "ui" && params.len() == 1 && (params[0] == "appearance" || params[0] == "increase_contrast" ||
+            params[0] == "content_size") { return .Ok(["ui",params[0].clone()]) }
+        if cmd == "appinfo" && params.len() == 1 && safe_id(params[0]) { return .Ok(["appinfo",params[0].clone()]) }
+    }
+    .Err("Expected a permitted simulator command")
+}
+
+priv fn run_simulator(d: Device, base: str, action: str, args: str) -> hemium.Reply needs { std.sys.Process, http.Client } {
+    if !uuid(d.simulator) { return hemium.err("unsupported operation","Configure --ios-simulator first") }
+    if action == "installApp" || action == "removeApp" || action == "setPermission" {
+        return catalog_command(d,action,args)
+    }
+    if action == "getPasteboard" || action == "setPasteboard" {
+        if action == "setPasteboard" {
+            if hemium.kind(hemium.field(args,"content")) != "string" { return hemium.err("invalid argument","Expected text") }
+            let bytes = Vec.new<u8>()
+            bytes.push_str(hemium.text(args,"content"))
+            let data = hemium.images.base64_encode(bytes)
+            return hemium.backend.request(d.port,"POST","$base/wda/setPasteboard","{\"contentType\":\"plaintext\",\"content\":\"$data\"}")
+        }
+        let reply = hemium.backend.request(d.port,"POST","$base/wda/getPasteboard",r#"{"contentType":"plaintext"}"#)
+        if reply.status != 200 { return reply }
+        let bytes = hemium.images.base64_decode(hemium.string(reply.body))
+        let .Ok(value) = try std.text.from_utf8_slice(bytes) else { return hemium.err("unknown error","Invalid UTF-8 pasteboard") }
+        return hemium.ok(hemium.quote(value))
+    }
+    let argv: Vec<str> = []
+    let program = "/usr/bin/xcrun"
+    if action == "getDeviceTime" {
+        program = "/bin/date"
+        argv.push("+%Y%m%d%H%M%S%w%z")
+    } else {
+        let .Ok(parts) = simulator(action,args) else { return hemium.err("invalid argument","Unsupported simulator arguments") }
+        argv.push("simctl")
+        argv.push(parts[0].clone())
+        argv.push(d.simulator.clone())
+        for i in 1..parts.len() { argv.push(parts[i].clone()) }
+    }
+    let timeout = std.num.parse_u64(hemium.obj(args).get("timeout") ?? "15000") ?? 0
+    if timeout == 0 || timeout > 120000 { return hemium.err("invalid argument","Expected 1 to 120000 ms") }
+    let cmd = std.sys.Command { program: move program, args: move argv, cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: timeout * 1000000 }
+    let .Ok(result) = try std.sys.Process.run_status(cmd) else { return hemium.err("unknown error","Failed to start simulator tool") }
+    if result.timed_out { return hemium.err("timeout","Simulator tool timed out") }
+    if result.status != .Code(0) {
+        if action == "isAppInstalled" && (result.stderr.contains("not installed") || result.stderr.contains("No such file")) {
+            return hemium.ok("false")
+        }
+        return hemium.err("unknown error",hemium.support.truncate_string(result.stderr,300))
+    }
+    let value = result.stdout.trim()
+    if action == "isAppInstalled" { return hemium.ok("true") }
+    if action == "getDeviceTime" {
+        let pattern = hemium.text(args,"format")
+        if pattern.is_empty() { pattern = "YYYY-MM-DDTHH:mm:ssZ" }
+        let .Some(stamp) = hemium.android.formatted_time(value,pattern) else { return hemium.err("unknown error","Unexpected date format") }
+        return hemium.ok(hemium.quote(stamp))
+    }
+    if action == "simctl" {
+        return hemium.ok("{\"stdout\":${hemium.quote(result.stdout)},\"stderr\":${hemium.quote(result.stderr)},\"code\":0}")
+    }
+    if action == "contentSize" || action == "getIncreaseContrast" { return hemium.ok(hemium.quote(hemium.lower(value))) }
+    hemium.ok("null")
+}
+
+priv fn catalog_command(d: Device, action: str, args: str) -> hemium.Reply needs { std.sys.Process } {
+    let bundle = hemium.text(args,if action == "installApp" { "app" } else { "bundleId" })
+    if !d.apps.contains(bundle) { return hemium.err("invalid argument","Expected a configured test bundle ID") }
+    let timeout = std.num.parse_u64(hemium.obj(args).get("timeoutMs") ?? "60000") ?? 0
+    if timeout == 0 || timeout > 180000 { return hemium.err("invalid argument","Expected 1 to 180000 milliseconds") }
+    let commands = Vec.new<Vec<str>>()
+    if action == "installApp" {
+        commands.push(["simctl","install",d.simulator.clone(),hemium.string(hemium.read(d.apps,bundle))])
+    } else if action == "removeApp" {
+        commands.push(["simctl","uninstall",d.simulator.clone(),bundle.clone()])
+    } else {
+        let access = hemium.obj(hemium.field(args,"access"))
+        if access.is_empty() { return hemium.err("invalid argument","Expected permission map") }
+        for service in access.keys_view() {
+            let allowed: Vec<str> = ["camera","microphone","photos","photos-add","contacts","calendar","reminders","location","location-always","motion"]
+            if !allowed.contains(service) { return hemium.err("invalid argument","Unsupported simulator permission") }
+            let verb = match hemium.string(hemium.read(access,service)) {
+                "yes" => "grant",
+                "no" => "revoke",
+                "unset" => "reset",
+                _ => return hemium.err("invalid argument","Expected yes, no or unset"),
+            }
+            commands.push(["simctl","privacy",d.simulator.clone(),verb.clone(),service.clone(),bundle.clone()])
+        }
+    }
+    for argv in commands {
+        let command = std.sys.Command { program: "/usr/bin/xcrun", args: argv.clone(), cwd: "", stdout: .Capture,
+            stderr: .Capture, timeout_ns: timeout*1000000 }
+        let .Ok(result) = try std.sys.Process.run_status(command) else { return hemium.err("unknown error","Cannot run simctl") }
+        if result.timed_out { return hemium.err("timeout","simctl timed out") }
+        if result.status != .Code(0) {
+            if action == "removeApp" { return hemium.ok("false") }
+            return hemium.err("unknown error",hemium.support.truncate_string(result.stderr,300))
+        }
+    }
+    hemium.ok(if action == "removeApp" { "true" } else { "null" })
+}

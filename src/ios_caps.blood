@@ -1,0 +1,177 @@
+// Build the WebDriverAgent POST /session body from normalized Appium caps.
+// Reference: appium-xcuitest-driver 13.17.10 startup.ts/desired-caps.ts
+// and WDA 17.8.2 POST /session in WebDriverAgentLib/Commands.
+namespace hemium.ios
+
+priv fn maybe_text(caps: str, key: str) -> Result<str,str> {
+    let value = hemium.field(caps, key)
+    if value.is_empty() { return .Ok("") }
+    if hemium.kind(value) != "string" { return .Err("Expected $key to be a string") }
+    .Ok(hemium.string(value))
+}
+
+priv fn maybe_bool(caps: str, key: str) -> Result<str,str> {
+    let value = hemium.field(caps, key)
+    if value.is_empty() { return .Ok("") }
+    if hemium.kind(value) != "boolean" { return .Err("Expected $key to be a boolean") }
+    .Ok(value)
+}
+
+priv fn flag(caps: str, key: str, fallback: bool) -> Result<bool,str> {
+    let value = match maybe_bool(caps, key) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    if value.is_empty() { return .Ok(fallback) }
+    .Ok(value == "true")
+}
+
+priv fn maybe_number(caps: str, key: str) -> Result<str,str> {
+    let value = hemium.field(caps, key)
+    if value.is_empty() { return .Ok("") }
+    if hemium.kind(value) != "number" { return .Err("Expected $key to be a number") }
+    .Ok(value)
+}
+
+priv fn json_bool(value: bool) -> str { if value { "true" } else { "false" } }
+
+// Appium bundle IDs are identifiers, never filesystem locations.
+priv fn safe_id(value: str) -> bool {
+    if value.is_empty() || value.starts_with("-") || value.starts_with(".") || value.ends_with(".") || value.contains("..") { return false }
+    let escaped = ""
+    std.url.encode_component(mut escaped, value)
+    escaped == value
+}
+
+priv fn arguments(caps: str, language: str, locale: str) -> Result<str,str> {
+    let values = Vec.new<str>()
+    let process = hemium.field(caps, "processArguments")
+    if !process.is_empty() && process != "null" {
+        if hemium.kind(process) != "object" { return .Err("Expected processArguments to be an object") }
+        let raw = hemium.field(process, "args")
+        if !raw.is_empty() && raw != "null" {
+            if hemium.kind(raw) != "array" { return .Err("Expected processArguments.args to be an array") }
+            for token in hemium.array(raw) {
+                if hemium.kind(token) != "string" {
+                    return .Err("Expected processArguments.args to contain strings")
+                }
+                values.push(token.clone())
+            }
+        }
+    }
+    if !language.is_empty() {
+        values.push(hemium.quote("-AppleLanguages"))
+        values.push(hemium.quote("($language)"))
+        values.push(hemium.quote("-NSLanguages"))
+        values.push(hemium.quote("($language)"))
+    }
+    if !locale.is_empty() {
+        values.push(hemium.quote("-AppleLocale"))
+        values.push(hemium.quote(locale))
+    }
+    .Ok(hemium.list(values))
+}
+
+priv fn environment(caps: str, timezone: str) -> Result<str,str> {
+    let values = Map.new<str,str>()
+    let process = hemium.field(caps, "processArguments")
+    if !process.is_empty() && process != "null" {
+        let raw = hemium.field(process, "env")
+        if !raw.is_empty() && raw != "null" {
+            if hemium.kind(raw) != "object" { return .Err("Expected processArguments.env to be an object") }
+            values = hemium.obj(raw)
+            for key in values.keys_view() {
+                if hemium.kind(hemium.read(values,key)) != "string" { return .Err("Expected string environment values") }
+            }
+        }
+    }
+    if !timezone.is_empty() { values.insert("TZ", hemium.quote(timezone)) }
+    .Ok(hemium.pack(values))
+}
+
+pub fn capabilities(raw: str) -> Result<str,str> {
+    if hemium.kind(raw) != "object" { return .Err("Expected capabilities to be an object") }
+
+    for key in [
+        "app", "otherApps", "prebuiltWDAPath", "bootstrapPath", "agentPath",
+        "xcodeConfigFile", "keychainPath", "keychainPassword", "customSSLCert",
+        "derivedDataPath", "resultBundlePath", "simulatorDevicesSetPath",
+        "iosSyslogFile", "webDriverAgentUrl", "wdaBaseUrl", "remoteDebugProxy",
+        "updatedWDABundleId", "updatedWDABundleIdSuffix", "mjpegScreenshotUrl",
+    ] {
+        if !hemium.field(raw, key).is_empty() { return .Err("Unsupported capability: $key") }
+    }
+    for key in [
+        "useNewWDA", "usePrebuiltWDA", "usePreinstalledWDA", "prebuildWDA",
+        "useXctestrunFile", "enforceAppInstall", "clearSystemFiles",
+        "shutdownOtherSimulators", "enforceFreshSimulatorCreation",
+    ] {
+        let on = match flag(raw, key, false) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+        if on { return .Err("Unsupported capability: $key") }
+    }
+
+    let platform = match maybe_text(raw, "platformName") { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    platform = hemium.lower(platform)
+    if !platform.is_empty() && platform != "ios" && platform != "tvos" && platform != "watchos" {
+        return .Err("Unsupported platformName")
+    }
+    let bundle = match maybe_text(raw, "bundleId") { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    if !bundle.is_empty() && !safe_id(bundle) { return .Err("Invalid bundleId") }
+    let auto_launch = match flag(raw, "autoLaunch", true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    let language = match maybe_text(raw, "language") { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    let locale = match maybe_text(raw, "locale") { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    let timezone = match maybe_text(raw, "appTimeZone") { .Ok(v) => move v, .Err(e) => return .Err(e) }
+
+    let out = Map.new<str,str>()
+    if auto_launch && !bundle.is_empty() { out.insert("bundleId", hemium.quote(bundle)) }
+    let args = match arguments(raw, language, locale) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    let env = match environment(raw, timezone) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    out.insert("arguments", args)
+    out.insert("environment", env)
+    let idle = match maybe_number(raw, "wdaEventloopIdleDelay") { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    if idle.is_empty() { idle = "0" }
+    out.insert("eventloopIdleDelaySec", idle)
+    out.insert("shouldWaitForQuiescence", "true")
+    let typing = match maybe_number(raw, "maxTypingFrequency") { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    if typing.is_empty() { typing = "60" }
+    out.insert("maxTypingFrequency", typing)
+    let singleton = match flag(raw, "shouldUseSingletonTestManager", true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    out.insert("shouldUseSingletonTestManager", json_bool(singleton))
+    let wait = match maybe_number(raw, "waitForIdleTimeout") { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    if !wait.is_empty() { out.insert("waitForIdleTimeout", wait) }
+    let compact = match maybe_bool(raw, "shouldUseCompactResponses") { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    if !compact.is_empty() { out.insert("shouldUseCompactResponses", compact) }
+    let fields = hemium.field(raw, "elementResponseFields")
+    if !fields.is_empty() {
+        let kind = hemium.kind(fields)
+        if kind != "string" {
+            return .Err("Expected elementResponseFields to be a string")
+        }
+        out.insert("elementResponseFields", fields)
+    }
+    let screenshots = match maybe_bool(raw, "disableAutomaticScreenshots") { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    if !screenshots.is_empty() { out.insert("disableAutomaticScreenshots", screenshots) }
+
+    let no_reset = match flag(raw, "noReset", false) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    let terminate = match flag(raw, "shouldTerminateApp", !no_reset) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    let launch = match flag(raw, "forceAppLaunch", !no_reset) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    out.insert("shouldTerminateApp", json_bool(terminate))
+    out.insert("forceAppLaunch", json_bool(launch))
+    let launch_timeout = match maybe_number(raw, "appLaunchStateTimeoutSec") { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    if !launch_timeout.is_empty() { out.insert("appLaunchStateTimeoutSec", launch_timeout) }
+    let caching = match flag(raw, "useNativeCachingStrategy", true) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    out.insert("useNativeCachingStrategy", json_bool(caching))
+
+    let keyboard = match maybe_bool(raw, "forceSimulatorSoftwareKeyboardPresence") { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    if keyboard.is_empty() {
+        let hardware = match flag(raw, "connectHardwareKeyboard", false) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+        keyboard = json_bool(!hardware)
+    }
+    out.insert("forceSimulatorSoftwareKeyboardPresence", keyboard)
+
+    let accept = match flag(raw, "autoAcceptAlerts", false) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    let dismiss = match flag(raw, "autoDismissAlerts", false) { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    if accept { out.insert("defaultAlertAction", hemium.quote("accept")) }
+    if !accept && dismiss { out.insert("defaultAlertAction", hemium.quote("dismiss")) }
+    let deeplink = match maybe_text(raw, "initialDeeplinkUrl") { .Ok(v) => move v, .Err(e) => return .Err(e) }
+    if !deeplink.is_empty() { out.insert("initialUrl", hemium.quote(deeplink)) }
+
+    .Ok("{\"capabilities\":{\"firstMatch\":[${hemium.pack(out)}],\"alwaysMatch\":{}}}")
+}

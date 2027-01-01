@@ -1,0 +1,68 @@
+// Appium XCUITest 13.17.10 lib/method-map.ts. Keep native context
+// state separate from WebKit-only routes such as element submission.
+namespace hemium.ios
+
+priv fn legacy(method: str, tail: str, body: str) -> Result<Command,str> {
+    let parts = tail.split("/")
+    let post = method == "POST"
+    let get = method == "GET"
+    if !get && !post { return unsupported() }
+    if tail == "/rotation" || tail == "/appium/device/rotation" {
+        return .Ok(Command { method: method.clone(), route: "/rotation", body: body.clone() })
+    }
+    if tail == "/context" || tail == "/appium/context" {
+        if get { return .Ok(Command { conversion: "local", body: "\"NATIVE_APP\"" }) }
+        if hemium.text(body,"name") == "NATIVE_APP" || hemium.field(body,"name") == "null" {
+            return .Ok(Command { conversion: "local", body: "null" })
+        }
+        return .Err("Expected NATIVE_APP")
+    }
+    if get && (tail == "/contexts" || tail == "/appium/contexts") {
+        return .Ok(Command { conversion: "local", body: "[\"NATIVE_APP\"]" })
+    }
+    if tail == "/location" || tail == "/appium/device/location" {
+        if get { return fetch("/wda/device/location") }
+        let location = hemium.field(body,"location")
+        if !number(location,"latitude") || !number(location,"longitude") { return .Err("Expected location") }
+        return app("setSimulatedLocation", location)
+    }
+    if get && parts.len() == 4 {
+        if parts[1] == "window" && parts[3] == "size" { return fetch("/window/size") }
+        if parts[1] == "element" && (parts[3] == "location" || parts[3] == "location_in_view" || parts[3] == "size") {
+            let mode = if parts[3] == "size" { "size" } else { "position" }
+            return .Ok(Command { method: "GET", route: "/element/${parts[2]}/rect", conversion: move mode })
+        }
+    }
+    if !post { return unsupported() }
+    if parts.len() == 5 && parts[1] == "appium" && parts[2] == "element" && parts[4] == "value" {
+        return .Ok(Command { route: "/element/${parts[3]}/value", body: body.clone() })
+    }
+    match tail {
+        "/keys" => .Ok(Command { route: "/wda/keys", body: body.clone() }),
+        "/appium/simulator/touch_id" => {
+            if hemium.kind(hemium.field(body,"match")) != "boolean" { return .Err("Expected boolean match") }
+            .Ok(Command { route: "/wda/touch_id", body: body.clone() })
+        },
+        "/appium/device/lock" => app("lock", body),
+        "/appium/device/unlock" => app("unlock", body),
+        "/appium/device/is_locked" => app("isLocked",body),
+        "/appium/device/app_state" => {
+            let pkg = hemium.obj(body).get("bundleId") ?? hemium.field(body,"appId")
+            app("queryAppState","{\"bundleId\":$pkg}")
+        },
+        "/appium/device/hide_keyboard" => {
+            let names = Vec.new<str>()
+            for key in ["key","keyCode","keyName"] {
+                let value = hemium.field(body,key)
+                if hemium.kind(value) == "string" { names.push(value.clone()) }
+            }
+            let .Ok(cmd) = hide_keyboard("{\"keys\":${hemium.list(names)}}") else { return .Err("Invalid keys") }
+            cmd.conversion = "true"
+            .Ok(move cmd)
+        },
+        "/appium/app/background" => app("backgroundApp",body),
+        "/appium/device/get_clipboard" => clipboard(body,false),
+        "/appium/device/set_clipboard" => clipboard(body,true),
+        _ => unsupported(),
+    }
+}

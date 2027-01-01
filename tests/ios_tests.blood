@@ -1,0 +1,109 @@
+// Translations of XCUITest 13.17.10 behavior, independent of Xcode.
+namespace hemium.ios
+
+priv fn example(name: str, args: str = "{}") -> Command {
+    let .Ok(cmd) = mobile(name,args) else { assert false; return Command {} }
+    cmd
+}
+
+test "ios_registry every advertised extension translates and checks required fields" {
+    let scripts = hemium.obj(EXECUTE)
+    assert scripts.len() == 71
+    let sample = hemium.obj("""
+    {"app":"org.hemium.fixture","access":{"camera":"no"},"action":"accept","angle":45,"bundleId":"org.hemium.fixture","command":"listapps","content":"YQ==",
+    "delta":1,"direction":"up","duration":1,"durationSeconds":1,"elementId":"cell","fromX":10,"fromY":12,
+    "holdDuration":1,"increaseContrast":"enabled","keys":["a"],"latitude":12,"longitude":24,"name":"home",
+    "order":"next","page":1,"pressDuration":1,"rotation":1,"scale":2,"service":"camera","size":"large",
+    "style":"dark","text":"Hello","toX":100,"toY":120,"url":"https://example.org","usage":2,"velocity":3,"x":1,"y":2}
+    """)
+    for key in scripts.keys_view() {
+        let spec = hemium.read(scripts,key)
+        let name = key[8..key.len()].clone()
+        let args = Map.new<str,str>()
+        for req in hemium.array(hemium.field(hemium.field(spec,"params"),"required")) {
+            let field = hemium.string(req)
+            assert sample.contains(field) && mobile(name,"{}").is_err()
+            args.insert(field.clone(),hemium.read(sample,field))
+        }
+        if name == "scroll" { args.insert("direction","\"up\"") }
+        if name == "dragFromToWithVelocity" || name == "doubleTap" || name == "touchAndHold" || name == "forcePress" {
+            for field in ["fromX","fromY","toX","toY","x","y"] {
+                if field.starts_with("from") || field.starts_with("to") {
+                    if name != "dragFromToWithVelocity" { continue }
+                } else if name == "dragFromToWithVelocity" { continue }
+                args.insert(field.clone(),hemium.read(sample,field))
+            }
+        }
+        let cmd = example(name,hemium.pack(args))
+        assert !cmd.route.is_empty() || !cmd.conversion.is_empty()
+        assert hemium.kind(cmd.body) == "object"
+    }
+}
+
+test "ios_registry all advertised HTTP methods translate with the specified verb" {
+    let routes = hemium.obj(ROUTES)
+    let count = 0u64
+    for path in routes.keys_view() {
+        let tail = path.replace("/session/:sessionId","").replace(":elementId","cell").replace(":windowhandle","current")
+        let methods = hemium.obj(hemium.read(routes,path))
+        for verb in methods.keys_view() {
+            let args = r#"{"name":"NATIVE_APP","location":{"latitude":1,"longitude":2},"bundleId":"org.hemium.fixture","match":true,"content":"YQ==","text":"hello","seconds":1,"value":["a"]}"#
+            assert translate(verb,tail,args).is_ok()
+            count += 1
+        }
+    }
+    assert count == 22
+}
+
+test "ios_caps translate process arguments locale and noReset into the WDA first match" {
+    let .Ok(payload) = capabilities(r#"{"bundleId":"org.hemium.fixture","noReset":true,"language":"en","locale":"en_US","appTimeZone":"UTC","autoAcceptAlerts":true,"processArguments":{"args":["-flag"],"env":{"KEY":"value"}}}"#) else { assert false; return }
+    let caps = hemium.array(hemium.field(hemium.field(payload,"capabilities"),"firstMatch"))[0]
+    assert hemium.field(caps,"shouldTerminateApp") == "false" && hemium.field(caps,"forceAppLaunch") == "false"
+    assert hemium.text(caps,"defaultAlertAction") == "accept"
+    assert hemium.text(hemium.field(caps,"environment"),"TZ") == "UTC"
+    assert hemium.field(caps,"arguments") == r#"["-flag","-AppleLanguages","(en)","-NSLanguages","(en)","-AppleLocale","en_US"]"#
+    for raw in [r#"{"bundleId":"../secret"}"#,r#"{"webDriverAgentUrl":"http://other"}"#,r#"{"processArguments":{"args":[5]}}"#,r#"{"app":"/private/app"}"#] {
+        assert capabilities(raw).is_err()
+    }
+}
+
+test "ios_ports reject collisions and an unselected simulator" {
+    let ports = Map.new<str,u16>()
+    for raw in [r#"{"iosWdaPort":4723}"#, r#"{"iosWdaPort":8100,"driverPort":8100}"#,r#"{"iosSimulator":"booted"}"#] {
+        assert configured(raw,4723,ports,hemium.android.Device {}).is_err()
+    }
+    ports.insert("xcuitest",9000)
+    assert configured(r#"{"iosWdaPort":8100}"#,4723,ports,hemium.android.Device {}).is_err()
+    assert validate(Device {port:8100},r#"{"platformName":"iOS","udid":"other"}"#).is_err()
+}
+
+test "ios_find maps legacy classes, aliases and nested WDA elements" {
+    let .Ok(found) = find(r#"{"using":"xpath","value":"//UIAWindow/UIATableView/UIAButton"}"#) else { assert false; return }
+    assert hemium.text(found,"value") == "//XCUIElementTypeWindow/XCUIElementTypeTable/XCUIElementTypeButton"
+    let .Ok(cmd) = translate("POST","/element/parent/elements",r#"{"using":"-ios class chain","value":"**/XCUIElementTypeButton"}"#) else { assert false; return }
+    assert cmd.route == "/element/parent/elements" && hemium.text(cmd.body,"using") == "class chain"
+    assert find(r#"{"using":"css selector","value":"button"}"#).is_err()
+}
+
+test "ios_gestures use scoped element routes and validate coordinate arguments" {
+    let drag = example("dragFromToWithVelocity",r#"{"fromElementId":"a","toElementId":"b","velocity":11,"pressDuration":1,"holdDuration":2}"#)
+    assert drag.route == "/wda/element/a/pressAndDragWithVelocity"
+    assert hemium.text(drag.body,"toElement") == "b"
+    assert example("selectPickerWheelValue",r#"{"elementId":"a b","order":"next"}"#).route == "/wda/pickerwheel/a%20b/select"
+    assert mobile("tap",r#"{"x":"one","y":2}"#).is_err()
+    assert mobile("tap",r#"{"x":1,"y":2,"elementId":"../other"}"#).is_err()
+    assert mobile("swipe",r#"{"direction":"diagonal"}"#).is_err()
+    assert mobile("lock",r#"{"seconds":121}"#).is_err()
+}
+
+test "ios_simulator does not accept client-selected host tools or device selectors" {
+    assert simulator("simctl", r#"{"command":"ui","args":["appearance"]}"#).is_ok()
+    for command in ["spawn","uninstall","shutdown","erase","install","openurl"] {
+        assert simulator("simctl","{\"command\":\"$command\"}").is_err()
+    }
+    assert simulator("simctl", r#"{"command":"ui","args":["booted","appearance"]}"#).is_err()
+    assert simulator("isAppInstalled", r#"{"bundleId":"--help"}"#).is_err()
+    let scripts = hemium.field(metadata(false),"executeMethodMap")
+    assert hemium.field(scripts,"mobile: simctl").is_empty()
+    assert !hemium.field(scripts,"mobile: tap").is_empty()
+}

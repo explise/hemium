@@ -78,7 +78,7 @@ priv fn unpadded(raw: str) -> str {
 
 // The device supplies local civil time, weekday and zone in a single sample.
 // Render Day.js tokens in one pass so literals cannot become new tokens.
-priv fn formatted_time(stamp: str, pattern: str) -> Option<str> {
+pub fn formatted_time(stamp: str, pattern: str) -> Option<str> {
     if stamp.len() != 20 || pattern.len() > 1024 { return .None }
     for i in 0..stamp.len() {
         let c = stamp.byte(i)
